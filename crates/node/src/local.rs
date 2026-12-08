@@ -1524,6 +1524,30 @@ mod runtime_tests {
         assert!(has(&log, "POST /containers/create") || has(&log, "/networks/create"), "{:?}", log.lock().unwrap());
     }
 
+    /// ctmgr-0026: self-host (gateway_guard) with no nft applier must refuse a networked sandbox before any container exists.
+    #[tokio::test]
+    async fn create_rejected_gateway_guard_without_applier() {
+        let (_d, sock, log) = fake_podman(|m, p, _| match (m, p) {
+            ("GET", p) if p.contains("/images/") => (200, "".into()),
+            ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
+            ("POST", "/networks/create") => (200, json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]}).to_string()),
+            ("GET", p) if p.starts_with("/containers/json") => (200, "[]".into()),
+            _ => (200, "{}".into()),
+        });
+        let s = SandboxSpec {
+            key: "k".into(), image: "img".into(), cpus: 1.0, cpu_weight: 100, memory_bytes: 64 << 20, swap_bytes: 0, pids: 32,
+            nofile: 1024, disk_bytes: 0, egress: EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None,
+        };
+        let mut r = recipe();
+        r.userns = "auto".into();
+        r.gateway_guard = true;
+        let gate = Arc::new(crate::wire::Egress::new(r.clone(), Default::default(), None));
+        let lp = LocalPodman::new(sock, r).with_gate(gate);
+        let res = lp.create(&s).await;
+        assert!(matches!(&res, Err(RtError::Rejected(m)) if m == "gateway-guard"), "{res:?}");
+        assert!(!has(&log, "POST /containers/create"), "{:?}", log.lock().unwrap());
+    }
+
     async fn create_with_crun(vol_exists: bool) -> (RtResult<String>, Log) {
         let (_d, sock, log) = fake_podman(move |m, p, lg| {
             let created = lg.lock().unwrap().iter().any(|l| l == "POST /containers/create") && !lg.lock().unwrap().iter().any(|l| l.starts_with("DELETE /containers/cid"));
