@@ -25,6 +25,7 @@ pub mod quota_helper;
 pub mod recipe;
 pub mod runsc_direct;
 pub mod runtime_ext;
+pub mod secrets;
 pub mod serve;
 pub mod spec;
 pub(crate) mod standalone;
