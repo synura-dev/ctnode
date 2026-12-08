@@ -272,6 +272,11 @@ impl Egress {
     /// nodes without `nft` remain allowed.
     async fn push(&self, st: &mut St, force: bool) -> Result<()> {
         let Some(a) = st.applier.clone() else {
+            // self-host: sandbox networks sit on a gateway where every 0.0.0.0 listener is reachable (ctmgr-0026);
+            // without the INPUT guard no sandbox network may exist (fail closed)
+            if self.recipe.gateway_guard && !st.subnets.is_empty() {
+                bail!("gateway-guard: nft INPUT guard unavailable (no applier)");
+            }
             if self.table.has_direct() {
                 bail!("egress applier not configured (nft unavailable)");
             }
@@ -337,7 +342,8 @@ impl Gate for Egress {
         if let Err(e) = self.push(&mut st, false).await {
             st.subnets.remove(key);
             self.table.forget(key);
-            return Err(format!("{e:#}"));
+            let m = format!("{e:#}");
+            return Err(if self.recipe.gateway_guard && !m.starts_with("gateway-guard") { format!("gateway-guard: {m}") } else { m });
         }
         Ok(())
     }
@@ -490,6 +496,30 @@ mod tests {
         let lp = LocalPodman::new("/nonexistent/podman.sock".into(), NodeRecipe::default());
         assert!(eg2.rebuild(&lp).await.is_err());
         assert!(rec2.calls.lock().unwrap().is_empty(), "no apply when rebuild fails");
+    }
+
+    #[tokio::test]
+    async fn gateway_guard_refuses_networked_sandbox_without_input_filter() {
+        let guarded = || NodeRecipe { gateway_guard: true, ..Default::default() };
+        let sn = || ("10.89.1.0".parse().unwrap(), 24);
+        // self-host: ProxyAllowlist sandbox + no nft applier -> its network would see every 0.0.0.0 listener on the gateway
+        let eg = Egress::new(guarded(), Default::default(), None);
+        eg.rebuild_from(vec![]).await.expect("no sandbox, nothing to guard");
+        let e = eg.add("k", sn(), EgressPolicy::ProxyAllowlist, &[]).await.unwrap_err();
+        assert!(e.starts_with("gateway-guard"), "{e}");
+        // applier that fails -> same refusal
+        let eg = Egress::new(guarded(), Default::default(), Some(Arc::new(Rec { calls: Default::default(), delay: false, fail: true })));
+        let e = eg.add("k", sn(), EgressPolicy::ProxyAllowlist, &[]).await.unwrap_err();
+        assert!(e.starts_with("gateway-guard"), "{e}");
+        // applier ok -> input drop with proxy accept is applied
+        let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: false });
+        let eg = Egress::new(guarded(), Default::default(), Some(rec.clone()));
+        eg.add("k", sn(), EgressPolicy::ProxyAllowlist, &[]).await.unwrap();
+        let t = rec.calls.lock().unwrap().join("");
+        assert!(t.contains("ip saddr 10.89.1.0/24 drop") && t.contains("tcp dport 3128 accept"), "{t}");
+        // hosted default (guard off) keeps the old behavior
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), None);
+        eg.add("k", sn(), EgressPolicy::ProxyAllowlist, &[]).await.unwrap();
     }
 
     #[tokio::test]

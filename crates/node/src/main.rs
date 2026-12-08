@@ -263,6 +263,8 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     recipe.validate().map_err(|e| anyhow::anyhow!("recipe {}: {e}", o.recipe.display()))?;
+    // self-host (local cli/mcp fronts): sandbox networks need the INPUT guard (ctmgr-0026); hosted link keeps its behavior
+    recipe.gateway_guard = plan.modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp));
     if std::env::var("CTNODE_ALLOW_CRUN").as_deref() == Ok("1") {
         tracing::warn!("CTNODE_ALLOW_CRUN=1: tenant sandboxes may run WITHOUT gVisor (tests only)");
         recipe.allow_crun_for_tests = true;
@@ -466,11 +468,12 @@ async fn amain() -> Result<()> {
                 eprintln!("error: --dial needs --mode link");
                 std::process::exit(2);
             }
-            let recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
+            let mut recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
                 Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display()))?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => NodeRecipe::default(),
                 Err(e) => return Err(e.into()),
             };
+            recipe.gateway_guard = true; // one-shot `sb` is always self-host
             // shortcut: creds are never read by a one-shot (placeholder, as in `daemon` without link); --dial is ignored
             let cfg = ctnode::agent::AgentCfg { creds: placeholder_creds(), recipe, sock: run.sock, dial: None, monitor: MonitorCfg::default(), state_dir: run.state, roles: run.roles, tier: run.tier, driver: run.driver, topology: run.topology, host_state_dir: run.host_state_dir, ext_dir: run.ext_dir };
             let code = ctnode::oneshot::run(cfg, cmd).await.unwrap_or_else(|e| {

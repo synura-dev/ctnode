@@ -597,7 +597,9 @@ impl Runtime for LocalPodman {
             if let Some(g) = &self.gate {
                 let sn = subnet.ok_or_else(|| RtError::Unavailable("network has no subnet".into()))?;
                 gate_added = true;
-                g.add(&s.key, sn, s.egress, &s.egress_allow).await.map_err(|e| RtError::Unavailable(format!("egress filter: {e}")))?;
+                g.add(&s.key, sn, s.egress, &s.egress_allow).await.map_err(|e| {
+                    if e.starts_with("gateway-guard") { RtError::Rejected("gateway-guard".into()) } else { RtError::Unavailable(format!("egress filter: {e}")) }
+                })?;
             }
             let mut cs = create_spec(s, &recipe, &net, &vol);
             // node-owned ro /etc/hosts|hostname|resolv.conf + /run/.containerenv (podman's rw copies sit on the host root disk)
