@@ -1,4 +1,4 @@
-//! Sandbox spec v1 contract (4 layers: spec, profile, policy, node). Types only; `resolve` is Task T2.
+//! Sandbox spec v1 contract (4 layers: spec, profile, policy, node).
 use crate::isolation::{IsolationLevel, RuntimeCaps, RuntimeKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,6 @@ pub struct Profile {
     pub egress: Egress,
     /// Runtime preference, in order. The resolver (T2) picks the first runtime that
     /// satisfies `min_isolation` and the machine caps (`NodeCaps`, `RuntimeCaps`).
-    // shortcut: selection logic is T2; only the field exists here.
     pub runtime_prefs: Vec<String>,
     /// Lowest isolation level this profile accepts (T4).
     pub min_isolation: IsolationLevel,
@@ -264,15 +263,145 @@ pub fn field_of(msg: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Four-layer resolver.
-// shortcut: body is Task T2; returns `Err(vec![])` until then.
+fn rej(layer: Layer, field: &str, asked: String, limit: String, reason: &str, hint: &str) -> LayerError {
+    LayerError { error: "rejected".into(), layer, field: field.into(), asked, limit, reason: reason.into(), hint: hint.into() }
+}
+
+/// `512MiB`, `2GiB`, `100MB`, `64B` -> bytes.
+fn parse_size(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let i = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let n: f64 = s[..i].parse().ok()?;
+    let m = match &s[i..] {
+        "B" | "" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        _ => return None,
+    };
+    (n.is_finite() && n >= 0.0).then_some(n * m)
+}
+
+/// `[cpus, memory bytes, disk bytes]`; malformed sizes become `None`.
+fn nums(r: &Resources) -> [Option<f64>; 3] {
+    let sz = |s: &Option<String>| s.as_deref().and_then(parse_size);
+    [r.cpus, sz(&r.memory), sz(&r.disk)]
+}
+
+const RES_FIELDS: [&str; 3] = ["resources.cpus", "resources.memory", "resources.disk"];
+
+fn lower(x: impl std::fmt::Debug) -> String {
+    format!("{x:?}").to_lowercase()
+}
+
+/// Four-layer resolver: `clamp(spec + profile defaults, policy ∩ node)`. Returns every
+/// error in fixed order (spec, profile, policy, node; fields in spec order).
 pub fn resolve(
-    _spec: &SpecV1,
-    _profile: &Profile,
-    _policy: &Policy,
-    _node: &NodeCaps,
+    spec: &SpecV1,
+    profile: &Profile,
+    policy: &Policy,
+    node: &NodeCaps,
 ) -> Result<Effective, Vec<LayerError>> {
-    Err(vec![])
+    let mut errs = vec![];
+    if spec.image.is_none() && spec.dir.is_none() {
+        errs.push(rej(Layer::Spec, "image", String::new(), "image or dir".into(), "spec.missing_image", "set image, or dir with cmd"));
+    }
+    let asked = spec.resources.clone().unwrap_or_default();
+    if let Some(c) = asked.cpus.filter(|c| !c.is_finite() || *c <= 0.0) {
+        errs.push(rej(Layer::Spec, "resources.cpus", c.to_string(), "> 0".into(), "spec.bad_cpus", "cpus must be a positive number"));
+    }
+    for (f, s) in [("resources.memory", &asked.memory), ("resources.disk", &asked.disk)] {
+        if let Some(s) = s.as_deref().filter(|s| parse_size(s).is_none()) {
+            errs.push(rej(Layer::Spec, f, s.into(), "e.g. 512MiB".into(), "spec.bad_size", "use B, KiB, MiB, GiB, KB, MB or GB"));
+        }
+    }
+    let spec_ok = errs.is_empty();
+    let want = nums(&asked);
+    let limits = [
+        (Layer::Profile, "exceeds_profile_max", nums(&profile.max_resources)),
+        (Layer::Policy, "exceeds_policy_max", nums(&policy.max_resources)),
+        (Layer::Node, "exceeds_node_free", nums(&node.free_resources)),
+    ];
+    for (layer, reason, lim) in &limits {
+        match layer {
+            Layer::Profile => {
+                if !profile.allow_ports && !spec.ports.is_empty() {
+                    errs.push(rej(Layer::Profile, "ports", spec.ports.len().to_string(), "0".into(), "ports_not_allowed", "this profile takes no ports"));
+                }
+                if let Some(e) = spec.egress.filter(|e| (*e as u8) > (profile.egress as u8)) {
+                    errs.push(rej(Layer::Profile, "egress", lower(e), lower(profile.egress), "egress_exceeds_profile", "pick a lower egress or another profile"));
+                }
+            }
+            // `allow_unsafe` is read from policy only; spec/profile cannot enable it.
+            Layer::Policy => policy_checks(spec, policy, &mut errs),
+            _ => {}
+        }
+        for i in (0..3).filter(|_| spec_ok) {
+            if let (Some(w), Some(l)) = (want[i], lim[i]) {
+                if w > l {
+                    errs.push(rej(*layer, RES_FIELDS[i], w.to_string(), l.to_string(), reason, "lower the value"));
+                }
+            }
+        }
+    }
+    // Node layer: first preferred runtime that meets the floor and the machine caps.
+    let floor = policy.min_isolation.max(profile.min_isolation);
+    let unsafe_ok = policy.allow_unsafe.iter().any(|u| u == "crun");
+    let pick = profile.runtime_prefs.iter().find_map(|p| {
+        node.runtimes.iter().find(|r| {
+            &r.name == p
+                && r.isolation >= floor
+                && (r.isolation != IsolationLevel::None || unsafe_ok)
+                && (!r.caps.needs_kvm || node.kvm)
+        })
+    });
+    let Some(rt) = pick else {
+        let best = node.runtimes.iter().map(|r| r.isolation).max();
+        errs.push(rej(Layer::Node, "runtime", lower(floor), lower(best), "isolation_below_floor", "install a runtime that meets the floor, or lower policy min_isolation"));
+        return Err(errs);
+    };
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    // Defaults fill gaps and are clamped silently to every limit.
+    let defaults = nums(&profile.default_resources);
+    let eff: [Option<f64>; 3] = std::array::from_fn(|i| {
+        let cap = limits.iter().filter_map(|(_, _, l)| l[i]).fold(f64::INFINITY, f64::min);
+        want[i].or(defaults[i]).map(|v| v.min(cap))
+    });
+    let bytes = |v: Option<f64>| v.map(|v| format!("{}B", v as u64));
+    Ok(Effective {
+        name: spec.name.clone().unwrap_or_default(),
+        profile: profile.name,
+        image: spec.image.clone(),
+        cmd: spec.cmd.clone(),
+        dir: spec.dir.clone(),
+        env: spec.env.clone(),
+        secrets: spec.secrets.clone(),
+        ports: spec.ports.clone(),
+        volumes: spec.volumes.clone(),
+        resources: Resources { cpus: eff[0], memory: bytes(eff[1]), disk: bytes(eff[2]) },
+        egress: spec.egress.unwrap_or(profile.egress),
+        runtime: rt.name.clone(),
+        isolation: Some(rt.isolation),
+        unsafe_labels: if rt.isolation == IsolationLevel::None { vec!["crun".into()] } else { vec![] },
+    })
+}
+
+/// Policy-only checks: image allowlist and direct egress.
+fn policy_checks(spec: &SpecV1, policy: &Policy, errs: &mut Vec<LayerError>) {
+    if let Some(img) = spec.image.as_deref().filter(|_| !policy.image_allowlist.is_empty()) {
+        let ok = policy.image_allowlist.iter().any(|a| a.strip_suffix('*').map_or(a == img, |p| img.starts_with(p)));
+        if !ok {
+            errs.push(rej(Layer::Policy, "image", img.into(), policy.image_allowlist.join(","), "image_not_allowed", "ask the owner to allow this image"));
+        }
+    }
+    if spec.egress == Some(Egress::Direct) && !policy.allow_unsafe.iter().any(|u| u == "hostinet") {
+        errs.push(rej(Layer::Policy, "egress", "direct".into(), "allowlist".into(), "egress_direct_needs_allow_unsafe", "owner must add hostinet to allow_unsafe"));
+    }
 }
 
 /// Runtime kind the node cannot run yet, if any (v0.2: driver).
@@ -311,19 +440,137 @@ mod tests {
         assert_eq!(s.profile, Some(ProfileName::Web));
     }
 
-    #[test]
-    fn resolve_is_stub() {
-        let s = parse_spec("{version: v1, image: nginx}").unwrap();
-        let p = Profile {
+    fn res(cpus: f64, mem: &str) -> Resources {
+        Resources { cpus: Some(cpus), memory: Some(mem.into()), disk: None }
+    }
+    fn prof() -> Profile {
+        Profile {
             name: ProfileName::Dev,
-            default_resources: Resources::default(),
-            max_resources: Resources::default(),
+            default_resources: res(1.0, "256MiB"),
+            max_resources: res(4.0, "4GiB"),
             allow_ports: true,
             egress: Egress::Allowlist,
-            runtime_prefs: vec!["ct-runsc".into()],
+            runtime_prefs: vec!["ct-kata".into(), "ct-runsc".into()],
             min_isolation: IsolationLevel::Gvisor,
+        }
+    }
+    fn rt(name: &str, iso: IsolationLevel, kvm: bool) -> NodeRuntime {
+        NodeRuntime { name: name.into(), isolation: iso, caps: RuntimeCaps { needs_kvm: kvm, ..Default::default() } }
+    }
+    fn node() -> NodeCaps {
+        NodeCaps { runtimes: vec![rt("ct-runsc", IsolationLevel::Gvisor, false)], ..Default::default() }
+    }
+    fn sp(y: &str) -> SpecV1 {
+        parse_spec(&format!("version: v1\nimage: nginx\n{y}")).unwrap()
+    }
+    fn errs(s: &SpecV1, p: &Profile, po: &Policy, n: &NodeCaps) -> Vec<(Layer, String, String)> {
+        resolve(s, p, po, n).unwrap_err().into_iter().map(|e| (e.layer, e.field, e.reason)).collect()
+    }
+
+    #[test]
+    fn minimal_resolves_with_defaults() {
+        let e = resolve(&sp(""), &prof(), &Policy::default(), &node()).unwrap();
+        assert_eq!(e.runtime, "ct-runsc");
+        assert_eq!(e.isolation, Some(IsolationLevel::Gvisor));
+        assert_eq!(e.resources.cpus, Some(1.0));
+        assert_eq!(e.egress, Egress::Allowlist);
+        assert!(e.unsafe_labels.is_empty());
+    }
+
+    #[test]
+    fn tighter_ask_kept_and_defaults_clamped() {
+        let e = resolve(&sp("resources: {cpus: 0.5, memory: 128MiB}"), &prof(), &Policy::default(), &node()).unwrap();
+        assert_eq!(e.resources.cpus, Some(0.5));
+        assert_eq!(e.resources.memory.as_deref(), Some("134217728B"));
+        let po = Policy { max_resources: res(0.25, "64MiB"), ..Default::default() };
+        let e = resolve(&sp(""), &prof(), &po, &node()).unwrap();
+        assert_eq!(e.resources.cpus, Some(0.25));
+        assert_eq!(e.resources.memory.as_deref(), Some("67108864B"));
+    }
+
+    #[test]
+    fn each_layer_rejects_its_own() {
+        let big = sp("resources: {cpus: 8}");
+        assert_eq!(errs(&big, &prof(), &Policy::default(), &node()), vec![(Layer::Profile, "resources.cpus".into(), "exceeds_profile_max".into())]);
+        let po = Policy { max_resources: res(2.0, "1GiB"), ..Default::default() };
+        let mid = sp("resources: {cpus: 3}");
+        assert_eq!(errs(&mid, &prof(), &po, &node()), vec![(Layer::Policy, "resources.cpus".into(), "exceeds_policy_max".into())]);
+        let n = NodeCaps { free_resources: res(2.0, "1GiB"), ..node() };
+        assert_eq!(errs(&mid, &prof(), &Policy::default(), &n), vec![(Layer::Node, "resources.cpus".into(), "exceeds_node_free".into())]);
+        let po = Policy { image_allowlist: vec!["ghcr.io/*".into()], ..Default::default() };
+        assert_eq!(errs(&sp(""), &prof(), &po, &node())[0].0, Layer::Policy);
+        let po = Policy { image_allowlist: vec!["nginx".into()], ..Default::default() };
+        assert!(resolve(&sp(""), &prof(), &po, &node()).is_ok());
+        let mut p = prof();
+        p.allow_ports = false;
+        assert_eq!(errs(&sp("ports: [{container: 80, publish: local}]"), &p, &Policy::default(), &node())[0].0, Layer::Profile);
+    }
+
+    #[test]
+    fn policy_wins_over_profile_and_reports_both() {
+        let po = Policy { max_resources: res(2.0, "1GiB"), ..Default::default() };
+        let e = errs(&sp("resources: {cpus: 8}"), &prof(), &po, &node());
+        assert_eq!(e.iter().map(|x| x.0).collect::<Vec<_>>(), vec![Layer::Profile, Layer::Policy]);
+    }
+
+    #[test]
+    fn direct_egress_needs_policy_allow_unsafe() {
+        let mut p = prof();
+        p.egress = Egress::Direct;
+        assert_eq!(errs(&sp("egress: direct"), &p, &Policy::default(), &node()), vec![(Layer::Policy, "egress".into(), "egress_direct_needs_allow_unsafe".into())]);
+        let po = Policy { allow_unsafe: vec!["hostinet".into()], ..Default::default() };
+        assert_eq!(resolve(&sp("egress: direct"), &p, &po, &node()).unwrap().egress, Egress::Direct);
+        // spec cannot raise egress above the profile
+        assert_eq!(errs(&sp("egress: direct"), &prof(), &po, &node())[0].0, Layer::Profile);
+    }
+
+    #[test]
+    fn isolation_floor() {
+        let low = NodeCaps { runtimes: vec![rt("ct-runsc", IsolationLevel::UsernsContainer, false)], ..Default::default() };
+        let e = resolve(&sp(""), &prof(), &Policy::default(), &low).unwrap_err();
+        assert_eq!((e[0].layer, e[0].reason.as_str()), (Layer::Node, "isolation_below_floor"));
+        // profile floor higher than policy floor wins (max)
+        let mut p = prof();
+        p.min_isolation = IsolationLevel::Microvm;
+        assert_eq!(errs(&sp(""), &p, &Policy::default(), &node())[0].2, "isolation_below_floor");
+        // none only through policy allow_unsafe crun
+        let crun = NodeCaps { runtimes: vec![rt("ct-runsc", IsolationLevel::None, false)], ..Default::default() };
+        let mut p = prof();
+        p.min_isolation = IsolationLevel::None;
+        let none = Policy { min_isolation: IsolationLevel::None, ..Default::default() };
+        assert_eq!(errs(&sp(""), &p, &none, &crun)[0].2, "isolation_below_floor");
+        let ok = Policy { allow_unsafe: vec!["crun".into()], ..none };
+        let e = resolve(&sp(""), &p, &ok, &crun).unwrap();
+        assert_eq!((e.isolation, e.unsafe_labels), (Some(IsolationLevel::None), vec!["crun".to_string()]));
+    }
+
+    #[test]
+    fn runtime_follows_profile_preference_and_kvm() {
+        let two = |kvm| NodeCaps {
+            kvm,
+            runtimes: vec![rt("ct-runsc", IsolationLevel::Gvisor, false), rt("ct-kata", IsolationLevel::Microvm, true)],
+            ..Default::default()
         };
-        assert_eq!(resolve(&s, &p, &Policy::default(), &NodeCaps::default()), Err(vec![]));
+        assert_eq!(resolve(&sp(""), &prof(), &Policy::default(), &two(true)).unwrap().runtime, "ct-kata");
+        assert_eq!(resolve(&sp(""), &prof(), &Policy::default(), &two(false)).unwrap().runtime, "ct-runsc");
+    }
+
+    #[test]
+    fn spec_errors_and_full_ordered_report() {
+        for c in ["0", ".nan", "-1"] {
+            let e = errs(&sp(&format!("resources: {{cpus: {c}}}")), &prof(), &Policy::default(), &node());
+            assert_eq!(e[0], (Layer::Spec, "resources.cpus".into(), "spec.bad_cpus".into()), "{c}");
+        }
+        let s = parse_spec("version: v1\nresources: {memory: lots}").unwrap();
+        let none = NodeCaps::default();
+        let e = errs(&s, &prof(), &Policy::default(), &none);
+        let layers: Vec<_> = e.iter().map(|x| x.0).collect();
+        assert_eq!(layers, vec![Layer::Spec, Layer::Spec, Layer::Node]);
+        // spec + profile + policy + node all reported, in fixed order
+        let po = Policy { max_resources: res(2.0, "1GiB"), image_allowlist: vec!["x".into()], ..Default::default() };
+        let e = errs(&sp("resources: {cpus: 8}"), &prof(), &po, &none);
+        let layers: Vec<_> = e.iter().map(|x| x.0).collect();
+        assert_eq!(layers, vec![Layer::Profile, Layer::Policy, Layer::Policy, Layer::Node]);
     }
 
     #[test]
