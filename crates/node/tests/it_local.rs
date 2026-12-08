@@ -13,6 +13,7 @@ fn sock() -> Option<PathBuf> {
     match std::env::var("CTMGR_IT_SOCKET") {
         Ok(s) if !s.is_empty() => Some(PathBuf::from(s)),
         _ => {
+            assert!(std::env::var("CTMGR_IT_REQUIRE").as_deref() != Ok("1"), "CTMGR_IT_REQUIRE=1 but CTMGR_IT_SOCKET not set");
             println!("skip: CTMGR_IT_SOCKET not set");
             None
         }
