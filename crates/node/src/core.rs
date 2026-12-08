@@ -47,6 +47,7 @@ pub(crate) struct NodeCore {
     pub(crate) outbox: Outbox,
     pub pty: Arc<dyn PtyBackend>,
     pub(crate) ext_features: Vec<String>,
+    pub(crate) runtimes: crate::runtime_ext::RuntimeRegistry,
     boot: Arc<dyn Boot>,
     net: OnceCell<NetState>,
     gv: OnceCell<GvState>,
@@ -157,7 +158,7 @@ impl NodeCore {
         active_driver: Arc<dyn crate::driver::SandboxDriver>,
     ) -> Arc<NodeCore> {
         let pty: Arc<dyn PtyBackend> = Arc::new(PodmanBackend(Arc::new(lp.scoped(crate::front::Owner::Server))));
-        Arc::new(NodeCore { cfg, lp, active_driver, limits, gv_changed, outbox, pty, ext_features: vec![], boot, net: OnceCell::new(), gv: OnceCell::new(), mon: OnceCell::new(), xfer: OnceCell::new(), sa: Default::default() })
+        Arc::new(NodeCore { cfg, lp, active_driver, limits, gv_changed, outbox, pty, ext_features: vec![], runtimes: Default::default(), boot, net: OnceCell::new(), gv: OnceCell::new(), mon: OnceCell::new(), xfer: OnceCell::new(), sa: Default::default() })
     }
 
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
@@ -167,7 +168,11 @@ impl NodeCore {
         Self::assemble_with_driver(cfg, lp, limits, outbox, gv_changed, boot, active_driver)
     }
 
-    pub async fn start(mut cfg: AgentCfg) -> Result<Arc<NodeCore>> {
+    pub async fn start(cfg: AgentCfg) -> Result<Arc<NodeCore>> {
+        Self::start_with_probe(cfg, &crate::runtime_ext::real_probe()).await
+    }
+
+    pub(crate) async fn start_with_probe(mut cfg: AgentCfg, probe: &dyn ctcommon::isolation::IsolationProbe) -> Result<Arc<NodeCore>> {
         if rustls::crypto::ring::default_provider().install_default().is_err() {
             tracing::debug!("rustls provider already installed");
         }
@@ -180,12 +185,19 @@ impl NodeCore {
             }
             (_, h) => h.clone(),
         };
-        // Load extensions from --ext-dir when configured (fail-closed on invalid manifest or signature).
+        // Load extensions from --ext-dir when configured. A manifest that fails (signature, key, or content) is skipped and
+        // listed in `rejected` (doctor); only an unreadable ext-dir stops the node. Nothing unsigned is ever loaded.
         let ext_reg = match &cfg.ext_dir {
             Some(dir) => crate::ext_host::ExtensionRegistry::load_dir(dir, &cfg.ext_trusted_keys)
                 .map_err(|e| anyhow::anyhow!("load extensions from {}: {e}", dir.display()))?,
             None => crate::ext_host::ExtensionRegistry::default(),
         };
+        // Runtimes declared by extensions: verified + probed by the core (the manifest's own level claim is never trusted).
+        let runtime_reg = match &cfg.ext_dir {
+            Some(dir) => crate::runtime_ext::load_extension_runtimes(ext_reg.extensions(), dir, &cfg.ext_trusted_keys, &cfg.state_dir, probe).await,
+            None => Default::default(),
+        };
+        runtime_reg.apply(&mut cfg.recipe);
         let ext_features = ext_reg.feature_tags();
         cfg.recipe.ext_ro_mounts = ext_reg.sandbox_ro_mounts();
         cfg.recipe.ext_env = ext_reg.sandbox_env();
@@ -206,6 +218,7 @@ impl NodeCore {
             outbox,
             pty,
             ext_features,
+            runtimes: runtime_reg,
             boot: Arc::new(real),
             net: OnceCell::new(),
             gv: OnceCell::new(),
@@ -795,6 +808,65 @@ HELPER_ON = "1"
         assert_eq!(core.ext_features, vec!["ext:helper-1", "ext:helper-v1"]);
         assert_eq!(core.cfg.recipe.ext_env, vec![("HELPER_ON".into(), "1".into())]);
         assert_eq!(core.cfg.recipe.ext_ro_mounts.len(), 1);
+    }
+
+    struct FixedProbe;
+    #[async_trait::async_trait]
+    impl ctcommon::isolation::IsolationProbe for FixedProbe {
+        async fn probe(&self, d: &ctcommon::isolation::RuntimeDecl, _: &std::path::Path, _: &[String]) -> ctcommon::isolation::ProbeVerdict {
+            ctcommon::isolation::ProbeVerdict { runtime: d.name.clone(), declared: d.isolation, verified: Some(d.isolation), codes: vec![] }
+        }
+    }
+
+    fn ext_cfg(d: &std::path::Path, ext_dir: std::path::PathBuf) -> AgentCfg {
+        AgentCfg {
+            creds: crate::join::NodeCreds { server: "https://s.example/node".parse().unwrap(), node_id: "n".into(), node_token: "t".into(), server_secret: "s".into() },
+            recipe: Default::default(),
+            sock: d.join("no.sock"),
+            monitor: monitor::MonitorCfg { interval: Duration::from_secs(3600), disk_fails_stop: 3, measure_fails_stop: 6, cpu_hot_secs: 0 },
+            state_dir: d.to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            driver: crate::driver::DriverKind::Podman,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: Some(ext_dir),
+            ext_trusted_keys: vec![crate::ext_host::test_sign::mk_pub(), crate::runtime_ext::tests::PK.to_string()],
+        }
+    }
+
+    /// Runtime fixture: the binary carries a real (prehashed) minisign signature from runtime_ext tests; `sha_ok=false` declares a wrong digest.
+    fn write_rt_ext(dir: &std::path::Path, name: &str, sha_ok: bool) {
+        use sha2::Digest;
+        let bin = format!("{name}.bin");
+        std::fs::write(dir.join(&bin), crate::runtime_ext::tests::PAYLOAD).unwrap();
+        std::fs::write(dir.join(format!("{bin}.minisig")), crate::runtime_ext::tests::SIG).unwrap();
+        let sha: String = sha2::Sha256::digest(crate::runtime_ext::tests::PAYLOAD).iter().map(|b| format!("{b:02x}")).collect();
+        let sha = if sha_ok { sha } else { "00".repeat(32) };
+        let toml = format!("name = \"{name}\"\n[runtime]\nkind = \"oci\"\nname = \"{name}\"\nbinary = \"{bin}\"\nsig = \"{bin}.minisig\"\nsha256 = \"{sha}\"\nisolation = \"gvisor\"\nargs = [\"--platform=systrap\"]\n");
+        std::fs::write(dir.join(format!("{name}.toml")), toml).unwrap();
+        crate::ext_host::test_sign::sign_file(crate::ext_host::test_sign::MK_SEED, &dir.join(format!("{name}.toml")));
+    }
+
+    #[tokio::test]
+    async fn start_registers_good_runtime_and_survives_bad_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let ext = d.path().join("ext.d");
+        std::fs::create_dir_all(&ext).unwrap();
+        write_rt_ext(&ext, "ct-good", true);
+        write_rt_ext(&ext, "ct-badsha", false);
+        // signed manifest that is broken after verify: must not stop the node
+        std::fs::write(ext.join("broken.toml"), "name = \"x\"\napi = 7\n").unwrap();
+        crate::ext_host::test_sign::sign_file(crate::ext_host::test_sign::MK_SEED, &ext.join("broken.toml"));
+        let er = crate::ext_host::ExtensionRegistry::load_dir(&ext, &[crate::ext_host::test_sign::mk_pub()]).unwrap();
+        assert_eq!(er.rejected(), &[("broken".to_string(), "manifest_invalid")]);
+        assert_eq!(er.extensions().len(), 2);
+        let core = NodeCore::start_with_probe(ext_cfg(d.path(), ext), &FixedProbe).await.unwrap();
+        assert_eq!(core.runtimes.runtimes().len(), 1, "{:?}", core.runtimes.rejected());
+        assert_eq!(core.runtimes.runtimes()[0].name, "ct-good");
+        assert_eq!(core.runtimes.rejected(), &[("ct-badsha".to_string(), "runtime_sha_mismatch".to_string())]);
+        assert_eq!(core.cfg.recipe.isolation_verified, Some(("ct-good".to_string(), ctcommon::isolation::IsolationLevel::Gvisor)));
     }
 
     #[tokio::test]

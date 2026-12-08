@@ -74,10 +74,14 @@ impl RuntimeRegistry {
     ) -> Result<(), String> {
         match self.try_load(decl, ext_dir, trusted_keys, state_dir, probe).await {
             Ok(r) => {
+                // reload replaces the record of the same name+copy (path embeds the sha): no duplicates
+                self.runtimes.retain(|x| !(x.name == r.name && x.path == r.path));
+                self.rejected.retain(|(n, _)| n != &r.name);
                 self.runtimes.push(r);
                 Ok(())
             }
             Err(code) => {
+                self.rejected.retain(|(n, c)| !(n == &decl.name && c == &code));
                 self.rejected.push((decl.name.clone(), code.clone()));
                 Err(code)
             }
@@ -138,6 +142,66 @@ impl RuntimeRegistry {
     }
 }
 
+/// Startup/doctor entry: load every `[runtime]` declared by the loaded extensions (one registry, same trusted keys).
+/// A runtime that fails is recorded in `rejected()`; the others and the node are unaffected.
+pub async fn load_extension_runtimes(
+    exts: &[crate::ext_host::LoadedExtension],
+    ext_dir: &Path,
+    trusted_keys: &[String],
+    state_dir: &Path,
+    probe: &dyn IsolationProbe,
+) -> RuntimeRegistry {
+    let mut reg = RuntimeRegistry::default();
+    for d in exts.iter().filter_map(|e| e.runtime.as_ref()) {
+        if let Err(code) = reg.load(d, ext_dir, trusted_keys, state_dir, probe).await {
+            tracing::warn!("runtime {}: {code}; not registered", d.name);
+        }
+    }
+    reg
+}
+
+impl RuntimeRegistry {
+    /// Doctor lines: verified runtimes (name, declared, verified, short sha) then rejected ones (name, code).
+    /// A runtime is registered only when verified == declared, so the two levels agree by construction.
+    pub fn report(&self) -> String {
+        let lvl = |l: IsolationLevel| serde_json::to_string(&l).unwrap_or_default().trim_matches('"').to_string();
+        let mut out = String::new();
+        for r in &self.runtimes {
+            let sha = r.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().chars().take(12).collect::<String>()).unwrap_or_default();
+            out += &format!("runtime ok: {} declared={} verified={} sha={sha}\n", r.name, lvl(r.verified), lvl(r.verified));
+        }
+        for (n, c) in &self.rejected {
+            out += &format!("warning: runtime rejected: {n} ({c})\n");
+        }
+        out
+    }
+}
+
+/// Make sure the pinned canary image exists locally (pull by digest, bounded). Returns a doctor line.
+/// Probe time never pulls (`--pull=never`), so doctor is where the image arrives.
+pub async fn ensure_canary_image(exec: &dyn crate::gvisor::level_probe::Exec, prefix: &[String], image: &str, pull_secs: u64) -> String {
+    let argv = |tail: &[&str]| prefix.iter().cloned().chain(tail.iter().map(|s| s.to_string())).collect::<Vec<_>>();
+    match exec.exec(&argv(&["image", "exists", image]), 30).await {
+        Ok((Some(0), _)) => return format!("canary image ok: {image}\n"),
+        Ok((Some(1), _)) => {}
+        Ok((c, _)) => return format!("warning: canary image check failed (exit {c:?}); run `podman pull {image}`\n"),
+        Err(e) => return format!("warning: canary image check failed ({e}); run `podman pull {image}`\n"),
+    }
+    match exec.exec(&argv(&["pull", "--quiet", image]), pull_secs).await {
+        Ok((Some(0), _)) => format!("canary image pulled: {image}\n"),
+        Ok((c, _)) => format!("warning: canary image pull failed (exit {c:?}); run `podman pull {image}`\n"),
+        Err(e) => format!("warning: canary image pull failed ({e}); run `podman pull {image}`\n"),
+    }
+}
+
+/// The real probe: canary container via local podman with the digest-pinned image (`--pull=never`).
+pub fn real_probe() -> crate::gvisor::level_probe::LevelProbe<crate::gvisor::level_probe::PodmanCanary> {
+    crate::gvisor::level_probe::LevelProbe {
+        canary: crate::gvisor::level_probe::PodmanCanary::new(vec!["podman".into()], crate::gvisor::probe::criteria::DEFAULT_IMAGE.into()),
+        host: crate::gvisor::level_probe::HostFacts::read(),
+    }
+}
+
 fn name_ok(n: &str) -> bool {
     !n.is_empty() && n.len() <= 63 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
@@ -147,7 +211,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ctcommon::isolation::{ProbeVerdict, RuntimeCaps};
 
@@ -257,9 +321,46 @@ mod tests {
         reg.load(&decl, d.path(), &tk(PK), st.path(), &ok).await.unwrap();
         let dir = reg.runtimes()[0].path.parent().unwrap().to_path_buf();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o500);
-        assert_eq!(std::fs::read(&reg.runtimes()[1].path).unwrap(), PAYLOAD);
+        assert_eq!(reg.runtimes().len(), 1, "reload must replace, not append");
+        assert_eq!(std::fs::read(&reg.runtimes()[0].path).unwrap(), PAYLOAD);
         // restore perms so tempdir cleanup works
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    struct FakeExec(std::sync::Mutex<Vec<String>>, Vec<Result<(Option<i32>, String), String>>);
+    #[async_trait::async_trait]
+    impl crate::gvisor::level_probe::Exec for FakeExec {
+        async fn exec(&self, argv: &[String], _secs: u64) -> Result<(Option<i32>, String), String> {
+            let mut l = self.0.lock().unwrap();
+            l.push(argv.join(" "));
+            self.1[l.len() - 1].clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_pulls_missing_canary_image_and_reports_runtimes() {
+        let pre = vec!["podman".to_string()];
+        let fx = FakeExec(Default::default(), vec![Ok((Some(1), String::new())), Ok((Some(0), String::new()))]);
+        let l = ensure_canary_image(&fx, &pre, "img@sha256:ab", 5).await;
+        assert!(l.contains("pulled"), "{l}");
+        assert_eq!(*fx.0.lock().unwrap(), vec!["podman image exists img@sha256:ab", "podman pull --quiet img@sha256:ab"]);
+        let fx = FakeExec(Default::default(), vec![Ok((Some(1), String::new())), Err("timeout".into())]);
+        let l = ensure_canary_image(&fx, &pre, "img@sha256:ab", 5).await;
+        assert!(l.contains("pull failed") && l.contains("podman pull img@sha256:ab"), "{l}");
+
+        let (d, decl) = signed_dir();
+        let st = tempfile::tempdir().unwrap();
+        let mut reg = RuntimeRegistry::default();
+        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap();
+        let mut bad = decl.clone();
+        bad.name = "ct-bad".into();
+        reg.load(&bad, d.path(), &tk(WRONG_PK), st.path(), &P(None, "")).await.unwrap_err();
+        let r = reg.report();
+        assert!(r.contains(&format!("runtime ok: ct-fake declared=gvisor verified=gvisor sha={}", &decl.sha256[..12])), "{r}");
+        assert!(r.contains("runtime rejected: ct-bad (runtime_sig_invalid)"), "{r}");
+        for r in reg.runtimes() {
+            let _ = std::fs::set_permissions(r.path.parent().unwrap(), std::fs::Permissions::from_mode(0o700));
+        }
     }
 
     #[tokio::test]
@@ -276,10 +377,10 @@ mod tests {
         assert!(!st.path().join("runtimes").join(crate::gvisor::RUNTIME_NAME).exists());
     }
 
-    const PK: &str = "RWQBAgMEBQYHCHm1Vi6P5lT5QHixEuipi6eQH4U65pW+1+DjkQutBJZk";
+    pub(crate) const PK: &str = "RWQBAgMEBQYHCHm1Vi6P5lT5QHixEuipi6eQH4U65pW+1+DjkQutBJZk";
     const WRONG_PK: &str = "RWQREhMUFRYXGOfxYqEL7FWa/qGV5NzoS2lWjV0ssJY+tEbAaF4rF/Lw";
-    const PAYLOAD: &[u8] = b"hello ctmgr extension\n";
-    const SIG: &str = "untrusted comment: ctmgr test sig\nRUQBAgMEBQYHCB93WU2c46thr8w4fNq66iAs47sOqyWrWoB8vJ7Cs33sRGTS0PuW4AJjzZIsaN5RWrp+pvW2uWlZKU38WdOyLgA=\ntrusted comment: test-unit\nQiUZB4w+XhGWH2MEwZf6CCkdFAJJt3jBeaYfmfQ87On4bTkDcj6ucyVHoOqp4yj+YNBBiNT6d6mBo0sgMQcJBg==\n";
+    pub(crate) const PAYLOAD: &[u8] = b"hello ctmgr extension\n";
+    pub(crate) const SIG: &str = "untrusted comment: ctmgr test sig\nRUQBAgMEBQYHCB93WU2c46thr8w4fNq66iAs47sOqyWrWoB8vJ7Cs33sRGTS0PuW4AJjzZIsaN5RWrp+pvW2uWlZKU38WdOyLgA=\ntrusted comment: test-unit\nQiUZB4w+XhGWH2MEwZf6CCkdFAJJt3jBeaYfmfQ87On4bTkDcj6ucyVHoOqp4yj+YNBBiNT6d6mBo0sgMQcJBg==\n";
 
     fn signed_dir() -> (tempfile::TempDir, RuntimeDecl) {
         let d = tempfile::tempdir().unwrap();

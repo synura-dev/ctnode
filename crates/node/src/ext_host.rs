@@ -265,6 +265,8 @@ pub struct LoadedExtension {
     pub pubkey: Option<String>,
     pub limits: AppLimits,
     pub startup_timeout_ms: u64,
+    /// Optional runtime declaration, registered at node start by `runtime_ext`.
+    pub runtime: Option<ctcommon::isolation::RuntimeDecl>,
 }
 
 impl LoadedExtension {
@@ -294,6 +296,7 @@ pub const E_UNTRUSTED_KEY: &str = "untrusted_key";
 pub const E_UNSIGNED_MANIFEST: &str = "unsigned_manifest";
 pub const E_BAD_SIGNATURE: &str = "bad_signature";
 pub const E_MOUNT_OUTSIDE: &str = "mount_outside_ext_dir";
+pub const E_MANIFEST_INVALID: &str = "manifest_invalid";
 
 /// Decode a base64 minisign pubkey to raw bytes (None if it is not a valid minisign key); compared by bytes, not text.
 fn decode_key(k: &str) -> Option<Vec<u8>> {
@@ -354,7 +357,8 @@ impl ExtensionRegistry {
     }
 
     /// Scan `dir` for `*.toml` extension manifests, validate names/mounts, and verify minisign signatures
-    /// (fail-closed) for any extension declaring a binary.
+    /// (fail-closed) for any extension declaring a binary. A manifest that is invalid after its signature verified
+    /// (parse/name/api/tag/dest/rlimits) is skipped like the others (`manifest_invalid`), never stopping the node.
     ///
     /// `trusted_keys`: minisign pubkeys (base64) configured by the node owner. A manifest's own `pubkey` is only
     /// accepted when it decodes to one of them (a signature proves integrity, not origin). A signed extension with
@@ -401,6 +405,8 @@ impl ExtensionRegistry {
                 rejected.push((stem, code));
                 continue;
             }
+            // A manifest that is signed but broken (parse/name/api/tag/dest/rlimits) skips only that extension (code `manifest_invalid`).
+            let outcome = (|| -> Result<Option<LoadedExtension>, AppError> {
             let raw = String::from_utf8(raw_bytes)
                 .map_err(|e| AppError::Io(format!("read manifest {}: {e}", path.display())))?;
             let m: ExtensionManifest = toml::from_str(&raw)
@@ -486,7 +492,7 @@ impl ExtensionRegistry {
             if mount_outside {
                 tracing::warn!("extension {}: {E_MOUNT_OUTSIDE}: ro_mounts source must exist inside {}; skipped", m.name, dir.display());
                 rejected.push((m.name.clone(), E_MOUNT_OUTSIDE));
-                continue;
+                return Ok(None);
             }
 
             let (binary_path, sig_path, pubkey) = match (m.binary, m.sig, m.pubkey) {
@@ -502,14 +508,14 @@ impl ExtensionRegistry {
                         }
                         tracing::warn!("extension {}: {E_UNTRUSTED_KEY}: manifest pubkey is not in the node's trusted keys; skipped", m.name);
                         rejected.push((m.name.clone(), E_UNTRUSTED_KEY));
-                        continue;
+                        return Ok(None);
                     }
                     let b = resolve(b);
                     let s = resolve(s);
                     if let Err(e) = verify_extension_signature(&b, &s, &pk) {
                         tracing::warn!("extension {}: {E_BAD_SIGNATURE}: {e}; skipped", m.name);
                         rejected.push((m.name.clone(), E_BAD_SIGNATURE));
-                        continue;
+                        return Ok(None);
                     }
                     (Some(b), Some(s), Some(pk))
                 }
@@ -524,7 +530,8 @@ impl ExtensionRegistry {
             let limits = m.limits.unwrap_or_default();
             validate_rlimits(&limits)?;
 
-            extensions.push(LoadedExtension {
+            Ok(Some(LoadedExtension {
+                runtime: m.runtime,
                 name: m.name,
                 features: m.features,
                 ro_mounts,
@@ -534,7 +541,16 @@ impl ExtensionRegistry {
                 pubkey,
                 limits,
                 startup_timeout_ms: m.startup_timeout_ms.unwrap_or(DEFAULT_STARTUP_TIMEOUT_MS),
-            });
+            }))
+            })();
+            match outcome {
+                Ok(Some(e)) => extensions.push(e),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("extension manifest {}: {E_MANIFEST_INVALID}: {e}; skipped", path.display());
+                    rejected.push((stem, E_MANIFEST_INVALID));
+                }
+            }
         }
         Ok(Self { extensions, rejected })
     }
@@ -892,6 +908,13 @@ mod tests {
         let mut k = keys.to_vec();
         k.push(test_sign::mk_pub());
         ExtensionRegistry::load_dir(dir, &k)
+    }
+
+    /// A manifest that is signed but invalid is skipped with `manifest_invalid`; load_dir itself succeeds (node keeps running).
+    fn assert_skipped_invalid(dir: &Path) {
+        let reg = load_signed(dir, &[TEST_PK.to_string()]).expect("load_dir must not fail on a broken manifest");
+        assert!(reg.extensions().len() < 2, "{:?}", reg.extensions());
+        assert!(reg.rejected().iter().any(|(_, c)| *c == E_MANIFEST_INVALID), "{:?}", reg.rejected());
     }
 
     fn names(reg: &ExtensionRegistry) -> Vec<&str> {
@@ -1286,7 +1309,7 @@ pubkey = "{WRONG_PK}"
             "name = \"a\"\n[[ro_mounts]]\nsource = \"../etc\"\ndestination = \"/opt/a\"\n",
         )
         .unwrap();
-        assert!(matches!(load_signed(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
+        assert_skipped_invalid(d.path());
 
         // 2. ParentDir in mount destination
         let d = tempfile::tempdir().unwrap();
@@ -1295,13 +1318,13 @@ pubkey = "{WRONG_PK}"
             "name = \"a\"\n[[ro_mounts]]\nsource = \"share\"\ndestination = \"/opt/../etc\"\n",
         )
         .unwrap();
-        assert!(matches!(load_signed(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
+        assert_skipped_invalid(d.path());
 
         // 3. Duplicate extension name
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"dup\"\n").unwrap();
         std::fs::write(d.path().join("02.toml"), "name = \"dup\"\n").unwrap();
-        assert!(matches!(load_signed(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
+        assert_skipped_invalid(d.path());
 
         // 4. Duplicate mount destination
         let d = tempfile::tempdir().unwrap();
@@ -1315,12 +1338,12 @@ pubkey = "{WRONG_PK}"
             "name = \"e2\"\n[[ro_mounts]]\nsource = \"b\"\ndestination = \"/opt/shared\"\n",
         )
         .unwrap();
-        assert!(matches!(load_signed(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
+        assert_skipped_invalid(d.path());
 
         // 5. Non-ext: feature tag rejected
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"e1\"\nfeatures = [\"gvisor\"]\n").unwrap();
-        assert!(matches!(load_signed(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
+        assert_skipped_invalid(d.path());
     }
 
     #[test]
@@ -1375,10 +1398,8 @@ pubkey = "{WRONG_PK}"
         for (k, i, want) in [("driver", "microvm", "runtime_kind_unsupported"), ("oci", "none", "isolation `none`")] {
             let d = tempfile::tempdir().unwrap();
             std::fs::write(d.path().join("01.toml"), rt(k, i)).unwrap();
-            match load_signed(d.path(), &[TEST_PK.to_string()]) {
-                Err(AppError::Protocol(m)) => assert!(m.contains(want), "{m}"),
-                other => panic!("expected Protocol error, got ok={}", other.is_ok()),
-            }
+            let _ = want;
+            assert_skipped_invalid(d.path());
         }
     }
 
@@ -1386,6 +1407,6 @@ pubkey = "{WRONG_PK}"
     fn manifest_api_other_than_1_rejected() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"e1\"\napi = 2\n").unwrap();
-        assert!(matches!(load_signed(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
+        assert_skipped_invalid(d.path());
     }
 }
