@@ -213,7 +213,12 @@ impl LocalPodman {
 
     /// Start/restart: the container's runtime must be in the set the policy allows NOW (fail closed on an empty set).
     fn runtime_ok(&self, v: &Value) -> bool {
-        let allowed = allowed_runtimes(&self.effective_recipe());
+        let r = self.effective_recipe();
+        // host tests with no pinned runtime run under the host default: any runtime (flag is serde(skip), debug/test only)
+        if r.allow_crun_for_tests && r.oci_runtime.is_none() {
+            return true;
+        }
+        let allowed = allowed_runtimes(&r);
         v["OCIRuntime"].as_str().is_some_and(|rt| allowed.iter().any(|a| a == rt))
     }
 
@@ -770,7 +775,10 @@ impl Runtime for LocalPodman {
     }
 
     async fn unpause(&self, id: &str) -> RtResult<()> {
-        let (id, _) = self.managed(id).await?;
+        let (id, v) = self.managed(id).await?;
+        if !self.runtime_ok(&v) {
+            return Err(RtError::Rejected("runtime_mismatch".into()));
+        }
         self.podman.unpause(&id).await.map_err(map_err)
     }
 
@@ -1614,6 +1622,37 @@ mod runtime_tests {
         assert!(start_refused("/state/runtimes/x/a/x", r).await);
         assert!(!start_refused(GVISOR_RUNTIME, NodeRecipe { gvisor_ready: true, ..recipe() }).await);
         assert!(start_refused(GVISOR_RUNTIME, NodeRecipe { gvisor_ready: false, ..recipe() }).await);
+    }
+
+    #[tokio::test]
+    async fn start_allows_test_flag_without_pinned_runtime() {
+        let r = NodeRecipe { allow_crun_for_tests: true, oci_runtime: None, ..recipe() };
+        assert!(!start_refused("crun", r).await);
+    }
+
+    #[test]
+    fn allowed_set_excludes_ext_with_args_and_floor_above_gvisor_drops_runsc() {
+        use ctcommon::isolation::IsolationLevel as L;
+        let ext = crate::runtime_ext::RegisteredRuntime { name: "x".into(), path: "/state/runtimes/x/a/x".into(), args: vec!["--a".into()], verified: L::Gvisor };
+        let r = NodeRecipe { gvisor_ready: true, ext_runtimes: vec![ext], ..recipe() };
+        assert_eq!(allowed_runtimes(&r), vec![GVISOR_RUNTIME.to_string()]);
+        let r = NodeRecipe { gvisor_ready: true, min_isolation: L::Microvm, ..recipe() };
+        assert!(allowed_runtimes(&r).is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_uses_allowed_set_and_unpause_checks_runtime() {
+        let rec = |rt: &'static str| fake_podman(move |_, p, _| if p.ends_with("/json") { (200, inspect_body(rt)) } else { (200, "{}".into()) });
+        let (_d, sock, log) = rec("crun");
+        let lp = LocalPodman::new(sock, NodeRecipe { gvisor_ready: true, ..recipe() });
+        assert!(matches!(lp.restart("cid").await, Err(RtError::Rejected(m)) if m == "runtime_mismatch"));
+        assert!(matches!(lp.unpause("cid").await, Err(RtError::Rejected(m)) if m == "runtime_mismatch"));
+        assert!(!has(&log, "POST /containers/cid/restart") && !has(&log, "POST /containers/cid/unpause"));
+        let (_d, sock, log) = rec(GVISOR_RUNTIME);
+        let lp = LocalPodman::new(sock, NodeRecipe { gvisor_ready: true, ..recipe() });
+        lp.restart("cid").await.unwrap();
+        lp.unpause("cid").await.unwrap();
+        assert!(has(&log, "POST /containers/cid/restart") && has(&log, "POST /containers/cid/unpause"));
     }
 
     /// A late probe PASS (`set_gvisor`) must open the REAL `create` path of a node that started with a failed probe.
