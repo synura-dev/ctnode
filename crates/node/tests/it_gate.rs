@@ -1,4 +1,5 @@
 //! Egress gate ordering against real podman (CTMGR_IT_SOCKET / CTMGR_IT_NODE=1): rules BEFORE start.
+mod common;
 use ctcommon::*;
 use ctnode::local::{Gate, LocalPodman};
 use ctnode::net::names;
@@ -76,18 +77,11 @@ impl Gate for Probe {
     }
 }
 
-/// Writable per-process dir for the node's per-sandbox files (`sandbox-etc/<key>` lives next to `pkg_cache.dir`; the default is a
-/// system path the test user cannot write). Under CARGO_TARGET_DIR so a nested podman node that mounts it at the same path can bind it.
-fn it_cache_dir() -> String {
-    static D: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    let d = D.get_or_init(|| tempfile::tempdir_in(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "/tmp".into())).unwrap());
-    d.path().join("pkgcache").to_string_lossy().into_owned()
-}
 
 fn setup(s: PathBuf, key: &str, fail_add: bool) -> (LocalPodman, Arc<Probe>) {
     let mut r = NodeRecipe { userns: String::new(), allow_shared_userns_for_tests: true, allow_crun_for_tests: true, direct_egress_ready: true, ..NodeRecipe::default() };
     r.pkg_cache.enabled = false; // not a pkg-cache IT (see it_local::test_recipe)
-    r.pkg_cache.dir = it_cache_dir();
+    r.pkg_cache.dir = common::it_cache_dir();
     r.extra_labels.insert("ct.test.run".into(), tag());
     let probe = Arc::new(Probe { podman: Podman::new(s.clone()), key: key.into(), log: Default::default(), fail_add, fail_ready: Mutex::new(false) });
     (LocalPodman::new(s, r).with_gate(probe.clone()), probe)
@@ -142,7 +136,7 @@ async fn rollback_keeps_rules_until_container_gone() {
     let key = format!("t8-rb-{}", rnd());
     let mut r = NodeRecipe { userns: String::new(), allow_shared_userns_for_tests: true, allow_crun_for_tests: true, direct_egress_ready: true, ..NodeRecipe::default() };
     r.pkg_cache.enabled = false; // not a pkg-cache IT (see it_local::test_recipe)
-    r.pkg_cache.dir = it_cache_dir();
+    r.pkg_cache.dir = common::it_cache_dir();
     r.extra_labels.insert("ct.test.run".into(), tag());
     let probe = Arc::new(Probe { podman: Podman::new(s.clone()), key: key.clone(), log: Default::default(), fail_add: false, fail_ready: Mutex::new(false) });
     let rt = LocalPodman::new(s.clone(), r).with_gate(probe.clone());

@@ -1,3 +1,4 @@
+mod common;
 use ctcommon::proto::{NodeEvent, MAX_BLOB, MAX_PAYLOAD};
 use ctcommon::*;
 use ctnode::local::LocalPodman;
@@ -36,20 +37,13 @@ fn spec(key: &str, egress: &str) -> SandboxSpec {
     .unwrap()
 }
 
-/// Writable per-process dir for the node's per-sandbox files (`sandbox-etc/<key>` lives next to `pkg_cache.dir`; the default is a
-/// system path the test user cannot write). Under CARGO_TARGET_DIR so a nested podman node that mounts it at the same path can bind it.
-fn it_cache_dir() -> String {
-    static D: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    let d = D.get_or_init(|| tempfile::tempdir_in(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "/tmp".into())).unwrap());
-    d.path().join("pkgcache").to_string_lossy().into_owned()
-}
 
 fn test_recipe() -> NodeRecipe {
     // host rootless IT: no userns=auto; Direct allowed (egress enforcement is T5/T8)
     // these ITs are not about the pkg cache: with it on, create fails closed until the agent has written its cfg (spec::write_cfgs)
     let mut r = NodeRecipe { userns: String::new(), allow_shared_userns_for_tests: true, allow_crun_for_tests: true, direct_egress_ready: true, ..NodeRecipe::default() };
     r.pkg_cache.enabled = false;
-    r.pkg_cache.dir = it_cache_dir();
+    r.pkg_cache.dir = common::it_cache_dir();
     r
 }
 
@@ -391,11 +385,14 @@ async fn gvisor_keyed_sandbox_over_disk_cap_is_stopped_by_monitor() {
 #[tokio::test]
 async fn gvisor_work_volume_over_disk_cap_is_stopped_by_monitor() {
     let Some(s) = sock() else { return };
+    let require = std::env::var("CTMGR_IT_REQUIRE").as_deref() == Ok("1");
     if std::env::var("CTMGR_IT_GVISOR").as_deref() != Ok("1") {
+        assert!(!require, "CTMGR_IT_REQUIRE=1 but CTMGR_IT_GVISOR is not set");
         println!("skip: CTMGR_IT_GVISOR not set");
         return;
     }
     let Ok(voldir) = std::env::var("CTMGR_IT_VOLDIR") else {
+        assert!(!require, "CTMGR_IT_REQUIRE=1 but CTMGR_IT_VOLDIR is not set");
         println!("skip: CTMGR_IT_VOLDIR not set");
         return;
     };
