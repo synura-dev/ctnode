@@ -47,6 +47,7 @@ url = { workspace = true, features = ["serde"] }
 [features]
 default = ["front-mcp", "front-link"]
 embed-gvisor = []
+test-crun = [] # honour CTNODE_ALLOW_CRUN in release builds (tests only)
 front-mcp = ["dep:axum", "dep:rmcp"]
 front-link = []
 

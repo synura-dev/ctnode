@@ -820,6 +820,17 @@ mod tests {
         assert!(check_create(&s, &r).is_ok());
     }
 
+    /// gvisor_ready=false must not be the only door: a verified runtime counts, a weaker verified one does not.
+    #[test]
+    fn isolation_ok_uses_verified_level_not_only_gvisor_ready() {
+        use ctcommon::isolation::IsolationLevel as L;
+        let s = sp(EgressPolicy::ProxyAllowlist);
+        let weak = NodeRecipe { gvisor_ready: false, isolation_verified: Some(("x".into(), L::UsernsContainer)), min_isolation: L::Gvisor, ..NodeRecipe::default() };
+        assert_eq!(check_create(&s, &weak).unwrap_err(), "isolation_below_floor");
+        let strong = NodeRecipe { gvisor_ready: false, isolation_verified: Some(("x".into(), L::Gvisor)), ..NodeRecipe::default() };
+        assert!(check_create(&s, &strong).is_ok());
+    }
+
     #[test]
     fn runsc_spec_has_no_flags_and_keeps_hardening() {
         let r = NodeRecipe { gvisor_ready: true, ..NodeRecipe::default() };
