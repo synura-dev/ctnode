@@ -38,7 +38,7 @@ no swap) and never reaches `max`, so no OOM kill happens. Without it the sandbox
 
 Without `memory.high` the kernel reclaims page cache at `memory.max` (566 `max` events) with no OOM and no stall: the loss-to-max
 scenario that motivated `mem_high()` did not reproduce here (rootfs `--overlay2=none`, host-backed /work, clean cache after `dd`).
-Not measured: dirty-heavy writers with fsync-less random writes, or a heavy anon + cache mix.
+Dirty/mixed cases: see section 4.
 
 ## 3. pids exhaustion on gVisor (for the `cgroup_limits_applied` test)
 `--pids-limit 128`, 300 background `sleep` in a loop, polling `pids.current`/`pids.events` every 0.1 s (script `exp3.sh`):
@@ -47,7 +47,20 @@ State: `exited`, `ExitCode=2`, `OOMKilled=false`. On gVisor the fork bomb is not
 by pids and not by OOM. The cgroup is removed once stopped, so the test can only assert `OOMKilled=false` and `ExitCode!=0` for this arm.
 The OOM arm asserts `State.OOMKilled=true`.
 
+## 4. Dirty writer and anon+cache mix, gVisor, NO memory.high (added)
+Same setup (`--memory 256m --memory-swap 256m`, no `--cgroup-conf`), driver `exp4.sh` (samples `memory.current`/`memory.events` every 5 s, then State and an `exec echo alive` probe).
+
+| case | result | memory.events | State |
+|---|---|---|---|
+| `dd if=/dev/zero of=/work/f bs=1M count=800` (no fsync, 3x limit) | rc=0, 0.8 s (~960 MB/s), sandbox keeps running | `max 566 oom 0 oom_kill 0`; current steady ~263 MB; host Dirty ~6 MB after | running, `alive` |
+| anon 150M held (`dd bs=150M \| sleep 20`) only | fine, current 173 MB, released after | `max 0 oom_kill 0` | running, `alive` |
+| anon 150M held + `dd` 600M (no fsync) | dd rc=0 in 0.65 s; whole 40 s window stable | `max 744 oom 0 oom_kill 0`; current ~264 MB | running (probe n/a, exec was my 40 s sleep) |
+
+An earlier mixed attempt using `tail /dev/zero` as the "150M" hog was OOM-killed (`OOMKilled=true`, exit 137): that hog is unbounded
+(tail buffers all of /dev/zero), so it is the anon case from section 1, not a dirty-cache failure. Result: heavy dirty writes do not OOM a
+gVisor sandbox without `memory.high`; the kernel reclaims cache at `max` (events `max` rises, `oom_kill` stays 0). No extra mechanism needed.
+
 ## Conclusion
 - `memory.high` is harmful for anonymous memory on gVisor (sandbox hangs, never OOM-killed); it is not needed for plain file-write cache in this test.
 - Recommendation: stop setting `memory.high` for the gVisor path in `spec.rs::resources` (drop `mem_high`/its test), or only after a
-  reproducer shows cache beating `max`. NOT changed here (spec.rs is owned by another builder).
+  reproducer shows cache beating `max`. Done in branch `nohigh`: `resources(s)` never sets `unified`, `mem_high` removed.
