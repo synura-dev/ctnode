@@ -64,10 +64,11 @@ ct_limits_banner() {
 CT_MAX_HEAVY="${CT_MAX_HEAVY:-1}" CT_SLOT_WAIT="${CT_SLOT_WAIT:-1800}"
 ct_slot_acquire() {
   [ -z "${_CT_SLOT_HELD:-}" ] || return 0
+  # CTNODE_HEAVY_LOCK overrides the lock path (default is shared by every ctnode checkout on the host)
   local dir="${XDG_RUNTIME_DIR:-/tmp}" i f waited=0
   while :; do
     for ((i = 0; i < CT_MAX_HEAVY; i++)); do
-      f="$dir/ctnode-heavy.lock"; [ "$CT_MAX_HEAVY" -le 1 ] || f="$f.$i"
+      f="${CTNODE_HEAVY_LOCK:-$dir/ctnode-heavy.lock}"; [ "$CT_MAX_HEAVY" -le 1 ] || f="$f.$i"
       exec {_CT_SLOT_FD}>"$f"
       if flock -n "$_CT_SLOT_FD"; then export _CT_SLOT_HELD="$f" _CT_SLOT_FD; echo "limits: heavy slot acquired ($f)" >&2; return 0; fi
       exec {_CT_SLOT_FD}>&-
