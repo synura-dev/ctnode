@@ -52,7 +52,7 @@ impl Probe {
 }
 #[async_trait::async_trait]
 impl Gate for Probe {
-    async fn add(&self, _: &str, _: (IpAddr, u8), _: EgressPolicy, _: &[String]) -> Result<(), String> {
+    async fn add(&self, _: &str, _: ctnode::local::NetRef, _: EgressPolicy, _: &[String]) -> Result<(), String> {
         let r = self.running().await;
         self.log.lock().unwrap().push(format!("add running={r}"));
         if self.fail_add {

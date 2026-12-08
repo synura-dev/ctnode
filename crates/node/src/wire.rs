@@ -7,7 +7,7 @@ use crate::egress::{
     nft,
     proxy::{PolicyLookup, SourcePolicy},
 };
-use crate::local::{Gate, LocalPodman};
+use crate::local::{Gate, LocalPodman, NetRef};
 use crate::net::names;
 use crate::recipe::NodeRecipe;
 use anyhow::{bail, Context, Result};
@@ -91,13 +91,14 @@ pub fn parse_subnet(s: &str) -> Option<(IpAddr, u8)> {
 
 /// nft text for the node netns. Sandboxes may reach ONLY the proxy port on the node: the renderer's
 /// input chain drops everything from sandbox subnets, so an accept for `tcp dport <proxy>` is put before each drop.
-pub fn ruleset(recipe: &NodeRecipe, host_public: &[IpAddr], subnets: &[(IpAddr, u8)]) -> String {
+pub fn ruleset(recipe: &NodeRecipe, host_public: &[IpAddr], subnets: &[(IpAddr, u8, Option<String>)]) -> String {
     let r = nft::render(&recipe.blocked_ports, host_public, subnets);
     let (head, tail) = r.split_once("  chain input {").expect("render has an input chain");
     let mut o = format!("table inet ctnode {{}}\ndelete table inet ctnode\n{head}  chain input {{");
     for line in tail.split_inclusive('\n') {
         let t = line.trim_end();
-        if (t.trim_start().starts_with("ip saddr ") || t.trim_start().starts_with("ip6 saddr ")) && t.ends_with(" drop") {
+        let ts = t.trim_start();
+        if (ts.starts_with("ip saddr ") || ts.starts_with("ip6 saddr ") || ts.starts_with("iifname ")) && t.ends_with(" drop") {
             o += &format!("{} tcp dport {} accept\n", &t[..t.len() - 5], recipe.proxy_port);
             if recipe.pkg_cache.enabled {
                 o += &format!("{} tcp dport {} accept\n", &t[..t.len() - 5], recipe.pkg_cache.port);
@@ -229,7 +230,9 @@ pub fn detect_host_public() -> Vec<IpAddr> {
 
 #[derive(Default)]
 struct St {
-    subnets: BTreeMap<String, (IpAddr, u8)>,
+    subnets: BTreeMap<String, (IpAddr, u8, Option<String>)>,
+    /// networks added in this process (gateway IP for `Gate::verify`)
+    nets: HashMap<String, NetRef>,
     last: String,
     /// `rebuild_from` succeeded: `subnets` mirrors the running containers, so a ruleset rendered from it is safe to apply
     rebuilt: bool,
@@ -244,17 +247,38 @@ pub struct Found {
     pub free: bool,
 }
 
+/// Proves the rules just applied act on the netns that really holds the sandbox gateway (ctmgr-0026).
+pub trait NetCheck: Send + Sync {
+    fn check(&self, net: &NetRef) -> Result<()>;
+}
+
+/// The gateway IP is a local address of THIS netns only if the bridge lives here, i.e. where `nft` ran.
+struct BindGateway;
+impl NetCheck for BindGateway {
+    fn check(&self, net: &NetRef) -> Result<()> {
+        let gw = net.gateway.context("network reports no gateway")?;
+        std::net::UdpSocket::bind((gw, 0)).map(drop).with_context(|| format!("gateway {gw} is not a local address of this netns"))
+    }
+}
+
 pub struct Egress {
     st: tokio::sync::Mutex<St>,
     pub table: Arc<SandboxTable>,
     recipe: NodeRecipe,
     host_public: Arc<RwLock<Vec<IpAddr>>>,
+    check: Arc<dyn NetCheck>,
 }
 
 impl Egress {
     pub fn new(recipe: NodeRecipe, host_public: Arc<RwLock<Vec<IpAddr>>>, applier: Option<Arc<dyn Applier>>) -> Self {
         let st = St { applier, ..Default::default() };
-        Self { st: tokio::sync::Mutex::new(st), table: Default::default(), recipe, host_public }
+        Self { st: tokio::sync::Mutex::new(st), table: Default::default(), recipe, host_public, check: Arc::new(BindGateway) }
+    }
+
+    /// Replaces the post-apply netns self-check (tests).
+    pub fn with_check(mut self, c: Arc<dyn NetCheck>) -> Self {
+        self.check = c;
+        self
     }
 
     /// Installs or replaces the applier (used when auto-probing `nft` lazily during `net()`).
@@ -272,12 +296,21 @@ impl Egress {
     /// nodes without `nft` remain allowed.
     async fn push(&self, st: &mut St, force: bool) -> Result<()> {
         let Some(a) = st.applier.clone() else {
+            // self-host: sandbox networks sit on a gateway where every 0.0.0.0 listener is reachable (ctmgr-0026);
+            // without the INPUT guard no sandbox network may exist (fail closed)
+            if self.recipe.gateway_guard && !st.subnets.is_empty() {
+                bail!("gateway-guard: nft INPUT guard unavailable (no applier)");
+            }
             if self.table.has_direct() {
                 bail!("egress applier not configured (nft unavailable)");
             }
             return Ok(());
         };
-        let subnets: Vec<_> = st.subnets.values().copied().collect();
+        let subnets: Vec<_> = st.subnets.values().cloned().collect();
+        // the iifname drop needs the bridge name: without it the guard would miss IPv6 link-local (fail closed)
+        if self.recipe.gateway_guard && subnets.iter().any(|s| !s.2.as_deref().is_some_and(nft::valid_ifname)) {
+            bail!("gateway-guard: sandbox network bridge unknown (recreate the sandbox)");
+        }
         let text = ruleset(&self.recipe, &self.host_public.read().unwrap().clone(), &subnets);
         if force || st.last != text {
             a.apply(&text).await?;
@@ -313,7 +346,7 @@ impl Egress {
             let policy = if direct { EgressPolicy::Direct } else { EgressPolicy::ProxyAllowlist };
             let allow: Vec<String> = l("ct.allow").map(|a| a.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default();
             if let Some(sn) = l("ct.subnet").and_then(|s| parse_subnet(&s)) {
-                st.subnets.insert(key.clone(), sn);
+                st.subnets.insert(key.clone(), (sn.0, sn.1, l("ct.bridge")));
             }
             self.table.set(&key, policy, &allow);
             let net = v.pointer(&format!("/NetworkSettings/Networks/{}/IPAddress", names(&key).0)).and_then(|x| x.as_str());
@@ -330,16 +363,29 @@ impl Egress {
 
 #[async_trait::async_trait]
 impl Gate for Egress {
-    async fn add(&self, key: &str, subnet: (IpAddr, u8), egress: EgressPolicy, allow: &[String]) -> Result<(), String> {
+    async fn add(&self, key: &str, net: NetRef, egress: EgressPolicy, allow: &[String]) -> Result<(), String> {
         let mut st = self.st.lock().await;
-        st.subnets.insert(key.into(), subnet);
+        st.subnets.insert(key.into(), (net.subnet.0, net.subnet.1, net.bridge.clone()));
         self.table.set(key, egress, allow);
+        st.nets.insert(key.into(), net);
         if let Err(e) = self.push(&mut st, false).await {
+            st.nets.remove(key);
             st.subnets.remove(key);
             self.table.forget(key);
-            return Err(format!("{e:#}"));
+            let m = format!("{e:#}");
+            return Err(if self.recipe.gateway_guard && !m.starts_with("gateway-guard") { format!("gateway-guard: {m}") } else { m });
         }
         Ok(())
+    }
+    /// The bridge (and its gateway address) only exists once the first container is up; from then on it must be a
+    /// local address of THIS netns, i.e. the netns the applied INPUT rules act on. Else the guard guards nothing.
+    async fn verify(&self, key: &str) -> Result<(), String> {
+        if !self.recipe.gateway_guard {
+            return Ok(());
+        }
+        let st = self.st.lock().await;
+        let Some(net) = st.nets.get(key) else { return Err("gateway-guard: no network state for the sandbox".into()) };
+        self.check.check(net).map_err(|e| format!("gateway-guard: {e:#}"))
     }
     async fn ready(&self, key: &str) -> Result<(), String> {
         let mut st = self.st.lock().await;
@@ -354,6 +400,7 @@ impl Gate for Egress {
     async fn remove(&self, key: &str) -> Result<(), String> {
         let mut st = self.st.lock().await;
         st.subnets.remove(key);
+        st.nets.remove(key);
         self.table.forget(key); // immediately, even if the apply below fails
         if !st.rebuilt {
             // state not learned from the containers: the ruleset would miss every other sandbox (fail open)
@@ -372,7 +419,7 @@ mod tests {
     fn sandboxes_reach_only_the_proxy_port() {
         let mut r = NodeRecipe { proxy_port: 3128, ..Default::default() };
         r.pkg_cache.enabled = true;
-        let s = ruleset(&r, &[], &[("10.89.7.0".parse().unwrap(), 24)]);
+        let s = ruleset(&r, &[], &[("10.89.7.0".parse().unwrap(), 24, None)]);
         let acc = s.find("ip saddr 10.89.7.0/24 tcp dport 3128 accept").expect("accept");
         let drop = s.rfind("ip saddr 10.89.7.0/24 drop").expect("drop");
         assert!(acc < drop && s.find("chain input").unwrap() < acc);
@@ -382,7 +429,7 @@ mod tests {
         assert!(acc2 < drop);
         // cache disabled: only the proxy port
         r.pkg_cache.enabled = false;
-        let s = ruleset(&r, &[], &[("10.89.7.0".parse().unwrap(), 24)]);
+        let s = ruleset(&r, &[], &[("10.89.7.0".parse().unwrap(), 24, None)]);
         assert!(s.contains("tcp dport 3128 accept") && !s.contains("3129"));
     }
 
@@ -409,6 +456,19 @@ mod tests {
     fn parse_subnet_masks() {
         assert_eq!(parse_subnet("10.89.7.5/24"), Some(("10.89.7.0".parse().unwrap(), 24)));
         assert!(parse_subnet("10.0.0.0/33").is_none() && parse_subnet("x/1").is_none());
+    }
+
+    fn nr(sub: &str) -> NetRef {
+        let ip: Ipv4Addr = sub.parse().unwrap();
+        NetRef { subnet: (IpAddr::V4(ip), 24), bridge: Some("br0".into()), gateway: Some(IpAddr::V4(Ipv4Addr::from(u32::from(ip) + 1))) }
+    }
+
+    /// Fake self-check: passes or fails.
+    struct Chk(bool);
+    impl NetCheck for Chk {
+        fn check(&self, _: &NetRef) -> Result<()> {
+            if self.0 { Ok(()) } else { bail!("not local") }
+        }
     }
 
     struct Rec {
@@ -438,8 +498,8 @@ mod tests {
         let eg = Arc::new(Egress::new(NodeRecipe::default(), Default::default(), Some(rec.clone())));
         let (a, b) = (eg.clone(), eg.clone());
         let (r1, r2) = tokio::join!(
-            async move { a.add("k1", ("10.89.1.0".parse().unwrap(), 24), EgressPolicy::Direct, &[]).await },
-            async move { b.add("k2", ("10.89.2.0".parse().unwrap(), 24), EgressPolicy::Direct, &[]).await },
+            async move { a.add("k1", nr("10.89.1.0"), EgressPolicy::Direct, &[]).await },
+            async move { b.add("k2", nr("10.89.2.0"), EgressPolicy::Direct, &[]).await },
         );
         r1.unwrap();
         r2.unwrap();
@@ -451,7 +511,7 @@ mod tests {
     async fn failed_apply_rolls_back_and_remove_forgets_ip() {
         let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: true });
         let eg = Egress::new(NodeRecipe::default(), Default::default(), Some(rec));
-        assert!(eg.add("k1", ("10.89.1.0".parse().unwrap(), 24), EgressPolicy::Direct, &[]).await.is_err());
+        assert!(eg.add("k1", nr("10.89.1.0"), EgressPolicy::Direct, &[]).await.is_err());
         assert!(eg.ready("k1").await.is_err(), "no state kept after failed add");
         eg.table.set("k2", EgressPolicy::Direct, &[]);
         eg.table.bind("k2", "10.89.2.2".parse().unwrap());
@@ -493,18 +553,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_guard_refuses_networked_sandbox_without_input_filter() {
+        let guarded = || NodeRecipe { gateway_guard: true, ..Default::default() };
+        let sn = || nr("10.89.1.0");
+        let ok = || Arc::new(Chk(true));
+        // self-host: ProxyAllowlist sandbox + no nft applier -> its network would see every 0.0.0.0 listener on the gateway
+        let eg = Egress::new(guarded(), Default::default(), None).with_check(ok());
+        eg.rebuild_from(vec![]).await.expect("no sandbox, nothing to guard");
+        let e = eg.add("k", sn(), EgressPolicy::ProxyAllowlist, &[]).await.unwrap_err();
+        assert!(e.starts_with("gateway-guard"), "{e}");
+        // applier that fails -> same refusal
+        let eg = Egress::new(guarded(), Default::default(), Some(Arc::new(Rec { calls: Default::default(), delay: false, fail: true }))).with_check(ok());
+        let e = eg.add("k", sn(), EgressPolicy::ProxyAllowlist, &[]).await.unwrap_err();
+        assert!(e.starts_with("gateway-guard"), "{e}");
+        // applier ok -> input drop BY BRIDGE (covers IPv6 link-local) with proxy accept is applied
+        let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: false });
+        let eg = Egress::new(guarded(), Default::default(), Some(rec.clone())).with_check(ok());
+        eg.add("k", sn(), EgressPolicy::ProxyAllowlist, &[]).await.unwrap();
+        let t = rec.calls.lock().unwrap().join("");
+        assert!(t.contains("iifname \"br0\" drop") && t.contains("iifname \"br0\" tcp dport 3128 accept") && !t.contains("saddr 10.89.1.0/24 drop"), "{t}");
+        // hosted default (guard off) keeps the old behavior
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), None);
+        eg.add("k", sn(), EgressPolicy::ProxyAllowlist, &[]).await.unwrap();
+    }
+
+    /// TB-1: no bridge name known (network response lacked it) -> guard fails closed, nothing applied.
+    #[tokio::test]
+    async fn gateway_guard_fails_closed_without_bridge_name() {
+        let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: false });
+        let eg = Egress::new(NodeRecipe { gateway_guard: true, ..Default::default() }, Default::default(), Some(rec.clone())).with_check(Arc::new(Chk(true)));
+        let mut n = nr("10.89.1.0");
+        n.bridge = None;
+        let e = eg.add("k", n, EgressPolicy::ProxyAllowlist, &[]).await.unwrap_err();
+        assert!(e.starts_with("gateway-guard") && e.contains("bridge"), "{e}");
+        assert!(rec.calls.lock().unwrap().is_empty(), "nothing applied");
+        // hosted (no guard): old saddr fallback still works
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), Some(rec.clone()));
+        let mut n = nr("10.89.1.0");
+        n.bridge = None;
+        eg.add("k", n, EgressPolicy::ProxyAllowlist, &[]).await.unwrap();
+        assert!(rec.calls.lock().unwrap().join("").contains("ip saddr 10.89.1.0/24 drop"));
+    }
+
+    /// TB-2: after the container started, the gateway must be local to this netns (where the rules were applied).
+    #[tokio::test]
+    async fn gateway_guard_refuses_when_gateway_not_in_this_netns() {
+        let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: false });
+        let guarded = || NodeRecipe { gateway_guard: true, ..Default::default() };
+        let eg = Egress::new(guarded(), Default::default(), Some(rec.clone())).with_check(Arc::new(Chk(false)));
+        eg.add("k", nr("10.89.1.0"), EgressPolicy::ProxyAllowlist, &[]).await.unwrap();
+        let e = eg.verify("k").await.unwrap_err();
+        assert!(e.starts_with("gateway-guard"), "{e}");
+        assert!(eg.verify("unknown").await.unwrap_err().starts_with("gateway-guard"), "no state = refuse");
+        let eg = Egress::new(guarded(), Default::default(), Some(rec.clone())).with_check(Arc::new(Chk(true)));
+        eg.add("k", nr("10.89.1.0"), EgressPolicy::ProxyAllowlist, &[]).await.unwrap();
+        eg.verify("k").await.expect("gateway local");
+        // hosted (no guard) never checks
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), Some(rec.clone())).with_check(Arc::new(Chk(false)));
+        eg.verify("k").await.unwrap();
+        // real check: an address that is certainly not local fails, loopback passes
+        let mut n = nr("10.89.1.0");
+        n.gateway = Some("203.0.113.77".parse().unwrap());
+        assert!(BindGateway.check(&n).is_err());
+        n.gateway = Some("127.0.0.1".parse().unwrap());
+        assert!(BindGateway.check(&n).is_ok());
+        n.gateway = None;
+        assert!(BindGateway.check(&n).is_err(), "no gateway reported -> fail closed");
+    }
+
+    /// Thấp-5: guard on, no applier, subnet already known -> rebuild_from and ready both fail closed.
+    #[tokio::test]
+    async fn gateway_guard_rebuild_and_ready_fail_closed_without_applier() {
+        let guarded = || NodeRecipe { gateway_guard: true, ..Default::default() };
+        let eg = Egress::new(guarded(), Default::default(), None);
+        let e = eg.rebuild_from(vec![("k1".into(), labelled("10.89.1.0/24"))]).await.unwrap_err();
+        assert!(format!("{e:#}").starts_with("gateway-guard"), "{e:#}");
+        // subnet already known (state learned earlier), applier gone: ready refuses a (re)start
+        let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: false });
+        let eg = Egress::new(guarded(), Default::default(), Some(rec)).with_check(Arc::new(Chk(true)));
+        eg.add("k1", nr("10.89.1.0"), EgressPolicy::ProxyAllowlist, &[]).await.unwrap();
+        eg.set_applier(None).await;
+        let e = eg.ready("k1").await.unwrap_err();
+        assert!(e.starts_with("gateway-guard"), "{e}");
+        // a container labelled with its bridge rebuilds into the iifname rule
+        let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: false });
+        let eg = Egress::new(guarded(), Default::default(), Some(rec.clone()));
+        let mut v = labelled("10.89.1.0/24");
+        v["Config"]["Labels"]["ct.bridge"] = serde_json::json!("podman9");
+        eg.rebuild_from(vec![("k1".into(), v)]).await.unwrap();
+        assert!(rec.calls.lock().unwrap().join("").contains("iifname \"podman9\" drop"));
+    }
+
+    #[tokio::test]
     async fn egress_without_applier_fails_closed() {
         let eg = Egress::new(NodeRecipe::default(), Default::default(), None);
         // 0 sandboxes or ProxyAllowlist-only: allowed without nft applier
         eg.rebuild_from(vec![]).await.expect("empty rebuild_from allowed without applier");
-        eg.add("k-proxy", ("10.89.1.0".parse().unwrap(), 24), EgressPolicy::ProxyAllowlist, &[])
+        eg.add("k-proxy", nr("10.89.1.0"), EgressPolicy::ProxyAllowlist, &[])
             .await
             .expect("ProxyAllowlist add allowed without applier");
         eg.resync().await.expect("resync with ProxyAllowlist-only allowed without applier");
 
         // Direct egress sandbox: must fail closed without applier
         assert!(
-            eg.add("k-direct", ("10.89.2.0".parse().unwrap(), 24), EgressPolicy::Direct, &[]).await.is_err(),
+            eg.add("k-direct", nr("10.89.2.0"), EgressPolicy::Direct, &[]).await.is_err(),
             "Direct add must fail closed without applier"
         );
         let eg_direct = Egress::new(NodeRecipe::default(), Default::default(), None);

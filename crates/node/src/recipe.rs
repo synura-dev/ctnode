@@ -117,6 +117,9 @@ pub struct NodeRecipe {
     pub pkg_cache: crate::pkgcache::PkgCacheCfg,
     /// XFS prjquota hard cap via the root helper (docs/disk-quota.md); socket unset = off.
     pub disk_quota: crate::disk_quota::DiskQuotaCfg,
+    /// Runtime-only (self-host: cli/mcp modes): every sandbox network needs the INPUT guard applied, else create is refused (`gateway-guard`).
+    #[serde(skip)]
+    pub gateway_guard: bool,
     /// Runtime-only: node topology (`nested` default, or `sibling` against host Podman).
     #[serde(skip)]
     pub topology: Topology,
@@ -157,6 +160,7 @@ impl Default for NodeRecipe {
             volumes_dir: PathBuf::from("/var/lib/containers/storage/volumes"),
             pkg_cache: Default::default(),
             disk_quota: Default::default(),
+            gateway_guard: false,
             topology: Topology::Nested,
             state_dir: None,
             host_state_dir: None,

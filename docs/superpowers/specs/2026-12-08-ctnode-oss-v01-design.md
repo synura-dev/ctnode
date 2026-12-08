@@ -25,6 +25,7 @@ Plan: `docs/superpowers/plans/2026-12-08-ctnode-oss-v01.md` (thay `2026-12-08-se
 | D10 | Lõi v0.1 | init/doctor, spec v1 4 lớp + lỗi có cấu trúc + dry-run (`plan`), MCP + API HTTP (OpenAPI; SDK Python/TS tối thiểu), egress allowlist, trần tài nguyên, giao thức extension v1 đóng băng | Thêm API HTTP + OpenAPI + SDK |
 | D11 | Extension v1 | Giữ cơ chế hiện có: manifest TOML trong `--ext-dir`, minisign, Unix socket `AppRunner`; KHÔNG pack trailer, KHÔNG WASM | Như spec SH, nay đóng băng thành "v1" |
 | D12 | Runtime | Runtime (kể cả gVisor) đi qua extension; gVisor là extension mặc định được ký đi kèm. Lõi giữ SÀN CÁCH LY (mục 3) | MỚI; thay hàng "runtime" bảng mục 7 spec SH |
+| D14 | Gateway-guard | Mode có `cli`/`mcp` bật guard INPUT nft (drop theo `iifname` của bridge sandbox, fail closed khi thiếu nft/bridge/netns sai); `serve --mode link,cli` cũng bật guard cho cả sandbox hosted: chủ ý, an toàn hơn | ctmgr-0026 |
 | D13 | Ngoài v0.1 | Proxy giữ secret, snapshot/rollback/fork, URL/domain riêng, nhiều node, SSO/audit nâng cao, node n8n/Dify, profile db/vm chạy thật -> extension/bản sau (có thể trả phí) | Thu hẹp phạm vi |
 
 ## 3. Runtime qua extension + sàn cách ly (D12)
