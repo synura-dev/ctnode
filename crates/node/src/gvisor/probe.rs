@@ -203,11 +203,11 @@ pub fn features_for(res: &Result<Ready, Vec<Refusal>>) -> Vec<String> {
 
 pub const SUDO_HINT: &str = "# preferred: ./ctnode install (asks for sudo once). Manual equivalent:\n\
 sudo mkdir -p /etc/systemd/system/user@$(id -u).service.d\n\
-printf '# ctmgr-managed: ctnode install\\n[Service]\\nDelegate=cpu cpuset io memory pids\\n' | sudo tee /etc/systemd/system/user@$(id -u).service.d/ctmgr-delegate.conf\n\
+printf '# ctnode-managed: ctnode install\\n[Service]\\nDelegate=cpu cpuset io memory pids\\n' | sudo tee /etc/systemd/system/user@$(id -u).service.d/ctnode-delegate.conf\n\
 sudo systemctl daemon-reload\n\
 # if a controller is still missing: log out and back in (preferred); `sudo systemctl restart user@$(id -u).service` also works but kills ALL your processes\n\
 # re-run `ctnode doctor` to confirm\n\
-# undo: ./ctnode uninstall, or sudo rm /etc/systemd/system/user@$(id -u).service.d/ctmgr-delegate.conf && sudo systemctl daemon-reload";
+# undo: ./ctnode uninstall, or sudo rm /etc/systemd/system/user@$(id -u).service.d/ctnode-delegate.conf && sudo systemctl daemon-reload";
 
 pub const KVM_HINT: &str = "to use the kvm platform pass `--device /dev/kvm` to the node container (otherwise systrap is used)";
 

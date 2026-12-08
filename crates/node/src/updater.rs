@@ -248,7 +248,7 @@ mod tests {
     use super::*;
 
     const TEST_PK: &str = "RWQBAgMEBQYHCHm1Vi6P5lT5QHixEuipi6eQH4U65pW+1+DjkQutBJZk";
-    const TEST_PAYLOAD: &[u8] = b"hello ctmgr extension\n";
+    const TEST_PAYLOAD: &[u8] = b"hello ctmgr extension\n"; // signed fixture: renaming would break the minisign signature
     const TEST_SIG: &str = "\
 untrusted comment: ctmgr test sig
 RUQBAgMEBQYHCB93WU2c46thr8w4fNq66iAs47sOqyWrWoB8vJ7Cs33sRGTS0PuW4AJjzZIsaN5RWrp+pvW2uWlZKU38WdOyLgA=

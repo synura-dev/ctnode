@@ -24,6 +24,7 @@ pub fn xfer_id_ok(s: &str) -> bool {
 /// The only string the server HMACs to prove itself to a node (hex HMAC-SHA256(server_secret, this)).
 /// Binds the server endpoint so a fake server cannot relay the nonce to the real one.
 /// `server_url` must come from `normalize_server_url`.
+/// The `ctmgr-v2|` prefix is a wire-protocol constant shared with deployed servers/nodes: do NOT rename it with the product.
 pub fn node_proof_msg(server_url: &str, node_id: &str, nonce: &str) -> String {
     format!("ctmgr-v2|{server_url}|{node_id}|{nonce}")
 }

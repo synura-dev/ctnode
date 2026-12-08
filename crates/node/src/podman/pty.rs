@@ -30,10 +30,10 @@ impl PtyHandle {
 }
 
 /// Records the shell pid for `kill_script`, then prefers bash (spec 5.4).
-const SHELL: &str = "echo $$ >/tmp/.ctmgr-$0.pid; command -v bash >/dev/null && exec bash -l || exec sh -l";
+const SHELL: &str = "echo $$ >/tmp/.ctnode-$0.pid; command -v bash >/dev/null && exec bash -l || exec sh -l";
 
 fn pidf_of(nonce: &str) -> String {
-    format!("/tmp/.ctmgr-{nonce}.pid")
+    format!("/tmp/.ctnode-{nonce}.pid")
 }
 
 /// Exec spec: root inside the container, no Privileged / CapAdd (inherits container caps).
@@ -41,8 +41,8 @@ pub(crate) fn pty_spec(nonce: &str, env: &[(String, String)]) -> Result<Value> {
     if let Some((k, _)) = env.iter().find(|(k, _)| k.is_empty() || k.contains('=')) {
         return Err(anyhow!("invalid env key {k:?}"));
     }
-    let mut e: Vec<String> = vec!["TERM=xterm-256color".into(), format!("CTMGR_EXEC={nonce}")];
-    e.extend(env.iter().filter(|(k, _)| k != "CTMGR_EXEC").map(|(k, v)| format!("{k}={v}")));
+    let mut e: Vec<String> = vec!["TERM=xterm-256color".into(), format!("CTNODE_EXEC={nonce}")];
+    e.extend(env.iter().filter(|(k, _)| k != "CTNODE_EXEC").map(|(k, v)| format!("{k}={v}")));
     Ok(json!({
         "Cmd": ["/bin/sh", "-c", SHELL, nonce],
         "Tty": true, "AttachStdin": true, "AttachStdout": true, "AttachStderr": true,
@@ -127,14 +127,14 @@ mod tests {
         assert_eq!(s["AttachStdin"], true);
         assert!(s.get("Privileged").is_none() && s.get("CapAdd").is_none() && s.get("Mounts").is_none());
         let env = s["Env"].as_array().unwrap();
-        assert!(env.contains(&json!("CTMGR_EXEC=abc")) && env.contains(&json!("LANG=C.UTF-8")));
+        assert!(env.contains(&json!("CTNODE_EXEC=abc")) && env.contains(&json!("LANG=C.UTF-8")));
         assert_eq!(s["Cmd"][3], "abc");
     }
 
     #[test]
     fn caller_cannot_override_marker() {
-        let s = pty_spec("abc", &[("CTMGR_EXEC".into(), "evil".into())]).unwrap();
-        assert!(!s["Env"].as_array().unwrap().contains(&json!("CTMGR_EXEC=evil")));
+        let s = pty_spec("abc", &[("CTNODE_EXEC".into(), "evil".into())]).unwrap();
+        assert!(!s["Env"].as_array().unwrap().contains(&json!("CTNODE_EXEC=evil")));
     }
 
     #[test]
@@ -147,7 +147,7 @@ mod tests {
     fn nonce_is_hex_and_pidf_matches() {
         let n = crate::podman::exec::nonce();
         assert!(!n.is_empty() && n.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_eq!(pidf_of(&n), format!("/tmp/.ctmgr-{n}.pid"));
+        assert_eq!(pidf_of(&n), format!("/tmp/.ctnode-{n}.pid"));
     }
 
     #[test]

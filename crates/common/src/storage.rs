@@ -16,6 +16,7 @@ pub struct DataMount {
 pub const FEATURE_DATA: &str = "data1";
 
 /// Request string a node HMACs (with its server_secret) to call /snap and /node/s3 (domain-separated from node_proof_msg).
+/// The `ctmgr-v2-req|` prefix is a wire-protocol constant shared with deployed servers/nodes: do NOT rename it with the product.
 pub fn node_req_msg(node_id: &str, method: &str, path: &str, ts: i64) -> String {
     format!("ctmgr-v2-req|{node_id}|{method}|{path}|{ts}")
 }

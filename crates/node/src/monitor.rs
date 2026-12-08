@@ -320,7 +320,7 @@ mod tests {
 
     #[tokio::test]
     async fn du_failure_is_an_error_not_a_total() {
-        let e = du_bytes(&PathBuf::from("/nonexistent/ctmgr-du-test"), T).await.unwrap_err();
+        let e = du_bytes(&PathBuf::from("/nonexistent/ctnode-du-test"), T).await.unwrap_err();
         assert!(e.contains("du /nonexistent"), "{e}");
     }
 

@@ -64,10 +64,10 @@ enum Cmd {
         /// Alias --disk-size. Re-run with a bigger size to grow the image online; shrinking is not supported.
         #[arg(long, visible_alias = "disk-size", value_name = "SIZE")]
         disk_quota: Option<String>,
-        /// Path of the XFS image file (default /var/lib/ctmgr/disk.img).
+        /// Path of the XFS image file (default /var/lib/ctnode/disk.img).
         #[arg(long)]
         disk_image: Option<PathBuf>,
-        /// Where the image is loop-mounted (default /var/lib/ctmgr/disk).
+        /// Where the image is loop-mounted (default /var/lib/ctnode/disk).
         #[arg(long)]
         disk_mount: Option<PathBuf>,
         /// directory under the mount given to the node user (helper --root)
