@@ -1,6 +1,7 @@
 //! ctmgr-0026 end to end: self-host (gateway_guard) sandbox create goes core/local -> wire::Egress -> REAL `nft` applier.
-//! Needs CTMGR_IT_SOCKET and `nft` with CAP_NET_ADMIN in THIS netns (run inside the it-node: the bridge gateway is local there);
-//! otherwise it prints SKIPPED and passes, unless CTMGR_IT_REQUIRE=1 (the gate to use for the real run): then it FAILS.
+//! Needs CTNODE_IT_SOCKET and `nft` with CAP_NET_ADMIN in THIS netns (run inside the it-node: the bridge gateway is local there);
+//! otherwise it prints SKIPPED and passes, unless CTNODE_IT_REQUIRE=1 (the gate to use for the real run): then it FAILS.
+mod common;
 use ctcommon::*;
 use ctnode::local::LocalPodman;
 use ctnode::net::names;
@@ -15,19 +16,19 @@ use std::time::Duration;
 
 const IMG: &str = "docker.io/library/alpine:3.22.8";
 
-/// Cannot run here: FAIL when CTMGR_IT_REQUIRE=1, else say SKIPPED loudly.
+/// Cannot run here: FAIL when CTNODE_IT_REQUIRE=1, else say SKIPPED loudly.
 fn skip(why: &str) {
-    if std::env::var("CTMGR_IT_REQUIRE").as_deref() == Ok("1") {
-        panic!("CTMGR_IT_REQUIRE=1 but the guard e2e cannot run: {why}");
+    if common::it_env("CTNODE_IT_REQUIRE").as_deref() == Ok("1") {
+        panic!("CTNODE_IT_REQUIRE=1 but the guard e2e cannot run: {why}");
     }
     println!("SKIPPED: {why}");
 }
 
 fn sock() -> Option<PathBuf> {
-    match std::env::var("CTMGR_IT_SOCKET") {
+    match common::it_env("CTNODE_IT_SOCKET") {
         Ok(s) if !s.is_empty() => Some(PathBuf::from(s)),
         _ => {
-            skip("CTMGR_IT_SOCKET not set");
+            skip("CTNODE_IT_SOCKET not set");
             None
         }
     }
@@ -161,7 +162,7 @@ async fn guard_applied_blocks_other_gateway_listeners_but_not_proxy_or_pkgcache(
         let c = format!("echo ping | nc -u -w 2 {gw} {up}; echo rc=$?");
         async move { String::from_utf8_lossy(&lp.exec(&id, sh(&c)).await.unwrap().stdout).trim().to_string() }
     };
-    let bridge = Podman::new(PathBuf::from(std::env::var("CTMGR_IT_SOCKET").unwrap())).inspect(&id).await.unwrap()["Config"]["Labels"]["ct.bridge"].as_str().map(str::to_string);
+    let bridge = Podman::new(PathBuf::from(common::it_env("CTNODE_IT_SOCKET").unwrap())).inspect(&id).await.unwrap()["Config"]["Labels"]["ct.bridge"].as_str().map(str::to_string);
     let bridge = bridge.expect("container carries the ct.bridge label");
     let v6l = TcpListener::bind("[::]:0").unwrap();
     let v6p = v6l.local_addr().unwrap().port();

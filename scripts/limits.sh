@@ -67,13 +67,13 @@ ct_slot_acquire() {
   local dir="${XDG_RUNTIME_DIR:-/tmp}" i f waited=0
   while :; do
     for ((i = 0; i < CT_MAX_HEAVY; i++)); do
-      f="$dir/ctmgr-heavy.lock"; [ "$CT_MAX_HEAVY" -le 1 ] || f="$f.$i"
+      f="$dir/ctnode-heavy.lock"; [ "$CT_MAX_HEAVY" -le 1 ] || f="$f.$i"
       exec {_CT_SLOT_FD}>"$f"
       if flock -n "$_CT_SLOT_FD"; then export _CT_SLOT_HELD="$f" _CT_SLOT_FD; echo "limits: heavy slot acquired ($f)" >&2; return 0; fi
       exec {_CT_SLOT_FD}>&-
     done
     if [ "$waited" -ge "$CT_SLOT_WAIT" ]; then
-      echo "limits: ABORT: no heavy slot after ${CT_SLOT_WAIT}s (another heavy run holds $dir/ctmgr-heavy.lock*; CT_MAX_HEAVY=$CT_MAX_HEAVY, CT_SLOT_WAIT to extend)" >&2
+      echo "limits: ABORT: no heavy slot after ${CT_SLOT_WAIT}s (another heavy run holds $dir/ctnode-heavy.lock*; CT_MAX_HEAVY=$CT_MAX_HEAVY, CT_SLOT_WAIT to extend)" >&2
       return 1
     fi
     [ "$waited" != 0 ] || echo "limits: waiting for heavy slot (another heavy run is active; max $CT_MAX_HEAVY, wait up to ${CT_SLOT_WAIT}s)" >&2

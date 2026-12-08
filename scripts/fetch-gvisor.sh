@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetch the gVisor tarball pinned in crates/node/gvisor.lock into a cache OUTSIDE the repo
-# (default ${XDG_CACHE_HOME:-~/.cache}/ctmgr/gvisor/<ver>/), verify sha512 against the upstream .sha512
+# (default ${XDG_CACHE_HOME:-~/.cache}/ctnode/gvisor/<ver>/), verify sha512 against the upstream .sha512
 # AND the pin, then print the path. Override cache with CT_GVISOR_CACHE. Never commit the tarball.
 # Use it: CT_GVISOR_TARBALL=$(scripts/fetch-gvisor.sh) cargo build -p ctnode --features embed-gvisor
 set -euo pipefail
@@ -9,7 +9,7 @@ LOCK="$ROOT/crates/node/gvisor.lock"
 val() { sed -n "s/^$1 *= *\"\(.*\)\"/\1/p" "$LOCK" | head -1; }
 VER="$(val version)"; PIN="$(val sha512 | tr A-F a-f)"
 [ -n "$VER" ] && [ "${#PIN}" = 128 ] || { echo "bad gvisor.lock" >&2; exit 1; }
-DIR="${CT_GVISOR_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ctmgr/gvisor}/$VER"
+DIR="${CT_GVISOR_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ctnode/gvisor}/$VER"
 OUT="$DIR/gvisor.tar.zstd"
 ok() { [ -f "$1" ] && [ "$(sha512sum "$1" | cut -d' ' -f1)" = "$PIN" ]; }
 mkdir -p "$DIR"
