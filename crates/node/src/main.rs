@@ -263,7 +263,8 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     recipe.validate().map_err(|e| anyhow::anyhow!("recipe {}: {e}", o.recipe.display()))?;
-    // self-host (local cli/mcp fronts): sandbox networks need the INPUT guard (ctmgr-0026); hosted link keeps its behavior
+    // self-host (local cli/mcp fronts): sandbox networks need the INPUT guard (ctmgr-0026); hosted link keeps its behavior.
+    // Intentional: `serve --mode link,cli` (or link,mcp) also turns the guard on for hosted sandboxes (safer, see spec D14)
     recipe.gateway_guard = plan.modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp));
     if std::env::var("CTNODE_ALLOW_CRUN").as_deref() == Ok("1") {
         tracing::warn!("CTNODE_ALLOW_CRUN=1: tenant sandboxes may run WITHOUT gVisor (tests only)");

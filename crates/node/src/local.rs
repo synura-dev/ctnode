@@ -78,11 +78,33 @@ pub struct LocalPodman {
 const SERVER_CREATE_TIMEOUT_SECS: u64 = 600;
 const _: () = assert!(SHIFT_TIMEOUT.as_secs() + crate::disk_quota::CREATE_TOTAL_TIMEOUT.as_secs() + 20 < SERVER_CREATE_TIMEOUT_SECS);
 
+/// Gate error -> create error. The caller only sees the stable `gateway-guard` code, so the cause is logged here.
+fn gate_err(key: &str, e: String) -> RtError {
+    if e.starts_with("gateway-guard") {
+        tracing::warn!("create {key}: {e}");
+        RtError::Rejected("gateway-guard".into())
+    } else {
+        RtError::Unavailable(format!("egress filter: {e}"))
+    }
+}
+
+/// A managed sandbox network as the gate needs it: subnet, bridge interface (for the `iifname` INPUT drop) and gateway IP.
+#[derive(Debug, Clone)]
+pub struct NetRef {
+    pub subnet: (IpAddr, u8),
+    pub bridge: Option<String>,
+    pub gateway: Option<IpAddr>,
+}
+
 /// Node-side egress filter hook. The sandbox network's subnet is registered (and the host rules applied)
 /// BEFORE the container is started; any error means: do not start.
 #[async_trait::async_trait]
 pub trait Gate: Send + Sync {
-    async fn add(&self, key: &str, subnet: (IpAddr, u8), egress: EgressPolicy, allow: &[String]) -> Result<(), String>;
+    async fn add(&self, key: &str, net: NetRef, egress: EgressPolicy, allow: &[String]) -> Result<(), String>;
+    /// After the container started (the bridge exists only now): the rules must act on the netns holding the gateway.
+    async fn verify(&self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Re-applies the rules; must succeed before a (re)start.
     async fn ready(&self, key: &str) -> Result<(), String>;
     /// Container address after start (proxy source lookup).
@@ -560,6 +582,7 @@ impl Runtime for LocalPodman {
             .map_err(map_err)?;
         let mut net_made = false;
         let mut gate_added = false;
+        let mut bridge_label: Option<String> = None;
         let r: RtResult<String> = async {
             let nspec = network_spec(&s.key, s.egress, &s.labels, &recipe);
             // An internal network with an auto-allocated subnet gets NO gateway through the API (the bridge has
@@ -597,9 +620,14 @@ impl Runtime for LocalPodman {
             if let Some(g) = &self.gate {
                 let sn = subnet.ok_or_else(|| RtError::Unavailable("network has no subnet".into()))?;
                 gate_added = true;
-                g.add(&s.key, sn, s.egress, &s.egress_allow).await.map_err(|e| {
-                    if e.starts_with("gateway-guard") { RtError::Rejected("gateway-guard".into()) } else { RtError::Unavailable(format!("egress filter: {e}")) }
-                })?;
+                let str_at = |p: &str| n.pointer(p).and_then(Value::as_str).map(str::to_string);
+                let net_ref = crate::local::NetRef {
+                    subnet: sn,
+                    bridge: str_at("/network_interface"),
+                    gateway: str_at("/subnets/0/gateway").and_then(|g| g.parse().ok()),
+                };
+                bridge_label = net_ref.bridge.clone();
+                g.add(&s.key, net_ref, s.egress, &s.egress_allow).await.map_err(|e| gate_err(&s.key, e))?;
             }
             let mut cs = create_spec(s, &recipe, &net, &vol);
             // node-owned ro /etc/hosts|hostname|resolv.conf + /run/.containerenv (podman's rw copies sit on the host root disk)
@@ -634,6 +662,10 @@ impl Runtime for LocalPodman {
             if let Some((ip, len)) = subnet {
                 cs["labels"]["ct.subnet"] = json!(format!("{ip}/{len}"));
             }
+            // read back by Egress::rebuild_from so the iifname INPUT drop survives an agent restart
+            if let Some(b) = &bridge_label {
+                cs["labels"]["ct.bridge"] = json!(b);
+            }
             let id = p.create(&cs).await.map_err(map_err)?;
             // a node that silently fell back to another runtime must not run tenant code: rollback removes it
             let made = p.inspect(&id).await.map_err(map_err)?;
@@ -643,6 +675,9 @@ impl Runtime for LocalPodman {
             self.sync_work_owner(&s.key, &made, vol_new).await?;
             self.apply_disk_quota(&s.key, &made, s.disk_bytes).await?;
             p.start(&id).await.map_err(map_err)?;
+            if let Some(g) = &self.gate {
+                g.verify(&s.key).await.map_err(|e| gate_err(&s.key, e))?; // Err = rollback removes the started container
+            }
             self.gate_bind(&s.key, &id).await;
             Ok(id)
         }

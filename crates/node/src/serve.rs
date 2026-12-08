@@ -57,6 +57,19 @@ pub(crate) fn fronts(modes: &[Mode], state_dir: &Path, mcp_addr: SocketAddr) -> 
     Ok(v)
 }
 
+/// The gateway guard refused to start with sandboxes already running: say how to get out (ctmgr-0026).
+fn guard_hint(e: anyhow::Error) -> anyhow::Error {
+    if format!("{e:#}").contains("gateway-guard") {
+        e.context(
+            "sandboxes are still running but the nft INPUT guard cannot be applied, so the node refuses to start. \
+             Fix: install `nft` and run with CAP_NET_ADMIN (root, or `setcap cap_net_admin+ep`), or remove the old sandboxes \
+             (their containers and `ctn-*` networks) and start again",
+        )
+    } else {
+        e
+    }
+}
+
 /// Build the frontends, start the core, run until `stop` fires or every frontend has ended.
 pub async fn serve(cfg: AgentCfg, modes: &[Mode], mcp_addr: SocketAddr, stop: CancellationToken) -> Result<()> {
     let fronts = fronts(modes, &cfg.state_dir, mcp_addr)?;
@@ -70,7 +83,7 @@ pub async fn serve(cfg: AgentCfg, modes: &[Mode], mcp_addr: SocketAddr, stop: Ca
             Ok(s) => tracing::info!("{}", s.cfg().summary()),
             Err(e) => tracing::warn!("standalone config: {e}"),
         }
-        core.start_if_running().await?; // sandboxes already running need the proxy now; link is eager
+        core.start_if_running().await.map_err(guard_hint)?; // sandboxes already running need the proxy now; link is eager
     }
     crate::front::supervise(core, fronts, stop).await
 }
@@ -82,6 +95,14 @@ mod tests {
     fn names(modes: &[Mode]) -> Vec<&'static str> {
         let a: SocketAddr = DEFAULT_MCP_ADDR.parse().unwrap();
         fronts(modes, Path::new("/tmp/x"), a).unwrap().iter().map(|f| f.name()).collect()
+    }
+
+    #[test]
+    fn guard_failure_gets_a_remedy_other_errors_pass_through() {
+        let e = guard_hint(anyhow::anyhow!("gateway-guard: nft INPUT guard unavailable (no applier)"));
+        let m = format!("{e:#}");
+        assert!(m.contains("install `nft`") && m.contains("CAP_NET_ADMIN") && m.contains("gateway-guard"), "{m}");
+        assert_eq!(format!("{:#}", guard_hint(anyhow::anyhow!("list: boom"))), "list: boom");
     }
 
     #[test]
