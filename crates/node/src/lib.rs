@@ -17,6 +17,7 @@ pub mod mcp_token;
 pub mod monitor;
 pub mod net;
 pub mod oneshot;
+pub mod paths;
 pub mod podman;
 pub mod pkgcache;
 pub mod pty_table;
