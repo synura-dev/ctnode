@@ -1577,12 +1577,12 @@ mod runtime_tests {
         r.userns = "auto".into();
         r.gvisor_ready = false;
         let lp = LocalPodman::new(sock, r.clone());
-        assert!(matches!(lp.create(&s).await, Err(RtError::Rejected(m)) if m == "gvisor_unavailable"));
+        assert!(matches!(lp.create(&s).await, Err(RtError::Rejected(m)) if m == "isolation_below_floor"));
         assert!(!has(&log, "POST /containers/create"));
         r.gvisor_ready = true;
         lp.set_gvisor(&r);
         let res = lp.create(&s).await;
-        assert!(!matches!(&res, Err(RtError::Rejected(m)) if m == "gvisor_unavailable"), "{res:?}");
+        assert!(!matches!(&res, Err(RtError::Rejected(m)) if m == "isolation_below_floor"), "{res:?}");
         assert!(has(&log, "POST /containers/create") || has(&log, "/networks/create"), "{:?}", log.lock().unwrap());
     }
 

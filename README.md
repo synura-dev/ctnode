@@ -17,7 +17,7 @@ no macOS or Windows support.
 - Rootless podman driver, CPU/RAM/disk limits, soft disk quota (hard XFS quota
   is opt-in via `ctnode install --disk-quota`).
 - Egress filtering (nftables) with an allowlist, and a package cache.
-- Extensions: TOML manifest in `--ext-dir`, minisign-signed, Unix socket.
+- Extensions: TOML manifest in `--ext-dir`, minisign-signed, Unix socket. The signing key must be trusted by the node owner: `--ext-trusted-key <base64>` (repeatable, or `CTNODE_EXT_TRUSTED_KEYS` comma-separated); the manifest `pubkey` alone is never trusted, and with no key configured nothing loads. Every manifest must be signed (`<name>.toml.minisig`, minisign over the manifest file) by a trusted key, and `ro_mounts` sources must resolve (symlinks followed) inside `--ext-dir`. Extensions skipped at load (unsigned_manifest, untrusted_key, bad_signature, mount_outside_ext_dir) are listed by `ctnode doctor`.
 - gVisor (`runsc`) support is in the node today. Per the design it is moving
   to an optional, signed extension; the core will keep a minimum isolation
   floor.

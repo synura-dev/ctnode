@@ -82,7 +82,8 @@ pub struct ProbeVerdict {
 /// Core-owned probe; implemented in Task R1.
 #[async_trait::async_trait]
 pub trait IsolationProbe: Send + Sync {
-    async fn probe(&self, decl: &RuntimeDecl) -> ProbeVerdict;
+    /// `bin` is the verified copy under the state dir and `args` the whitelist-filtered args; never probe the extension dir.
+    async fn probe(&self, decl: &RuntimeDecl, bin: &std::path::Path, args: &[String]) -> ProbeVerdict;
 }
 
 #[cfg(test)]

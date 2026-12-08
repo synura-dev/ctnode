@@ -13,12 +13,12 @@ struct Cli {
 
 #[derive(clap::Args, Clone)]
 struct RunOpts {
-    #[arg(long, default_value = "/var/lib/ctnode")]
+    #[arg(long, default_value_os_t = ctnode::paths::Paths::current().state)]
     state: PathBuf,
-    #[arg(long, default_value = "/etc/ctnode/recipe.toml")]
+    #[arg(long, default_value_os_t = ctnode::paths::Paths::current().config.join("recipe.toml"))]
     recipe: PathBuf,
     /// podman API socket (inside the node container)
-    #[arg(long, default_value = "/run/podman/podman.sock")]
+    #[arg(long, default_value_os_t = ctnode::paths::Paths::current().podman_sock)]
     sock: PathBuf,
     /// connect here instead of creds.server (loopback only, path /node); identity and proof still use creds.server
     /// (env CTNODE_DIAL when the flag is absent; read by hand, only in a mode with link)
@@ -42,6 +42,9 @@ struct RunOpts {
     /// Optional directory containing extension manifests (*.toml)
     #[arg(long = "ext-dir", env = "CTNODE_EXT_DIR")]
     ext_dir: Option<PathBuf>,
+    /// Trusted minisign pubkey (base64) for extension binaries; repeatable. Empty = no signed extension loads.
+    #[arg(long = "ext-trusted-key", env = "CTNODE_EXT_TRUSTED_KEYS", value_delimiter = ',')]
+    ext_trusted_keys: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -219,7 +222,7 @@ fn plan_of(cmd: Cmd) -> Option<Result<(Plan, RunOpts)>> {
 enum GvisorCmd {
     /// Extract the embedded runsc into <state>/gvisor/<ver>/ and register the podman runtime.
     Install {
-        #[arg(long, default_value = "/var/lib/ctnode")]
+        #[arg(long, default_value_os_t = ctnode::paths::Paths::current().state)]
         state: PathBuf,
         #[arg(long, default_value = ctnode::gvisor::DEFAULT_DROPIN)]
         dropin: PathBuf,
@@ -242,16 +245,16 @@ enum McpCmd {
 enum TokenCmd {
     /// Create a token; printed once on stdout.
     New {
-        #[arg(long, default_value = "/var/lib/ctnode")]
+        #[arg(long, default_value_os_t = ctnode::paths::Paths::current().state)]
         state: PathBuf,
     },
     List {
-        #[arg(long, default_value = "/var/lib/ctnode")]
+        #[arg(long, default_value_os_t = ctnode::paths::Paths::current().state)]
         state: PathBuf,
     },
     Revoke {
         id: String,
-        #[arg(long, default_value = "/var/lib/ctnode")]
+        #[arg(long, default_value_os_t = ctnode::paths::Paths::current().state)]
         state: PathBuf,
     },
 }
@@ -262,13 +265,19 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => NodeRecipe::default(),
         Err(e) => return Err(e.into()),
     };
+    ctnode::paths::Paths::current().fill(&mut recipe);
     recipe.validate().map_err(|e| anyhow::anyhow!("recipe {}: {e}", o.recipe.display()))?;
     // self-host (local cli/mcp fronts): sandbox networks need the INPUT guard (ctmgr-0026); hosted link keeps its behavior.
     // Intentional: `serve --mode link,cli` (or link,mcp) also turns the guard on for hosted sandboxes (safer, see spec D14)
     recipe.gateway_guard = plan.modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp));
     if std::env::var("CTNODE_ALLOW_CRUN").as_deref() == Ok("1") {
-        tracing::warn!("CTNODE_ALLOW_CRUN=1: tenant sandboxes may run WITHOUT gVisor (tests only)");
-        recipe.allow_crun_for_tests = true;
+        // Only debug / `test-crun` builds honour it; owners use policy allow_unsafe "crun" in release.
+        if cfg!(any(debug_assertions, feature = "test-crun")) {
+            tracing::warn!("CTNODE_ALLOW_CRUN=1: tenant sandboxes may run WITHOUT gVisor (tests only)");
+            recipe.allow_crun_for_tests = true;
+        } else {
+            tracing::warn!("CTNODE_ALLOW_CRUN=1 ignored in release build (use policy allow_unsafe \"crun\")");
+        }
     }
     if recipe.oci_runtime.is_some() && !recipe.allow_crun_for_tests {
         // warn, not error: keeps old recipes booting; tenants always get ct-runsc regardless
@@ -296,7 +305,7 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
             m.measure_fails_stop = n.max(1);
         }
         m
-    }, state_dir: o.state, roles: o.roles, tier: o.tier, driver: o.driver, topology: o.topology, host_state_dir: o.host_state_dir, ext_dir: o.ext_dir };
+    }, state_dir: o.state, roles: o.roles, tier: o.tier, driver: o.driver, topology: o.topology, host_state_dir: o.host_state_dir, ext_dir: o.ext_dir, ext_trusted_keys: o.ext_trusted_keys };
     let stop = tokio_util::sync::CancellationToken::new();
     let s2 = stop.clone();
     tokio::spawn(async move {
@@ -354,6 +363,9 @@ async fn amain() -> Result<()> {
     }
     match cmd {
         Cmd::Gvisor { cmd: GvisorCmd::Install { state, dropin, platform, overlay2 } } => {
+            if unsafe { libc::geteuid() } != 0 && dropin == std::path::Path::new(ctnode::gvisor::DEFAULT_DROPIN) {
+                anyhow::bail!("the default drop-in {} is system-wide and needs root; as a normal user pass --dropin ~/.config/containers/containers.conf.d/60-ctnode-ct-runsc.conf", dropin.display());
+            }
             let d = ctnode::gvisor::install(&state, &dropin, &platform, &overlay2)?;
             eprintln!("gvisor installed at {}", d.display());
             Ok(())
@@ -447,7 +459,7 @@ async fn amain() -> Result<()> {
         }
         Cmd::Doctor { run } => {
             // exit 2 = the doctor itself could not run (unreadable/invalid recipe); 1 = not ready
-            let recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
+            let mut recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
                 Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NodeRecipe::default()),
                 Err(e) => Err(anyhow::Error::from(e).context(format!("read {}", run.recipe.display()))),
@@ -456,6 +468,7 @@ async fn amain() -> Result<()> {
                 eprintln!("doctor: {e:#}");
                 std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
             });
+            ctnode::paths::Paths::current().fill(&mut recipe);
             let view = std::sync::Arc::new(ctnode::gvisor::probe::HostView::new(run.state.clone(), recipe.gvisor.clone()));
             let canary = ctnode::local::PodmanCanary::new(run.sock.clone(), &recipe);
             canary.cleanup_stale().await;
@@ -464,7 +477,34 @@ async fn amain() -> Result<()> {
             print!("{text}");
             let hard = doctor_hard_cap(&recipe.disk_quota).await;
             print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
-            std::process::exit(code);
+            // Extensions skipped at load (unsigned/untrusted/bad signature/mount outside ext-dir) must be visible to the owner.
+            if let Some(dir) = &run.ext_dir {
+                match ctnode::ext_host::ExtensionRegistry::load_dir(dir, &run.ext_trusted_keys) {
+                    Ok(reg) => {
+                        print!("{}", reg.rejected_report());
+                        if reg.extensions().iter().any(|e| e.runtime.is_some()) {
+                            use ctnode::gvisor::level_probe::RealExec;
+                            let (pre, img) = (vec!["podman".to_string()], ctnode::gvisor::probe::criteria::DEFAULT_IMAGE);
+                            print!("{}", ctnode::runtime_ext::ensure_canary_image(&RealExec, &pre, img, 300).await);
+                            // Throwaway state dir under run.state (not a shared /tmp, which may be noexec): unpredictable name, exclusive create.
+                            match ctnode::runtime_ext::make_doctor_dir(&run.state, &ctnode::runtime_ext::doctor_dir_name()) {
+                                Ok(tmp) => {
+                                    let rr = ctnode::runtime_ext::load_extension_runtimes(reg.extensions(), dir, &run.ext_trusted_keys, &tmp, &ctnode::runtime_ext::real_probe()).await;
+                                    print!("{}", rr.report());
+                                    ctnode::runtime_ext::remove_state_tree(&tmp);
+                                }
+                                Err(e) => println!("warning: doctor cannot create its temp dir under {}: {e}; extension runtimes not probed", run.state.display()),
+                            }
+                        }
+                    }
+                    Err(e) => println!("warning: extensions in {} fail to load: {e}", dir.display()),
+                }
+            }
+            let (uid, user) = (unsafe { libc::geteuid() }, std::env::var("USER").unwrap_or_default());
+            let rd = |f: &str| std::fs::read_to_string(f).ok();
+            let (txt, bad) = ctnode::paths::doctor_lines(&ctnode::paths::Paths::current(), uid, &user, rd("/etc/subuid").as_deref(), rd("/etc/subgid").as_deref(), ctnode::paths::subid_need(&recipe.userns), recipe.disk_quota.socket.is_some());
+            print!("{txt}");
+            std::process::exit(if bad && code == 0 { 1 } else { code });
         }
         Cmd::Sb { cmd, run } => {
             if run.dial.is_some() {
@@ -476,9 +516,10 @@ async fn amain() -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => NodeRecipe::default(),
                 Err(e) => return Err(e.into()),
             };
+            ctnode::paths::Paths::current().fill(&mut recipe);
             recipe.gateway_guard = true; // one-shot `sb` is always self-host
             // shortcut: creds are never read by a one-shot (placeholder, as in `daemon` without link); --dial is ignored
-            let cfg = ctnode::agent::AgentCfg { creds: placeholder_creds(), recipe, sock: run.sock, dial: None, monitor: MonitorCfg::default(), state_dir: run.state, roles: run.roles, tier: run.tier, driver: run.driver, topology: run.topology, host_state_dir: run.host_state_dir, ext_dir: run.ext_dir };
+            let cfg = ctnode::agent::AgentCfg { creds: placeholder_creds(), recipe, sock: run.sock, dial: None, monitor: MonitorCfg::default(), state_dir: run.state, roles: run.roles, tier: run.tier, driver: run.driver, topology: run.topology, host_state_dir: run.host_state_dir, ext_dir: run.ext_dir, ext_trusted_keys: run.ext_trusted_keys };
             let code = ctnode::oneshot::run(cfg, cmd).await.unwrap_or_else(|e| {
                 eprintln!("error: {e:#}");
                 ctnode::oneshot::TOOL_ERR

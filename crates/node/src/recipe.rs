@@ -92,6 +92,15 @@ pub struct NodeRecipe {
     /// Host tests only: allow non-gVisor runtime. Not settable from the recipe file; main.rs sets it from env CTNODE_ALLOW_CRUN=1.
     #[serde(skip)]
     pub allow_crun_for_tests: bool,
+    /// Runtime-only: best verified isolation among registered runtimes (R1); `None` = nothing verified. `gvisor_ready` implies Gvisor.
+    #[serde(skip)]
+    pub isolation_verified: Option<(String, ctcommon::isolation::IsolationLevel)>,
+    /// Runtime-only: policy floor for tenant code (default gvisor).
+    #[serde(skip)]
+    pub min_isolation: ctcommon::isolation::IsolationLevel,
+    /// Runtime-only: owner policy `allow_unsafe=["crun"]`; create allowed without a verified runtime.
+    #[serde(skip)]
+    pub allow_unsafe_crun: bool,
     /// cgroup files the node cannot enforce, e.g. "memory.swap.max"; create refuses specs needing one.
     pub cgroup_unsupported: Vec<String>,
     pub proxy_port: u16,
@@ -146,6 +155,9 @@ impl Default for NodeRecipe {
             gvisor_ready: false,
             probe_unsupported: vec![],
             allow_crun_for_tests: false,
+            isolation_verified: None,
+            min_isolation: ctcommon::isolation::IsolationLevel::Gvisor,
+            allow_unsafe_crun: false,
             cgroup_unsupported: vec![],
             proxy_port: 3128,
             proxy_host: None,
