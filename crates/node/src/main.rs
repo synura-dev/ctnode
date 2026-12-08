@@ -299,14 +299,39 @@ enum TokenCmd {
     },
 }
 
-fn load_policy(o: &RunOpts) -> Result<ctnode::policy_file::Loaded> {
+/// Hosted (link only, no local front): the policy comes from the admin/package, not from a local file.
+/// An explicit `--policy` is the operator's own choice and still wins.
+fn policy_hosted(modes: &[Mode], flag: Option<&PathBuf>) -> bool {
+    flag.is_none()
+        && modes.contains(&Mode::Link)
+        && !modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp))
+}
+
+fn load_policy(o: &RunOpts, modes: &[Mode]) -> Result<ctnode::policy_file::Loaded> {
+    if policy_hosted(modes, o.policy.as_ref()) {
+        tracing::info!("policy: hosted (local policy.toml ignored)");
+        return Ok(ctnode::policy_file::Loaded {
+            policy: Default::default(),
+            source: None,
+            warnings: vec![],
+        });
+    }
     let path = o.policy.clone().unwrap_or_else(|| {
         ctnode::policy_file::default_path(&ctnode::paths::Paths::current().config)
     });
-    Ok(ctnode::policy_file::load(&path, o.policy.is_some())?)
+    Ok(ctnode::policy_file::load_effective(
+        &path,
+        o.policy.is_some(),
+        &o.state,
+    )?)
 }
 
-async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
+async fn start(
+    o: RunOpts,
+    creds: join::NodeCreds,
+    plan: Plan,
+    pol: ctnode::policy_file::Loaded,
+) -> Result<()> {
     let mut recipe: NodeRecipe = match std::fs::read_to_string(&o.recipe) {
         Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", o.recipe.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => NodeRecipe::default(),
@@ -316,11 +341,14 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
     recipe
         .validate()
         .map_err(|e| anyhow::anyhow!("recipe {}: {e}", o.recipe.display()))?;
-    let pol = load_policy(&o)?; // fail closed: a bad policy.toml stops the node
     ctnode::policy_file::apply(&pol.policy, &mut recipe);
     tracing::info!("{}", ctnode::policy_file::summary(&pol).trim_end());
+    for w in &pol.warnings {
+        tracing::warn!("{w}");
+    }
     if !pol.policy.allow_unsafe.is_empty() {
         tracing::warn!(
+            target: "audit",
             "policy allow_unsafe={:?}: sandboxes may run below gVisor",
             pol.policy.allow_unsafe
         );
@@ -413,6 +441,7 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
 /// Lock first (before `join` writes creds), then creds, then the frontends.
 async fn daemon(plan: Plan, run: RunOpts) -> Result<()> {
     let link = plan.modes.contains(&Mode::Link);
+    let pol = load_policy(&run, &plan.modes)?; // fail closed, before join writes anything
     let (_lock, creds) = match (&plan.join, link) {
         (Some((server, token)), true) => {
             let name = plan.name.clone().unwrap_or_else(|| {
@@ -435,7 +464,7 @@ async fn daemon(plan: Plan, run: RunOpts) -> Result<()> {
             (l, c)
         }
     };
-    start(run, creds, plan).await
+    start(run, creds, plan, pol).await
 }
 
 fn placeholder_creds() -> join::NodeCreds {
@@ -676,10 +705,19 @@ async fn amain() -> Result<()> {
                 std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
             });
             ctnode::paths::Paths::current().fill(&mut recipe);
-            match load_policy(&run) {
+            match load_policy(&run, &[Mode::Cli]) {
                 Ok(l) => {
                     ctnode::policy_file::apply(&l.policy, &mut recipe);
                     print!("{}", ctnode::policy_file::summary(&l));
+                    for w in &l.warnings {
+                        println!("warning: {w}");
+                    }
+                    if !l.policy.allow_unsafe.is_empty() {
+                        println!(
+                            "warning: allow_unsafe={:?}: sandboxes may run below gVisor",
+                            l.policy.allow_unsafe
+                        );
+                    }
                 }
                 Err(e) => {
                     eprintln!("doctor: {e:#}");
@@ -769,7 +807,7 @@ async fn amain() -> Result<()> {
                 Err(e) => return Err(e.into()),
             };
             ctnode::paths::Paths::current().fill(&mut recipe);
-            ctnode::policy_file::apply(&load_policy(&run)?.policy, &mut recipe);
+            ctnode::policy_file::apply(&load_policy(&run, &[Mode::Cli])?.policy, &mut recipe);
             recipe.gateway_guard = true; // one-shot `sb` is always self-host
                                          // shortcut: creds are never read by a one-shot (placeholder, as in `daemon` without link); --dial is ignored
             let cfg = ctnode::agent::AgentCfg {
@@ -822,6 +860,16 @@ async fn join_locked(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn hosted_ignores_local_policy_file() {
+        let flag = PathBuf::from("/x");
+        assert!(policy_hosted(&[Mode::Link], None));
+        assert!(!policy_hosted(&[Mode::Link], Some(&flag)));
+        assert!(!policy_hosted(&[Mode::Link, Mode::Cli], None));
+        assert!(!policy_hosted(&[Mode::Mcp], None));
+        assert!(!policy_hosted(&[], None));
+    }
 
     #[tokio::test]
     async fn doctor_hard_cap_needs_configured_live_helper() {

@@ -385,6 +385,37 @@ impl StandaloneCfg {
     }
 }
 
+/// Legacy `<state>/standalone.toml` -> Policy (limits and images only). None = no such file. Err = unreadable/invalid.
+pub(crate) fn legacy_policy(state_dir: &Path) -> Result<Option<ctcommon::sbspec::Policy>, String> {
+    let p = state_dir.join("standalone.toml");
+    let f: StandaloneFile = match std::fs::read_to_string(&p) {
+        Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", p.display())),
+    };
+    if f.max_cpus.is_some_and(|c| !(c.is_finite() && c > 0.0)) {
+        return Err(format!("{}: max_cpus must be > 0", p.display()));
+    }
+    let mut pol = ctcommon::sbspec::Policy::default();
+    pol.max_resources.cpus = f.max_cpus;
+    pol.max_resources.memory = f
+        .max_memory_bytes
+        .map(|b| format!("{}MiB", (b / MIB).max(1)));
+    pol.max_resources.disk = f.max_disk_bytes.map(|b| format!("{}MiB", (b / MIB).max(1)));
+    pol.image_allowlist = f.images.unwrap_or_default();
+    Ok(Some(pol))
+}
+
+/// Unset caps -> the per-sandbox values `AutoLimits` computes for this machine (the owner's values are never touched).
+pub(crate) fn fill_auto_caps(r: &mut ctcommon::sbspec::Resources, m: &Machine) {
+    let a = m.auto_limits();
+    r.cpus.get_or_insert(a.per_sandbox_cpus);
+    r.memory
+        .get_or_insert_with(|| format!("{}MiB", a.per_sandbox_ram_mb));
+    r.disk
+        .get_or_insert_with(|| format!("{}MiB", a.per_sandbox_disk_mb));
+}
+
 /// One name rule for every local frontend: optional `l-`, then a non-empty valid name; returns the `l-` key.
 pub(crate) fn local_key(name: &str) -> Option<String> {
     let rest = name.strip_prefix("l-").unwrap_or(name);
