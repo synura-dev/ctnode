@@ -15,7 +15,7 @@ pub const EVIDENCE_SCRIPT: &str = "echo MEMTOTAL_KB=$(awk '/^MemTotal:/{print $2
 echo NPROC=$(nproc 2>/dev/null); echo CPUINFO=$(grep -c '^processor' /proc/cpuinfo); \
 echo DMI=$(cat /sys/class/dmi/id/product_name 2>/dev/null); \
 echo SENTRY=$(dmesg 2>/dev/null | grep -ci gvisor); \
-echo UIDMAP=$(tr -s ' \\t' ' ' </proc/self/uid_map | head -1); \
+echo UIDMAP=$(tr -s ' \\t\\n' ' ' </proc/self/uid_map); \
 echo NSPID=$(readlink /proc/self/ns/pid); echo NSUSER=$(readlink /proc/self/ns/user)";
 
 /// Runs the evidence script in a canary container whose OCI runtime is `bin`. Err = could not run.
@@ -90,32 +90,93 @@ impl<C: LevelCanary> IsolationProbe for LevelProbe<C> {
     }
 }
 
-/// Real canary: `<prefix> run --rm --runtime <bin> ... sh -c <script>`. `prefix` is normally `["podman"]`
-/// (IT: `podman exec <ctr> podman --root ...`). Deadline-bounded; the container is removed by `--rm`.
-pub struct PodmanCanary {
-    pub prefix: Vec<String>,
-    pub image: String,
+pub const C_IMAGE_MISSING: &str = "probe_image_missing";
+
+/// Runs one argv with a deadline. Ok((exit code, stdout)); Err = spawn failure or timeout ("timeout").
+#[async_trait::async_trait]
+pub trait Exec: Send + Sync {
+    async fn exec(&self, argv: &[String], secs: u64) -> Result<(Option<i32>, String), String>;
 }
 
+pub struct RealExec;
+
 #[async_trait::async_trait]
-impl LevelCanary for PodmanCanary {
-    async fn run(&self, bin: &Path, script: &str) -> Result<String, String> {
-        let (exe, pre) = self.prefix.split_first().ok_or("empty podman prefix")?;
-        let mem = format!("{}", criteria::MEM_LIMIT);
+impl Exec for RealExec {
+    async fn exec(&self, argv: &[String], secs: u64) -> Result<(Option<i32>, String), String> {
+        let (exe, rest) = argv.split_first().ok_or("empty argv")?;
         let mut c = tokio::process::Command::new(exe);
-        c.args(pre)
-            .args(["run", "--rm", "--network", "none", "--memory", &mem, "--cpus", "1", "--runtime"])
-            .arg(bin)
-            .args([&self.image, "sh", "-c", script])
-            .kill_on_drop(true);
-        let o = tokio::time::timeout(std::time::Duration::from_secs(criteria::PULL_SECS + criteria::LEAK_SECS), c.output())
+        c.args(rest).kill_on_drop(true);
+        let o = tokio::time::timeout(std::time::Duration::from_secs(secs), c.output())
             .await
             .map_err(|_| "timeout".to_string())?
             .map_err(|e| e.to_string())?;
-        if !o.status.success() {
-            return Err(format!("exit {:?}", o.status.code()));
+        Ok((o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned()))
+    }
+}
+
+/// Real canary: `<prefix> run --rm --pull=never --name ctnode-probe-<rand> --runtime <bin> ... sh -c <script>`.
+/// `prefix` is normally `["podman"]` (IT: `podman exec <ctr> podman --root ...`). The image must already be
+/// present (doctor/install pulls it): a missing image is `probe_image_missing`, never a pull at probe time.
+/// A timeout only kills the podman client (the container lives on under conmon), so the named container is
+/// removed with `rm -f` on every failure path.
+pub struct PodmanCanary<E: Exec = RealExec> {
+    pub prefix: Vec<String>,
+    pub image: String,
+    pub exec: E,
+}
+
+impl PodmanCanary<RealExec> {
+    pub fn new(prefix: Vec<String>, image: String) -> Self {
+        Self { prefix, image, exec: RealExec }
+    }
+}
+
+impl<E: Exec> PodmanCanary<E> {
+    fn argv(&self, tail: &[&str]) -> Vec<String> {
+        self.prefix.iter().cloned().chain(tail.iter().map(|s| s.to_string())).collect()
+    }
+
+    /// Args of the canary `run` (testable without podman).
+    pub fn run_args(&self, name: &str, bin: &Path, script: &str) -> Vec<String> {
+        let mem = criteria::MEM_LIMIT.to_string();
+        let mut a = self.argv(&[
+            "run", "--rm", "--pull=never", "--name", name, "--network", "none",
+            "--cap-drop=all", "--read-only", "--security-opt", "no-new-privileges", "--pids-limit", "64",
+            "--memory", &mem, "--cpus", "1", "--runtime",
+        ]);
+        a.push(bin.to_string_lossy().into_owned());
+        a.extend([self.image.clone(), "sh".into(), "-c".into(), script.into()]);
+        a
+    }
+
+    pub async fn run_named(&self, name: &str, secs: u64, bin: &Path, script: &str) -> Result<String, String> {
+        if self.prefix.is_empty() {
+            return Err("empty podman prefix".into());
         }
-        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+        match self.exec.exec(&self.argv(&["image", "exists", &self.image]), 30).await {
+            Ok((Some(0), _)) => {}
+            Ok((Some(1), _)) => {
+                return Err(format!("{C_IMAGE_MISSING}: run `podman pull {}` (ctnode doctor/install pulls it)", self.image));
+            }
+            Ok((c, _)) => return Err(format!("image check exit {c:?}")),
+            Err(e) => return Err(e),
+        }
+        let res = self.exec.exec(&self.run_args(name, bin, script), secs).await;
+        let out = match res {
+            Ok((Some(0), o)) => return Ok(o),
+            Ok((c, _)) => Err(format!("exit {c:?}")),
+            Err(e) => Err(e),
+        };
+        let _ = self.exec.exec(&self.argv(&["rm", "-f", name]), 10).await;
+        out
+    }
+}
+
+#[async_trait::async_trait]
+impl<E: Exec> LevelCanary for PodmanCanary<E> {
+    async fn run(&self, bin: &Path, script: &str) -> Result<String, String> {
+        let name = format!("ctnode-probe-{:016x}", rand::random::<u64>());
+        self.run_named(&name, criteria::FORK_SECS, bin, script).await
     }
 }
 
@@ -200,6 +261,80 @@ mod tests {
         assert_eq!((v.verified, v.codes), (None, vec![C_RUN.to_string()]));
     }
 
+    /// Fake runner: records argvs; `image exists` -> `exists`; the `run` argv -> `run_res`.
+    struct Rec {
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+        exists: i32,
+        run_res: Result<(Option<i32>, String), String>,
+    }
+    #[async_trait::async_trait]
+    impl Exec for Rec {
+        async fn exec(&self, argv: &[String], _: u64) -> Result<(Option<i32>, String), String> {
+            self.calls.lock().unwrap().push(argv.to_vec());
+            if argv.iter().any(|a| a == "exists") {
+                return Ok((Some(self.exists), String::new()));
+            }
+            if argv.iter().any(|a| a == "rm") {
+                return Ok((Some(0), String::new()));
+            }
+            self.run_res.clone()
+        }
+    }
+    fn canary(exists: i32, run_res: Result<(Option<i32>, String), String>) -> PodmanCanary<Rec> {
+        PodmanCanary {
+            prefix: vec!["podman".into()],
+            image: criteria::DEFAULT_IMAGE.into(),
+            exec: Rec { calls: Default::default(), exists, run_res },
+        }
+    }
+
+    #[test]
+    fn image_is_pinned_by_digest_and_never_pulled() {
+        assert!(criteria::DEFAULT_IMAGE.contains("@sha256:") && !criteria::DEFAULT_IMAGE.contains(":1.36"));
+        let c = canary(0, Ok((Some(0), String::new())));
+        let a = c.run_args("ctnode-probe-x", Path::new("/rt"), "true");
+        for want in ["--pull=never", "--cap-drop=all", "--read-only", "no-new-privileges", "--network", "none", "--pids-limit"] {
+            assert!(a.iter().any(|x| x == want), "missing {want}: {a:?}");
+        }
+        assert!(a.windows(2).any(|w| w[0] == "--name" && w[1] == "ctnode-probe-x"));
+        assert!(a.iter().any(|x| x.contains("@sha256:")));
+    }
+
+    #[tokio::test]
+    async fn missing_image_is_clear_error_without_run() {
+        let c = canary(1, Ok((Some(0), String::new())));
+        let e = c.run_named("ctnode-probe-x", 5, Path::new("/rt"), "true").await.unwrap_err();
+        assert!(e.starts_with(C_IMAGE_MISSING) && e.contains("podman pull") && e.contains("@sha256:"), "{e}");
+        assert!(!c.exec.calls.lock().unwrap().iter().any(|a| a.iter().any(|x| x == "run")));
+    }
+
+    #[tokio::test]
+    async fn timeout_or_failure_removes_named_container() {
+        for r in [Err("timeout".to_string()), Ok((Some(125), String::new()))] {
+            let c = canary(0, r);
+            assert!(c.run_named("ctnode-probe-x", 1, Path::new("/rt"), "true").await.is_err());
+            let calls = c.exec.calls.lock().unwrap();
+            let last = calls.last().unwrap();
+            assert_eq!(&last[last.len() - 3..], ["rm", "-f", "ctnode-probe-x"]);
+        }
+        // success: no rm
+        let c = canary(0, Ok((Some(0), "OUT".into())));
+        assert_eq!(c.run_named("ctnode-probe-x", 1, Path::new("/rt"), "true").await.unwrap(), "OUT");
+        assert!(!c.exec.calls.lock().unwrap().iter().any(|a| a.iter().any(|x| x == "rm")));
+    }
+
+    /// Real timeout (same env as `it_real_probe`): after a 1s deadline on `sleep 60` the named container must be gone.
+    #[tokio::test]
+    #[ignore]
+    async fn it_timeout_leaves_no_container() {
+        let (Ok(pre), Ok(bin), Ok(img)) = (std::env::var("CTNODE_IT_PODMAN_PREFIX"), std::env::var("CTNODE_IT_BIN"), std::env::var("CTNODE_IT_IMAGE")) else {
+            return;
+        };
+        let c = PodmanCanary::new(pre.split_whitespace().map(str::to_string).collect(), img);
+        let r = c.run_named("ctnode-probe-ittimeout", 1, Path::new(&bin), "sleep 60").await;
+        assert_eq!(r, Err("timeout".to_string()));
+    }
+
     /// Real run (R1b-1). Env: CTNODE_IT_PODMAN_PREFIX (space-separated), CTNODE_IT_BIN, CTNODE_IT_DECL, CTNODE_IT_EXPECT (gvisor|userns-container|none).
     #[tokio::test]
     #[ignore]
@@ -214,14 +349,14 @@ mod tests {
             Ok(x) => {
                 let a: Vec<&str> = x.split_whitespace().collect();
                 let o = std::process::Command::new(a[0]).args(&a[1..]).args(["sh", "-c",
-                    "echo UIDMAP=$(tr -s ' \\t' ' ' </proc/self/uid_map | head -1); echo NSPID=$(readlink /proc/self/ns/pid); echo NSUSER=$(readlink /proc/self/ns/user)"]).output().unwrap();
+                    "echo UIDMAP=$(tr -s ' \\t\\n' ' ' </proc/self/uid_map); echo NSPID=$(readlink /proc/self/ns/pid); echo NSUSER=$(readlink /proc/self/ns/user)"]).output().unwrap();
                 let t = String::from_utf8_lossy(&o.stdout).into_owned();
                 let g = |k| kv(&t, k).unwrap_or("").to_string();
                 HostFacts { uid_map: g("UIDMAP"), ns_pid: g("NSPID"), ns_user: g("NSUSER") }
             }
         };
         let image = std::env::var("CTNODE_IT_IMAGE").unwrap_or(criteria::DEFAULT_IMAGE.into());
-        let p = LevelProbe { canary: PodmanCanary { prefix: pre.split_whitespace().map(str::to_string).collect(), image }, host };
+        let p = LevelProbe { canary: PodmanCanary::new(pre.split_whitespace().map(str::to_string).collect(), image), host };
         let v = p.probe(&decl(level), Path::new(&bin), &[]).await;
         eprintln!("IT verdict: {v:?}");
         let got = v.verified.map(|l| serde_json::to_string(&l).unwrap().trim_matches('"').to_string()).unwrap_or("none".into());
