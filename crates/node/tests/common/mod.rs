@@ -5,6 +5,7 @@
 /// A `static` is never dropped, so the dir is named `ctnode-it-<pid>`; siblings are GC'd only when older than 24h AND their pid is
 /// gone here (another pid namespace sharing CARGO_TARGET_DIR could look dead while alive, hence the age gate). Without
 /// CARGO_TARGET_DIR: `temp_dir()`, no GC.
+#[allow(dead_code)]
 pub fn it_cache_dir() -> String {
     static D: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let d = D.get_or_init(|| {
@@ -25,4 +26,15 @@ pub fn it_cache_dir() -> String {
         d
     });
     d.join("pkgcache").to_string_lossy().into_owned()
+}
+
+/// Read an IT env var by its `CTNODE_*` name; falls back to the deprecated `CTMGR_*` name (one more version) with a warning.
+#[allow(dead_code)]
+pub fn it_env(name: &str) -> Result<String, std::env::VarError> {
+    std::env::var(name).or_else(|_| {
+        let old = name.replacen("CTNODE_", "CTMGR_", 1);
+        let v = std::env::var(&old)?;
+        eprintln!("warning: {old} is deprecated, use {name}");
+        Ok(v)
+    })
 }

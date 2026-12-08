@@ -12,7 +12,7 @@ RUN CT_GVISOR_CACHE=/gvisor-cache scripts/fetch-gvisor.sh > /gvisor.path \
 COPY . .
 ENV CC_x86_64_unknown_linux_musl=musl-gcc
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=ctmgr-target,sharing=locked,target=/src/target \
+    --mount=type=cache,id=ctnode-target,sharing=locked,target=/src/target \
     CT_GVISOR_TARBALL="$(cat /gvisor.path)" cargo build --release --locked -p ctnode --bin ctnode --features embed-gvisor --target x86_64-unknown-linux-musl \
     && install -m 0755 target/x86_64-unknown-linux-musl/release/ctnode /ctnode
 
@@ -20,11 +20,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM quay.io/podman/stable@sha256:1e122815e7e98e71f9eeddbbedb2b67d742dc5185abeceb514895907fbb4e784
 COPY --from=build /ctnode /usr/local/bin/ctnode
 # netns=bridge (host AppArmor confines nested pasta), k8s-file logs (no journald), cgroups=enabled (R1/R3)
-COPY crates/node/assets/containers.conf /etc/containers/containers.conf.d/50-ctmgr.conf
+COPY crates/node/assets/containers.conf /etc/containers/containers.conf.d/50-ctnode.conf
 COPY crates/node/recipe.example.toml /etc/ctnode/recipe.toml
 COPY deploy/v2/node-entrypoint.sh /usr/local/bin/node-entrypoint.sh
-# Run: podman run -d --init --privileged --device /dev/fuse -v sandbox-node:/var/lib/containers <image> join --server URL --token T
-# catatonit as PID 1 reaps orphaned conmon zombies even when the caller forgets --init (ctmgr-0028).
+# Run: podman run -d --init --privileged --device /dev/fuse -v sandbox-node:/var/lib/containers ghcr.io/<org>/ctnode join --server URL --token T
+# catatonit as PID 1 reaps orphaned conmon zombies even when the caller forgets --init .
 ENTRYPOINT ["/usr/libexec/podman/catatonit", "--", "/usr/local/bin/node-entrypoint.sh"]
 CMD ["run"]
 LABEL ct.system=true

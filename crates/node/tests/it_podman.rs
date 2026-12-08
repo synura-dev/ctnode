@@ -1,3 +1,4 @@
+mod common;
 use ctnode::podman::{is_not_found, Podman};
 use serde_json::json;
 use std::path::PathBuf;
@@ -6,10 +7,10 @@ use std::time::{Duration, Instant};
 const IMG: &str = "docker.io/library/alpine:3.22.8";
 
 fn sock() -> Option<PathBuf> {
-    match std::env::var("CTMGR_IT_SOCKET") {
+    match common::it_env("CTNODE_IT_SOCKET") {
         Ok(s) if !s.is_empty() => Some(PathBuf::from(s)),
         _ => {
-            println!("skip: CTMGR_IT_SOCKET not set");
+            println!("skip: CTNODE_IT_SOCKET not set");
             None
         }
     }

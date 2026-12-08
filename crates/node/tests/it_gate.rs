@@ -1,4 +1,4 @@
-//! Egress gate ordering against real podman (CTMGR_IT_SOCKET / CTMGR_IT_NODE=1): rules BEFORE start.
+//! Egress gate ordering against real podman (CTNODE_IT_SOCKET / CTNODE_IT_NODE=1): rules BEFORE start.
 mod common;
 use ctcommon::*;
 use ctnode::local::{Gate, LocalPodman};
@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex};
 const IMG: &str = "docker.io/library/alpine:3.22.8";
 
 fn sock() -> Option<PathBuf> {
-    match std::env::var("CTMGR_IT_SOCKET") {
+    match common::it_env("CTNODE_IT_SOCKET") {
         Ok(s) if !s.is_empty() => Some(PathBuf::from(s)),
         _ => {
-            assert!(std::env::var("CTMGR_IT_REQUIRE").as_deref() != Ok("1"), "CTMGR_IT_REQUIRE=1 but CTMGR_IT_SOCKET not set");
-            println!("skip: CTMGR_IT_SOCKET not set");
+            assert!(common::it_env("CTNODE_IT_REQUIRE").as_deref() != Ok("1"), "CTNODE_IT_REQUIRE=1 but CTNODE_IT_SOCKET not set");
+            println!("skip: CTNODE_IT_SOCKET not set");
             None
         }
     }

@@ -10,11 +10,11 @@ use std::path::PathBuf;
 const IMG: &str = "docker.io/library/alpine:3.22.8";
 
 fn sock() -> Option<PathBuf> {
-    match std::env::var("CTMGR_IT_SOCKET") {
+    match common::it_env("CTNODE_IT_SOCKET") {
         Ok(s) if !s.is_empty() => Some(PathBuf::from(s)),
         _ => {
-            assert!(std::env::var("CTMGR_IT_REQUIRE").as_deref() != Ok("1"), "CTMGR_IT_REQUIRE=1 but CTMGR_IT_SOCKET not set");
-            println!("skip: CTMGR_IT_SOCKET not set");
+            assert!(common::it_env("CTNODE_IT_REQUIRE").as_deref() != Ok("1"), "CTNODE_IT_REQUIRE=1 but CTNODE_IT_SOCKET not set");
+            println!("skip: CTNODE_IT_SOCKET not set");
             None
         }
     }
@@ -44,7 +44,7 @@ fn test_recipe() -> NodeRecipe {
     // these ITs are not about the pkg cache: with it on, create fails closed until the agent has written its cfg (spec::write_cfgs)
     let mut r = NodeRecipe { userns: String::new(), allow_shared_userns_for_tests: true, allow_crun_for_tests: true, direct_egress_ready: true, ..NodeRecipe::default() };
     // native kernel => crun explicitly ; gVisor => explicit runsc runtime (no runtime gets memory.high, see docs/superpowers/specs/2026-12-08-gvisor-memory-high-results.md)
-    r.oci_runtime = Some(if std::env::var("CTMGR_IT_GVISOR").as_deref() == Ok("1") { ctnode::recipe::GVISOR_RUNTIME } else { "crun" }.into());
+    r.oci_runtime = Some(if common::it_env("CTNODE_IT_GVISOR").as_deref() == Ok("1") { ctnode::recipe::GVISOR_RUNTIME } else { "crun" }.into());
     r.pkg_cache.enabled = false;
     r.pkg_cache.dir = common::it_cache_dir();
     r
@@ -148,7 +148,7 @@ async fn foreign_container_is_notfound() {
     let name = format!("t4-foreign-{}", rnd());
     let lbl = json!({"ct.test.run": tag()}); // test label only: NOT ct.managed
     let id = p.create(&json!({"image": IMG, "name": name, "command": ["sleep", "infinity"], "labels": lbl})).await.unwrap();
-    let _g = Guard { sock: PathBuf::from(std::env::var("CTMGR_IT_SOCKET").unwrap()), key: name };
+    let _g = Guard { sock: PathBuf::from(common::it_env("CTNODE_IT_SOCKET").unwrap()), key: name };
     p.start(&id).await.unwrap();
     assert_eq!(r.inspect(&id).await.unwrap_err(), RtError::NotFound);
     assert_eq!(r.start(&id).await.unwrap_err(), RtError::NotFound);
@@ -248,7 +248,7 @@ async fn cgroup_limits_applied() {
     assert_eq!(hc["HostConfig"]["CpuPeriod"], json!(100000));
     // memory (256m, no swap): the hog is killed. gVisor: the sentry dies and exec is Rejected(sandbox_stopped);
     // that only counts when the cause is the OOM kill (State.OOMKilled, measured true under gVisor)
-    let gv = std::env::var("CTMGR_IT_GVISOR").as_deref() == Ok("1");
+    let gv = common::it_env("CTNODE_IT_GVISOR").as_deref() == Ok("1");
     let podman = ctnode::podman::Podman::new(r_sock.clone());
     match r.exec(&id, sh("tail /dev/zero; echo rc=$?")).await {
         Err(RtError::Rejected(m)) if gv && m == "sandbox_stopped" => {
@@ -353,7 +353,7 @@ async fn proxy_sandbox_network_has_gateway_and_proxy_env() {
     assert_eq!(out(&o), format!("{want} {want}"), "proxy env must point at the gateway: {o:?}");
 }
 
-/// Real gVisor: needs CTMGR_IT_GVISOR=1 and CTMGR_IT_SOCKET pointing at a podman service inside the IT node started with
+/// Real gVisor: needs CTNODE_IT_GVISOR=1 and CTNODE_IT_SOCKET pointing at a podman service inside the IT node started with
 /// `--runtime <runsc wrapper adding --overlay2=none --network=sandbox --directfs=false>` (default runtime = runsc; the
 /// test asserts it via uname). A sandbox (server-style key `t4-..`, not the Owner::Local path) writing past its disk cap is stopped by the soft monitor tick, one within
 /// the cap keeps running. Measures the writable layer (podman size_rw); /work is seeded as empty because the node's
@@ -361,8 +361,8 @@ async fn proxy_sandbox_network_has_gateway_and_proxy_env() {
 #[tokio::test]
 async fn gvisor_keyed_sandbox_over_disk_cap_is_stopped_by_monitor() {
     let Some(s) = sock() else { return };
-    if std::env::var("CTMGR_IT_GVISOR").as_deref() != Ok("1") {
-        println!("skip: CTMGR_IT_GVISOR not set");
+    if common::it_env("CTNODE_IT_GVISOR").as_deref() != Ok("1") {
+        println!("skip: CTNODE_IT_GVISOR not set");
         return;
     }
     // node-side bind sources (sandbox-etc) must be visible to the node: the target dir is mounted at the same path
@@ -409,20 +409,20 @@ async fn gvisor_keyed_sandbox_over_disk_cap_is_stopped_by_monitor() {
 }
 
 /// Real gVisor, /work volume (not the rootfs): like the disk-cap test above but the writes go to /work, which `du` measures on the
-/// node's volumes dir. Needs CTMGR_IT_VOLDIR = host-visible path of the IT node's `storage/volumes` (inside the `ctmgr-it-store`
+/// node's volumes dir. Needs CTNODE_IT_VOLDIR = host-visible path of the IT node's `storage/volumes` (inside the `ctnode-it-store`
 /// podman volume that backs the node's /var/lib/containers), readable by the test user. Over-cap /work -> stopped; within cap -> keeps running.
 #[tokio::test]
 async fn gvisor_work_volume_over_disk_cap_is_stopped_by_monitor() {
     let Some(s) = sock() else { return };
-    let require = std::env::var("CTMGR_IT_REQUIRE").as_deref() == Ok("1");
-    if std::env::var("CTMGR_IT_GVISOR").as_deref() != Ok("1") {
-        assert!(!require, "CTMGR_IT_REQUIRE=1 but CTMGR_IT_GVISOR is not set");
-        println!("skip: CTMGR_IT_GVISOR not set");
+    let require = common::it_env("CTNODE_IT_REQUIRE").as_deref() == Ok("1");
+    if common::it_env("CTNODE_IT_GVISOR").as_deref() != Ok("1") {
+        assert!(!require, "CTNODE_IT_REQUIRE=1 but CTNODE_IT_GVISOR is not set");
+        println!("skip: CTNODE_IT_GVISOR not set");
         return;
     }
-    let Ok(voldir) = std::env::var("CTMGR_IT_VOLDIR") else {
-        assert!(!require, "CTMGR_IT_REQUIRE=1 but CTMGR_IT_VOLDIR is not set");
-        println!("skip: CTMGR_IT_VOLDIR not set");
+    let Ok(voldir) = common::it_env("CTNODE_IT_VOLDIR") else {
+        assert!(!require, "CTNODE_IT_REQUIRE=1 but CTNODE_IT_VOLDIR is not set");
+        println!("skip: CTNODE_IT_VOLDIR not set");
         return;
     };
     let mut recipe = test_recipe();
@@ -468,12 +468,12 @@ async fn gvisor_work_volume_over_disk_cap_is_stopped_by_monitor() {
 
 /// Real gVisor, Owner::Local path (key `l-..`): even when the spec asks for swap, the container's cgroup memory.swap.max
 /// must be 0 (ctmgr-0011). Same IT-node setup as the disk-cap test above; the cgroup file is read while the sandbox runs,
-/// through `podman exec` into the IT node (CTMGR_IT_NODE_CT, default ctmgr-it-node; rootful cgroupfs layout).
+/// through `podman exec` into the IT node (CTNODE_IT_NODE_CT, default ctnode-it-node; rootful cgroupfs layout).
 #[tokio::test]
 async fn gvisor_local_key_sandbox_has_swap_max_zero() {
     let Some(s) = sock() else { return };
-    if std::env::var("CTMGR_IT_GVISOR").as_deref() != Ok("1") {
-        println!("skip: CTMGR_IT_GVISOR not set");
+    if common::it_env("CTNODE_IT_GVISOR").as_deref() != Ok("1") {
+        println!("skip: CTNODE_IT_GVISOR not set");
         return;
     }
     let base = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "/tmp".into());
@@ -492,7 +492,7 @@ async fn gvisor_local_key_sandbox_has_swap_max_zero() {
     let id = r.create(&sp).await.expect("create local-key sandbox");
     let o = r.exec(&id, sh("uname -r")).await.unwrap();
     assert!(out(&o).contains("gvisor"), "must be gVisor: {o:?}");
-    let node = std::env::var("CTMGR_IT_NODE_CT").unwrap_or_else(|_| "ctmgr-it-node".into());
+    let node = common::it_env("CTNODE_IT_NODE_CT").unwrap_or_else(|_| "ctnode-it-node".into());
     let path = format!("/sys/fs/cgroup/libpod_parent/libpod-{id}/memory.swap.max");
     // always: libpod memory_swap (= memory + swap) equals memory, i.e. no swap requested from the kernel
     let info = r.inspect(&id).await.unwrap();
