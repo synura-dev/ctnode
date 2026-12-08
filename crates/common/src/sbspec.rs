@@ -321,6 +321,9 @@ fn kebab(l: IsolationLevel) -> String {
     serde_json::to_value(l).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
 }
 
+/// Disk used when neither spec nor profile sets one (same as the free-tier plan); still clamped to every limit.
+pub const DEFAULT_DISK_BYTES: f64 = 2.0 * 1073741824.0;
+
 const RES_FIELDS: [&str; 3] = ["resources.cpus", "resources.memory", "resources.disk"];
 
 /// Volume names: `[a-z0-9][a-z0-9_.-]*`, no `..`.
@@ -351,9 +354,9 @@ pub fn resolve(
     if let Some(c) = asked.cpus.filter(|c| !c.is_finite() || *c <= 0.0) {
         errs.push(rej(Layer::Spec, "resources.cpus", c.to_string(), "> 0".into(), "spec.bad_cpus", "cpus must be a positive number"));
     }
-    for (f, s, min) in [("resources.memory", &asked.memory, 1048576.0), ("resources.disk", &asked.disk, 0.0)] {
+    for (f, s, min) in [("resources.memory", &asked.memory, 1048576.0), ("resources.disk", &asked.disk, 1.0)] {
         if let Some(s) = s.as_deref().filter(|s| parse_size(s).is_none_or(|b| b < min)) {
-            errs.push(rej(Layer::Spec, f, s.into(), "e.g. 512MiB".into(), "spec.bad_size", "use B, KiB, MiB, GiB, KB, MB or GB; memory >= 1MiB"));
+            errs.push(rej(Layer::Spec, f, s.into(), "e.g. 512MiB".into(), "spec.bad_size", "use B, KiB, MiB, GiB, KB, MB or GB; memory >= 1MiB, disk >= 1B"));
         }
     }
     if spec.volumes.iter().any(|v| !volume_name_ok(&v.name)) {
@@ -439,13 +442,19 @@ pub fn resolve(
     let defaults = nums(&profile.default_resources);
     let eff: [Option<f64>; 3] = std::array::from_fn(|i| {
         let cap = limits.iter().filter_map(|(_, _, l)| l[i]).fold(f64::INFINITY, f64::min);
-        want[i].or(defaults[i]).map(|v| v.min(cap))
+        // disk never stays unset: no quota means unlimited disk to the node
+        let v = want[i].or(defaults[i]).or(if i == 2 { Some(DEFAULT_DISK_BYTES) } else { None });
+        v.map(|v| v.min(cap))
     });
     // Limit 0 means "unlimited" to the runtime: effective memory must be >= 1MiB.
     match eff[1] {
         None => return Err(vec![rej(Layer::Profile, "resources.memory", String::new(), "e.g. 512MiB".into(), "memory_unset", "set resources.memory in the spec or the profile default")]),
         Some(v) if v < 1048576.0 => return Err(vec![rej(Layer::Profile, "resources.memory", fmt_bytes(v), "1MiB".into(), "below_min", "memory must be at least 1MiB")]),
         _ => {}
+    }
+    // Disk 0 also means "no quota" on the node: effective disk must be >= 1B (profile default of 0, or a cap clamping to 0).
+    if eff[2].is_none_or(|v| v < 1.0) {
+        return Err(vec![rej(Layer::Profile, "resources.disk", eff[2].map_or(String::new(), fmt_bytes), "1B".into(), "below_min", "disk must be at least 1B")]);
     }
     let bytes = |v: Option<f64>| v.map(|v| format!("{}B", v as u64));
     let egress = spec.egress.unwrap_or(profile.egress);
@@ -684,6 +693,36 @@ mod tests {
         let c = CompatEntry { runtime: "ct-runsc".into(), feature: "checkpoint".into(), status: CompatStatus::Unknown };
         assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"runtime":"ct-runsc","feature":"checkpoint","status":"unknown"}"#);
         assert!(unsupported_kind(RuntimeKind::Driver) && !unsupported_kind(RuntimeKind::Oci));
+    }
+
+    #[test]
+    fn disk_zero_is_rejected_at_every_source() {
+        // spec
+        let e = errs(&sp("resources: {disk: \"0\"}"), &prof(), &Policy::default(), &node());
+        assert_eq!((e[0].0, e[0].1.as_str(), e[0].2.as_str()), (Layer::Spec, "resources.disk", "spec.bad_size"));
+        // profile default
+        let mut p = prof();
+        p.default_resources.disk = Some("0B".into());
+        let e = errs(&sp(""), &p, &Policy::default(), &node());
+        assert_eq!((e[0].0, e[0].1.as_str(), e[0].2.as_str()), (Layer::Profile, "resources.disk", "below_min"));
+        // policy / profile / node ceilings of 0
+        let mut p = prof();
+        p.max_resources.disk = Some("0".into());
+        assert_eq!(errs(&sp(""), &p, &Policy::default(), &node())[0].2, "invalid_limit");
+        let po = Policy { max_resources: Resources { cpus: None, memory: None, disk: Some("0B".into()) }, ..Default::default() };
+        let e = errs(&sp(""), &prof(), &po, &node());
+        assert_eq!((e[0].0, e[0].1.as_str(), e[0].2.as_str()), (Layer::Policy, "resources.disk", "invalid_limit"));
+        let n = NodeCaps { free_resources: Resources { cpus: None, memory: None, disk: Some("0B".into()) }, ..node() };
+        assert_eq!(errs(&sp(""), &prof(), &Policy::default(), &n)[0].0, Layer::Node);
+    }
+
+    #[test]
+    fn disk_unset_gets_a_bounded_default() {
+        let e = resolve(&sp(""), &prof(), &Policy::default(), &node()).unwrap();
+        assert_eq!(e.disk_bytes, Some(DEFAULT_DISK_BYTES as u64));
+        // the default is clamped to the limits like any other value
+        let po = Policy { max_resources: Resources { cpus: None, memory: None, disk: Some("1GiB".into()) }, ..Default::default() };
+        assert_eq!(resolve(&sp(""), &prof(), &po, &node()).unwrap().disk_bytes, Some(1 << 30));
     }
 
     #[test]

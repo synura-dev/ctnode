@@ -326,11 +326,11 @@ impl LocalPodman {
     /// (create fails closed). The project is recorded only after both sets succeeded.
     async fn apply_disk_quota(&self, key: &str, made: &Value, bytes: u64) -> RtResult<()> {
         let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) else { return Ok(()) };
-        if bytes == 0 {
-            self.clear_disk_quota(key).await;
-            return Ok(());
-        }
         let fail = |e: String| RtError::Unavailable(format!("disk quota: {e}"));
+        // 0 means "no quota": fail closed (the resolver already rejects it; this guards specs arriving by other paths)
+        if bytes == 0 {
+            return Err(fail("disk_bytes must be >= 1".into()));
+        }
         let upper = made.pointer("/GraphDriver/Data/UpperDir").and_then(Value::as_str).ok_or_else(|| fail("no UpperDir in inspect".into()))?;
         let overlay_dir = std::path::Path::new(upper).parent().ok_or_else(|| fail("UpperDir has no parent".into()))?;
         let data = self.recipe.volumes_dir.join(names(key).1).join("_data");
@@ -1789,11 +1789,11 @@ mod runtime_tests {
     }
 
     #[tokio::test]
-    async fn create_with_zero_disk_bytes_does_not_set_a_quota() {
-        let (res, log, reqs) = create_dq_bytes(|_| Some(r#"{"ok":false,"err":"bytes must be > 0"}"#.into()), 0).await;
-        res.unwrap();
+    async fn create_with_zero_disk_bytes_fails_closed() {
+        let (res, log, reqs) = create_dq_bytes(|_| Some(r#"{"ok":true}"#.into()), 0).await;
+        assert!(matches!(&res, Err(RtError::Unavailable(m)) if m.contains("disk quota") && m.contains(">= 1")), "{res:?}");
         assert!(reqs.iter().all(|l| !l.contains("\"set\"")), "{reqs:?}");
-        assert!(has(&log, "POST /containers/cid/start"));
+        assert!(!has(&log, "POST /containers/cid/start"), "{:?}", log.lock().unwrap());
     }
 
     #[tokio::test]
