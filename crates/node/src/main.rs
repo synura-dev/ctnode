@@ -267,8 +267,13 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
     // Intentional: `serve --mode link,cli` (or link,mcp) also turns the guard on for hosted sandboxes (safer, see spec D14)
     recipe.gateway_guard = plan.modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp));
     if std::env::var("CTNODE_ALLOW_CRUN").as_deref() == Ok("1") {
-        tracing::warn!("CTNODE_ALLOW_CRUN=1: tenant sandboxes may run WITHOUT gVisor (tests only)");
-        recipe.allow_crun_for_tests = true;
+        // Only debug / `test-crun` builds honour it; owners use policy allow_unsafe "crun" in release.
+        if cfg!(any(debug_assertions, feature = "test-crun")) {
+            tracing::warn!("CTNODE_ALLOW_CRUN=1: tenant sandboxes may run WITHOUT gVisor (tests only)");
+            recipe.allow_crun_for_tests = true;
+        } else {
+            tracing::warn!("CTNODE_ALLOW_CRUN=1 ignored in release build (use policy allow_unsafe \"crun\")");
+        }
     }
     if recipe.oci_runtime.is_some() && !recipe.allow_crun_for_tests {
         // warn, not error: keeps old recipes booting; tenants always get ct-runsc regardless
