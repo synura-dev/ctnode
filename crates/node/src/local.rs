@@ -2,7 +2,7 @@ use crate::net::{names, network_spec};
 use crate::podman::{is_not_found, Podman};
 use crate::recipe::{NodeRecipe, GVISOR_RUNTIME};
 use crate::xfer::staging::Staging;
-use crate::spec::{check_create, create_spec_with, etc_dir, etc_mounts_for_recipe, place_init, select_runtime, tenant_runtime, translate_bind_path, write_cfgs, write_etc};
+use crate::spec::{check_create, create_spec_with, etc_dir, etc_mounts_for_recipe, place_init, select_runtime, allowed_runtimes, translate_bind_path, write_cfgs, write_etc};
 use ctcommon::proto::{MAX_BLOB, MAX_PAYLOAD};
 use ctcommon::*;
 use serde_json::{json, Value};
@@ -211,9 +211,10 @@ impl LocalPodman {
         }
     }
 
-    /// Container (inspect JSON) runs under the tenant runtime (always true when the recipe pins none: tests only).
+    /// Start/restart: the container's runtime must be in the set the policy allows NOW (fail closed on an empty set).
     fn runtime_ok(&self, v: &Value) -> bool {
-        Self::runtime_matches(&tenant_runtime(&self.effective_recipe()), v)
+        let allowed = allowed_runtimes(&self.effective_recipe());
+        v["OCIRuntime"].as_str().is_some_and(|rt| allowed.iter().any(|a| a == rt))
     }
 
     /// `want` = the runtime selected for the create (None only for host tests with no pinned runtime): always compared when set.
@@ -575,7 +576,9 @@ impl Runtime for LocalPodman {
             }
         }
         validate_egress_allow(&s.egress_allow).map_err(RtError::Rejected)?;
-        check_create(s, &self.effective_recipe()).map_err(RtError::Rejected)?;
+        // taken ONCE: check_create and the runtime selection below judge the same recipe
+        let mut recipe = self.effective_recipe();
+        check_create(s, &recipe).map_err(RtError::Rejected)?;
         // held until create returns (also on error): start/restart/remove of this key answer "busy" meanwhile
         let _busy = self.hold(&s.key).ok_or_else(|| RtError::Rejected("busy".into()))?;
         let p = &self.podman;
@@ -587,7 +590,6 @@ impl Runtime for LocalPodman {
             p.pull(&s.image).await.map_err(|e| RtError::Unavailable(format!("{e:#}")))?;
         }
         let (net, vol) = names(&s.key);
-        let mut recipe = self.effective_recipe();
         // selected ONCE: the spec and the post-create runtime check use this same value
         let sel = select_runtime(&recipe).map_err(RtError::Rejected)?;
         let vol_new = p
@@ -1583,6 +1585,35 @@ mod runtime_tests {
         let r = NodeRecipe { allow_crun_for_tests: true, oci_runtime: Some("crun".into()), ..recipe() };
         LocalPodman::new(sock, r).start("cid").await.unwrap();
         assert!(has(&log, "POST /containers/cid/start"));
+    }
+
+    async fn start_refused(rt: &'static str, r: NodeRecipe) -> bool {
+        let (_d, sock, log) = fake_podman(move |_, p, _| if p.ends_with("/json") { (200, inspect_body(rt)) } else { (200, "{}".into()) });
+        let res = LocalPodman::new(sock, r).start("cid").await;
+        let refused = matches!(res, Err(RtError::Rejected(_)));
+        assert_eq!(refused, !has(&log, "POST /containers/cid/start"), "{res:?}");
+        refused
+    }
+
+    /// Policy revoked after create: a crun container must not start without allow_unsafe, with or without gvisor_ready.
+    #[tokio::test]
+    async fn start_refuses_crun_container_when_not_in_allowed_set() {
+        assert!(start_refused("crun", NodeRecipe { gvisor_ready: false, ..recipe() }).await);
+        assert!(start_refused("crun", NodeRecipe { gvisor_ready: true, ..recipe() }).await);
+        assert!(!start_refused("crun", NodeRecipe { gvisor_ready: false, allow_unsafe_crun: true, ..recipe() }).await);
+    }
+
+    #[tokio::test]
+    async fn start_allows_ext_and_runsc_containers_in_allowed_set() {
+        use ctcommon::isolation::IsolationLevel as L;
+        let ext = crate::runtime_ext::RegisteredRuntime { name: "x".into(), path: "/state/runtimes/x/a/x".into(), args: vec![], verified: L::Gvisor };
+        let r = NodeRecipe { gvisor_ready: true, ext_runtimes: vec![ext.clone()], ..recipe() };
+        assert!(!start_refused("/state/runtimes/x/a/x", r).await);
+        let low = crate::runtime_ext::RegisteredRuntime { verified: L::None, ..ext };
+        let r = NodeRecipe { gvisor_ready: true, ext_runtimes: vec![low], ..recipe() };
+        assert!(start_refused("/state/runtimes/x/a/x", r).await);
+        assert!(!start_refused(GVISOR_RUNTIME, NodeRecipe { gvisor_ready: true, ..recipe() }).await);
+        assert!(start_refused(GVISOR_RUNTIME, NodeRecipe { gvisor_ready: false, ..recipe() }).await);
     }
 
     /// A late probe PASS (`set_gvisor`) must open the REAL `create` path of a node that started with a failed probe.

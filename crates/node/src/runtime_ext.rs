@@ -247,7 +247,13 @@ pub fn remove_state_tree(root: &Path) {
         }
         // fchmodat(NOFOLLOW): a path swapped for a symlink after the check above is not followed
         if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) {
-            unsafe { libc::fchmodat(libc::AT_FDCWD, c.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) };
+            if unsafe { libc::fchmodat(libc::AT_FDCWD, c.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                let e = std::io::Error::last_os_error();
+                // EOPNOTSUPP on a symlink is expected (never followed); everything else is worth a line
+                if !(e.raw_os_error() == Some(libc::EOPNOTSUPP) && md.file_type().is_symlink()) {
+                    tracing::warn!("state tree chmod {}: {e}", p.display());
+                }
+            }
         }
         if let Ok(rd) = std::fs::read_dir(p) {
             for e in rd.flatten() {
@@ -259,7 +265,9 @@ pub fn remove_state_tree(root: &Path) {
         return;
     }
     open_up(root);
-    let _ = std::fs::remove_dir_all(root);
+    if let Err(e) = std::fs::remove_dir_all(root) {
+        tracing::warn!("state tree remove {}: {e}", root.display());
+    }
 }
 
 /// Make sure the pinned canary image exists locally (pull by digest, bounded). Returns a doctor line.

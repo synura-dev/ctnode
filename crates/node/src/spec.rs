@@ -233,6 +233,28 @@ pub fn mark_unsafe(cs: &mut Value, sel: &SelectedRuntime) -> bool {
     sel.is_unsafe()
 }
 
+/// Runtimes a start/restart may run under right now (fail closed: empty = nothing may start). Unlike `select_runtime`
+/// this is a set, not the single create-time choice: an existing container is judged against the policy at start time.
+pub fn allowed_runtimes(r: &NodeRecipe) -> Vec<String> {
+    use ctcommon::isolation::IsolationLevel as L;
+    let mut v = Vec::new();
+    if r.gvisor_ready && L::Gvisor >= r.min_isolation {
+        v.push(GVISOR_RUNTIME.to_string());
+    }
+    for x in r.ext_runtimes.iter().filter(|x| x.args.is_empty() && x.verified >= r.min_isolation) {
+        v.push(x.path.to_string_lossy().into_owned());
+    }
+    if r.allow_unsafe_crun {
+        v.push("crun".into());
+    }
+    if r.allow_crun_for_tests {
+        if let Some(o) = &r.oci_runtime {
+            v.push(o.clone());
+        }
+    }
+    v
+}
+
 /// Podman runtime value of the selected runtime (None when nothing is selected or the host default applies).
 pub fn tenant_runtime(r: &NodeRecipe) -> Option<String> {
     select_runtime(r).ok().and_then(|s| s.oci)
