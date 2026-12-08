@@ -290,6 +290,8 @@ pub struct ExtensionRegistry {
     extensions: Vec<LoadedExtension>,
     /// (extension name, error code) for extensions skipped at load (for doctor).
     rejected: Vec<(String, &'static str)>,
+    /// (manifest stem, reason) for `manifest_invalid` entries.
+    invalid_reasons: Vec<(String, String)>,
 }
 
 pub const E_UNTRUSTED_KEY: &str = "untrusted_key";
@@ -348,6 +350,11 @@ impl ExtensionRegistry {
         self.rejected.iter().map(|(n, c)| format!("warning: extension rejected: {n} ({c})\n")).collect()
     }
 
+    /// Reason text of a `manifest_invalid` entry (by manifest stem).
+    pub fn invalid_reason(&self, stem: &str) -> Option<&str> {
+        self.invalid_reasons.iter().find(|(n, _)| n == stem).map(|(_, r)| r.as_str())
+    }
+
     pub fn rejected(&self) -> &[(String, &'static str)] {
         &self.rejected
     }
@@ -376,6 +383,7 @@ impl ExtensionRegistry {
             })
             .collect();
         let mut rejected = Vec::new();
+        let mut invalid_reasons = Vec::new();
         let mut warned_empty = false;
         let canon_dir = dir
             .canonicalize()
@@ -430,7 +438,7 @@ impl ExtensionRegistry {
                 rt.validate()
                     .map_err(|e| AppError::Protocol(format!("extension {}: {e}", m.name)))?;
             }
-            if !seen_names.insert(m.name.clone()) {
+            if seen_names.contains(&m.name) {
                 return Err(AppError::Protocol(format!(
                     "duplicate extension name: {}",
                     m.name
@@ -449,6 +457,7 @@ impl ExtensionRegistry {
             let resolve = |p: PathBuf| if p.is_absolute() { p } else { dir.join(p) };
             let mut ro_mounts = Vec::with_capacity(m.ro_mounts.len());
             let mut mount_outside = false;
+            let mut local_dests: HashSet<String> = HashSet::new();
             for rm in m.ro_mounts {
                 if !rm.destination.starts_with('/')
                     || rm.destination.len() < 2
@@ -471,7 +480,7 @@ impl ExtensionRegistry {
                         m.name, rm.source
                     )));
                 }
-                if !seen_dests.insert(rm.destination.clone()) {
+                if seen_dests.contains(&rm.destination) || !local_dests.insert(rm.destination.clone()) {
                     return Err(AppError::Protocol(format!(
                         "extension {}: duplicate mount destination {:?}",
                         m.name, rm.destination
@@ -544,15 +553,21 @@ impl ExtensionRegistry {
             }))
             })();
             match outcome {
-                Ok(Some(e)) => extensions.push(e),
+                Ok(Some(e)) => {
+                    // names/dests are reserved only by an extension that really loads (a broken one holds no slot)
+                    seen_names.insert(e.name.clone());
+                    seen_dests.extend(e.ro_mounts.iter().map(|m| m.destination.clone()));
+                    extensions.push(e)
+                }
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!("extension manifest {}: {E_MANIFEST_INVALID}: {e}; skipped", path.display());
+                    invalid_reasons.push((stem.clone(), e.to_string()));
                     rejected.push((stem, E_MANIFEST_INVALID));
                 }
             }
         }
-        Ok(Self { extensions, rejected })
+        Ok(Self { extensions, rejected, invalid_reasons })
     }
 
     /// Capability/role tags to advertise in `Hello.features`: `ext:<name>` plus each extension's declared `features`.
@@ -911,10 +926,12 @@ mod tests {
     }
 
     /// A manifest that is signed but invalid is skipped with `manifest_invalid`; load_dir itself succeeds (node keeps running).
-    fn assert_skipped_invalid(dir: &Path) {
+    fn assert_skipped_invalid(dir: &Path, stem: &str, want: &str) {
         let reg = load_signed(dir, &[TEST_PK.to_string()]).expect("load_dir must not fail on a broken manifest");
         assert!(reg.extensions().len() < 2, "{:?}", reg.extensions());
         assert!(reg.rejected().iter().any(|(_, c)| *c == E_MANIFEST_INVALID), "{:?}", reg.rejected());
+        let why = reg.invalid_reason(stem).unwrap_or_else(|| panic!("no reason for {stem}: {:?}", reg.rejected()));
+        assert!(why.contains(want), "reason {why:?} lacks {want:?}");
     }
 
     fn names(reg: &ExtensionRegistry) -> Vec<&str> {
@@ -1309,7 +1326,7 @@ pubkey = "{WRONG_PK}"
             "name = \"a\"\n[[ro_mounts]]\nsource = \"../etc\"\ndestination = \"/opt/a\"\n",
         )
         .unwrap();
-        assert_skipped_invalid(d.path());
+        assert_skipped_invalid(d.path(), "a", "must not contain '..'");
 
         // 2. ParentDir in mount destination
         let d = tempfile::tempdir().unwrap();
@@ -1318,16 +1335,19 @@ pubkey = "{WRONG_PK}"
             "name = \"a\"\n[[ro_mounts]]\nsource = \"share\"\ndestination = \"/opt/../etc\"\n",
         )
         .unwrap();
-        assert_skipped_invalid(d.path());
+        assert_skipped_invalid(d.path(), "a", "invalid mount destination");
 
         // 3. Duplicate extension name
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"dup\"\n").unwrap();
         std::fs::write(d.path().join("02.toml"), "name = \"dup\"\n").unwrap();
-        assert_skipped_invalid(d.path());
+        assert_skipped_invalid(d.path(), "02", "duplicate extension name");
 
         // 4. Duplicate mount destination
         let d = tempfile::tempdir().unwrap();
+        // sources exist inside ext-dir: e1 really loads and owns the dest (a rejected extension no longer holds it)
+        std::fs::create_dir(d.path().join("a")).unwrap();
+        std::fs::create_dir(d.path().join("b")).unwrap();
         std::fs::write(
             d.path().join("01.toml"),
             "name = \"e1\"\n[[ro_mounts]]\nsource = \"a\"\ndestination = \"/opt/shared\"\n",
@@ -1338,12 +1358,12 @@ pubkey = "{WRONG_PK}"
             "name = \"e2\"\n[[ro_mounts]]\nsource = \"b\"\ndestination = \"/opt/shared\"\n",
         )
         .unwrap();
-        assert_skipped_invalid(d.path());
+        assert_skipped_invalid(d.path(), "02", "duplicate mount destination");
 
         // 5. Non-ext: feature tag rejected
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"e1\"\nfeatures = [\"gvisor\"]\n").unwrap();
-        assert_skipped_invalid(d.path());
+        assert_skipped_invalid(d.path(), "01", "must start with");
     }
 
     #[test]
@@ -1398,8 +1418,7 @@ pubkey = "{WRONG_PK}"
         for (k, i, want) in [("driver", "microvm", "runtime_kind_unsupported"), ("oci", "none", "isolation `none`")] {
             let d = tempfile::tempdir().unwrap();
             std::fs::write(d.path().join("01.toml"), rt(k, i)).unwrap();
-            let _ = want;
-            assert_skipped_invalid(d.path());
+            assert_skipped_invalid(d.path(), "01", want);
         }
     }
 
@@ -1407,6 +1426,19 @@ pubkey = "{WRONG_PK}"
     fn manifest_api_other_than_1_rejected() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"e1\"\napi = 2\n").unwrap();
-        assert_skipped_invalid(d.path());
+        assert_skipped_invalid(d.path(), "01", "unsupported api");
+    }
+
+    #[test]
+    fn broken_extension_does_not_hold_name_or_dest_slot() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("share")).unwrap();
+        let mf = |f: &str, body: &str| std::fs::write(d.path().join(f), body).unwrap();
+        mf("01-a.toml", "name = \"a\"\nfeatures = [\"nope\"]\n[[ro_mounts]]\nsource = \"share\"\ndestination = \"/opt/x\"\n");
+        mf("02-a.toml", "name = \"a\"\n[[ro_mounts]]\nsource = \"share\"\ndestination = \"/opt/x\"\n");
+        let reg = load_signed(d.path(), &[]).unwrap();
+        assert_eq!(names(&reg), vec!["a"], "{:?}", reg.rejected());
+        assert_eq!(reg.rejected(), &[("01-a".to_string(), E_MANIFEST_INVALID)]);
+        assert!(reg.invalid_reason("01-a").unwrap().contains("must start with"));
     }
 }

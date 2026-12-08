@@ -197,7 +197,8 @@ impl NodeCore {
             Some(dir) => crate::runtime_ext::load_extension_runtimes(ext_reg.extensions(), dir, &cfg.ext_trusted_keys, &cfg.state_dir, probe).await,
             None => Default::default(),
         };
-        runtime_reg.apply(&mut cfg.recipe);
+        // The registry is NOT folded into `cfg.recipe` (create gate): tenant_runtime still runs ct-runsc, so an ext runtime's
+        // level must not certify creates until create really uses that runtime (R1b-2b).
         let ext_features = ext_reg.feature_tags();
         cfg.recipe.ext_ro_mounts = ext_reg.sandbox_ro_mounts();
         cfg.recipe.ext_env = ext_reg.sandbox_env();
@@ -866,7 +867,22 @@ HELPER_ON = "1"
         assert_eq!(core.runtimes.runtimes().len(), 1, "{:?}", core.runtimes.rejected());
         assert_eq!(core.runtimes.runtimes()[0].name, "ct-good");
         assert_eq!(core.runtimes.rejected(), &[("ct-badsha".to_string(), "runtime_sha_mismatch".to_string())]);
-        assert_eq!(core.cfg.recipe.isolation_verified, Some(("ct-good".to_string(), ctcommon::isolation::IsolationLevel::Gvisor)));
+        assert_eq!(core.cfg.recipe.isolation_verified, None, "ext runtime must not feed the create gate");
+        assert_eq!(core.runtimes.best(), Some(("ct-good".to_string(), ctcommon::isolation::IsolationLevel::Gvisor)));
+    }
+
+    #[tokio::test]
+    async fn ext_runtime_does_not_open_create_gate_without_gvisor() {
+        let d = tempfile::tempdir().unwrap();
+        let ext = d.path().join("ext.d");
+        std::fs::create_dir_all(&ext).unwrap();
+        write_rt_ext(&ext, "ct-good", true);
+        let core = NodeCore::start_with_probe(ext_cfg(d.path(), ext), &FixedProbe).await.unwrap();
+        assert_eq!(core.runtimes.runtimes().len(), 1);
+        let mut r = core.cfg.recipe.clone();
+        r.gvisor_ready = false;
+        let s = ctcommon::SandboxSpec { key: "k".into(), image: "i".into(), cpus: 1.0, cpu_weight: 1, memory_bytes: 1, swap_bytes: 1, pids: 1, nofile: 1, disk_bytes: 1, egress: ctcommon::EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None };
+        assert_eq!(crate::spec::check_create(&s, &r), Err("isolation_below_floor".to_string()));
     }
 
     #[tokio::test]

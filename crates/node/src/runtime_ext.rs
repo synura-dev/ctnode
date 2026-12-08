@@ -41,6 +41,8 @@ pub struct RuntimeRegistry {
     runtimes: Vec<RegisteredRuntime>,
     /// (runtime name, error code) for doctor + audit; rejected runtimes are listed here only.
     rejected: Vec<(String, String)>,
+    /// Source extension of each `rejected` entry (same index); a success clears only its own source's entries.
+    rejected_src: Vec<String>,
 }
 
 impl RuntimeRegistry {
@@ -55,11 +57,6 @@ impl RuntimeRegistry {
         self.runtimes.iter().max_by_key(|r| r.verified).map(|r| (r.name.clone(), r.verified))
     }
 
-    /// Fold the registry into the recipe gate used by `check_create`.
-    pub fn apply(&self, r: &mut crate::recipe::NodeRecipe) {
-        r.isolation_verified = self.best();
-    }
-
     /// Load one runtime declared by an extension living in `ext_dir`.
     /// `trusted_keys`: minisign pubkeys configured by the node owner (NEVER taken from the manifest; empty = nothing registers).
     /// Steps: validate -> read binary once (no symlink) -> sha256 -> minisign vs trusted keys -> copy to `<state>/runtimes/<name>/<sha>/` (0500) -> probe the copy.
@@ -72,17 +69,38 @@ impl RuntimeRegistry {
         state_dir: &Path,
         probe: &dyn IsolationProbe,
     ) -> Result<(), String> {
+        self.load_from("", decl, ext_dir, trusted_keys, state_dir, probe).await
+    }
+
+    /// `load` with the name of the extension that declared the runtime (scopes rejected-entry clearing).
+    pub async fn load_from(
+        &mut self,
+        source: &str,
+        decl: &RuntimeDecl,
+        ext_dir: &Path,
+        trusted_keys: &[String],
+        state_dir: &Path,
+        probe: &dyn IsolationProbe,
+    ) -> Result<(), String> {
+        let drop_rej = |s: &mut Self, keep: &dyn Fn(&str, &str, &str) -> bool| {
+            let (rej, src): (Vec<_>, Vec<_>) = std::mem::take(&mut s.rejected).into_iter().zip(std::mem::take(&mut s.rejected_src)).filter(|((n, c), z)| keep(n, c, z)).unzip();
+            s.rejected = rej;
+            s.rejected_src = src;
+        };
         match self.try_load(decl, ext_dir, trusted_keys, state_dir, probe).await {
             Ok(r) => {
-                // reload replaces the record of the same name+copy (path embeds the sha): no duplicates
-                self.runtimes.retain(|x| !(x.name == r.name && x.path == r.path));
-                self.rejected.retain(|(n, _)| n != &r.name);
+                // latest declaration of a name wins (path embeds the sha, so a new sha must replace the old record too)
+                self.runtimes.retain(|x| x.name != r.name);
+                drop_rej(self, &|n, _, z| !(n == r.name && z == source));
                 self.runtimes.push(r);
                 Ok(())
             }
             Err(code) => {
-                self.rejected.retain(|(n, c)| !(n == &decl.name && c == &code));
+                // fail closed: a name whose latest declaration does not verify keeps no registered record
+                self.runtimes.retain(|x| x.name != decl.name);
+                drop_rej(self, &|n, c, z| !(n == decl.name && c == code && z == source));
                 self.rejected.push((decl.name.clone(), code.clone()));
+                self.rejected_src.push(source.to_string());
                 Err(code)
             }
         }
@@ -152,8 +170,8 @@ pub async fn load_extension_runtimes(
     probe: &dyn IsolationProbe,
 ) -> RuntimeRegistry {
     let mut reg = RuntimeRegistry::default();
-    for d in exts.iter().filter_map(|e| e.runtime.as_ref()) {
-        if let Err(code) = reg.load(d, ext_dir, trusted_keys, state_dir, probe).await {
+    for (e, d) in exts.iter().filter_map(|e| e.runtime.as_ref().map(|d| (e, d))) {
+        if let Err(code) = reg.load_from(&e.name, d, ext_dir, trusted_keys, state_dir, probe).await {
             tracing::warn!("runtime {}: {code}; not registered", d.name);
         }
     }
@@ -175,6 +193,22 @@ impl RuntimeRegistry {
         }
         out
     }
+}
+
+/// Remove a runtimes state tree (copies are 0500, so make them writable first). Used for the doctor's throwaway state dir.
+pub fn remove_state_tree(root: &Path) {
+    fn open_up(p: &Path) {
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+        if let Ok(rd) = std::fs::read_dir(p) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    open_up(&e.path());
+                }
+            }
+        }
+    }
+    open_up(root);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Make sure the pinned canary image exists locally (pull by digest, bounded). Returns a doctor line.
@@ -377,6 +411,43 @@ pub(crate) mod tests {
         assert!(!st.path().join("runtimes").join(crate::gvisor::RUNTIME_NAME).exists());
     }
 
+    #[tokio::test]
+    async fn same_name_different_sha_replaces_old_record() {
+        let (d, decl) = signed_dir();
+        let st = tempfile::tempdir().unwrap();
+        let mut reg = RuntimeRegistry::default();
+        // an older record of the same name from a previous sha
+        reg.runtimes.push(RegisteredRuntime { name: "ct-fake".into(), path: st.path().join("runtimes/ct-fake/oldsha/rt"), args: vec![], verified: IsolationLevel::Gvisor });
+        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap();
+        assert_eq!(reg.runtimes().len(), 1, "{:?}", reg.runtimes());
+        assert!(reg.runtimes()[0].path.to_string_lossy().contains(&decl.sha256));
+        let _ = std::fs::set_permissions(reg.runtimes()[0].path.parent().unwrap(), std::fs::Permissions::from_mode(0o700));
+    }
+
+    #[tokio::test]
+    async fn probe_failing_after_earlier_success_drops_record_and_copy() {
+        let (d, decl) = signed_dir();
+        let st = tempfile::tempdir().unwrap();
+        let mut reg = RuntimeRegistry::default();
+        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap();
+        let dir = reg.runtimes()[0].path.parent().unwrap().to_path_buf();
+        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(None, "probe_x")).await.unwrap_err();
+        assert!(reg.runtimes().is_empty(), "stale record kept: {:?}", reg.runtimes());
+        assert!(!dir.exists(), "copy still on disk");
+        assert_eq!(reg.rejected(), &[("ct-fake".to_string(), "probe_x".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn success_clears_only_rejections_of_its_own_source() {
+        let (d, decl) = signed_dir();
+        let st = tempfile::tempdir().unwrap();
+        let mut reg = RuntimeRegistry::default();
+        reg.load_from("other-ext", &decl, d.path(), &[], st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap_err();
+        reg.load_from("mine", &decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap();
+        assert_eq!(reg.rejected(), &[("ct-fake".to_string(), E_SIG.to_string())], "other extension's rejection must stay");
+        let _ = std::fs::set_permissions(reg.runtimes()[0].path.parent().unwrap(), std::fs::Permissions::from_mode(0o700));
+    }
+
     pub(crate) const PK: &str = "RWQBAgMEBQYHCHm1Vi6P5lT5QHixEuipi6eQH4U65pW+1+DjkQutBJZk";
     const WRONG_PK: &str = "RWQREhMUFRYXGOfxYqEL7FWa/qGV5NzoS2lWjV0ssJY+tEbAaF4rF/Lw";
     pub(crate) const PAYLOAD: &[u8] = b"hello ctmgr extension\n";
@@ -431,7 +502,7 @@ pub(crate) mod tests {
         assert!(reg.load(&decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::UsernsContainer), "")).await.is_err());
         assert!(reg.runtimes().is_empty());
         let mut r = crate::recipe::NodeRecipe::default();
-        reg.apply(&mut r);
+        r.isolation_verified = reg.best();
         let s: ctcommon::SandboxSpec = serde_json::from_value(serde_json::json!({"key":"u1-a","image":"alpine","cpus":0.5,"cpu_weight":50,"memory_bytes":536870912u64,"swap_bytes":1073741824u64,"pids":512,"nofile":4096,"disk_bytes":2147483648u64,"egress":"proxy_allowlist","labels":{}})).unwrap();
         assert_eq!(crate::spec::check_create(&s, &r).unwrap_err(), "isolation_below_floor");
     }

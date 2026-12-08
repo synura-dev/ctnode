@@ -486,8 +486,12 @@ async fn amain() -> Result<()> {
                             use ctnode::gvisor::level_probe::RealExec;
                             let (pre, img) = (vec!["podman".to_string()], ctnode::gvisor::probe::criteria::DEFAULT_IMAGE);
                             print!("{}", ctnode::runtime_ext::ensure_canary_image(&RealExec, &pre, img, 300).await);
-                            let rr = ctnode::runtime_ext::load_extension_runtimes(reg.extensions(), dir, &run.ext_trusted_keys, &run.state, &ctnode::runtime_ext::real_probe()).await;
+                            // Throwaway state dir: doctor must not write or delete in the runtimes/ a running node shares.
+                            let tmp = std::env::temp_dir().join(format!("ctnode-doctor-{}", std::process::id()));
+                            let _ = std::fs::create_dir_all(&tmp);
+                            let rr = ctnode::runtime_ext::load_extension_runtimes(reg.extensions(), dir, &run.ext_trusted_keys, &tmp, &ctnode::runtime_ext::real_probe()).await;
                             print!("{}", rr.report());
+                            ctnode::runtime_ext::remove_state_tree(&tmp);
                         }
                     }
                     Err(e) => println!("warning: extensions in {} fail to load: {e}", dir.display()),
