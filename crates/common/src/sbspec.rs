@@ -284,7 +284,8 @@ pub fn parse_size(s: &str) -> Option<f64> {
         "GB" => 1e9,
         _ => return None,
     };
-    (n.is_finite() && n >= 0.0).then_some(n * m)
+    let v = n * m;
+    (n.is_finite() && n >= 0.0 && v.is_finite() && v <= u64::MAX as f64).then_some(v)
 }
 
 /// `[cpus, memory bytes, disk bytes]`; malformed sizes become `None`.
@@ -293,10 +294,11 @@ fn nums(r: &Resources) -> [Option<f64>; 3] {
     [r.cpus, sz(&r.memory), sz(&r.disk)]
 }
 
-/// Raw text of malformed limits (cpus not finite/positive, unparsable sizes).
+/// Raw text of malformed limits (cpus not finite/positive, unparsable sizes, memory < 1MiB,
+/// disk 0). A zero limit means "unlimited" to the runtime, so it must never pass.
 fn lim_bad(r: &Resources) -> [Option<String>; 3] {
-    let sz = |s: &Option<String>| s.clone().filter(|s| parse_size(s).is_none());
-    [r.cpus.filter(|c| !c.is_finite() || *c <= 0.0).map(|c| c.to_string()), sz(&r.memory), sz(&r.disk)]
+    let sz = |s: &Option<String>, min: f64| s.clone().filter(|s| parse_size(s).is_none_or(|b| b < min));
+    [r.cpus.filter(|c| !c.is_finite() || *c <= 0.0).map(|c| c.to_string()), sz(&r.memory, 1048576.0), sz(&r.disk, 1.0)]
 }
 
 /// Bytes as `8GiB` / `512MiB` / `64KiB` / `N B` (largest exact binary unit).
@@ -384,30 +386,40 @@ pub fn resolve(
             Layer::Policy => &policy.max_resources,
             _ => &node.free_resources,
         };
-        for (i, bad) in lim_bad(src).into_iter().enumerate() {
+        let bads = lim_bad(src);
+        for (i, bad) in bads.iter().cloned().enumerate() {
             if let Some(raw) = bad {
                 errs.push(rej(*layer, RES_FIELDS[i], raw, "e.g. 4GiB".into(), "invalid_limit", "fix the size format: B, KiB, MiB, GiB, KB, MB or GB"));
             }
         }
         for i in 0..3 {
             if let (Some(w), Some(l)) = (want[i], lim[i]) {
-                if w > l {
+                if bads[i].is_none() && w > l {
                     errs.push(rej(*layer, RES_FIELDS[i], fmt_val(i, w), fmt_val(i, l), reason, "lower the value"));
                 }
             }
         }
     }
     // Node layer: first preferred runtime that meets the floor and the machine caps.
-    // Owner's `crun` in allow_unsafe opts into runtime `none`, so the floor drops to it.
+    // The floor (policy min_isolation vs profile min_isolation, higher wins) is never lowered.
+    // Owner's `crun` in allow_unsafe only adds an exception: runtime `none` is picked when no
+    // preferred runtime meets the floor at all. If one does but lacks KVM, `kvm_required`
+    // is still reported; `none` never replaces it.
     let unsafe_ok = policy.allow_unsafe.iter().any(|u| u == "crun");
-    let floor = if unsafe_ok { IsolationLevel::None } else { policy.min_isolation.max(profile.min_isolation) };
+    let floor = policy.min_isolation.max(profile.min_isolation);
     let named: Vec<&NodeRuntime> = profile.runtime_prefs.iter().filter_map(|p| node.runtimes.iter().find(|r| &r.name == p)).collect();
     let meets: Vec<&NodeRuntime> = named
         .iter()
         .copied()
-        .filter(|r| r.isolation >= floor && (r.isolation != IsolationLevel::None || unsafe_ok))
+        .filter(|r| r.isolation >= floor && r.isolation != IsolationLevel::None)
         .collect();
-    let pick = meets.iter().copied().find(|r| !r.caps.needs_kvm || node.kvm);
+    let pick = meets.iter().copied().find(|r| !r.caps.needs_kvm || node.kvm).or_else(|| {
+        if unsafe_ok && meets.is_empty() {
+            named.iter().copied().find(|r| r.isolation == IsolationLevel::None && (!r.caps.needs_kvm || node.kvm))
+        } else {
+            None
+        }
+    });
     let Some(rt) = pick else {
         let (reason, asked, limit, hint) = if named.is_empty() {
             ("no_runtime_matches_prefs", profile.runtime_prefs.join(","), node.runtimes.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(","), "install a runtime listed in the profile's runtime_prefs")
@@ -429,6 +441,12 @@ pub fn resolve(
         let cap = limits.iter().filter_map(|(_, _, l)| l[i]).fold(f64::INFINITY, f64::min);
         want[i].or(defaults[i]).map(|v| v.min(cap))
     });
+    // Limit 0 means "unlimited" to the runtime: effective memory must be >= 1MiB.
+    match eff[1] {
+        None => return Err(vec![rej(Layer::Profile, "resources.memory", String::new(), "e.g. 512MiB".into(), "memory_unset", "set resources.memory in the spec or the profile default")]),
+        Some(v) if v < 1048576.0 => return Err(vec![rej(Layer::Profile, "resources.memory", fmt_bytes(v), "1MiB".into(), "below_min", "memory must be at least 1MiB")]),
+        _ => {}
+    }
     let bytes = |v: Option<f64>| v.map(|v| format!("{}B", v as u64));
     let egress = spec.egress.unwrap_or(profile.egress);
     Ok(Effective {
@@ -695,11 +713,58 @@ mod tests {
         // profile default direct without spec egress still needs hostinet
         assert_eq!(errs(&sp(""), &p, &Policy::default(), &node())[0].2, "egress_direct_needs_allow_unsafe");
         // crun in allow_unsafe lets runtime none through default floors
-        let crun = NodeCaps { runtimes: vec![rt("ct-runsc", IsolationLevel::None, false)], ..Default::default() };
+        let crun = NodeCaps { runtimes: vec![rt("crun-none", IsolationLevel::None, false)], ..Default::default() };
+        let mut pn = prof();
+        pn.runtime_prefs = vec!["crun-none".into()];
         let po = Policy { allow_unsafe: vec!["crun".into()], ..Default::default() };
-        let e = resolve(&sp(""), &prof(), &po, &crun).unwrap();
+        let e = resolve(&sp(""), &pn, &po, &crun).unwrap();
         assert_eq!(e.unsafe_labels, vec!["crun".to_string()]);
-        assert_eq!(errs(&sp(""), &prof(), &Policy::default(), &crun)[0].2, "isolation_below_floor");
+        assert_eq!(errs(&sp(""), &pn, &Policy::default(), &crun)[0].2, "isolation_below_floor");
+    }
+
+    #[test]
+    fn crun_keeps_floor_and_kvm_error() {
+        let po = Policy { allow_unsafe: vec!["crun".into()], ..Default::default() };
+        let mut p = prof();
+        p.min_isolation = IsolationLevel::Microvm;
+        let n = NodeCaps { runtimes: vec![rt("ct-kata", IsolationLevel::Microvm, true), rt("ct-runsc", IsolationLevel::Gvisor, false)], ..Default::default() };
+        assert_eq!(errs(&sp(""), &p, &po, &n)[0], (Layer::Node, "runtime".into(), "kvm_required".into()));
+        // none is chosen only when nothing meets the floor; gvisor wins over none
+        let mut p = prof();
+        p.runtime_prefs = vec!["none-rt".into(), "gvisor-rt".into()];
+        let n = NodeCaps { runtimes: vec![rt("none-rt", IsolationLevel::None, false), rt("gvisor-rt", IsolationLevel::Gvisor, false)], ..Default::default() };
+        assert_eq!(resolve(&sp(""), &p, &po, &n).unwrap().runtime, "gvisor-rt");
+    }
+
+    #[test]
+    fn memory_never_zero_or_unset() {
+        let n = node();
+        let po = Policy::default();
+        for m in ["0", "512KiB"] {
+            let mut p = prof();
+            p.max_resources.memory = Some(m.into());
+            assert_eq!(errs(&sp(""), &p, &po, &n)[0], (Layer::Profile, "resources.memory".into(), "invalid_limit".into()), "{m}");
+            let pol = Policy { max_resources: res(2.0, m), ..Default::default() };
+            assert_eq!(errs(&sp(""), &prof(), &pol, &n)[0].2, "invalid_limit", "{m}");
+            let mut nn = node();
+            nn.free_resources.memory = Some(m.into());
+            assert_eq!(errs(&sp(""), &prof(), &po, &nn)[0], (Layer::Node, "resources.memory".into(), "invalid_limit".into()), "{m}");
+        }
+        let mut p = prof();
+        p.default_resources.memory = None;
+        assert_eq!(errs(&sp(""), &p, &po, &n)[0], (Layer::Profile, "resources.memory".into(), "memory_unset".into()));
+        let mut p = prof();
+        p.default_resources.memory = Some("100KiB".into());
+        assert_eq!(errs(&sp(""), &p, &po, &n)[0], (Layer::Profile, "resources.memory".into(), "below_min".into()));
+    }
+
+    #[test]
+    fn cpus_zero_cap_only_invalid_limit_and_huge_size_bad() {
+        let pol = Policy { max_resources: res(0.0, "1GiB"), ..Default::default() };
+        let e = errs(&sp("resources: {cpus: 1}"), &prof(), &pol, &node());
+        assert_eq!(e.iter().filter(|x| x.1 == "resources.cpus").map(|x| x.2.as_str()).collect::<Vec<_>>(), vec!["invalid_limit"]);
+        assert_eq!(parse_size("1e300GiB"), None);
+        assert_eq!(parse_size("99999999999999GiB"), None);
     }
 
     #[test]
