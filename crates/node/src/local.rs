@@ -1792,17 +1792,19 @@ mod runtime_tests {
     fn recipe() -> NodeRecipe {
         // the agent's shared cfg dir must exist for a real create with the cache on (fail closed otherwise)
         static TD: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        let td = TD.get_or_init(|| {
-            let d = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(d.path().join("pkgcache-cfg")).unwrap();
-            d
-        });
+        // one dir per call: tests share key "k" and create/remove wipe etc_dir (sibling of pkg_cache.dir): a shared dir races
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let base = TD.get_or_init(|| tempfile::tempdir().unwrap());
+        let td = base
+            .path()
+            .join(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string());
+        std::fs::create_dir_all(td.join("pkgcache-cfg")).unwrap();
         let mut r = NodeRecipe {
             gvisor_ready: true,
             direct_egress_ready: true,
             ..NodeRecipe::default()
         };
-        r.pkg_cache.dir = td.path().join("pkgcache").to_string_lossy().into();
+        r.pkg_cache.dir = td.join("pkgcache").to_string_lossy().into();
         r
     }
 
