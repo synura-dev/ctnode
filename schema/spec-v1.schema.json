@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SpecV1",
+  "description": "Spec v1 (SH design 5.1), <= 10 fields. Minimal: `{version: v1, image: nginx}`\nor `{version: v1, dir: ., cmd: [...]}`.",
+  "type": "object",
+  "properties": {
+    "cmd": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
+    "dir": {
+      "description": "Bind read-only to /work; image defaults to the profile's.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "egress": {
+      "description": "`direct` needs policy.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Egress"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "image": {
+      "description": "Either `image` or `dir`+`cmd`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "name": {
+      "description": "`[a-z0-9-]{1,40}`; local keys get the `l-` prefix.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ports": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Port"
+      }
+    },
+    "profile": {
+      "description": "Omitted = `dev`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProfileName"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "resources": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Resources"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "secrets": {
+      "description": "Names only; values live in the secret store.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "version": {
+      "$ref": "#/$defs/Version"
+    },
+    "volumes": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/VolumeRef"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "version"
+  ],
+  "$defs": {
+    "Egress": {
+      "type": "string",
+      "enum": [
+        "none",
+        "allowlist",
+        "direct"
+      ]
+    },
+    "Port": {
+      "type": "object",
+      "properties": {
+        "container": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "publish": {
+          "$ref": "#/$defs/Publish"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "container",
+        "publish"
+      ]
+    },
+    "ProfileName": {
+      "type": "string",
+      "enum": [
+        "web",
+        "db",
+        "dev",
+        "job",
+        "vm"
+      ]
+    },
+    "Publish": {
+      "type": "string",
+      "enum": [
+        "none",
+        "local",
+        "tunnel"
+      ]
+    },
+    "Resources": {
+      "description": "Only tightens below the ceiling; sizes are strings like `512MiB`.",
+      "type": "object",
+      "properties": {
+        "cpus": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "disk": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "memory": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Version": {
+      "description": "Spec version tag; any other value is an error with `layer=spec`.",
+      "type": "string",
+      "enum": [
+        "v1"
+      ]
+    },
+    "VolumeRef": {
+      "type": "object",
+      "properties": {
+        "mount": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "mount"
+      ]
+    }
+  }
+}

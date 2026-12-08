@@ -2,7 +2,9 @@
 pub mod app_runner;
 pub mod limits;
 pub mod proto;
+pub mod isolation;
 pub mod roles;
+pub mod sbspec;
 pub mod runtime;
 pub mod storage;
 
