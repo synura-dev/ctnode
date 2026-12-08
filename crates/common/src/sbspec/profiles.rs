@@ -31,14 +31,15 @@ fn profile(
     }
 }
 
+// shortcut: max disk values are proposals pending Q9.
 /// All built-in profiles. Egress is never `direct` (needs hostinet policy).
 pub fn builtin() -> Vec<Profile> {
     use IsolationLevel::{Gvisor, Microvm};
     vec![
-        profile(ProfileName::Web, res(0.5, "256MiB", "1GiB"), res(2.0, "2GiB", "10GiB"), true, Egress::Allowlist, &["gvisor"], Gvisor),
-        profile(ProfileName::Db, res(1.0, "512MiB", "5GiB"), res(4.0, "8GiB", "50GiB"), false, Egress::None, &["gvisor"], Gvisor),
-        profile(ProfileName::Dev, res(1.0, "1GiB", "5GiB"), res(4.0, "8GiB", "50GiB"), false, Egress::Allowlist, &["gvisor"], Gvisor),
-        profile(ProfileName::Job, res(1.0, "512MiB", "2GiB"), res(4.0, "8GiB", "20GiB"), false, Egress::Allowlist, &["runsc-direct", "gvisor"], Gvisor),
+        profile(ProfileName::Web, res(0.5, "256MiB", "1GiB"), res(2.0, "2GiB", "10GiB"), true, Egress::Allowlist, &["ct-runsc"], Gvisor),
+        profile(ProfileName::Db, res(1.0, "512MiB", "5GiB"), res(4.0, "8GiB", "50GiB"), false, Egress::None, &["ct-runsc"], Gvisor),
+        profile(ProfileName::Dev, res(1.0, "1GiB", "5GiB"), res(4.0, "8GiB", "50GiB"), true, Egress::Allowlist, &["ct-runsc"], Gvisor),
+        profile(ProfileName::Job, res(1.0, "512MiB", "2GiB"), res(4.0, "8GiB", "20GiB"), false, Egress::Allowlist, &["runsc-direct", "ct-runsc"], Gvisor),
         // vm: D13, never runs in v0.1; values only keep the invariants (non-zero, not direct).
         profile(ProfileName::Vm, res(1.0, "1GiB", "5GiB"), res(4.0, "8GiB", "50GiB"), false, Egress::None, &["firecracker"], Microvm),
     ]
@@ -101,6 +102,15 @@ mod tests {
         for p in builtin() {
             let want = if p.name == ProfileName::Vm { IsolationLevel::Microvm } else { IsolationLevel::Gvisor };
             assert_eq!(p.min_isolation, want, "{:?}", p.name);
+        }
+    }
+
+    #[test]
+    fn runtime_prefs_use_real_runtime_names() {
+        for p in builtin().iter().filter(|p| p.name != ProfileName::Vm) {
+            for n in &p.runtime_prefs {
+                assert!(["ct-runsc", "runsc-direct"].contains(&n.as_str()), "{:?} {n}", p.name);
+            }
         }
     }
 
