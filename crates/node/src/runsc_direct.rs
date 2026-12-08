@@ -689,7 +689,7 @@ impl Runtime for RunscDirectDriver {
         Err(RtError::Rejected("runsc-direct: unsupported data_snapshot".into()))
     }
     async fn data_restore(&self, _vol: &str, _url: &str, _unpacked_max: u64) -> RtResult<(u64, String)> {
-        // self-host only driver: restoring one image N times yields identical RNG state (spike results 2026-12-08)
+        // restore blocked for any owner: userspace RNG state repeats across restores of one image (spike results 2026-12-08)
         Err(RtError::Rejected("restore-disabled: rng".into()))
     }
     async fn data_purge(&self, _vol: &str) -> RtResult<()> {
