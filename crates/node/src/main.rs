@@ -360,6 +360,9 @@ async fn amain() -> Result<()> {
     }
     match cmd {
         Cmd::Gvisor { cmd: GvisorCmd::Install { state, dropin, platform, overlay2 } } => {
+            if unsafe { libc::geteuid() } != 0 && dropin == std::path::Path::new(ctnode::gvisor::DEFAULT_DROPIN) {
+                anyhow::bail!("the default drop-in {} is system-wide and needs root; as a normal user pass --dropin ~/.config/containers/containers.conf.d/60-ctnode-ct-runsc.conf", dropin.display());
+            }
             let d = ctnode::gvisor::install(&state, &dropin, &platform, &overlay2)?;
             eprintln!("gvisor installed at {}", d.display());
             Ok(())
@@ -473,8 +476,9 @@ async fn amain() -> Result<()> {
             print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
             let (uid, user) = (unsafe { libc::geteuid() }, std::env::var("USER").unwrap_or_default());
             let rd = |f: &str| std::fs::read_to_string(f).ok();
-            print!("{}", ctnode::paths::doctor_lines(&ctnode::paths::Paths::current(), uid, &user, rd("/etc/subuid").as_deref(), rd("/etc/subgid").as_deref()));
-            std::process::exit(code);
+            let (txt, bad) = ctnode::paths::doctor_lines(&ctnode::paths::Paths::current(), uid, &user, rd("/etc/subuid").as_deref(), rd("/etc/subgid").as_deref(), ctnode::paths::subid_need(&recipe.userns), recipe.disk_quota.socket.is_some());
+            print!("{txt}");
+            std::process::exit(if bad && code == 0 { 1 } else { code });
         }
         Cmd::Sb { cmd, run } => {
             if run.dial.is_some() {
