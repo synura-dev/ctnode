@@ -3,8 +3,19 @@
 ctnode is a sandbox runtime, so isolation bugs matter. Please do not open
 public issues for vulnerabilities.
 
-Report privately to the maintainer. TODO: add a security contact address (and
-optionally a private advisory channel) before the first public release.
+## Reporting
 
-Include the version or commit, steps to reproduce and the impact. Pre-alpha:
-there is no supported-version matrix yet.
+- Preferred: open a private security advisory on this repository on GitHub
+  (Security tab, "Report a vulnerability").
+- Or email: TODO(Q-A)
+
+Include the version or commit, steps to reproduce, and the impact.
+
+## What to expect
+
+- We confirm receipt within 3 working days.
+- We give a first assessment within 10 working days.
+- We aim to fix confirmed issues within 90 days and will credit you in the
+  advisory unless you prefer not to be named.
+
+Pre-alpha: only the latest commit on `main` is supported.
