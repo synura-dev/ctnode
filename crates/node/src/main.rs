@@ -280,8 +280,8 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
         }
     }
     if recipe.oci_runtime.is_some() && !recipe.allow_crun_for_tests {
-        // warn, not error: keeps old recipes booting; tenants always get ct-runsc regardless
-        tracing::warn!("recipe oci_runtime is ignored: tenant sandboxes always use ct-runsc");
+        // warn, not error: keeps old recipes booting; tenants only run ct-runsc, a verified ext runtime or (allow_unsafe) the literal "crun"
+        tracing::warn!("recipe oci_runtime is ignored: tenant sandboxes use ct-runsc, a verified extension runtime, or crun when policy allow_unsafe permits");
     }
     let dial = match o.dial.clone() {
         Some(d) => Some(d),
@@ -487,6 +487,12 @@ async fn amain() -> Result<()> {
                             let (pre, img) = (vec!["podman".to_string()], ctnode::gvisor::probe::criteria::DEFAULT_IMAGE);
                             print!("{}", ctnode::runtime_ext::ensure_canary_image(&RealExec, &pre, img, 300).await);
                             // Throwaway state dir under run.state (not a shared /tmp, which may be noexec): unpredictable name, exclusive create.
+                            let _ = std::fs::create_dir_all(&run.state);
+                            // shortcut: no pid-namespace/sudo handling for stale-dir liveness (kill(pid,0) only)
+                            // owner/mode of the base is checked inside clean_stale_doctor_dirs BEFORE it touches anything
+                            if let Err(e) = ctnode::runtime_ext::clean_stale_doctor_dirs(&run.state) {
+                                println!("warning: stale doctor dirs not cleaned under {}: {e}", run.state.display());
+                            }
                             match ctnode::runtime_ext::make_doctor_dir(&run.state, &ctnode::runtime_ext::doctor_dir_name()) {
                                 Ok(tmp) => {
                                     let rr = ctnode::runtime_ext::load_extension_runtimes(reg.extensions(), dir, &run.ext_trusted_keys, &tmp, &ctnode::runtime_ext::real_probe()).await;

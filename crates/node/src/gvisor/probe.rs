@@ -631,7 +631,7 @@ mod tests {
         let ok = probe(av(good_v()), &good_c(), &GvisorCfg::default()).await;
         gate_gvisor(&mut r, &ok);
         assert!(r.gvisor_ready && r.oci_runtime.is_none());
-        assert_eq!(crate::spec::tenant_runtime(&r), Some(super::super::RUNTIME_NAME));
+        assert_eq!(crate::spec::tenant_runtime(&r).as_deref(), Some(super::super::RUNTIME_NAME));
         assert_eq!(features_for(&ok), vec!["gvisor"]);
         let v = V { ctl: vec!["cpu", "io", "memory", "pids"], ..good_v() };
         let err = probe(av(v), &good_c(), &GvisorCfg::default()).await;

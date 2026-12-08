@@ -197,8 +197,8 @@ impl NodeCore {
             Some(dir) => crate::runtime_ext::load_extension_runtimes(ext_reg.extensions(), dir, &cfg.ext_trusted_keys, &cfg.state_dir, probe).await,
             None => Default::default(),
         };
-        // The registry is NOT folded into `cfg.recipe` (create gate): tenant_runtime still runs ct-runsc, so an ext runtime's
-        // level must not certify creates until create really uses that runtime (R1b-2b).
+        // Verified runtimes join the recipe: `spec::select_runtime` picks per create and the gate uses the level of the runtime it picked.
+        cfg.recipe.ext_runtimes = runtime_reg.runtimes().to_vec();
         let ext_features = ext_reg.feature_tags();
         cfg.recipe.ext_ro_mounts = ext_reg.sandbox_ro_mounts();
         cfg.recipe.ext_env = ext_reg.sandbox_env();
@@ -867,12 +867,12 @@ HELPER_ON = "1"
         assert_eq!(core.runtimes.runtimes().len(), 1, "{:?}", core.runtimes.rejected());
         assert_eq!(core.runtimes.runtimes()[0].name, "ct-good");
         assert_eq!(core.runtimes.rejected(), &[("ct-badsha".to_string(), "runtime_sha_mismatch".to_string())]);
-        assert_eq!(core.cfg.recipe.isolation_verified, None, "ext runtime must not feed the create gate");
+        assert_eq!(core.cfg.recipe.ext_runtimes.len(), 1);
         assert_eq!(core.runtimes.best(), Some(("ct-good".to_string(), ctcommon::isolation::IsolationLevel::Gvisor)));
     }
 
     #[tokio::test]
-    async fn ext_runtime_does_not_open_create_gate_without_gvisor() {
+    async fn ext_runtime_not_in_prefs_does_not_open_create_gate() {
         let d = tempfile::tempdir().unwrap();
         let ext = d.path().join("ext.d");
         std::fs::create_dir_all(&ext).unwrap();

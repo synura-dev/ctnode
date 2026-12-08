@@ -92,9 +92,13 @@ pub struct NodeRecipe {
     /// Host tests only: allow non-gVisor runtime. Not settable from the recipe file; main.rs sets it from env CTNODE_ALLOW_CRUN=1.
     #[serde(skip)]
     pub allow_crun_for_tests: bool,
-    /// Runtime-only: best verified isolation among registered runtimes (R1); `None` = nothing verified. `gvisor_ready` implies Gvisor.
+    /// Runtime-only: extension runtimes that passed verification (registry copies, 0500). Used by `spec::select_runtime` only.
     #[serde(skip)]
-    pub isolation_verified: Option<(String, ctcommon::isolation::IsolationLevel)>,
+    pub ext_runtimes: Vec<crate::runtime_ext::RegisteredRuntime>,
+    /// Runtime-only: runtime preference, in order (profile `runtime_prefs`). Default `["ct-runsc"]`.
+    // shortcut: SandboxSpec carries no profile yet, so one node-wide list is used; per-profile prefs come with the profile plumbing.
+    #[serde(skip)]
+    pub runtime_prefs: Vec<String>,
     /// Runtime-only: policy floor for tenant code (default gvisor).
     #[serde(skip)]
     pub min_isolation: ctcommon::isolation::IsolationLevel,
@@ -155,7 +159,8 @@ impl Default for NodeRecipe {
             gvisor_ready: false,
             probe_unsupported: vec![],
             allow_crun_for_tests: false,
-            isolation_verified: None,
+            ext_runtimes: vec![],
+            runtime_prefs: vec![GVISOR_RUNTIME.to_string()],
             min_isolation: ctcommon::isolation::IsolationLevel::Gvisor,
             allow_unsafe_crun: false,
             cgroup_unsupported: vec![],
