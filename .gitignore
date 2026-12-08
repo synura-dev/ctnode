@@ -2,3 +2,5 @@ target/
 *.log
 .build-logs/
 .worktrees/
+logs/
+schema/*.new

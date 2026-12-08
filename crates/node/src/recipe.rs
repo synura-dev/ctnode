@@ -99,6 +99,19 @@ pub struct NodeRecipe {
     /// Host tests only: allow non-gVisor runtime. Not settable from the recipe file; main.rs sets it from env CTNODE_ALLOW_CRUN=1.
     #[serde(skip)]
     pub allow_crun_for_tests: bool,
+    /// Runtime-only: extension runtimes that passed verification (registry copies, 0500). Used by `spec::select_runtime` only.
+    #[serde(skip)]
+    pub ext_runtimes: Vec<crate::runtime_ext::RegisteredRuntime>,
+    /// Runtime-only: runtime preference, in order (profile `runtime_prefs`). Default `["ct-runsc"]`.
+    // shortcut: SandboxSpec carries no profile yet, so one node-wide list is used; per-profile prefs come with the profile plumbing.
+    #[serde(skip)]
+    pub runtime_prefs: Vec<String>,
+    /// Runtime-only: policy floor for tenant code (default gvisor).
+    #[serde(skip)]
+    pub min_isolation: ctcommon::isolation::IsolationLevel,
+    /// Runtime-only: owner policy `allow_unsafe=["crun"]`; create allowed without a verified runtime.
+    #[serde(skip)]
+    pub allow_unsafe_crun: bool,
     /// cgroup files the node cannot enforce, e.g. "memory.swap.max"; create refuses specs needing one.
     pub cgroup_unsupported: Vec<String>,
     pub proxy_port: u16,
@@ -153,6 +166,10 @@ impl Default for NodeRecipe {
             gvisor_ready: false,
             probe_unsupported: vec![],
             allow_crun_for_tests: false,
+            ext_runtimes: vec![],
+            runtime_prefs: vec![GVISOR_RUNTIME.to_string()],
+            min_isolation: ctcommon::isolation::IsolationLevel::Gvisor,
+            allow_unsafe_crun: false,
             cgroup_unsupported: vec![],
             proxy_port: 3128,
             proxy_host: None,

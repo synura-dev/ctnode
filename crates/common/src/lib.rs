@@ -1,9 +1,11 @@
 //! Shared contract between server and node: plan limits, sandbox spec, `Runtime` trait, node protocol.
 pub mod app_runner;
+pub mod isolation;
 pub mod limits;
 pub mod proto;
 pub mod roles;
 pub mod runtime;
+pub mod sbspec;
 pub mod storage;
 
 pub use app_runner::{AppError, AppLimits, AppRequest, AppResponse, AppRunner};

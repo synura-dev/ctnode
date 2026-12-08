@@ -19,7 +19,9 @@ pub mod criteria {
     pub const PIDS_LIMIT: u32 = crate::spec::MIN_PIDS;
     /// Fork loop size, clearly above `PIDS_LIMIT`.
     pub const FORK_COUNT: u32 = 300;
-    pub const DEFAULT_IMAGE: &str = "docker.io/library/busybox:1.36";
+    /// Pinned by the multi-arch index digest of busybox:1.36 (the binaries in it make the evidence); never a tag.
+    pub const DEFAULT_IMAGE: &str =
+        "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
     /// Per-canary-run deadlines (each run, and the kvm->systrap retry, gets a fresh one).
     /// Worst case per platform: HOG 30 + FORK 30 + LEAK 15 = 75s; with the one kvm retry <= 150s total,
     /// plus a one-time image pull (<= PULL_SECS) and <= 10s per container removal.
@@ -982,7 +984,7 @@ mod tests {
         gate_gvisor(&mut r, &ok);
         assert!(r.gvisor_ready && r.oci_runtime.is_none());
         assert_eq!(
-            crate::spec::tenant_runtime(&r),
+            crate::spec::tenant_runtime(&r).as_deref(),
             Some(super::super::RUNTIME_NAME)
         );
         assert_eq!(features_for(&ok), vec!["gvisor"]);

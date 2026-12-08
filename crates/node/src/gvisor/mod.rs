@@ -1,5 +1,6 @@
 //! gVisor runtime support: extract the embedded runsc, `runsc-ct` wrapper, `ctnode gvisor install`.
 pub mod embed;
+pub mod level_probe;
 pub mod probe;
 pub mod wrap;
 
