@@ -243,16 +243,17 @@ async fn cgroup_limits_applied() {
     let id = r.create(&spec(&k, "proxy_allowlist")).await.unwrap();
     // Behavioural: in nested podman /sys/fs/cgroup inside the sandbox shows the node's cgroup (`max`).
     // cpu: configured on the container
-    let hc = ctnode::podman::Podman::new(r_sock).inspect(&id).await.unwrap();
+    let hc = ctnode::podman::Podman::new(r_sock.clone()).inspect(&id).await.unwrap();
     assert_eq!(hc["HostConfig"]["CpuQuota"], json!(50000), "{hc}");
     assert_eq!(hc["HostConfig"]["CpuPeriod"], json!(100000));
-    // memory (256m, no swap): the hog is killed
-    // gVisor: the sentry may kill the whole sandbox (sandbox_stopped), a valid enforcement outcome
+    // memory (256m, no swap): the hog is killed. gVisor: the sentry dies and exec is Rejected(sandbox_stopped);
+    // that only counts when the cause is the OOM kill (State.OOMKilled, measured true under gVisor)
     let gv = std::env::var("CTMGR_IT_GVISOR").as_deref() == Ok("1");
+    let podman = ctnode::podman::Podman::new(r_sock.clone());
     match r.exec(&id, sh("tail /dev/zero; echo rc=$?")).await {
         Err(RtError::Rejected(m)) if gv && m == "sandbox_stopped" => {
-            r.remove(&id, true).await.unwrap();
-            return;
+            let st = podman.inspect(&id).await.unwrap();
+            assert_eq!(st["State"]["OOMKilled"], json!(true), "sandbox stopped but not by OOM: {}", st["State"]);
         }
         o => {
             let o = o.unwrap();
@@ -261,9 +262,18 @@ async fn cgroup_limits_applied() {
             assert!(o.exit_code != Some(0) || t.contains("rc=137") || t.contains("rc=9"), "memory hog not killed: {o:?}");
         }
     }
-    // pids (100): 300 sleepers cannot all start
+    r.remove(&id, true).await.unwrap();
+    // pids (100, floor MIN_PIDS): a NEW sandbox (the OOM above may have stopped the first); 300 sleepers cannot all start
+    let k2 = key("cgp");
+    let _g2 = Guard { sock: r_sock.clone(), key: k2.clone() };
+    let id = r.create(&spec(&k2, "proxy_allowlist")).await.unwrap();
     let o = match r.exec(&id, sh("n=0; for i in $(seq 1 300); do if (sleep 3 &) 2>/dev/null; then n=$((n+1)); else echo FAIL; fi; done; echo started=$n; true")).await {
         Err(RtError::Rejected(m)) if gv && m == "sandbox_stopped" => {
+            // gVisor: hitting pids.max kills the sentry (measured: pids.events `max 1`, exit 2, not OOM). The cgroup is gone
+            // once stopped, so the observable evidence is: stopped by a non-zero exit, and not by the OOM killer.
+            let st = podman.inspect(&id).await.unwrap();
+            assert_eq!(st["State"]["OOMKilled"], json!(false), "pids exhaustion misreported as OOM: {}", st["State"]);
+            assert_ne!(st["State"]["ExitCode"], json!(0), "sandbox stopped cleanly, not by pids exhaustion: {}", st["State"]);
             r.remove(&id, true).await.unwrap();
             return;
         }
