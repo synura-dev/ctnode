@@ -8,7 +8,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Default podman drop-in registering the runtime.
-pub const DEFAULT_DROPIN: &str = "/etc/containers/containers.conf.d/60-ctmgr-ct-runsc.conf";
+pub const DEFAULT_DROPIN: &str = "/etc/containers/containers.conf.d/60-ctnode-ct-runsc.conf";
 /// Runtime name registered in podman. Not `runsc`, so podman can never fall back to a bare runsc on PATH.
 pub const RUNTIME_NAME: &str = "ct-runsc";
 

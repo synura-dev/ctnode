@@ -20,7 +20,7 @@ const NO_SH: &str = "exec requires /bin/sh in the container";
 /// `sh -c` wrapper ($0 = nonce, "$@" = argv). It removes its own pid file (no extra exec round trip per call); the
 /// subshell keeps `exec` semantics. The outer sh sends its own stderr to /dev/null (dash/bash print "Terminated" when the
 /// child dies of a signal); the command gets the original stderr back via fd 3, which is closed again in the command.
-pub(crate) const WRAPPER: &str = "f=/tmp/.ctmgr-$0.pid; echo $$ >$f; exec 3>&2 2>/dev/null; (exec \"$@\" 2>&3 3>&-); c=$?; rm -f $f; exit $c";
+pub(crate) const WRAPPER: &str = "f=/tmp/.ctnode-$0.pid; echo $$ >$f; exec 3>&2 2>/dev/null; (exec \"$@\" 2>&3 3>&-); c=$?; rm -f $f; exit $c";
 
 pub(crate) fn nonce() -> String {
     let mut b = [0u8; 8];
@@ -33,7 +33,7 @@ pub(crate) fn nonce() -> String {
 /// (twice, to catch children forked meanwhile), then remove the file.
 ///
 /// Orphans that reparented to PID 1 (`(cmd &)`) escape the ppid walk, so every process
-/// carrying the exec's marker env `CTMGR_EXEC=<nonce>` (inherited by all descendants) is
+/// carrying the exec's marker env `CTNODE_EXEC=<nonce>` (inherited by all descendants) is
 /// killed too. This replaces the setsid/sid idea: busybox setsid has no `-w` and forks,
 /// which would lose the exit code; the env marker works on any image with /proc, tr, grep.
 pub(crate) fn kill_script(pidf: &str, nonce: &str) -> String {
@@ -56,7 +56,7 @@ for round in 1 2; do
   for e in /proc/[0-9]*/environ; do
     pid=${{e#/proc/}}; pid=${{pid%/environ}}
     [ "$pid" = "$$" ] && continue
-    tr '\0' '\n' <"$e" 2>/dev/null | grep -q '^CTMGR_EXEC={nonce}$' && all="$all $pid"
+    tr '\0' '\n' <"$e" 2>/dev/null | grep -q '^CTNODE_EXEC={nonce}$' && all="$all $pid"
   done
   kill -KILL $all 2>/dev/null
 done
@@ -153,7 +153,7 @@ impl Podman {
         // the user budget, so a slow create can never skip the kill).
         let n = nonce();
         let mut env = env.to_vec();
-        env.push(("CTMGR_EXEC".into(), n.clone()));
+        env.push(("CTNODE_EXEC".into(), n.clone()));
         let env = &env[..];
         let mut cmd: Vec<String> = vec![
             "/bin/sh".into(),
@@ -165,7 +165,7 @@ impl Podman {
         let eid = self.exec_create(id, &cmd, workdir, env).await.map_err(map_no_sh)?;
         let mut out = ExecOut::default();
         let res = tokio::time::timeout(timeout, self.exec_stream(&eid, max_out, &mut out)).await;
-        let pidf = format!("/tmp/.ctmgr-{n}.pid");
+        let pidf = format!("/tmp/.ctnode-{n}.pid");
         let mut failed = None;
         match res {
             Ok(Err(e)) => failed = Some(e),
@@ -232,7 +232,7 @@ mod tests {
             let n = format!("t-fd-{}", s.len());
             let (c, e) = run(s, &n, "[ ! -e /proc/self/fd/3 ]");
             assert_eq!((c, e.as_str()), (Some(0), ""), "{s}: fd 3 leaked into the command");
-            assert!(!std::path::Path::new(&format!("/tmp/.ctmgr-{n}.pid")).exists(), "{s}: pid file left");
+            assert!(!std::path::Path::new(&format!("/tmp/.ctnode-{n}.pid")).exists(), "{s}: pid file left");
         }
     }
 }

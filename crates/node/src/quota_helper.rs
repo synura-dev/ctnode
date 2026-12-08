@@ -24,7 +24,7 @@ const MAX_WORKERS: usize = 2;
 const MAX_CONNS: usize = 16;
 
 pub const MAX_REQ: usize = 4096;
-pub const DEFAULT_SOCKET: &str = "/run/ctmgr-quota/quota.sock";
+pub const DEFAULT_SOCKET: &str = "/run/ctnode-quota/quota.sock";
 pub const MAX_PROJECT: u32 = 4_000_000_000;
 const CONN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DEPTH: usize = 64;
@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn mountinfo_lookup() {
-        let t = "36 25 7:0 / /var/lib/ctmgr/disk rw,relatime shared:1 - xfs /dev/loop0 rw,attr2,prjquota\n37 25 8:1 / / rw - ext4 /dev/sda1 rw\n";
+        let t = "36 25 7:0 / /var/lib/ctnode/disk rw,relatime shared:1 - xfs /dev/loop0 rw,attr2,prjquota\n37 25 8:1 / / rw - ext4 /dev/sda1 rw\n";
         let (fs, src, opts) = parse_mountinfo(t, "7:0").unwrap();
         assert_eq!((fs.as_str(), src.as_str()), ("xfs", "/dev/loop0"));
         assert!(has_prjquota(&opts));
@@ -694,13 +694,13 @@ mod tests {
         assert!(walk(&fd, &mut w, 0).unwrap_err().to_string().contains("walk limit"));
     }
 
-    /// Needs ROOT and an XFS mount with prjquota: `CTMGR_XFS_DIR=/path/on/that/mount cargo test -p ctnode xfs_ -- --ignored`.
+    /// Needs ROOT and an XFS mount with prjquota: `CTNODE_XFS_DIR=/path/on/that/mount cargo test -p ctnode xfs_ -- --ignored`.
     /// Documents why the project is set on `overlay/<id>` (parent of diff AND work), not on `diff`: with PROJINHERIT,
     /// renaming work/f -> diff/f (overlayfs copy-up / whiteout) between dirs of different projects fails with EXDEV.
     #[test]
     #[ignore]
     fn xfs_overlay_copy_up_rename_needs_the_parent_dir_tagged() {
-        let Ok(base) = std::env::var("CTMGR_XFS_DIR") else { return };
+        let Ok(base) = std::env::var("CTNODE_XFS_DIR") else { return };
         let base = PathBuf::from(base);
         let mk = |n: &str| {
             std::fs::create_dir_all(base.join(n).join("diff")).unwrap();

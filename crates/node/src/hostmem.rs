@@ -1,13 +1,13 @@
 //! `ctnode install --mem zram|zswap|both`: opt-in host RAM optimisation (host only; sandbox swap stays 0).
 //! Pure planning + script generation; roots are injectable so tests use a fake /proc, /sys, /etc.
-use crate::install::{Runner, MARKER};
+use crate::install::{is_marker, Runner, MARKER};
 use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
 
-pub const ZRAM_UNIT: &str = "ctmgr-zram.service";
-pub const ZSWAP_UNIT: &str = "ctmgr-zswap.service";
-pub const STATE_FILE: &str = "/etc/ctmgr/mem.conf";
-pub const ZSWAP_PREV: &str = "/var/lib/ctmgr/zswap.prev";
+pub const ZRAM_UNIT: &str = "ctnode-zram.service";
+pub const ZSWAP_UNIT: &str = "ctnode-zswap.service";
+pub const STATE_FILE: &str = "/etc/ctnode/mem.conf";
+pub const ZSWAP_PREV: &str = "/var/lib/ctnode/zswap.prev";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mem {
@@ -152,17 +152,17 @@ pub fn zram_bytes(spec: &str, ram_bytes: u64) -> Result<u64> {
 
 pub fn zram_unit_text(bytes: u64) -> String {
     format!(
-        "{MARKER}\n[Unit]\nDescription=ctmgr host zram swap\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n\
-ExecStart=/bin/sh -c 'modprobe zram && D=$(zramctl --find --size {bytes} --algorithm zstd || zramctl --find --size {bytes} --algorithm lz4) && mkswap \"$D\" >/dev/null && swapon -p 100 \"$D\" && echo \"$D\" > /run/ctmgr-zram.dev'\n\
-ExecStop=/bin/sh -c 'D=$(cat /run/ctmgr-zram.dev) && swapoff \"$D\"; zramctl --reset \"$D\"; rm -f /run/ctmgr-zram.dev'\n\n[Install]\nWantedBy=multi-user.target\n"
+        "{MARKER}\n[Unit]\nDescription=ctnode host zram swap\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n\
+ExecStart=/bin/sh -c 'modprobe zram && D=$(zramctl --find --size {bytes} --algorithm zstd || zramctl --find --size {bytes} --algorithm lz4) && mkswap \"$D\" >/dev/null && swapon -p 100 \"$D\" && echo \"$D\" > /run/ctnode-zram.dev'\n\
+ExecStop=/bin/sh -c 'D=$(cat /run/ctnode-zram.dev) && swapoff \"$D\"; zramctl --reset \"$D\"; rm -f /run/ctnode-zram.dev'\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 
 pub fn zswap_unit_text() -> String {
     let p = "/sys/module/zswap/parameters";
     format!(
-        "{MARKER}\n[Unit]\nDescription=ctmgr host zswap\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n\
-ExecStart=/bin/sh -c 'mkdir -p /var/lib/ctmgr && for k in enabled compressor zpool max_pool_percent; do echo \"$k=$(cat {p}/$k)\"; done > {ZSWAP_PREV} && (echo zstd > {p}/compressor || echo lz4 > {p}/compressor) ; (echo zsmalloc > {p}/zpool || echo z3fold > {p}/zpool) ; echo 20 > {p}/max_pool_percent && echo Y > {p}/enabled'\n\
+        "{MARKER}\n[Unit]\nDescription=ctnode host zswap\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n\
+ExecStart=/bin/sh -c 'mkdir -p /var/lib/ctnode && for k in enabled compressor zpool max_pool_percent; do echo \"$k=$(cat {p}/$k)\"; done > {ZSWAP_PREV} && (echo zstd > {p}/compressor || echo lz4 > {p}/compressor) ; (echo zsmalloc > {p}/zpool || echo z3fold > {p}/zpool) ; echo 20 > {p}/max_pool_percent && echo Y > {p}/enabled'\n\
 ExecStop=/bin/sh -c 'while IFS== read -r k v; do echo \"$v\" > {p}/$k; done < {ZSWAP_PREV}; rm -f {ZSWAP_PREV}'\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
@@ -206,7 +206,7 @@ pub fn state_text(units: &[&str]) -> String {
 pub fn load_state(path: &Path) -> Vec<&'static str> {
     let Ok(s) = std::fs::read_to_string(path) else { return vec![] };
     let mut l = s.lines();
-    if l.next() != Some(MARKER) {
+    if !is_marker(l.next()) {
         return vec![];
     }
     let rest: Vec<&str> = l.collect();
@@ -217,7 +217,7 @@ pub fn install_script(p: &Plan, r: &Roots) -> String {
     let mut s = String::from("set -e\n");
     s += &format!("mkdir -p '{}' '{}'\n", r.unit_dir.display(), r.state.parent().unwrap_or(Path::new("/")).display());
     for (name, text) in &p.units {
-        s += &format!("cat > '{d}/{name}' <<'CTMGR_EOF'\n{text}CTMGR_EOF\n", d = r.unit_dir.display());
+        s += &format!("cat > '{d}/{name}' <<'CTNODE_EOF'\n{text}CTNODE_EOF\n", d = r.unit_dir.display());
     }
     // merge with units a previous run installed
     let mut all: Vec<&str> = load_state(&r.state);
@@ -226,7 +226,7 @@ pub fn install_script(p: &Plan, r: &Roots) -> String {
             all.push(n);
         }
     }
-    s += &format!("cat > '{}' <<'CTMGR_EOF'\n{}CTMGR_EOF\n", r.state.display(), state_text(&all));
+    s += &format!("cat > '{}' <<'CTNODE_EOF'\n{}CTNODE_EOF\n", r.state.display(), state_text(&all));
     s += "systemctl daemon-reload\n";
     for (n, _) in &p.units {
         s += &format!("systemctl enable --now {n}\n");
@@ -243,7 +243,7 @@ pub fn uninstall_script(r: &Roots) -> Option<String> {
     let mut s = String::from("set -e\n");
     for u in &listed {
         // only remove unit files that carry our marker
-        if std::fs::read_to_string(r.unit_dir.join(u)).is_ok_and(|t| t.lines().next() == Some(MARKER)) {
+        if std::fs::read_to_string(r.unit_dir.join(u)).is_ok_and(|t| is_marker(t.lines().next())) {
             s += &format!("systemctl disable --now {u} || true\nrm -f '{}/{u}'\n", r.unit_dir.display());
         }
     }
@@ -289,7 +289,7 @@ mod tests {
     }
 
     fn roots(d: &Path, swaps: &str, zswap: Option<&str>) -> Roots {
-        let r = Roots { proc: d.join("proc"), sys: d.join("sys"), unit_dir: d.join("etc/systemd/system"), state: d.join("etc/ctmgr/mem.conf") };
+        let r = Roots { proc: d.join("proc"), sys: d.join("sys"), unit_dir: d.join("etc/systemd/system"), state: d.join("etc/ctnode/mem.conf") };
         std::fs::create_dir_all(&r.proc).unwrap();
         std::fs::write(r.proc.join("meminfo"), "MemTotal:        8388608 kB\nMemFree: 1 kB\n").unwrap();
         std::fs::write(r.proc.join("swaps"), format!("Filename Type Size Used Priority\n{swaps}")).unwrap();
@@ -368,7 +368,7 @@ mod tests {
         let rec = Rec(RefCell::new(vec![]));
         install(Mem::Both, &r, "50%", false, &rec).unwrap();
         let s = rec.0.borrow()[0].clone();
-        assert!(s.contains("ctmgr-zram.service") && s.contains("enable --now ctmgr-zswap.service") && s.contains(&r.state.display().to_string()));
+        assert!(s.contains("ctnode-zram.service") && s.contains("enable --now ctnode-zswap.service") && s.contains(&r.state.display().to_string()));
         // simulate the script's writes
         std::fs::create_dir_all(&r.unit_dir).unwrap();
         std::fs::create_dir_all(r.state.parent().unwrap()).unwrap();
@@ -378,7 +378,7 @@ mod tests {
         let rec2 = Rec(RefCell::new(vec![]));
         assert_eq!(uninstall(&r, &rec2).unwrap(), vec![ZRAM_UNIT, ZSWAP_UNIT]);
         let u = rec2.0.borrow()[0].clone();
-        assert!(u.contains("disable --now ctmgr-zram.service") && u.contains("rm -f") && u.contains("mem.conf"));
+        assert!(u.contains("disable --now ctnode-zram.service") && u.contains("rm -f") && u.contains("mem.conf"));
     }
 
     #[test]
@@ -388,7 +388,7 @@ mod tests {
         let rec = Rec(RefCell::new(vec![]));
         assert!(uninstall(&r, &rec).unwrap().is_empty() && rec.0.borrow().is_empty());
         std::fs::create_dir_all(r.state.parent().unwrap()).unwrap();
-        std::fs::write(&r.state, "ctmgr-zram.service\n").unwrap(); // no marker
+        std::fs::write(&r.state, "ctnode-zram.service\n").unwrap(); // no marker
         assert!(uninstall(&r, &rec).unwrap().is_empty() && rec.0.borrow().is_empty());
     }
 
@@ -441,9 +441,9 @@ mod tests {
     fn ram_used_pct_from_prefers_cgroup_then_meminfo() {
         // cgroup v2 finite limit wins over /proc/meminfo
         let pct = ram_used_pct_from(|p| match p {
-            "/proc/self/cgroup" => Some("0::/ctmgr.slice\n".into()),
-            "/sys/fs/cgroup/ctmgr.slice/memory.current" => Some("800\n".into()),
-            "/sys/fs/cgroup/ctmgr.slice/memory.max" => Some("1000\n".into()),
+            "/proc/self/cgroup" => Some("0::/ctnode.slice\n".into()),
+            "/sys/fs/cgroup/ctnode.slice/memory.current" => Some("800\n".into()),
+            "/sys/fs/cgroup/ctnode.slice/memory.max" => Some("1000\n".into()),
             "/proc/meminfo" => Some("MemTotal: 1000 kB\nMemAvailable: 900 kB\n".into()),
             _ => None,
         });
@@ -451,9 +451,9 @@ mod tests {
 
         // cgroup memory.max == "max" falls back to /proc/meminfo
         let pct = ram_used_pct_from(|p| match p {
-            "/proc/self/cgroup" => Some("0::/ctmgr.slice\n".into()),
-            "/sys/fs/cgroup/ctmgr.slice/memory.current" => Some("800\n".into()),
-            "/sys/fs/cgroup/ctmgr.slice/memory.max" => Some("max\n".into()),
+            "/proc/self/cgroup" => Some("0::/ctnode.slice\n".into()),
+            "/sys/fs/cgroup/ctnode.slice/memory.current" => Some("800\n".into()),
+            "/sys/fs/cgroup/ctnode.slice/memory.max" => Some("max\n".into()),
             "/proc/meminfo" => Some("MemTotal: 1000 kB\nMemAvailable: 250 kB\n".into()),
             _ => None,
         });

@@ -239,7 +239,7 @@ pub async fn fetch(cfg: &UpstreamCfg, req: &UpstreamReq) -> Result<UpstreamResp,
             .method("GET")
             .uri(pq)
             .header("host", host.as_str())
-            .header("user-agent", "ctmgr-pkgcache")
+            .header("user-agent", "ctnode-pkgcache")
             .header("accept-encoding", "identity")
             .header("connection", "close");
         if let Some(v) = &req.if_none_match {

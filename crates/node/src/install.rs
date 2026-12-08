@@ -7,7 +7,14 @@ use std::os::unix::fs::MetadataExt;
 /// Controllers gVisor limits need delegated to the user manager.
 pub const NEED: [&str; 5] = ["cpu", "cpuset", "io", "memory", "pids"];
 /// First line of the delegate drop-in; uninstall only removes files carrying it.
-pub const MARKER: &str = "# ctmgr-managed: ctnode install";
+pub const MARKER: &str = "# ctnode-managed: ctnode install";
+/// Pre-rename marker (written by ctmgr-era installs): still recognised so uninstall can remove those files.
+pub const LEGACY_MARKER: &str = "# ctmgr-managed: ctnode install";
+
+/// True when a file's first line is one of our markers (current or pre-rename).
+pub fn is_marker(first: Option<&str>) -> bool {
+    first == Some(MARKER) || first == Some(LEGACY_MARKER)
+}
 
 /// Runs one privileged `sh -c <script>` (production: `sudo sh -c`).
 pub trait Runner {
@@ -36,7 +43,7 @@ impl Paths {
         Paths {
             uid,
             controllers: format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers").into(),
-            delegate: format!("/etc/systemd/system/user@{uid}.service.d/ctmgr-delegate.conf").into(),
+            delegate: format!("/etc/systemd/system/user@{uid}.service.d/ctnode-delegate.conf").into(),
         }
     }
 }
@@ -76,7 +83,7 @@ fn delegate_content() -> String {
 }
 
 /// Delegate controllers if missing: at most ONE sudo call; none when already delegated or our drop-in is already in place.
-/// Only `ctmgr-delegate.conf` is ever written (systemd merges `Delegate=`); an admin's `delegate.conf` is never touched.
+/// Only `ctnode-delegate.conf` is ever written (systemd merges `Delegate=`); an admin's `delegate.conf` is never touched.
 pub fn ensure_delegation(p: &Paths, r: &dyn Runner) -> Result<Delegation> {
     let miss = read_controllers(p).as_deref().map(missing);
     if miss.as_ref().is_some_and(|m| m.is_empty()) {
@@ -107,16 +114,18 @@ pub fn ensure_delegation(p: &Paths, r: &dyn Runner) -> Result<Delegation> {
 
 /// Remove OUR drop-in only if it exists and carries `MARKER`. Returns whether a sudo call removed it.
 pub fn remove_delegation(p: &Paths, r: &dyn Runner) -> Result<bool> {
-    match std::fs::read_to_string(&p.delegate) {
-        Ok(s) if s.lines().next() == Some(MARKER) => {}
-        _ => return Ok(false),
+    // current name + pre-rename `ctmgr-delegate.conf` (same directory); each only when it carries our marker
+    let legacy = p.delegate.with_file_name("ctmgr-delegate.conf");
+    let ours: Vec<&PathBuf> = [&p.delegate, &legacy]
+        .into_iter()
+        .filter(|f| std::fs::read_to_string(f).is_ok_and(|s| is_marker(s.lines().next())))
+        .collect();
+    if ours.is_empty() {
+        return Ok(false);
     }
     let dir = p.delegate.parent().ok_or_else(|| anyhow!("bad delegate path"))?;
-    r.sudo_sh(&format!(
-        "rm -f '{f}' && rmdir --ignore-fail-on-non-empty '{d}' && systemctl daemon-reload",
-        f = p.delegate.display(),
-        d = dir.display()
-    ))?;
+    let files = ours.iter().map(|f| format!("'{}'", f.display())).collect::<Vec<_>>().join(" ");
+    r.sudo_sh(&format!("rm -f {files} && rmdir --ignore-fail-on-non-empty '{d}' && systemctl daemon-reload", d = dir.display()))?;
     Ok(true)
 }
 
@@ -159,8 +168,8 @@ pub fn uninstall(p: &Paths, r: &dyn Runner, in_container: bool) -> Result<bool> 
 }
 
 // ---- opt-in hard disk cap: loop-mounted XFS (prjquota) + root quota helper service ----
-pub const QUOTA_SERVICE: &str = "ctmgr-quota.service";
-pub const QUOTA_BIN: &str = "/usr/local/libexec/ctmgr/ctnode";
+pub const QUOTA_SERVICE: &str = "ctnode-quota.service";
+pub const QUOTA_BIN: &str = "/usr/local/libexec/ctnode/ctnode";
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 
 /// "50G" / "500M" / "1T" / plain bytes (binary multiples). Min 64 MiB (XFS needs room).
@@ -326,8 +335,8 @@ impl DiskOpts {
     pub fn new(size_bytes: u64, uid: u32, gid: u32) -> Self {
         DiskOpts {
             size_bytes,
-            image: "/var/lib/ctmgr/disk.img".into(),
-            mountpoint: "/var/lib/ctmgr/disk".into(),
+            image: "/var/lib/ctnode/disk.img".into(),
+            mountpoint: "/var/lib/ctnode/disk".into(),
             subdir: "node".into(),
             socket: crate::quota_helper::DEFAULT_SOCKET.into(),
             uid,
@@ -351,9 +360,9 @@ impl DiskOpts {
         if !self.image.is_absolute() || !self.mountpoint.is_absolute() || !self.socket.is_absolute() || self.subdir.contains('/') || self.subdir.starts_with('.') {
             bail!("image/mount/socket must be absolute paths and subdir a plain name");
         }
-        // the unit has a fixed RuntimeDirectory=ctmgr-quota: a socket elsewhere would leave the helper unable to start
-        if self.socket.components().any(|c| c.as_os_str() == "..") || self.socket.parent() != Some(Path::new("/run/ctmgr-quota")) {
-            bail!("socket must be directly under /run/ctmgr-quota/");
+        // the unit has a fixed RuntimeDirectory=ctnode-quota: a socket elsewhere would leave the helper unable to start
+        if self.socket.components().any(|c| c.as_os_str() == "..") || self.socket.parent() != Some(Path::new("/run/ctnode-quota")) {
+            bail!("socket must be directly under /run/ctnode-quota/");
         }
         Ok(())
     }
@@ -361,14 +370,14 @@ impl DiskOpts {
 
 pub fn mount_unit_text(o: &DiskOpts) -> String {
     format!(
-        "{MARKER}\n[Unit]\nDescription=ctmgr node storage (XFS prjquota on loop image)\n\n[Mount]\nWhat={}\nWhere={}\nType=xfs\nOptions=loop,prjquota\n\n[Install]\nWantedBy=multi-user.target\n",
+        "{MARKER}\n[Unit]\nDescription=ctnode node storage (XFS prjquota on loop image)\n\n[Mount]\nWhat={}\nWhere={}\nType=xfs\nOptions=loop,prjquota\n\n[Install]\nWantedBy=multi-user.target\n",
         o.image.display(),
         o.mountpoint.display()
     )
 }
 
 /// Root-owned record of the effective install options, read back by `uninstall` (flags are not repeated there).
-pub const DISK_CONF: &str = "/etc/ctmgr/disk-quota.conf";
+pub const DISK_CONF: &str = "/etc/ctnode/disk-quota.conf";
 
 pub fn disk_conf_text(o: &DiskOpts) -> String {
     format!("{MARKER}\nimage={}\nmount={}\nsubdir={}\nsocket={}\n", o.image.display(), o.mountpoint.display(), o.subdir, o.socket.display())
@@ -378,7 +387,7 @@ pub fn disk_conf_text(o: &DiskOpts) -> String {
 pub fn load_disk_opts(conf: &Path) -> Option<DiskOpts> {
     let t = std::fs::read_to_string(conf).ok()?;
     let mut l = t.lines();
-    if l.next() != Some(MARKER) {
+    if !is_marker(l.next()) {
         return None;
     }
     let mut o = DiskOpts::new(0, 0, 0);
@@ -420,7 +429,7 @@ pub fn loop_direct_io_cmd(mp: &str) -> String {
 pub fn service_unit_text(o: &DiskOpts) -> String {
     let sock_dir = o.socket.parent().unwrap_or(Path::new("/run")).display().to_string();
     format!(
-        "{MARKER}\n[Unit]\nDescription=ctmgr disk quota helper\nRequires={m}\nAfter={m}\nStartLimitIntervalSec=0\n\n[Service]\nExecStartPre=-/bin/sh -c \"{dio}\"\nExecStart={QUOTA_BIN} quota-helper --root {r} --socket {s} --group {g} --allow-uid {u}\nRuntimeDirectory=ctmgr-quota\nRuntimeDirectoryMode=0755\nRestart=always\nRestartSec=2\nNoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths={mp} {sd}\nProtectHome=yes\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nCapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN\nLimitNOFILE=1024\nMemoryMax=256M\nCPUQuota=50%\nIOWeight=50\n\n[Install]\nWantedBy=multi-user.target\n",
+        "{MARKER}\n[Unit]\nDescription=ctnode disk quota helper\nRequires={m}\nAfter={m}\nStartLimitIntervalSec=0\n\n[Service]\nExecStartPre=-/bin/sh -c \"{dio}\"\nExecStart={QUOTA_BIN} quota-helper --root {r} --socket {s} --group {g} --allow-uid {u}\nRuntimeDirectory=ctnode-quota\nRuntimeDirectoryMode=0755\nRestart=always\nRestartSec=2\nNoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths={mp} {sd}\nProtectHome=yes\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nCapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN\nLimitNOFILE=1024\nMemoryMax=256M\nCPUQuota=50%\nIOWeight=50\n\n[Install]\nWantedBy=multi-user.target\n",
         dio = loop_direct_io_cmd(&o.mountpoint.to_string_lossy()),
         m = o.mount_unit(),
         r = o.root().display(),
@@ -445,7 +454,7 @@ pub fn disk_install_script(o: &DiskOpts, unit_dir: &Path, exe: &Path) -> String 
     let pre = if matches!(o.plan, DiskPlan::Grow { .. } | DiskPlan::Noop) { format!("fallocate -l {} '{}'; ", o.size_bytes, o.image.display()) } else { String::new() };
     let post = if matches!(o.plan, DiskPlan::Grow { .. } | DiskPlan::Noop) {
         format!(
-            "; dev=$(findmnt -no SOURCE '{mp}' | head -n1 || true); case \"$dev\" in /dev/loop*) ;; *) echo \"ctmgr: {mp} is not mounted from a loop device: '$dev'\" >&2; exit 1;; esac; losetup -c \"$dev\"; xfs_growfs '{mp}'; systemctl restart '{svc}'",
+            "; dev=$(findmnt -no SOURCE '{mp}' | head -n1 || true); case \"$dev\" in /dev/loop*) ;; *) echo \"ctnode: {mp} is not mounted from a loop device: '$dev'\" >&2; exit 1;; esac; losetup -c \"$dev\"; xfs_growfs '{mp}'; systemctl restart '{svc}'",
             mp = o.mountpoint.display(),
             svc = QUOTA_SERVICE
         )
@@ -482,7 +491,7 @@ pub fn disk_install_script(o: &DiskOpts, unit_dir: &Path, exe: &Path) -> String 
 }
 
 fn has_marker(p: &Path) -> bool {
-    std::fs::read_to_string(p).is_ok_and(|s| s.lines().next() == Some(MARKER))
+    std::fs::read_to_string(p).is_ok_and(|s| is_marker(s.lines().next()))
 }
 
 /// Script removing exactly our marked units (+ helper binary, + image with `purge`). None when nothing of ours exists.
@@ -556,7 +565,7 @@ mod tests {
     }
 
     fn paths(t: &Path) -> Paths {
-        Paths { controllers: t.join("cgroup.controllers"), delegate: t.join("d/ctmgr-delegate.conf"), uid: 1000 }
+        Paths { controllers: t.join("cgroup.controllers"), delegate: t.join("d/ctnode-delegate.conf"), uid: 1000 }
     }
 
     #[test]
@@ -625,7 +634,7 @@ mod tests {
 
     #[test]
     fn own_dropin_name_and_foreign_delegate_conf_untouched() {
-        assert!(Paths::for_uid(1000).delegate.ends_with("user@1000.service.d/ctmgr-delegate.conf"));
+        assert!(Paths::for_uid(1000).delegate.ends_with("user@1000.service.d/ctnode-delegate.conf"));
         let t = tempfile::tempdir().unwrap();
         let p = paths(t.path());
         let d = p.delegate.parent().unwrap();
@@ -701,6 +710,22 @@ mod tests {
         assert_eq!(f.calls.borrow().len(), 1);
     }
 
+    #[test]
+    fn uninstall_also_removes_legacy_ctmgr_named_delegate() {
+        let t = tempfile::tempdir().unwrap();
+        let p = paths(t.path());
+        let old = p.delegate.with_file_name("ctmgr-delegate.conf");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, format!("{LEGACY_MARKER}\n[Service]\nDelegate=cpu\n")).unwrap();
+        let f = Fake { rm: Some(old.clone()), ..Default::default() };
+        assert!(uninstall(&p, &f, false).unwrap());
+        assert!(!old.exists());
+        assert!(f.calls.borrow()[0].contains("ctmgr-delegate.conf"));
+        // a foreign file under the old name (no marker) is untouched
+        std::fs::write(&old, "[Service]\nDelegate=yes\n").unwrap();
+        assert!(!uninstall(&p, &Fake::default(), false).unwrap() && old.exists());
+    }
+
     fn dopts() -> DiskOpts {
         DiskOpts::new(50 << 30, 1000, 1001)
     }
@@ -713,9 +738,9 @@ mod tests {
         for b in ["", "G", "10", "1x", "-5G", "1M", "99999999999T"] {
             assert!(parse_size(b).is_err(), "{b}");
         }
-        assert_eq!(escape_path("/var/lib/ctmgr/disk"), "var-lib-ctmgr-disk");
+        assert_eq!(escape_path("/var/lib/ctnode/disk"), "var-lib-ctnode-disk");
         assert_eq!(escape_path("/mnt/my-disk"), "mnt-my\\x2ddisk");
-        assert_eq!(dopts().mount_unit(), "var-lib-ctmgr-disk.mount");
+        assert_eq!(dopts().mount_unit(), "var-lib-ctnode-disk.mount");
     }
 
     #[test]
@@ -724,9 +749,9 @@ mod tests {
         let (m, s) = (mount_unit_text(&o), service_unit_text(&o));
         assert_eq!(m.lines().next(), Some(MARKER));
         assert_eq!(s.lines().next(), Some(MARKER));
-        assert!(m.contains("Options=loop,prjquota") && m.contains("What=/var/lib/ctmgr/disk.img") && m.contains("Where=/var/lib/ctmgr/disk\n"));
-        assert!(s.contains("ExecStart=/usr/local/libexec/ctmgr/ctnode quota-helper --root /var/lib/ctmgr/disk/node --socket /run/ctmgr-quota/quota.sock --group 1001 --allow-uid 1000"));
-        assert!(s.contains("Requires=var-lib-ctmgr-disk.mount"));
+        assert!(m.contains("Options=loop,prjquota") && m.contains("What=/var/lib/ctnode/disk.img") && m.contains("Where=/var/lib/ctnode/disk\n"));
+        assert!(s.contains("ExecStart=/usr/local/libexec/ctnode/ctnode quota-helper --root /var/lib/ctnode/disk/node --socket /run/ctnode-quota/quota.sock --group 1001 --allow-uid 1000"));
+        assert!(s.contains("Requires=var-lib-ctnode-disk.mount"));
     }
 
     #[test]
@@ -738,7 +763,7 @@ mod tests {
         assert_eq!(plan_disk(Some(40 * g), 20 * g), DiskPlan::Refuse { current: 40 * g });
         assert_eq!(reserve_bytes(100 * g), 5 * g);
         assert_eq!(reserve_bytes(1000 * g), 50 * g);
-        let d = Path::new("/var/lib/ctmgr");
+        let d = Path::new("/var/lib/ctnode");
         assert!(check_space(20 * g, 25 * g, 100 * g, d).is_ok());
         assert!(check_space(20 * g, 24 * g, 100 * g, d).unwrap_err().to_string().contains("not enough free space"));
         assert!(check_space(u64::MAX, u64::MAX - 1, 100 * g, d).is_err());
@@ -752,10 +777,10 @@ mod tests {
     #[test]
     fn create_preallocates_and_checks_space() {
         let s = disk_install_script(&dopts(), Path::new(UNIT_DIR), Path::new("/x"));
-        assert!(s.contains("fallocate -l 53687091200 '/var/lib/ctmgr/disk.img'") && !s.contains("truncate"), "{s}");
+        assert!(s.contains("fallocate -l 53687091200 '/var/lib/ctnode/disk.img'") && !s.contains("truncate"), "{s}");
         let mut o = dopts();
         o.size_bytes = u64::MAX / 2; // cannot fit any real fs: Create must hit the space check
-        o.image = "/var/lib/ctmgr-nonexistent-test/disk.img".into();
+        o.image = "/var/lib/ctnode-nonexistent-test/disk.img".into();
         let e = space_ok(&o, o.size_bytes).unwrap_err();
         assert!(e.to_string().contains("not enough free space"), "{e}");
         assert!(prepare_disk(&mut dopts(), true).unwrap_err().to_string().contains("HOST command"), "container check comes first");
@@ -766,13 +791,13 @@ mod tests {
         let mut o = dopts();
         o.plan = DiskPlan::Noop;
         let n = disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x"));
-        assert!(n.contains("losetup -c") && n.contains("xfs_growfs '/var/lib/ctmgr/disk'"), "{n}");
+        assert!(n.contains("losetup -c") && n.contains("xfs_growfs '/var/lib/ctnode/disk'"), "{n}");
         assert_eq!(n.matches("fallocate").count(), 2, "Noop fills holes of a sparse image (idempotent): {n}");
         o.plan = DiskPlan::Grow { from: 10 << 30 };
         let g = disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x"));
         assert_eq!(g.matches("fallocate").count(), 2, "Grow adds fallocate: {g}");
         for s in [&n, &g] {
-            assert!(s.contains("findmnt -no SOURCE '/var/lib/ctmgr/disk'") && s.contains("/dev/loop*") && !s.contains("losetup -j"), "{s}");
+            assert!(s.contains("findmnt -no SOURCE '/var/lib/ctnode/disk'") && s.contains("/dev/loop*") && !s.contains("losetup -j"), "{s}");
         }
     }
 
@@ -788,18 +813,18 @@ mod tests {
         for absent in ["losetup -c", "xfs_growfs", "systemctl restart", "findmnt"] {
             assert!(!c.contains(absent), "Create must not contain {absent}: {c}");
         }
-        assert!(c.contains("mkfs.xfs") && c.contains("enable --now 'ctmgr-quota.service'"), "{c}");
+        assert!(c.contains("mkfs.xfs") && c.contains("enable --now 'ctnode-quota.service'"), "{c}");
         for plan in [DiskPlan::Grow { from: 10 << 30 }, DiskPlan::Noop] {
             let s = script(plan);
             let at = |p: &str| s.find(p).unwrap_or_else(|| panic!("{plan:?}: missing {p}: {s}"));
             let steps = [
-                at("fallocate -l 53687091200 '/var/lib/ctmgr/disk.img'"),
+                at("fallocate -l 53687091200 '/var/lib/ctnode/disk.img'"),
                 at("install -m 0755 -o root -g root '/x'"),
-                at("enable --now 'ctmgr-quota.service'"),
-                at("findmnt -no SOURCE '/var/lib/ctmgr/disk' | head -n1"),
+                at("enable --now 'ctnode-quota.service'"),
+                at("findmnt -no SOURCE '/var/lib/ctnode/disk' | head -n1"),
                 at("losetup -c"),
-                at("xfs_growfs '/var/lib/ctmgr/disk'"),
-                at("systemctl restart 'ctmgr-quota.service'"),
+                at("xfs_growfs '/var/lib/ctnode/disk'"),
+                at("systemctl restart 'ctnode-quota.service'"),
             ];
             assert!(steps.windows(2).all(|w| w[0] < w[1]), "{plan:?} order {steps:?}: {s}");
         }
@@ -836,7 +861,7 @@ mod tests {
         assert!(!disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x")).contains("xfs_growfs"));
         o.plan = DiskPlan::Grow { from: 10 << 30 };
         let s = disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x"));
-        let (a, b, c, d) = (s.find("fallocate -l 53687091200 '/var/lib/ctmgr/disk.img'"), s.find("enable --now 'var-lib-ctmgr-disk.mount'"), s.find("losetup -c"), s.find("xfs_growfs '/var/lib/ctmgr/disk'"));
+        let (a, b, c, d) = (s.find("fallocate -l 53687091200 '/var/lib/ctnode/disk.img'"), s.find("enable --now 'var-lib-ctnode-disk.mount'"), s.find("losetup -c"), s.find("xfs_growfs '/var/lib/ctnode/disk'"));
         assert!(a.is_some() && a < b && b < c && c < d, "{s}");
         assert!(!s.contains("umount") && !s.contains("stop"));
     }
@@ -847,7 +872,7 @@ mod tests {
         install_disk(&dopts(), Path::new(UNIT_DIR), Path::new("/home/u/ctnode"), &f, false).unwrap();
         let c = f.calls.borrow();
         assert_eq!(c.len(), 1);
-        for want in ["fallocate -l 53687091200", "mkfs.xfs", "install -m 0755 -o root", "systemctl enable --now 'var-lib-ctmgr-disk.mount'", "chown 1000:1001 '/var/lib/ctmgr/disk/node'", "ctmgr-quota.service", MARKER] {
+        for want in ["fallocate -l 53687091200", "mkfs.xfs", "install -m 0755 -o root", "systemctl enable --now 'var-lib-ctnode-disk.mount'", "chown 1000:1001 '/var/lib/ctnode/disk/node'", "ctnode-quota.service", MARKER] {
             assert!(c[0].contains(want), "{want}: {}", c[0]);
         }
         drop(c);
@@ -871,14 +896,14 @@ mod tests {
         std::fs::write(t.path().join(o.mount_unit()), mount_unit_text(&o)).unwrap();
         assert!(uninstall_disk(&o, t.path(), false, &f, false).unwrap());
         let c = f.calls.borrow()[0].clone();
-        assert!(c.contains("disable --now 'ctmgr-quota.service'") && c.contains("var-lib-ctmgr-disk.mount") && !c.contains("disk.img"), "{c}");
-        assert!(disk_uninstall_script(&o, t.path(), true).unwrap().contains("rm -f '/var/lib/ctmgr/disk.img'"));
+        assert!(c.contains("disable --now 'ctnode-quota.service'") && c.contains("var-lib-ctnode-disk.mount") && !c.contains("disk.img"), "{c}");
+        assert!(disk_uninstall_script(&o, t.path(), true).unwrap().contains("rm -f '/var/lib/ctnode/disk.img'"));
     }
 
     #[test]
     fn socket_must_be_under_runtime_dir() {
         assert!(dopts().validate().is_ok());
-        for bad in ["/run/x/q.sock", "/run/ctmgr-quota/../x/q.sock", "/run/ctmgr-quota2/q.sock", "/run/ctmgr-quota/a/q.sock"] {
+        for bad in ["/run/x/q.sock", "/run/ctnode-quota/../x/q.sock", "/run/ctnode-quota2/q.sock", "/run/ctnode-quota/a/q.sock"] {
             let mut o = dopts();
             o.socket = bad.into();
             assert!(o.validate().is_err(), "{bad}");
@@ -889,7 +914,7 @@ mod tests {
     fn loop_direct_io_in_service_unit() {
         let u = service_unit_text(&dopts());
         let pre = u.lines().find(|l| l.starts_with("ExecStartPre=-")).expect(&u);
-        assert!(pre.contains("df --output=source '/var/lib/ctmgr/disk' | tail -n1") && pre.contains("/dev/loop*") && pre.contains("losetup --direct-io=on"), "{pre}");
+        assert!(pre.contains("df --output=source '/var/lib/ctnode/disk' | tail -n1") && pre.contains("/dev/loop*") && pre.contains("losetup --direct-io=on"), "{pre}");
         assert!(pre.contains("$$dev") && !pre.replace("$$", "").contains('$'), "systemd needs $$: {pre}");
         assert!(u.find("After=").unwrap() < u.find("ExecStartPre").unwrap() && u.find("ExecStartPre").unwrap() < u.find("ExecStart=").unwrap());
         // no separate script step: enable --now / the final restart start the helper after the mount, running ExecStartPre
@@ -901,7 +926,7 @@ mod tests {
     fn helper_unit_is_hardened() {
         let s = service_unit_text(&dopts());
         for want in [
-            "NoNewPrivileges=yes", "ProtectSystem=strict", "ReadWritePaths=/var/lib/ctmgr/disk /run/ctmgr-quota", "ProtectHome=yes", "PrivateNetwork=yes",
+            "NoNewPrivileges=yes", "ProtectSystem=strict", "ReadWritePaths=/var/lib/ctnode/disk /run/ctnode-quota", "ProtectHome=yes", "PrivateNetwork=yes",
             "RestrictAddressFamilies=AF_UNIX", "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN", "LimitNOFILE=1024",
             "CPUQuota=50%", "IOWeight=50", "Restart=always", "RestartSec=2", "StartLimitIntervalSec=0",
         ] {
@@ -918,7 +943,7 @@ mod tests {
         o.mountpoint = "/srv/ctdisk".into();
         o.image = "/srv/ctdisk.img".into();
         o.subdir = "n2".into();
-        o.socket = "/run/ctmgr-quota/q2.sock".into(); // custom sockets are only valid under the unit RuntimeDirectory
+        o.socket = "/run/ctnode-quota/q2.sock".into(); // custom sockets are only valid under the unit RuntimeDirectory
         assert!(disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x")).contains(DISK_CONF));
         let p = t.path().join("disk-quota.conf");
         std::fs::write(&p, disk_conf_text(&o)).unwrap();
