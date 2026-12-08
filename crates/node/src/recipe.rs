@@ -42,7 +42,9 @@ impl std::str::FromStr for Topology {
         match s.trim().to_ascii_lowercase().as_str() {
             "nested" => Ok(Topology::Nested),
             "sibling" => Ok(Topology::Sibling),
-            other => Err(format!("invalid topology {other:?}: expected nested or sibling")),
+            other => Err(format!(
+                "invalid topology {other:?}: expected nested or sibling"
+            )),
         }
     }
 }
@@ -70,7 +72,12 @@ pub struct GvisorCfg {
 impl Default for GvisorCfg {
     fn default() -> Self {
         // G0: `none` (rootfs writes go through the gofer to the podman upper, so SizeRw/du see them)
-        Self { platform: GvisorPlatform::default(), overlay2: Some("none".into()), canary_image: None, runsc_dir: None }
+        Self {
+            platform: GvisorPlatform::default(),
+            overlay2: Some("none".into()),
+            canary_image: None,
+            runsc_dir: None,
+        }
     }
 }
 
@@ -194,7 +201,12 @@ impl NodeRecipe {
             return Err("runtime_flags must be empty (use the typed [gvisor] section)".into());
         }
         const ROUTES: [&str; 7] = ["npm", "pypi", "crates", "node", "pbs", "apt", "go"];
-        if let Some(r) = self.pkg_cache.routes.iter().find(|r| !ROUTES.contains(&r.as_str())) {
+        if let Some(r) = self
+            .pkg_cache
+            .routes
+            .iter()
+            .find(|r| !ROUTES.contains(&r.as_str()))
+        {
             return Err(format!("pkg_cache.routes: unknown route {r:?}"));
         }
         if self.pkg_cache.port == self.proxy_port {
@@ -236,7 +248,8 @@ mod tests {
         assert!(ok.validate().is_ok());
         let bad: NodeRecipe = toml::from_str("[pkg_cache]\nroutes = [\"npm\", \"gem\"]").unwrap();
         assert!(bad.validate().unwrap_err().contains("gem"));
-        let bad: NodeRecipe = toml::from_str("proxy_port = 4000\n[pkg_cache]\nport = 4000").unwrap();
+        let bad: NodeRecipe =
+            toml::from_str("proxy_port = 4000\n[pkg_cache]\nport = 4000").unwrap();
         assert!(bad.validate().unwrap_err().contains("port"));
     }
 

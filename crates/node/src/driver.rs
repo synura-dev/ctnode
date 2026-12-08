@@ -2,7 +2,9 @@
 //! (e.g. `runsc-direct`) can be plugged in alongside `PodmanDriver` without changing callers.
 use crate::local::LocalPodman;
 use ctcommon::limits::SandboxSpec;
-use ctcommon::runtime::{ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState};
+use ctcommon::runtime::{
+    ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState,
+};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -119,10 +121,26 @@ impl Runtime for PodmanDriver {
     async fn xfer_put_chunk(&self, xfer: &str, seq: u32, data: Vec<u8>) -> RtResult<()> {
         self.inner.xfer_put_chunk(xfer, seq, data).await
     }
-    async fn xfer_put_commit(&self, id: &str, xfer: &str, path: &str, archive: bool, unpacked_max: u64) -> RtResult<(u64, u64)> {
-        self.inner.xfer_put_commit(id, xfer, path, archive, unpacked_max).await
+    async fn xfer_put_commit(
+        &self,
+        id: &str,
+        xfer: &str,
+        path: &str,
+        archive: bool,
+        unpacked_max: u64,
+    ) -> RtResult<(u64, u64)> {
+        self.inner
+            .xfer_put_commit(id, xfer, path, archive, unpacked_max)
+            .await
     }
-    async fn xfer_get_open(&self, id: &str, xfer: &str, path: &str, archive: bool, max: u64) -> RtResult<u64> {
+    async fn xfer_get_open(
+        &self,
+        id: &str,
+        xfer: &str,
+        path: &str,
+        archive: bool,
+        max: u64,
+    ) -> RtResult<u64> {
         self.inner.xfer_get_open(id, xfer, path, archive, max).await
     }
     async fn xfer_get_read(&self, xfer: &str, offset: u64, len: u32) -> RtResult<Vec<u8>> {
@@ -131,10 +149,22 @@ impl Runtime for PodmanDriver {
     async fn xfer_close(&self, xfer: &str) -> RtResult<()> {
         self.inner.xfer_close(xfer).await
     }
-    async fn data_snapshot(&self, id: &str, vol: &str, url: &str, max: u64, pause: bool) -> RtResult<(u64, String)> {
+    async fn data_snapshot(
+        &self,
+        id: &str,
+        vol: &str,
+        url: &str,
+        max: u64,
+        pause: bool,
+    ) -> RtResult<(u64, String)> {
         self.inner.data_snapshot(id, vol, url, max, pause).await
     }
-    async fn data_restore(&self, vol: &str, url: &str, unpacked_max: u64) -> RtResult<(u64, String)> {
+    async fn data_restore(
+        &self,
+        vol: &str,
+        url: &str,
+        unpacked_max: u64,
+    ) -> RtResult<(u64, String)> {
         self.inner.data_restore(vol, url, unpacked_max).await
     }
     async fn data_purge(&self, vol: &str) -> RtResult<()> {
@@ -163,7 +193,10 @@ pub struct DriverRegistry {
 
 impl DriverRegistry {
     pub fn new(default: Arc<dyn SandboxDriver>) -> Self {
-        Self { default, fast_lane: None }
+        Self {
+            default,
+            fast_lane: None,
+        }
     }
 
     pub fn with_fast_lane(mut self, driver: Arc<dyn SandboxDriver>) -> Self {
@@ -200,20 +233,48 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runtime for StubDriver {
-        async fn create(&self, _spec: &SandboxSpec) -> RtResult<String> { Err(RtError::Other("stub".into())) }
-        async fn start(&self, _id: &str) -> RtResult<()> { Err(RtError::Other("stub".into())) }
-        async fn stop(&self, _id: &str, _timeout_secs: u64) -> RtResult<()> { Err(RtError::Other("stub".into())) }
-        async fn restart(&self, _id: &str) -> RtResult<()> { Err(RtError::Other("stub".into())) }
-        async fn remove(&self, _id: &str, _purge_work: bool) -> RtResult<()> { Err(RtError::Other("stub".into())) }
-        async fn find(&self, _key: &str) -> RtResult<Option<String>> { Err(RtError::Other("stub".into())) }
-        async fn list(&self) -> RtResult<Vec<SandboxState>> { Err(RtError::Other("stub".into())) }
-        async fn inspect(&self, _id: &str) -> RtResult<SandboxInfo> { Err(RtError::Other("stub".into())) }
-        async fn logs(&self, _id: &str, _tail: u32) -> RtResult<Vec<u8>> { Err(RtError::Other("stub".into())) }
-        async fn stats(&self, _id: &str) -> RtResult<serde_json::Value> { Err(RtError::Other("stub".into())) }
-        async fn disk_used(&self, _id: &str) -> RtResult<Option<u64>> { Err(RtError::Other("stub".into())) }
-        async fn exec(&self, _id: &str, _req: ExecReq) -> RtResult<ExecOut> { Err(RtError::Other("stub".into())) }
-        async fn archive_put(&self, _id: &str, _dir: &str, _tar: Vec<u8>) -> RtResult<()> { Err(RtError::Other("stub".into())) }
-        async fn capacity(&self) -> RtResult<NodeCapacity> { Err(RtError::Other("stub".into())) }
+        async fn create(&self, _spec: &SandboxSpec) -> RtResult<String> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn start(&self, _id: &str) -> RtResult<()> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn stop(&self, _id: &str, _timeout_secs: u64) -> RtResult<()> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn restart(&self, _id: &str) -> RtResult<()> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn remove(&self, _id: &str, _purge_work: bool) -> RtResult<()> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn find(&self, _key: &str) -> RtResult<Option<String>> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn list(&self) -> RtResult<Vec<SandboxState>> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn inspect(&self, _id: &str) -> RtResult<SandboxInfo> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn logs(&self, _id: &str, _tail: u32) -> RtResult<Vec<u8>> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn stats(&self, _id: &str) -> RtResult<serde_json::Value> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn disk_used(&self, _id: &str) -> RtResult<Option<u64>> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn exec(&self, _id: &str, _req: ExecReq) -> RtResult<ExecOut> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn archive_put(&self, _id: &str, _dir: &str, _tar: Vec<u8>) -> RtResult<()> {
+            Err(RtError::Other("stub".into()))
+        }
+        async fn capacity(&self) -> RtResult<NodeCapacity> {
+            Err(RtError::Other("stub".into()))
+        }
     }
 
     impl SandboxDriver for StubDriver {
@@ -234,33 +295,55 @@ mod tests {
         assert_eq!(DriverKind::Podman.to_string(), "podman");
         assert_eq!(DriverKind::RunscDirect.to_string(), "runsc-direct");
         assert_eq!("podman".parse::<DriverKind>(), Ok(DriverKind::Podman));
-        assert_eq!("runsc-direct".parse::<DriverKind>(), Ok(DriverKind::RunscDirect));
+        assert_eq!(
+            "runsc-direct".parse::<DriverKind>(),
+            Ok(DriverKind::RunscDirect)
+        );
         assert!("docker".parse::<DriverKind>().is_err());
         assert!("".parse::<DriverKind>().is_err());
     }
 
     #[test]
     fn registry_fail_closed_without_fast_lane() {
-        let podman: Arc<dyn SandboxDriver> = Arc::new(StubDriver { kind: DriverKind::Podman, name: "podman", fast: false });
+        let podman: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::Podman,
+            name: "podman",
+            fast: false,
+        });
         let reg = DriverRegistry::new(podman);
 
-        let d = reg.for_kind(DriverKind::Podman).expect("default podman driver");
+        let d = reg
+            .for_kind(DriverKind::Podman)
+            .expect("default podman driver");
         assert_eq!(d.kind(), DriverKind::Podman);
         assert_eq!(d.name(), "podman");
         assert!(!d.supports_fast_lane());
         assert_eq!(reg.default_driver().kind(), DriverKind::Podman);
 
-        let err = reg.for_kind(DriverKind::RunscDirect).err().expect("runsc-direct must fail closed");
+        let err = reg
+            .for_kind(DriverKind::RunscDirect)
+            .err()
+            .expect("runsc-direct must fail closed");
         assert!(matches!(err, RtError::Rejected(ref m) if m.contains("unsupported")));
     }
 
     #[test]
     fn registry_returns_fast_lane_when_registered() {
-        let podman: Arc<dyn SandboxDriver> = Arc::new(StubDriver { kind: DriverKind::Podman, name: "podman", fast: false });
-        let fast: Arc<dyn SandboxDriver> = Arc::new(StubDriver { kind: DriverKind::RunscDirect, name: "runsc-direct", fast: true });
+        let podman: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::Podman,
+            name: "podman",
+            fast: false,
+        });
+        let fast: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::RunscDirect,
+            name: "runsc-direct",
+            fast: true,
+        });
         let reg = DriverRegistry::new(podman).with_fast_lane(fast);
 
-        let d = reg.for_kind(DriverKind::RunscDirect).expect("registered fast-lane driver");
+        let d = reg
+            .for_kind(DriverKind::RunscDirect)
+            .expect("registered fast-lane driver");
         assert_eq!(d.kind(), DriverKind::RunscDirect);
         assert_eq!(d.name(), "runsc-direct");
         assert!(d.supports_fast_lane());

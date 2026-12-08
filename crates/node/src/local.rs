@@ -1,8 +1,11 @@
 use crate::net::{names, network_spec};
 use crate::podman::{is_not_found, Podman};
 use crate::recipe::{NodeRecipe, GVISOR_RUNTIME};
+use crate::spec::{
+    allowed_runtimes, check_create, create_spec_with, etc_dir, etc_mounts_for_recipe, place_init,
+    select_runtime, translate_bind_path, write_cfgs, write_etc,
+};
 use crate::xfer::staging::Staging;
-use crate::spec::{check_create, create_spec_with, etc_dir, etc_mounts_for_recipe, place_init, select_runtime, allowed_runtimes, translate_bind_path, write_cfgs, write_etc};
 use ctcommon::proto::{MAX_BLOB, MAX_PAYLOAD};
 use ctcommon::*;
 use serde_json::{json, Value};
@@ -49,6 +52,8 @@ fn write_marker(p: &std::path::Path, m: &crate::workshift::Mark) -> std::io::Res
     Ok(())
 }
 
+type GvGate = Option<(bool, Vec<String>)>;
+
 /// Podman-backed `Runtime`. Every id argument must belong to a managed container (label),
 /// otherwise the answer is `NotFound` (no oracle for foreign containers).
 pub struct LocalPodman {
@@ -59,7 +64,7 @@ pub struct LocalPodman {
     work: Arc<crate::monitor::WorkMeter>,
     busy: BusySet,
     /// Late gvisor gate (ready, probe_unsupported) set by `set_gvisor`; None = the base recipe's.
-    gv: Arc<std::sync::RwLock<Option<(bool, Vec<String>)>>>,
+    gv: Arc<std::sync::RwLock<GvGate>>,
     /// Late direct-egress readiness set by `set_direct_egress` (e.g. after lazy nft auto-probe); None = the base recipe's.
     direct_egress: Arc<std::sync::RwLock<Option<bool>>>,
     /// None = sees every managed container (node internals); Some = only that owner's (`core.runtime(owner)`).
@@ -76,7 +81,10 @@ pub struct LocalPodman {
 /// The whole create (/work shift + all `set` calls) must end before the server's create timeout (crates/server
 /// nodehub/remote.rs CREATE_TIMEOUT = 600 s), with a margin for podman create/start.
 const SERVER_CREATE_TIMEOUT_SECS: u64 = 600;
-const _: () = assert!(SHIFT_TIMEOUT.as_secs() + crate::disk_quota::CREATE_TOTAL_TIMEOUT.as_secs() + 20 < SERVER_CREATE_TIMEOUT_SECS);
+const _: () = assert!(
+    SHIFT_TIMEOUT.as_secs() + crate::disk_quota::CREATE_TOTAL_TIMEOUT.as_secs() + 20
+        < SERVER_CREATE_TIMEOUT_SECS
+);
 
 /// Gate error -> create error. The caller only sees the stable `gateway-guard` code, so the cause is logged here.
 fn gate_err(key: &str, e: String) -> RtError {
@@ -100,7 +108,13 @@ pub struct NetRef {
 /// BEFORE the container is started; any error means: do not start.
 #[async_trait::async_trait]
 pub trait Gate: Send + Sync {
-    async fn add(&self, key: &str, net: NetRef, egress: EgressPolicy, allow: &[String]) -> Result<(), String>;
+    async fn add(
+        &self,
+        key: &str,
+        net: NetRef,
+        egress: EgressPolicy,
+        allow: &[String],
+    ) -> Result<(), String>;
     /// After the container started (the bridge exists only now): the rules must act on the netns holding the gateway.
     async fn verify(&self, _key: &str) -> Result<(), String> {
         Ok(())
@@ -115,8 +129,24 @@ pub trait Gate: Send + Sync {
 impl LocalPodman {
     pub fn new(sock: PathBuf, recipe: NodeRecipe) -> Self {
         let podman = Podman::new(sock.clone());
-        let work = Arc::new(crate::monitor::WorkMeter::new(recipe.volumes_dir.clone(), std::time::Duration::from_secs(10)));
-        Self { sock, recipe, podman, gate: None, work, busy: Default::default(), gv: Default::default(), direct_egress: Default::default(), owner: None, quota: Default::default(), staging: None, local_use: Default::default() }
+        let work = Arc::new(crate::monitor::WorkMeter::new(
+            recipe.volumes_dir.clone(),
+            std::time::Duration::from_secs(10),
+        ));
+        Self {
+            sock,
+            recipe,
+            podman,
+            gate: None,
+            work,
+            busy: Default::default(),
+            gv: Default::default(),
+            direct_egress: Default::default(),
+            owner: None,
+            quota: Default::default(),
+            staging: None,
+            local_use: Default::default(),
+        }
     }
 
     /// Enables the xfer1 ops, staging files under `dir`.
@@ -159,25 +189,52 @@ impl LocalPodman {
 
     /// `scoped = false`: any owner counts (a key is one namespace across owners).
     async fn find_by(&self, key: &str, scoped: bool) -> RtResult<Option<String>> {
-        let l = self.podman.list(&[(self.recipe.managed_label.as_str(), "true"), ("ct.key", key)], true).await.map_err(map_err)?;
-        Ok(l.into_iter().find(|c| c.labels.get("ct.key").is_none_or(|k| k == key) && (!scoped || self.owns(c.labels.get("ct.owner").map(String::as_str)))).map(|c| c.id))
+        let l = self
+            .podman
+            .list(
+                &[
+                    (self.recipe.managed_label.as_str(), "true"),
+                    ("ct.key", key),
+                ],
+                true,
+            )
+            .await
+            .map_err(map_err)?;
+        Ok(l.into_iter()
+            .find(|c| {
+                c.labels.get("ct.key").is_none_or(|k| k == key)
+                    && (!scoped || self.owns(c.labels.get("ct.owner").map(String::as_str)))
+            })
+            .map(|c| c.id))
     }
 
     /// True when a container whose `ct.owner` label is `label` belongs to this handle's owner (always, when unscoped).
     fn owns(&self, label: Option<&str>) -> bool {
-        self.owner.is_none_or(|o| crate::front::Owner::of(label) == o)
+        self.owner
+            .is_none_or(|o| crate::front::Owner::of(label) == o)
     }
 
     /// Claims `key` for a create; None when one is already running for it.
     fn hold(&self, key: &str) -> Option<BusyGuard> {
         let mut s = self.busy.lock().ok()?;
-        s.insert(key.to_string()).then(|| BusyGuard { set: self.busy.clone(), key: key.to_string() })
+        s.insert(key.to_string()).then(|| BusyGuard {
+            set: self.busy.clone(),
+            key: key.to_string(),
+        })
     }
 
     /// start/restart/remove of a key whose create (or /work shift) is still running -> `Rejected("busy")`; the caller retries.
     fn ensure_idle(&self, key: &str) -> RtResult<()> {
-        let busy = self.busy.lock().map_err(|_| RtError::Unavailable("busy set poisoned".into()))?.contains(key);
-        if busy { Err(RtError::Rejected("busy".into())) } else { Ok(()) }
+        let busy = self
+            .busy
+            .lock()
+            .map_err(|_| RtError::Unavailable("busy set poisoned".into()))?
+            .contains(key);
+        if busy {
+            Err(RtError::Rejected("busy".into()))
+        } else {
+            Ok(())
+        }
     }
 
     /// Share the node's /work meter (cache filled by the disk task).
@@ -194,7 +251,10 @@ impl LocalPodman {
     /// Gate ready-check before (re)starting an existing sandbox.
     async fn gate_ready(&self, key: &str) -> RtResult<()> {
         match &self.gate {
-            Some(g) => g.ready(key).await.map_err(|e| RtError::Unavailable(format!("egress filter: {e}"))),
+            Some(g) => g
+                .ready(key)
+                .await
+                .map_err(|e| RtError::Unavailable(format!("egress filter: {e}"))),
             None => Ok(()),
         }
     }
@@ -203,7 +263,14 @@ impl LocalPodman {
     async fn gate_bind(&self, key: &str, id: &str) {
         let Some(g) = &self.gate else { return };
         match self.podman.inspect(id).await {
-            Ok(v) => match v.pointer(&format!("/NetworkSettings/Networks/{}/IPAddress", names(key).0)).and_then(Value::as_str).and_then(|s| s.parse().ok()) {
+            Ok(v) => match v
+                .pointer(&format!(
+                    "/NetworkSettings/Networks/{}/IPAddress",
+                    names(key).0
+                ))
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+            {
                 Some(ip) => g.bind(key, ip).await,
                 None => tracing::warn!("no address for {key} after start"),
             },
@@ -219,12 +286,15 @@ impl LocalPodman {
             return true;
         }
         let allowed = allowed_runtimes(&r);
-        v["OCIRuntime"].as_str().is_some_and(|rt| allowed.iter().any(|a| a == rt))
+        v["OCIRuntime"]
+            .as_str()
+            .is_some_and(|rt| allowed.iter().any(|a| a == rt))
     }
 
     /// `want` = the runtime selected for the create (None only for host tests with no pinned runtime): always compared when set.
     fn runtime_matches(want: &Option<String>, v: &Value) -> bool {
-        want.as_ref().is_none_or(|rt| v["OCIRuntime"].as_str() == Some(rt.as_str()))
+        want.as_ref()
+            .is_none_or(|rt| v["OCIRuntime"].as_str() == Some(rt.as_str()))
     }
 
     /// Late probe PASS: from now on creates see the gvisor gate of `r` (shared by every clone of the Arc).
@@ -268,12 +338,17 @@ impl LocalPodman {
     async fn sync_work_owner(&self, key: &str, made: &Value, vol_new: bool) -> RtResult<()> {
         use crate::workshift as ws;
         use std::os::unix::fs::MetadataExt;
-        let fail = |what: &str, e: &dyn std::fmt::Display| RtError::Unavailable(format!("/work owner shift: {what}: {e}"));
+        let fail = |what: &str, e: &dyn std::fmt::Display| {
+            RtError::Unavailable(format!("/work owner shift: {what}: {e}"))
+        };
         let Some((target, size)) = ws::new_range(made) else {
             if self.recipe.userns.is_empty() {
                 return Ok(());
             }
-            return Err(fail("userns map", &"missing, multi-segment or uid/gid size mismatch in inspect"));
+            return Err(fail(
+                "userns map",
+                &"missing, multi-segment or uid/gid size mismatch in inspect",
+            ));
         };
         let dir = self.recipe.volumes_dir.join(names(key).1);
         let (marker, data) = (dir.join(WORK_MARKER), dir.join("_data"));
@@ -299,13 +374,23 @@ impl LocalPodman {
         };
         let plan = ws::plan(&sources, target, size).map_err(|e| fail("plan", &e))?;
         if !plan.is_empty() {
-            write_marker(&marker, &ws::Mark::Pending(plan.clone())).map_err(|e| fail("write marker", &e))?;
-            let shifts: Vec<ws::Shift> =
-                plan.iter().filter(|s| **s != target).map(|s| ws::Shift { uid: (s.0, target.0), gid: (s.1, target.1), size }).collect();
-            tokio::task::spawn_blocking(move || ws::shift_tree(&data, &shifts, SHIFT_TIMEOUT, &mut ws::lchown))
-                .await
-                .map_err(|e| fail("task", &e))?
-                .map_err(|e| fail("chown", &e))?;
+            write_marker(&marker, &ws::Mark::Pending(plan.clone()))
+                .map_err(|e| fail("write marker", &e))?;
+            let shifts: Vec<ws::Shift> = plan
+                .iter()
+                .filter(|s| **s != target)
+                .map(|s| ws::Shift {
+                    uid: (s.0, target.0),
+                    gid: (s.1, target.1),
+                    size,
+                })
+                .collect();
+            tokio::task::spawn_blocking(move || {
+                ws::shift_tree(&data, &shifts, SHIFT_TIMEOUT, &mut ws::lchown)
+            })
+            .await
+            .map_err(|e| fail("task", &e))?
+            .map_err(|e| fail("chown", &e))?;
         }
         match write_marker(&marker, &ws::Mark::Base(target)) {
             Ok(()) => Ok(()),
@@ -336,14 +421,21 @@ impl LocalPodman {
     /// Feature off -> no-op; `bytes == 0` (no disk limit) -> nothing is set; configured but any helper failure -> error
     /// (create fails closed). The project is recorded only after both sets succeeded.
     async fn apply_disk_quota(&self, key: &str, made: &Value, bytes: u64) -> RtResult<()> {
-        let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) else { return Ok(()) };
+        let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) else {
+            return Ok(());
+        };
         let fail = |e: String| RtError::Unavailable(format!("disk quota: {e}"));
         // 0 means "no quota": fail closed (the resolver already rejects it; this guards specs arriving by other paths)
         if bytes == 0 {
             return Err(fail("disk_bytes must be >= 1".into()));
         }
-        let upper = made.pointer("/GraphDriver/Data/UpperDir").and_then(Value::as_str).ok_or_else(|| fail("no UpperDir in inspect".into()))?;
-        let overlay_dir = std::path::Path::new(upper).parent().ok_or_else(|| fail("UpperDir has no parent".into()))?;
+        let upper = made
+            .pointer("/GraphDriver/Data/UpperDir")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("no UpperDir in inspect".into()))?;
+        let overlay_dir = std::path::Path::new(upper)
+            .parent()
+            .ok_or_else(|| fail("UpperDir has no parent".into()))?;
         let data = self.recipe.volumes_dir.join(names(key).1).join("_data");
         let pid = self.quota.alloc(key);
         let both = async {
@@ -351,7 +443,9 @@ impl LocalPodman {
             dq.set(overlay_dir, pid, bytes).await
         };
         // one shared deadline for both sets
-        let r = tokio::time::timeout(crate::disk_quota::CREATE_TOTAL_TIMEOUT, both).await.unwrap_or_else(|_| Err("helper timeout (create budget)".to_string()));
+        let r = tokio::time::timeout(crate::disk_quota::CREATE_TOTAL_TIMEOUT, both)
+            .await
+            .unwrap_or_else(|_| Err("helper timeout (create budget)".to_string()));
         match r {
             Ok(()) => {
                 self.quota.confirm(key);
@@ -368,7 +462,9 @@ impl LocalPodman {
     /// `alloc` is stable per key). Feature off or no disk limit -> no-op. Failure -> create fails closed; the pending
     /// reservation is dropped (rollback also clears the project).
     async fn tag_etc_dir(&self, key: &str, dir: &std::path::Path, bytes: u64) -> RtResult<()> {
-        let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) else { return Ok(()) };
+        let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) else {
+            return Ok(());
+        };
         if bytes == 0 {
             return Ok(());
         }
@@ -385,7 +481,9 @@ impl LocalPodman {
     /// Best effort (logged): releases the sandbox's project when it is removed or its create rolled back; the id is
     /// cleared only when no other key holds it, then the record is dropped.
     async fn clear_disk_quota(&self, key: &str) {
-        let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) else { return };
+        let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) else {
+            return;
+        };
         if let Some(pid) = self.quota.clear_target(key) {
             if let Err(e) = dq.clear(pid).await {
                 tracing::warn!("disk quota clear {key}: {e}");
@@ -400,18 +498,35 @@ impl LocalPodman {
         if self.recipe.disk_quota.socket.is_none() {
             return;
         }
-        let list = match self.podman.list(&[(self.recipe.managed_label.as_str(), "true")], true).await {
+        let list = match self
+            .podman
+            .list(&[(self.recipe.managed_label.as_str(), "true")], true)
+            .await
+        {
             Ok(l) => l,
             Err(e) => return tracing::warn!("disk quota re-apply: list: {e:#}"),
         };
-        for c in list.into_iter().filter(|c| !c.labels.contains_key(CANARY_LABEL)) {
-            let key = c.labels.get("ct.key").cloned().unwrap_or_else(|| c.name.trim_start_matches('/').to_string());
+        for c in list
+            .into_iter()
+            .filter(|c| !c.labels.contains_key(CANARY_LABEL))
+        {
+            let key = c
+                .labels
+                .get("ct.key")
+                .cloned()
+                .unwrap_or_else(|| c.name.trim_start_matches('/').to_string());
             if self.quota.is_confirmed(&key) {
                 continue;
             }
             // a create/start of the same key is running: skip (it sets the cap itself)
-            let Some(_guard) = self.hold(&key) else { continue };
-            let bytes: u64 = c.labels.get("ct.disk").and_then(|d| d.parse().ok()).unwrap_or(0);
+            let Some(_guard) = self.hold(&key) else {
+                continue;
+            };
+            let bytes: u64 = c
+                .labels
+                .get("ct.disk")
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(0);
             if bytes == 0 {
                 continue;
             }
@@ -439,8 +554,15 @@ impl LocalPodman {
     /// (canonical id, inspect JSON) of `id` if it is a managed container, else NotFound.
     pub(crate) async fn managed(&self, id: &str) -> RtResult<(String, Value)> {
         let v = self.podman.inspect(id).await.map_err(map_err)?;
-        let ok = v.pointer("/Config/Labels").and_then(|l| l.get(&self.recipe.managed_label)).and_then(Value::as_str) == Some("true");
-        let canary = v.pointer("/Config/Labels").and_then(|l| l.get(CANARY_LABEL)).is_some();
+        let ok = v
+            .pointer("/Config/Labels")
+            .and_then(|l| l.get(&self.recipe.managed_label))
+            .and_then(Value::as_str)
+            == Some("true");
+        let canary = v
+            .pointer("/Config/Labels")
+            .and_then(|l| l.get(CANARY_LABEL))
+            .is_some();
         let mine = self.owns(v.pointer("/Config/Labels/ct.owner").and_then(Value::as_str));
         match v["Id"].as_str() {
             Some(cid) if ok && !canary && mine => Ok((cid.to_string(), v.clone())),
@@ -460,7 +582,13 @@ impl LocalPodman {
         v.pointer("/Config/Labels/ct.key")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .unwrap_or_else(|| v["Name"].as_str().unwrap_or_default().trim_start_matches('/').to_string())
+            .unwrap_or_else(|| {
+                v["Name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_start_matches('/')
+                    .to_string()
+            })
     }
 
     /// Force-removes a container id (already verified managed).
@@ -492,19 +620,29 @@ fn xfer_err(e: anyhow::Error) -> RtError {
 
 impl LocalPodman {
     fn stage(&self) -> RtResult<&Arc<crate::xfer::staging::FsStaging>> {
-        self.staging.as_ref().ok_or_else(|| RtError::Rejected("xfer_unsupported".into()))
+        self.staging
+            .as_ref()
+            .ok_or_else(|| RtError::Rejected("xfer_unsupported".into()))
     }
 
     /// Writes the staged file into the sandbox. Paths travel as `$0` (never interpolated); user "0" like archive_put.
-    async fn xfer_commit(&self, id: &str, path: &str, archive: bool, unpacked_max: u64, f: &std::path::Path) -> RtResult<(u64, u64)> {
+    async fn xfer_commit(
+        &self,
+        id: &str,
+        path: &str,
+        archive: bool,
+        unpacked_max: u64,
+        f: &std::path::Path,
+    ) -> RtResult<(u64, u64)> {
         let size = std::fs::metadata(f).map_err(|_| RtError::NotFound)?.len();
         let mut unpacked = 0;
         if archive {
             let (p, f2) = (unpacked_max, f.to_path_buf());
-            unpacked = tokio::task::spawn_blocking(move || crate::xfer::targz::validate_targz(&f2, p))
-                .await
-                .map_err(|e| RtError::Other(format!("validate task: {e}")))?
-                .map_err(|why| RtError::Rejected(format!("bad_archive: {why}")))?;
+            unpacked =
+                tokio::task::spawn_blocking(move || crate::xfer::targz::validate_targz(&f2, p))
+                    .await
+                    .map_err(|e| RtError::Other(format!("validate task: {e}")))?
+                    .map_err(|why| RtError::Rejected(format!("bad_archive: {why}")))?;
         }
         let (cid, v) = self.managed(id).await?;
         let n = size.to_string();
@@ -515,7 +653,11 @@ impl LocalPodman {
             // `[ -d ]` instead of `mv -T`: works on busybox and GNU; mv into an existing dir would nest the file
             r#"t="$0.ctx.$$"; [ ! -d "$0" ] && mkdir -p -- "$(dirname -- "$0")" && head -c "$1" > "$t" && mv -f -- "$t" "$0" || { rm -f -- "$t"; exit 1; }"#
         };
-        if let Err(e) = self.podman.exec_stdin_from_file(&cid, "0", &["/bin/sh", "-c", script, path, &n], f).await {
+        if let Err(e) = self
+            .podman
+            .exec_stdin_from_file(&cid, "0", &["/bin/sh", "-c", script, path, &n], f)
+            .await
+        {
             if self.stopped(&cid).await {
                 return Err(RtError::Rejected("sandbox_stopped".into()));
             }
@@ -565,7 +707,12 @@ impl Runtime for LocalPodman {
     fn supports(&self, feature: &str) -> bool {
         feature == "xfer1"
     }
-    async fn data_restore(&self, _vol: &str, _url: &str, _unpacked_max: u64) -> RtResult<(u64, String)> {
+    async fn data_restore(
+        &self,
+        _vol: &str,
+        _url: &str,
+        _unpacked_max: u64,
+    ) -> RtResult<(u64, String)> {
         // fail closed: only the hosted Server owner keeps the old answer; Local/None -> blocked until reseed is proven (D13)
         if self.owner == Some(crate::front::Owner::Server) {
             return Err(RtError::Rejected("data_unsupported".into()));
@@ -585,20 +732,27 @@ impl Runtime for LocalPodman {
         let mut recipe = self.effective_recipe();
         check_create(s, &recipe).map_err(RtError::Rejected)?;
         // held until create returns (also on error): start/restart/remove of this key answer "busy" meanwhile
-        let _busy = self.hold(&s.key).ok_or_else(|| RtError::Rejected("busy".into()))?;
+        let _busy = self
+            .hold(&s.key)
+            .ok_or_else(|| RtError::Rejected("busy".into()))?;
         let p = &self.podman;
         // never roll back (= delete) a sandbox that already exists under this key
         if self.find_by(&s.key, false).await?.is_some() {
             return Err(RtError::Rejected("sandbox already exists".into()));
         }
         if !p.image_exists(&s.image).await.map_err(map_err)? {
-            p.pull(&s.image).await.map_err(|e| RtError::Unavailable(format!("{e:#}")))?;
+            p.pull(&s.image)
+                .await
+                .map_err(|e| RtError::Unavailable(format!("{e:#}")))?;
         }
         let (net, vol) = names(&s.key);
         // selected ONCE: the spec and the post-create runtime check use this same value
         let sel = select_runtime(&recipe).map_err(RtError::Rejected)?;
         let vol_new = p
-            .volume_create(&vol, &labels_map(&crate::net::labels(&s.key, &s.labels, &recipe)))
+            .volume_create(
+                &vol,
+                &labels_map(&crate::net::labels(&s.key, &s.labels, &recipe)),
+            )
             .await
             .map_err(map_err)?;
         let mut net_made = false;
@@ -720,7 +874,10 @@ impl Runtime for LocalPodman {
                         }
                         Ok(Some(id)) => {
                             if let Err(re) = self.remove_ct(&id).await {
-                                tracing::warn!("create rollback: remove container {} (try {attempt}): {re:#}", s.key);
+                                tracing::warn!(
+                                    "create rollback: remove container {} (try {attempt}): {re:#}",
+                                    s.key
+                                );
                             }
                         }
                         Err(fe) => tracing::warn!("create rollback: find {}: {fe}", s.key),
@@ -728,8 +885,14 @@ impl Runtime for LocalPodman {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
                 if !gone {
-                    tracing::error!("create rollback: container {} not removed; egress rules kept", s.key);
-                    return Err(RtError::Unavailable(format!("create failed ({e}); rollback incomplete: container {} still present", s.key)));
+                    tracing::error!(
+                        "create rollback: container {} not removed; egress rules kept",
+                        s.key
+                    );
+                    return Err(RtError::Unavailable(format!(
+                        "create failed ({e}); rollback incomplete: container {} still present",
+                        s.key
+                    )));
                 }
                 if gate_added {
                     if let Some(g) = &self.gate {
@@ -843,11 +1006,22 @@ impl Runtime for LocalPodman {
     }
 
     async fn list(&self) -> RtResult<Vec<SandboxState>> {
-        let l = self.podman.list(&[(self.recipe.managed_label.as_str(), "true")], true).await.map_err(map_err)?;
+        let l = self
+            .podman
+            .list(&[(self.recipe.managed_label.as_str(), "true")], true)
+            .await
+            .map_err(map_err)?;
         Ok(l.into_iter()
-            .filter(|c| !c.labels.contains_key(CANARY_LABEL) && self.owns(c.labels.get("ct.owner").map(String::as_str)))
+            .filter(|c| {
+                !c.labels.contains_key(CANARY_LABEL)
+                    && self.owns(c.labels.get("ct.owner").map(String::as_str))
+            })
             .map(|c| SandboxState {
-                key: c.labels.get("ct.key").cloned().unwrap_or_else(|| c.name.trim_start_matches('/').to_string()),
+                key: c
+                    .labels
+                    .get("ct.key")
+                    .cloned()
+                    .unwrap_or_else(|| c.name.trim_start_matches('/').to_string()),
                 id: c.id,
                 state: c.state,
             })
@@ -859,8 +1033,15 @@ impl Runtime for LocalPodman {
         Ok(SandboxInfo {
             key: Self::key_of(&v),
             image: v["ImageName"].as_str().unwrap_or_default().to_string(),
-            state: v.pointer("/State/Status").and_then(Value::as_str).unwrap_or_default().to_string(),
-            started_at: v.pointer("/State/StartedAt").and_then(Value::as_str).map(str::to_string),
+            state: v
+                .pointer("/State/Status")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            started_at: v
+                .pointer("/State/StartedAt")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             limits: limits(&v),
         })
     }
@@ -882,14 +1063,26 @@ impl Runtime for LocalPodman {
         let (id, v) = self.managed(id).await?;
         let rw = self.podman.size_rw(&id).await.map_err(map_err)?;
         // cached /work size (fresh within 2 x interval), else one bounded du; unknown -> None (monitor keeps its counter)
-        let Ok(work) = self.work.work(&Self::key_of(&v)).await else { return Ok(None) };
+        let Ok(work) = self.work.work(&Self::key_of(&v)).await else {
+            return Ok(None);
+        };
         Ok(Some(crate::monitor::total_used(rw, Some(work))))
     }
 
     async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut> {
         let (id, _) = self.managed(id).await?;
         let cap = req.cap.min(MAX_PAYLOAD);
-        let r = self.podman.exec(&id, &req.argv, req.workdir.as_deref(), &req.env, Duration::from_secs(req.timeout_secs), cap).await;
+        let r = self
+            .podman
+            .exec(
+                &id,
+                &req.argv,
+                req.workdir.as_deref(),
+                &req.env,
+                Duration::from_secs(req.timeout_secs),
+                cap,
+            )
+            .await;
         // gVisor kills the whole sandbox on OOM/pids: the exec ends 128 (`WaitPID EOF`) or fails outright
         let suspect = match &r {
             Err(_) => true,
@@ -899,7 +1092,13 @@ impl Runtime for LocalPodman {
             return Err(RtError::Rejected("sandbox_stopped".into()));
         }
         let o = r.map_err(map_err)?;
-        Ok(ExecOut { stdout: o.stdout, stderr: o.stderr, exit_code: o.exit_code, truncated: o.truncated, timed_out: o.timed_out })
+        Ok(ExecOut {
+            stdout: o.stdout,
+            stderr: o.stderr,
+            exit_code: o.exit_code,
+            truncated: o.truncated,
+            timed_out: o.timed_out,
+        })
     }
 
     async fn archive_put(&self, id: &str, dir: &str, tar: Vec<u8>) -> RtResult<()> {
@@ -924,7 +1123,14 @@ impl Runtime for LocalPodman {
         self.stage()?.append(xfer, seq, &data)
     }
 
-    async fn xfer_put_commit(&self, id: &str, xfer: &str, path: &str, archive: bool, unpacked_max: u64) -> RtResult<(u64, u64)> {
+    async fn xfer_put_commit(
+        &self,
+        id: &str,
+        xfer: &str,
+        path: &str,
+        archive: bool,
+        unpacked_max: u64,
+    ) -> RtResult<(u64, u64)> {
         let st = self.stage()?.clone();
         let f = st.path(xfer)?;
         let r = self.xfer_commit(id, path, archive, unpacked_max, &f).await;
@@ -932,18 +1138,38 @@ impl Runtime for LocalPodman {
         r
     }
 
-    async fn xfer_get_open(&self, id: &str, xfer: &str, path: &str, archive: bool, max: u64) -> RtResult<u64> {
+    async fn xfer_get_open(
+        &self,
+        id: &str,
+        xfer: &str,
+        path: &str,
+        archive: bool,
+        max: u64,
+    ) -> RtResult<u64> {
         let st = self.stage()?.clone();
         let f = st.open(xfer, max)?;
         let r = async {
             let (cid, _) = self.managed(id).await?;
             let argv: Vec<&str> = if archive {
-                vec!["/bin/sh", "-c", r#"[ -d "$0" ] || exit 44; tar -czf - -C "$0" ."#, path]
+                vec![
+                    "/bin/sh",
+                    "-c",
+                    r#"[ -d "$0" ] || exit 44; tar -czf - -C "$0" ."#,
+                    path,
+                ]
             } else {
-                vec!["/bin/sh", "-c", r#"[ -f "$0" ] || exit 44; cat -- "$0""#, path]
+                vec![
+                    "/bin/sh",
+                    "-c",
+                    r#"[ -f "$0" ] || exit 44; cat -- "$0""#,
+                    path,
+                ]
             };
             // user "0": same choice as archive_put
-            self.podman.exec_stdout_to_file(&cid, "0", &argv, &f, max).await.map_err(xfer_err)
+            self.podman
+                .exec_stdout_to_file(&cid, "0", &argv, &f, max)
+                .await
+                .map_err(xfer_err)
         }
         .await;
         if r.is_err() {
@@ -978,7 +1204,10 @@ impl LocalPodman {
     async fn raw_capacity(&self) -> RtResult<NodeCapacity> {
         let i = self.podman.info().await.map_err(map_err)?;
         let st = &i["store"];
-        let (total, used) = (st["graphRootAllocated"].as_u64().unwrap_or(0), st["graphRootUsed"].as_u64().unwrap_or(0));
+        let (total, used) = (
+            st["graphRootAllocated"].as_u64().unwrap_or(0),
+            st["graphRootUsed"].as_u64().unwrap_or(0),
+        );
         let images = match self.podman.images_bytes().await {
             Ok(b) => Some(b),
             Err(e) => {
@@ -989,8 +1218,14 @@ impl LocalPodman {
         };
         let disk = crate::disk_quota::advertised_disk(self.quota.is_ready(), total, used, images);
         Ok(NodeCapacity {
-            cpus: i.pointer("/host/cpus").and_then(Value::as_f64).unwrap_or(0.0),
-            memory_bytes: i.pointer("/host/memTotal").and_then(Value::as_u64).unwrap_or(0),
+            cpus: i
+                .pointer("/host/cpus")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            memory_bytes: i
+                .pointer("/host/memTotal")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             disk_bytes: disk,
             ram_used_pct: crate::hostmem::ram_used_pct(),
         })
@@ -999,7 +1234,11 @@ impl LocalPodman {
 
 fn labels_map(v: &Value) -> std::collections::BTreeMap<String, String> {
     v.as_object()
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -1018,7 +1257,11 @@ const CANARY_REMOVE_CAP: Duration = Duration::from_secs(10);
 /// A leftover canary may be removed only when it is old: a fresh one belongs to a live run (probe or doctor).
 /// Name `ct-canary-<unix secs hex>-<rand>`; no readable stamp (legacy/foreign) counts as old.
 pub fn stale_canary(name: &str, now_secs: u64) -> bool {
-    let stamp = name.trim_start_matches('/').strip_prefix("ct-canary-").and_then(|r| r.split_once('-')).and_then(|(t, _)| u64::from_str_radix(t, 16).ok());
+    let stamp = name
+        .trim_start_matches('/')
+        .strip_prefix("ct-canary-")
+        .and_then(|r| r.split_once('-'))
+        .and_then(|(t, _)| u64::from_str_radix(t, 16).ok());
     stamp.is_none_or(|t| now_secs.saturating_sub(t) > CANARY_STALE_SECS)
 }
 
@@ -1030,15 +1273,29 @@ const CANARY_STALE_SECS: u64 = 600;
 /// Network is `none` (the canary needs no egress; the tenant bridge/volume do not exist yet).
 pub fn canary_sandbox_spec(name: &str, image: &str, mem: u64, pids: u32) -> SandboxSpec {
     SandboxSpec {
-        key: name.into(), image: image.into(), cpus: 1.0, cpu_weight: 100, memory_bytes: mem, swap_bytes: 0,
-        pids, nofile: 1024, disk_bytes: 0, egress: EgressPolicy::ProxyAllowlist, egress_allow: vec![],
-        labels: Default::default(), data: None,
+        key: name.into(),
+        image: image.into(),
+        cpus: 1.0,
+        cpu_weight: 100,
+        memory_bytes: mem,
+        swap_bytes: 0,
+        pids,
+        nofile: 1024,
+        disk_bytes: 0,
+        egress: EgressPolicy::ProxyAllowlist,
+        egress_allow: vec![],
+        labels: Default::default(),
+        data: None,
     }
 }
 
 pub fn canary_spec(r: &NodeRecipe, s: &SandboxSpec, script: &str) -> Value {
     // pinned: the canary decides gvisor_ready, so it never goes through select_runtime (could pick crun/ext)
-    let pin = crate::spec::SelectedRuntime { name: GVISOR_RUNTIME.into(), oci: Some(GVISOR_RUNTIME.into()), level: ctcommon::isolation::IsolationLevel::Gvisor };
+    let pin = crate::spec::SelectedRuntime {
+        name: GVISOR_RUNTIME.into(),
+        oci: Some(GVISOR_RUNTIME.into()),
+        level: ctcommon::isolation::IsolationLevel::Gvisor,
+    };
     let mut v = create_spec_with(s, r, "ct-canary-net", "ct-canary-vol", &pin);
     v["command"] = json!(["/bin/sh", "-c", script]);
     v["labels"] = json!({r.managed_label.as_str(): "true", CANARY_LABEL: "1"});
@@ -1050,7 +1307,11 @@ pub fn canary_spec(r: &NodeRecipe, s: &SandboxSpec, script: &str) -> Value {
 }
 
 /// Canary spec plus its per-sandbox dir content (the cfg bind sources `create_spec` mounts); same as the agent's create.
-pub fn prepare_canary_spec(r: &NodeRecipe, s: &SandboxSpec, script: &str) -> std::io::Result<Value> {
+pub fn prepare_canary_spec(
+    r: &NodeRecipe,
+    s: &SandboxSpec,
+    script: &str,
+) -> std::io::Result<Value> {
     // spec first, then the copies (same order as create: the spec decides what gets mounted, the copy follows the same state)
     let v = canary_spec(r, s, script);
     let ed = etc_dir(r, &s.key);
@@ -1067,14 +1328,20 @@ impl PodmanCanary {
         use crate::gvisor::probe::criteria as c;
         Self {
             podman: Podman::new(sock),
-            image: recipe.gvisor.canary_image.clone().unwrap_or_else(|| c::DEFAULT_IMAGE.into()),
+            image: recipe
+                .gvisor
+                .canary_image
+                .clone()
+                .unwrap_or_else(|| c::DEFAULT_IMAGE.into()),
             recipe: recipe.clone(),
         }
     }
 
     /// Remove canaries left by a dead probe (by label AND age): a fresh one is another live run's (node probe vs `doctor`).
     pub async fn cleanup_stale(&self) {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         match self.podman.list(&[(CANARY_LABEL, "1")], true).await {
             Ok(l) => {
                 for c in l.into_iter().filter(|c| stale_canary(&c.name, now)) {
@@ -1086,20 +1353,49 @@ impl PodmanCanary {
     }
 
     /// Run `script` in a fresh canary with its own `secs` deadline; the container is ALWAYS removed (also on timeout).
-    async fn run_once(&self, script: &str, mem: u64, pids: u32, secs: u64) -> Result<(i64, String), String> {
-        self.run_once_oom(script, mem, pids, secs).await.map(|(c, l, _)| (c, l))
+    async fn run_once(
+        &self,
+        script: &str,
+        mem: u64,
+        pids: u32,
+        secs: u64,
+    ) -> Result<(i64, String), String> {
+        self.run_once_oom(script, mem, pids, secs)
+            .await
+            .map(|(c, l, _)| (c, l))
     }
 
     /// Like `run_once` plus `State.OOMKilled` (tells a pids-cap kill from an OOM kill; both can be exit 137).
-    async fn run_once_oom(&self, script: &str, mem: u64, pids: u32, secs: u64) -> Result<(i64, String, bool), String> {
+    async fn run_once_oom(
+        &self,
+        script: &str,
+        mem: u64,
+        pids: u32,
+        secs: u64,
+    ) -> Result<(i64, String, bool), String> {
         use crate::gvisor::probe::criteria as c;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         let name = format!("ct-canary-{now:x}-{:016x}", rand::random::<u64>());
-        let spec = prepare_canary_spec(&self.recipe, &canary_sandbox_spec(&name, &self.image, mem, pids), script).map_err(|e| format!("canary cfg copies: {e}"))?;
+        let spec = prepare_canary_spec(
+            &self.recipe,
+            &canary_sandbox_spec(&name, &self.image, mem, pids),
+            script,
+        )
+        .map_err(|e| format!("canary cfg copies: {e}"))?;
         // image pull is not part of the run deadline (own cap)
         let img = tokio::time::timeout(Duration::from_secs(c::PULL_SECS), async {
-            if !self.podman.image_exists(&self.image).await.map_err(|e| e.to_string())? {
-                self.podman.pull(&self.image).await.map_err(|e| e.to_string())?;
+            if !self
+                .podman
+                .image_exists(&self.image)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                self.podman
+                    .pull(&self.image)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             Ok::<(), String>(())
         })
@@ -1118,8 +1414,12 @@ impl PodmanCanary {
                 loop {
                     let v = self.podman.inspect(&id).await.map_err(|e| e.to_string())?;
                     if v.pointer("/State/Running").and_then(Value::as_bool) != Some(true) {
-                        let code = v.pointer("/State/ExitCode").and_then(Value::as_i64).unwrap_or(-1);
-                        let oom = v.pointer("/State/OOMKilled").and_then(Value::as_bool) == Some(true);
+                        let code = v
+                            .pointer("/State/ExitCode")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(-1);
+                        let oom =
+                            v.pointer("/State/OOMKilled").and_then(Value::as_bool) == Some(true);
                         let logs = self.podman.logs(&id, 50).await.unwrap_or_default();
                         return Ok((code, logs, oom));
                     }
@@ -1127,7 +1427,8 @@ impl PodmanCanary {
                 }
             },
             async {
-                let _ = tokio::time::timeout(CANARY_REMOVE_CAP, self.podman.remove(&name, true)).await;
+                let _ =
+                    tokio::time::timeout(CANARY_REMOVE_CAP, self.podman.remove(&name, true)).await;
                 let _ = std::fs::remove_dir_all(etc_dir(&self.recipe, &name)); // the canary's per-sandbox dir goes with it
             },
         )
@@ -1143,7 +1444,9 @@ async fn bounded_with_cleanup<T>(
     work: impl std::future::Future<Output = Result<T, String>>,
     cleanup: impl std::future::Future<Output = ()>,
 ) -> Result<T, String> {
-    let r = tokio::time::timeout(limit, work).await.unwrap_or_else(|_| Err(CANARY_TIMEOUT.to_string()));
+    let r = tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(CANARY_TIMEOUT.to_string()));
     cleanup.await;
     r
 }
@@ -1167,7 +1470,10 @@ n=0; for d in /proc/[0-9]*; do n=$((n+1)); done; echo COUNT=$n"
 }
 
 fn parse_count(logs: &str) -> u32 {
-    logs.lines().rev().find_map(|l| l.trim().strip_prefix("COUNT=")?.trim().parse().ok()).unwrap_or(u32::MAX)
+    logs.lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("COUNT=")?.trim().parse().ok())
+        .unwrap_or(u32::MAX)
 }
 
 /// Fork canary verdict input: the COUNT line if the script finished. No COUNT counts as "killed by the pids cap"
@@ -1188,17 +1494,41 @@ mod canary_tests {
     #[test]
     fn canary_pins_runsc_even_when_select_would_pick_crun_or_ext() {
         use ctcommon::isolation::IsolationLevel as L;
-        let ext = crate::runtime_ext::RegisteredRuntime { name: "x".into(), path: "/state/runtimes/x/a/x".into(), args: vec![], verified: L::Gvisor };
-        let r = NodeRecipe { gvisor_ready: false, allow_unsafe_crun: true, ext_runtimes: vec![ext], runtime_prefs: vec!["x".into()], ..NodeRecipe::default() };
+        let ext = crate::runtime_ext::RegisteredRuntime {
+            name: "x".into(),
+            path: "/state/runtimes/x/a/x".into(),
+            args: vec![],
+            verified: L::Gvisor,
+        };
+        let r = NodeRecipe {
+            gvisor_ready: false,
+            allow_unsafe_crun: true,
+            ext_runtimes: vec![ext],
+            runtime_prefs: vec!["x".into()],
+            ..NodeRecipe::default()
+        };
         let s = canary_sandbox_spec("ct-canary-1", "img", 64 << 20, 32);
-        assert_eq!(canary_spec(&r, &s, "true")["oci_runtime"], json!(GVISOR_RUNTIME));
-        let r2 = NodeRecipe { gvisor_ready: false, allow_unsafe_crun: true, ..NodeRecipe::default() };
-        assert_eq!(canary_spec(&r2, &s, "true")["oci_runtime"], json!(GVISOR_RUNTIME));
+        assert_eq!(
+            canary_spec(&r, &s, "true")["oci_runtime"],
+            json!(GVISOR_RUNTIME)
+        );
+        let r2 = NodeRecipe {
+            gvisor_ready: false,
+            allow_unsafe_crun: true,
+            ..NodeRecipe::default()
+        };
+        assert_eq!(
+            canary_spec(&r2, &s, "true")["oci_runtime"],
+            json!(GVISOR_RUNTIME)
+        );
     }
 
     #[test]
     fn canary_spec_is_tenant_spec_except_overrides() {
-        let r = NodeRecipe { userns: "auto".into(), ..NodeRecipe::default() };
+        let r = NodeRecipe {
+            userns: "auto".into(),
+            ..NodeRecipe::default()
+        };
         let s = canary_sandbox_spec("ct-canary-1", "img", 64 << 20, 32);
         let tenant = create_spec(&s, &r, "ct-canary-net", "ct-canary-vol");
         let c = canary_spec(&r, &s, "echo hi");
@@ -1220,7 +1550,11 @@ mod canary_tests {
     fn canary_bind_sources_exist_before_create() {
         for (cache, apt_cfg) in [(true, false), (true, true), (false, true), (false, false)] {
             let tmp = tempfile::tempdir().unwrap();
-            let mut r = NodeRecipe { userns: "auto".into(), proxy_host: Some("10.89.0.1".into()), ..NodeRecipe::default() };
+            let mut r = NodeRecipe {
+                userns: "auto".into(),
+                proxy_host: Some("10.89.0.1".into()),
+                ..NodeRecipe::default()
+            };
             r.pkg_cache.enabled = cache;
             r.pkg_cache.dir = tmp.path().join("pkgcache").to_string_lossy().into();
             if apt_cfg {
@@ -1233,7 +1567,10 @@ mod canary_tests {
             for m in v["mounts"].as_array().into_iter().flatten() {
                 let src = std::path::Path::new(m["source"].as_str().unwrap_or("/"));
                 if src.starts_with(&ed) {
-                    assert!(src.exists(), "cache={cache} apt_cfg={apt_cfg}: {src:?} missing");
+                    assert!(
+                        src.exists(),
+                        "cache={cache} apt_cfg={apt_cfg}: {src:?} missing"
+                    );
                 }
             }
         }
@@ -1260,40 +1597,75 @@ mod canary_tests {
     /// busybox ash (the canary image shell) must parse the script: syntax errors there are exit 2 too.
     #[test]
     fn fork_script_parses_in_busybox_ash() {
-        let Ok(o) = std::process::Command::new("busybox").args(["sh", "-c", &fork_script(3, 1)]).output() else { return };
+        let Ok(o) = std::process::Command::new("busybox")
+            .args(["sh", "-c", &fork_script(3, 1)])
+            .output()
+        else {
+            return;
+        };
         let out = String::from_utf8_lossy(&o.stdout).to_string();
-        assert!(out.starts_with("FORK_START") && parse_count(&out) != u32::MAX, "{out} {}", String::from_utf8_lossy(&o.stderr));
+        assert!(
+            out.starts_with("FORK_START") && parse_count(&out) != u32::MAX,
+            "{out} {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
     }
 
     #[test]
     fn canary_pids_are_clamped_to_the_floor() {
-        let r = NodeRecipe { userns: "auto".into(), ..NodeRecipe::default() };
-        let s = canary_sandbox_spec("ct-canary-1", "img", 64 << 20, crate::gvisor::probe::criteria::PIDS_LIMIT);
-        assert_eq!(canary_spec(&r, &s, "x")["resource_limits"]["pids"]["limit"], json!(128));
+        let r = NodeRecipe {
+            userns: "auto".into(),
+            ..NodeRecipe::default()
+        };
+        let s = canary_sandbox_spec(
+            "ct-canary-1",
+            "img",
+            64 << 20,
+            crate::gvisor::probe::criteria::PIDS_LIMIT,
+        );
+        assert_eq!(
+            canary_spec(&r, &s, "x")["resource_limits"]["pids"]["limit"],
+            json!(128)
+        );
         let s = canary_sandbox_spec("ct-canary-1", "img", 64 << 20, 32);
-        assert_eq!(canary_spec(&r, &s, "x")["resource_limits"]["pids"]["limit"], json!(128), "tenant-equivalent clamp");
+        assert_eq!(
+            canary_spec(&r, &s, "x")["resource_limits"]["pids"]["limit"],
+            json!(128),
+            "tenant-equivalent clamp"
+        );
     }
 
     /// The real fork script run by the test host's sh (no pids limit, tiny loop): format parses, no fork error.
     #[test]
     fn fork_script_output_parses() {
-        let Ok(o) = std::process::Command::new("sh").arg("-c").arg(fork_script(3, 1)).output() else { return };
+        let Ok(o) = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(fork_script(3, 1))
+            .output()
+        else {
+            return;
+        };
         let out = String::from_utf8_lossy(&o.stdout).to_string();
-        assert!(parse_count(&out) >= 1 && parse_count(&out) != u32::MAX, "{out}");
+        assert!(
+            parse_count(&out) >= 1 && parse_count(&out) != u32::MAX,
+            "{out}"
+        );
         assert_eq!(parse_fork(0, &out, false), parse_count(&out));
     }
 
     #[tokio::test]
     async fn timed_out_run_is_still_cleaned_up_and_hog_maps_to_exit_minus_one() {
         let removed = std::sync::atomic::AtomicBool::new(false);
-        let r: Result<(i64, String), String> = bounded_with_cleanup(
-            Duration::from_millis(50),
-            std::future::pending(),
-            async { removed.store(true, std::sync::atomic::Ordering::SeqCst) },
-        )
-        .await;
+        let r: Result<(i64, String), String> =
+            bounded_with_cleanup(Duration::from_millis(50), std::future::pending(), async {
+                removed.store(true, std::sync::atomic::Ordering::SeqCst)
+            })
+            .await;
         assert_eq!(r, Err(CANARY_TIMEOUT.to_string()));
-        assert!(removed.load(std::sync::atomic::Ordering::SeqCst), "container must be removed after timeout");
+        assert!(
+            removed.load(std::sync::atomic::Ordering::SeqCst),
+            "container must be removed after timeout"
+        );
         assert_eq!(hog_result(r), Ok(-1)); // -> canary-mem, not canary-image
         assert_eq!(hog_result(Ok((137, String::new()))), Ok(137));
         assert_eq!(hog_result(Err("boom".into())), Err("boom".into()));
@@ -1310,14 +1682,27 @@ mod canary_tests {
 impl crate::gvisor::probe::Canary for PodmanCanary {
     async fn mem_hog(&self) -> Result<i64, String> {
         use crate::gvisor::probe::criteria as c;
-        let s = format!("x=$(head -c {} /dev/zero | tr '\\0' a); echo done", c::MEM_HOG_BYTES);
+        let s = format!(
+            "x=$(head -c {} /dev/zero | tr '\\0' a); echo done",
+            c::MEM_HOG_BYTES
+        );
         // C2: must die (137) within MEM_HOG_SECS; the deadline lives inside run_once so the canary is still removed
-        hog_result(self.run_once(&s, c::MEM_LIMIT, c::PIDS_LIMIT * 4, c::MEM_HOG_SECS).await)
+        hog_result(
+            self.run_once(&s, c::MEM_LIMIT, c::PIDS_LIMIT * 4, c::MEM_HOG_SECS)
+                .await,
+        )
     }
 
     async fn leaks(&self) -> Result<String, String> {
         use crate::gvisor::probe::criteria as c;
-        self.run_once(crate::gvisor::probe::LEAK_SCRIPT, c::MEM_LIMIT, c::PIDS_LIMIT * 4, c::LEAK_SECS).await.map(|(_, logs)| logs)
+        self.run_once(
+            crate::gvisor::probe::LEAK_SCRIPT,
+            c::MEM_LIMIT,
+            c::PIDS_LIMIT * 4,
+            c::LEAK_SECS,
+        )
+        .await
+        .map(|(_, logs)| logs)
     }
 
     async fn fork_bomb(&self) -> Result<u32, String> {
@@ -1325,7 +1710,9 @@ impl crate::gvisor::probe::Canary for PodmanCanary {
         // fork loop in a subshell (a failing fork must not abort the parent), always print a COUNT line
         // C3 (G0): the loop must never get past the cap; hitting it kills the sandbox (no COUNT line).
         let s = fork_script(c::FORK_COUNT, 30);
-        let (code, logs, oom) = self.run_once_oom(&s, c::MEM_LIMIT * 4, c::PIDS_LIMIT, c::FORK_SECS).await?;
+        let (code, logs, oom) = self
+            .run_once_oom(&s, c::MEM_LIMIT * 4, c::PIDS_LIMIT, c::FORK_SECS)
+            .await?;
         // killed by the cap -> 0 (pass); finished with count > limit or unmeasurable -> the probe reports `canary-pids`
         Ok(parse_fork(code, &logs, oom))
     }
@@ -1340,7 +1727,9 @@ mod runtime_tests {
     type Log = Arc<Mutex<Vec<String>>>;
 
     /// Minimal fake podman API on a unix socket: `h(method, path, log) -> (status, body)`; every request is logged as "METHOD path".
-    fn fake_podman(h: impl Fn(&str, &str, &Log) -> (u16, String) + Send + Sync + 'static) -> (tempfile::TempDir, PathBuf, Log) {
+    fn fake_podman(
+        h: impl Fn(&str, &str, &Log) -> (u16, String) + Send + Sync + 'static,
+    ) -> (tempfile::TempDir, PathBuf, Log) {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("p.sock");
         let l = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -1348,7 +1737,9 @@ mod runtime_tests {
         let (lg, h) = (log.clone(), Arc::new(h));
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = l.accept().await else { return };
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
                 let (lg, h) = (lg.clone(), h.clone());
                 tokio::spawn(async move {
                     let mut buf = vec![];
@@ -1366,7 +1757,11 @@ mod runtime_tests {
                     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
                     let clen: usize = head
                         .lines()
-                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
                         .unwrap_or(0);
                     while buf.len() < head_end + clen {
                         let n = s.read(&mut b).await.unwrap_or(0);
@@ -1380,7 +1775,10 @@ mod runtime_tests {
                     let p = it.next().unwrap_or_default().replace("/v5.0.0/libpod", "");
                     lg.lock().unwrap().push(format!("{m} {p}"));
                     if p == "/containers/create" {
-                        lg.lock().unwrap().push(format!("BODY {}", String::from_utf8_lossy(&buf[head_end..])));
+                        lg.lock().unwrap().push(format!(
+                            "BODY {}",
+                            String::from_utf8_lossy(&buf[head_end..])
+                        ));
                     }
                     let (st, body) = h(&m, &p, &lg);
                     let r = format!("HTTP/1.1 {st} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1399,7 +1797,11 @@ mod runtime_tests {
             std::fs::create_dir_all(d.path().join("pkgcache-cfg")).unwrap();
             d
         });
-        let mut r = NodeRecipe { gvisor_ready: true, direct_egress_ready: true, ..NodeRecipe::default() };
+        let mut r = NodeRecipe {
+            gvisor_ready: true,
+            direct_egress_ready: true,
+            ..NodeRecipe::default()
+        };
         r.pkg_cache.dir = td.path().join("pkgcache").to_string_lossy().into();
         r
     }
@@ -1419,12 +1821,23 @@ mod runtime_tests {
             l
         };
         fake_podman(move |_, p, _| {
-            let all = [("a", lab("a", None)), ("b", lab("b", Some("server"))), ("c", lab("c", Some("local")))];
+            let all = [
+                ("a", lab("a", None)),
+                ("b", lab("b", Some("server"))),
+                ("c", lab("c", Some("local"))),
+            ];
             if p.starts_with("/containers/json") {
                 return (200, Value::Array(all.iter().map(|(id, l)| json!({"Id": id, "Names": [id], "State": "running", "Labels": l})).collect()).to_string());
             }
-            match all.iter().find(|(id, _)| p.contains(&format!("/containers/{id}/json"))) {
-                Some((id, l)) => (200, json!({"Id": id, "Name": format!("/{id}"), "Config": {"Labels": l}}).to_string()),
+            match all
+                .iter()
+                .find(|(id, _)| p.contains(&format!("/containers/{id}/json")))
+            {
+                Some((id, l)) => (
+                    200,
+                    json!({"Id": id, "Name": format!("/{id}"), "Config": {"Labels": l}})
+                        .to_string(),
+                ),
                 None => (200, "{}".into()),
             }
         })
@@ -1435,16 +1848,29 @@ mod runtime_tests {
         let (_d, sock, _log) = owner_podman();
         let lp = LocalPodman::new(sock, recipe());
         let keys = |v: Vec<SandboxState>| v.into_iter().map(|s| s.key).collect::<Vec<_>>();
-        assert_eq!(keys(lp.scoped(crate::front::Owner::Server).list().await.unwrap()), vec!["a", "b"]);
-        assert_eq!(keys(lp.scoped(crate::front::Owner::Local).list().await.unwrap()), vec!["c"]);
-        assert_eq!(keys(lp.list().await.unwrap()), vec!["a", "b", "c"], "unscoped handle sees all");
+        assert_eq!(
+            keys(lp.scoped(crate::front::Owner::Server).list().await.unwrap()),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            keys(lp.scoped(crate::front::Owner::Local).list().await.unwrap()),
+            vec!["c"]
+        );
+        assert_eq!(
+            keys(lp.list().await.unwrap()),
+            vec!["a", "b", "c"],
+            "unscoped handle sees all"
+        );
     }
 
     #[tokio::test]
     async fn owner_foreign_container_is_not_found() {
         let (_d, sock, _log) = owner_podman();
         let lp = LocalPodman::new(sock, recipe());
-        let (srv, loc) = (lp.scoped(crate::front::Owner::Server), lp.scoped(crate::front::Owner::Local));
+        let (srv, loc) = (
+            lp.scoped(crate::front::Owner::Server),
+            lp.scoped(crate::front::Owner::Local),
+        );
         assert!(matches!(loc.inspect("a").await, Err(RtError::NotFound)));
         assert!(matches!(loc.inspect("b").await, Err(RtError::NotFound)));
         assert!(matches!(srv.inspect("c").await, Err(RtError::NotFound)));
@@ -1455,8 +1881,18 @@ mod runtime_tests {
     async fn owner_find_ignores_other_owner() {
         let (_d, sock, _log) = owner_podman();
         let lp = LocalPodman::new(sock, recipe());
-        assert!(lp.scoped(crate::front::Owner::Local).find("a").await.unwrap().is_none());
-        assert!(lp.scoped(crate::front::Owner::Server).find("a").await.unwrap().is_some());
+        assert!(lp
+            .scoped(crate::front::Owner::Local)
+            .find("a")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(lp
+            .scoped(crate::front::Owner::Server)
+            .find("a")
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
@@ -1466,15 +1902,33 @@ mod runtime_tests {
         let lp = LocalPodman::new(sock, recipe());
         let loc = PodmanBackend(Arc::new(lp.scoped(crate::front::Owner::Local)));
         for id in ["a", "b", "zz"] {
-            assert!(matches!(loc.open(id, 80, 24).await, Err(RtError::NotFound)), "{id}");
+            assert!(
+                matches!(loc.open(id, 80, 24).await, Err(RtError::NotFound)),
+                "{id}"
+            );
         }
-        assert!(!has(&log, "/exec"), "no exec may reach podman: {:?}", log.lock().unwrap());
+        assert!(
+            !has(&log, "/exec"),
+            "no exec may reach podman: {:?}",
+            log.lock().unwrap()
+        );
     }
 
     fn spec_for(key: &str) -> SandboxSpec {
         SandboxSpec {
-            key: key.into(), image: "img".into(), cpus: 1.0, cpu_weight: 100, memory_bytes: 64 << 20, swap_bytes: 0, pids: 32,
-            nofile: 1024, disk_bytes: 0, egress: EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None,
+            key: key.into(),
+            image: "img".into(),
+            cpus: 1.0,
+            cpu_weight: 100,
+            memory_bytes: 64 << 20,
+            swap_bytes: 0,
+            pids: 32,
+            nofile: 1024,
+            disk_bytes: 0,
+            egress: EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
         }
     }
 
@@ -1482,10 +1936,23 @@ mod runtime_tests {
     async fn owner_create_enforces_key_prefix() {
         let (_d, sock, log) = owner_podman();
         let lp = LocalPodman::new(sock, recipe());
-        let (srv, loc) = (lp.scoped(crate::front::Owner::Server), lp.scoped(crate::front::Owner::Local));
-        assert!(matches!(loc.create(&spec_for("u1-x")).await, Err(RtError::Rejected(_))));
-        assert!(matches!(srv.create(&spec_for("l-x")).await, Err(RtError::Rejected(_))));
-        assert!(!has(&log, "/containers/create") && !has(&log, "/volumes/create"), "{:?}", log.lock().unwrap());
+        let (srv, loc) = (
+            lp.scoped(crate::front::Owner::Server),
+            lp.scoped(crate::front::Owner::Local),
+        );
+        assert!(matches!(
+            loc.create(&spec_for("u1-x")).await,
+            Err(RtError::Rejected(_))
+        ));
+        assert!(matches!(
+            srv.create(&spec_for("l-x")).await,
+            Err(RtError::Rejected(_))
+        ));
+        assert!(
+            !has(&log, "/containers/create") && !has(&log, "/volumes/create"),
+            "{:?}",
+            log.lock().unwrap()
+        );
     }
 
     #[tokio::test]
@@ -1494,13 +1961,23 @@ mod runtime_tests {
         let (_d, sock, log) = fake_podman(move |_, p, _| {
             if p.starts_with("/containers/json") {
                 let l = json!({m.clone(): "true", "ct.key": "l-x", "ct.owner": "server"});
-                return (200, json!([{"Id": "old", "Names": ["l-x"], "State": "running", "Labels": l}]).to_string());
+                return (
+                    200,
+                    json!([{"Id": "old", "Names": ["l-x"], "State": "running", "Labels": l}])
+                        .to_string(),
+                );
             }
             (200, "{}".into())
         });
         let loc = LocalPodman::new(sock, recipe()).scoped(crate::front::Owner::Local);
-        assert!(matches!(loc.create(&spec_for("l-x")).await, Err(RtError::Rejected(m)) if m == "sandbox already exists"));
-        assert!(!has(&log, "/volumes/create") && !has(&log, "DELETE"), "{:?}", log.lock().unwrap());
+        assert!(
+            matches!(loc.create(&spec_for("l-x")).await, Err(RtError::Rejected(m)) if m == "sandbox already exists")
+        );
+        assert!(
+            !has(&log, "/volumes/create") && !has(&log, "DELETE"),
+            "{:?}",
+            log.lock().unwrap()
+        );
     }
 
     #[tokio::test]
@@ -1508,10 +1985,14 @@ mod runtime_tests {
         let (_d, sock, log) = fake_podman(|_, _, _| (200, "{}".into()));
         let lp = LocalPodman::new(sock, recipe());
         let loc = lp.scoped(crate::front::Owner::Local);
-        assert!(matches!(loc.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "restore-disabled: rng"));
+        assert!(
+            matches!(loc.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "restore-disabled: rng")
+        );
         // server owner keeps the old answer (hosted path untouched)
         let srv = lp.scoped(crate::front::Owner::Server);
-        assert!(matches!(srv.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "data_unsupported"));
+        assert!(
+            matches!(srv.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "data_unsupported")
+        );
         assert!(log.lock().unwrap().is_empty(), "no podman call on restore");
     }
 
@@ -1519,16 +2000,29 @@ mod runtime_tests {
     async fn restore_unscoped_owner_rejected_rng() {
         let (_d, sock, log) = fake_podman(|_, _, _| (200, "{}".into()));
         let lp = LocalPodman::new(sock, recipe());
-        assert!(matches!(lp.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "restore-disabled: rng"));
+        assert!(
+            matches!(lp.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "restore-disabled: rng")
+        );
         assert!(log.lock().unwrap().is_empty(), "no podman call on restore");
     }
 
     #[tokio::test]
     async fn owner_create_labels_container_with_its_owner() {
-        for (owner, key, want) in [(crate::front::Owner::Local, "l-k", "\"ct.owner\":\"local\""), (crate::front::Owner::Server, "u1-k", "\"ct.owner\":\"server\"")] {
+        for (owner, key, want) in [
+            (crate::front::Owner::Local, "l-k", "\"ct.owner\":\"local\""),
+            (
+                crate::front::Owner::Server,
+                "u1-k",
+                "\"ct.owner\":\"server\"",
+            ),
+        ] {
             let (_d, sock, log) = fake_podman(move |m, p, _| match (m, p) {
                 ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
-                ("POST", "/networks/create") => (200, json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]}).to_string()),
+                ("POST", "/networks/create") => (
+                    200,
+                    json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]})
+                        .to_string(),
+                ),
                 ("POST", "/containers/create") => (200, json!({"Id": "cid"}).to_string()),
                 ("GET", p) if p.starts_with("/containers/json") => (200, "[]".into()),
                 ("GET", p) if p.ends_with("/json") => (200, inspect_body("crun")),
@@ -1536,8 +2030,17 @@ mod runtime_tests {
             });
             let mut r = recipe();
             r.userns = "auto".into();
-            let _ = LocalPodman::new(sock, r).scoped(owner).create(&spec_for(key)).await;
-            let body = log.lock().unwrap().iter().find(|l| l.starts_with("BODY ")).cloned().unwrap_or_default();
+            let _ = LocalPodman::new(sock, r)
+                .scoped(owner)
+                .create(&spec_for(key))
+                .await;
+            let body = log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|l| l.starts_with("BODY "))
+                .cloned()
+                .unwrap_or_default();
             assert!(body.contains(want), "{body}");
         }
     }
@@ -1548,23 +2051,49 @@ mod runtime_tests {
 
     #[tokio::test]
     async fn start_and_restart_refuse_crun_container() {
-        let (_d, sock, log) = fake_podman(|_, p, _| if p.ends_with("/json") { (200, inspect_body("crun")) } else { (200, "{}".into()) });
+        let (_d, sock, log) = fake_podman(|_, p, _| {
+            if p.ends_with("/json") {
+                (200, inspect_body("crun"))
+            } else {
+                (200, "{}".into())
+            }
+        });
         let lp = LocalPodman::new(sock, recipe());
-        assert!(matches!(lp.start("cid").await, Err(RtError::Rejected(m)) if m == "runtime_mismatch"));
-        assert!(matches!(lp.restart("cid").await, Err(RtError::Rejected(m)) if m == "runtime_mismatch"));
-        assert!(!has(&log, "/start") && !has(&log, "/restart"), "podman start must not be called: {:?}", log.lock().unwrap());
+        assert!(
+            matches!(lp.start("cid").await, Err(RtError::Rejected(m)) if m == "runtime_mismatch")
+        );
+        assert!(
+            matches!(lp.restart("cid").await, Err(RtError::Rejected(m)) if m == "runtime_mismatch")
+        );
+        assert!(
+            !has(&log, "/start") && !has(&log, "/restart"),
+            "podman start must not be called: {:?}",
+            log.lock().unwrap()
+        );
     }
 
     #[tokio::test]
     async fn start_restart_remove_are_busy_while_key_is_being_created() {
-        let (_d, sock, log) = fake_podman(|_, p, _| if p.ends_with("/json") { (200, inspect_body(crate::gvisor::RUNTIME_NAME)) } else { (200, "{}".into()) });
+        let (_d, sock, log) = fake_podman(|_, p, _| {
+            if p.ends_with("/json") {
+                (200, inspect_body(crate::gvisor::RUNTIME_NAME))
+            } else {
+                (200, "{}".into())
+            }
+        });
         let lp = LocalPodman::new(sock, recipe());
         let g = lp.hold("k").expect("first claim");
         assert!(lp.hold("k").is_none(), "second claim of the same key");
         assert!(matches!(lp.start("cid").await, Err(RtError::Rejected(m)) if m == "busy"));
         assert!(matches!(lp.restart("cid").await, Err(RtError::Rejected(m)) if m == "busy"));
         assert!(matches!(lp.remove("cid", false).await, Err(RtError::Rejected(m)) if m == "busy"));
-        assert!(!has(&log, "POST /containers/cid/start") && !has(&log, "restart") && !has(&log, "DELETE"), "{:?}", log.lock().unwrap());
+        assert!(
+            !has(&log, "POST /containers/cid/start")
+                && !has(&log, "restart")
+                && !has(&log, "DELETE"),
+            "{:?}",
+            log.lock().unwrap()
+        );
         drop(g);
         lp.start("cid").await.unwrap();
         assert!(has(&log, "POST /containers/cid/start"));
@@ -1577,26 +2106,51 @@ mod runtime_tests {
         // create_tenant drops its LocalPodman; the guard must not leak across: covered by BusyGuard::drop
         let lp = LocalPodman::new(PathBuf::from("/nonexistent"), recipe());
         drop(lp.hold("k"));
-        assert!(lp.hold("k").is_some(), "key free again after the guard dropped");
+        assert!(
+            lp.hold("k").is_some(),
+            "key free again after the guard dropped"
+        );
     }
 
     #[tokio::test]
     async fn start_allows_tenant_runtime() {
-        let (_d, sock, log) = fake_podman(|_, p, _| if p.ends_with("/json") { (200, inspect_body(crate::gvisor::RUNTIME_NAME)) } else { (200, "{}".into()) });
+        let (_d, sock, log) = fake_podman(|_, p, _| {
+            if p.ends_with("/json") {
+                (200, inspect_body(crate::gvisor::RUNTIME_NAME))
+            } else {
+                (200, "{}".into())
+            }
+        });
         LocalPodman::new(sock, recipe()).start("cid").await.unwrap();
         assert!(has(&log, "POST /containers/cid/start"));
     }
 
     #[tokio::test]
     async fn start_allows_crun_when_test_flag() {
-        let (_d, sock, log) = fake_podman(|_, p, _| if p.ends_with("/json") { (200, inspect_body("crun")) } else { (200, "{}".into()) });
-        let r = NodeRecipe { allow_crun_for_tests: true, oci_runtime: Some("crun".into()), ..recipe() };
+        let (_d, sock, log) = fake_podman(|_, p, _| {
+            if p.ends_with("/json") {
+                (200, inspect_body("crun"))
+            } else {
+                (200, "{}".into())
+            }
+        });
+        let r = NodeRecipe {
+            allow_crun_for_tests: true,
+            oci_runtime: Some("crun".into()),
+            ..recipe()
+        };
         LocalPodman::new(sock, r).start("cid").await.unwrap();
         assert!(has(&log, "POST /containers/cid/start"));
     }
 
     async fn start_refused(rt: &'static str, r: NodeRecipe) -> bool {
-        let (_d, sock, log) = fake_podman(move |_, p, _| if p.ends_with("/json") { (200, inspect_body(rt)) } else { (200, "{}".into()) });
+        let (_d, sock, log) = fake_podman(move |_, p, _| {
+            if p.ends_with("/json") {
+                (200, inspect_body(rt))
+            } else {
+                (200, "{}".into())
+            }
+        });
         let res = LocalPodman::new(sock, r).start("cid").await;
         let refused = matches!(res, Err(RtError::Rejected(_)));
         assert_eq!(refused, !has(&log, "POST /containers/cid/start"), "{res:?}");
@@ -1606,53 +2160,161 @@ mod runtime_tests {
     /// Policy revoked after create: a crun container must not start without allow_unsafe, with or without gvisor_ready.
     #[tokio::test]
     async fn start_refuses_crun_container_when_not_in_allowed_set() {
-        assert!(start_refused("crun", NodeRecipe { gvisor_ready: false, ..recipe() }).await);
-        assert!(start_refused("crun", NodeRecipe { gvisor_ready: true, ..recipe() }).await);
-        assert!(!start_refused("crun", NodeRecipe { gvisor_ready: false, allow_unsafe_crun: true, ..recipe() }).await);
+        assert!(
+            start_refused(
+                "crun",
+                NodeRecipe {
+                    gvisor_ready: false,
+                    ..recipe()
+                }
+            )
+            .await
+        );
+        assert!(
+            start_refused(
+                "crun",
+                NodeRecipe {
+                    gvisor_ready: true,
+                    ..recipe()
+                }
+            )
+            .await
+        );
+        assert!(
+            !start_refused(
+                "crun",
+                NodeRecipe {
+                    gvisor_ready: false,
+                    allow_unsafe_crun: true,
+                    ..recipe()
+                }
+            )
+            .await
+        );
     }
 
     #[tokio::test]
     async fn start_allows_ext_and_runsc_containers_in_allowed_set() {
         use ctcommon::isolation::IsolationLevel as L;
-        let ext = crate::runtime_ext::RegisteredRuntime { name: "x".into(), path: "/state/runtimes/x/a/x".into(), args: vec![], verified: L::Gvisor };
-        let r = NodeRecipe { gvisor_ready: true, ext_runtimes: vec![ext.clone()], ..recipe() };
+        let ext = crate::runtime_ext::RegisteredRuntime {
+            name: "x".into(),
+            path: "/state/runtimes/x/a/x".into(),
+            args: vec![],
+            verified: L::Gvisor,
+        };
+        let r = NodeRecipe {
+            gvisor_ready: true,
+            ext_runtimes: vec![ext.clone()],
+            ..recipe()
+        };
         assert!(!start_refused("/state/runtimes/x/a/x", r).await);
-        let low = crate::runtime_ext::RegisteredRuntime { verified: L::None, ..ext };
-        let r = NodeRecipe { gvisor_ready: true, ext_runtimes: vec![low], ..recipe() };
+        let low = crate::runtime_ext::RegisteredRuntime {
+            verified: L::None,
+            ..ext
+        };
+        let r = NodeRecipe {
+            gvisor_ready: true,
+            ext_runtimes: vec![low],
+            ..recipe()
+        };
         assert!(start_refused("/state/runtimes/x/a/x", r).await);
-        assert!(!start_refused(GVISOR_RUNTIME, NodeRecipe { gvisor_ready: true, ..recipe() }).await);
-        assert!(start_refused(GVISOR_RUNTIME, NodeRecipe { gvisor_ready: false, ..recipe() }).await);
+        assert!(
+            !start_refused(
+                GVISOR_RUNTIME,
+                NodeRecipe {
+                    gvisor_ready: true,
+                    ..recipe()
+                }
+            )
+            .await
+        );
+        assert!(
+            start_refused(
+                GVISOR_RUNTIME,
+                NodeRecipe {
+                    gvisor_ready: false,
+                    ..recipe()
+                }
+            )
+            .await
+        );
     }
 
     #[tokio::test]
     async fn start_allows_test_flag_without_pinned_runtime() {
-        let r = NodeRecipe { allow_crun_for_tests: true, oci_runtime: None, ..recipe() };
+        let r = NodeRecipe {
+            allow_crun_for_tests: true,
+            oci_runtime: None,
+            ..recipe()
+        };
         assert!(!start_refused("crun", r).await);
     }
 
     #[test]
     fn allowed_set_excludes_ext_with_args_and_floor_above_gvisor_drops_runsc() {
         use ctcommon::isolation::IsolationLevel as L;
-        let ext = crate::runtime_ext::RegisteredRuntime { name: "x".into(), path: "/state/runtimes/x/a/x".into(), args: vec!["--a".into()], verified: L::Gvisor };
-        let r = NodeRecipe { gvisor_ready: true, ext_runtimes: vec![ext], ..recipe() };
+        let ext = crate::runtime_ext::RegisteredRuntime {
+            name: "x".into(),
+            path: "/state/runtimes/x/a/x".into(),
+            args: vec!["--a".into()],
+            verified: L::Gvisor,
+        };
+        let r = NodeRecipe {
+            gvisor_ready: true,
+            ext_runtimes: vec![ext],
+            ..recipe()
+        };
         assert_eq!(allowed_runtimes(&r), vec![GVISOR_RUNTIME.to_string()]);
-        let r = NodeRecipe { gvisor_ready: true, min_isolation: L::Microvm, ..recipe() };
+        let r = NodeRecipe {
+            gvisor_ready: true,
+            min_isolation: L::Microvm,
+            ..recipe()
+        };
         assert!(allowed_runtimes(&r).is_empty());
     }
 
     #[tokio::test]
     async fn restart_uses_allowed_set_and_unpause_checks_runtime() {
-        let rec = |rt: &'static str| fake_podman(move |_, p, _| if p.ends_with("/json") { (200, inspect_body(rt)) } else { (200, "{}".into()) });
+        let rec = |rt: &'static str| {
+            fake_podman(move |_, p, _| {
+                if p.ends_with("/json") {
+                    (200, inspect_body(rt))
+                } else {
+                    (200, "{}".into())
+                }
+            })
+        };
         let (_d, sock, log) = rec("crun");
-        let lp = LocalPodman::new(sock, NodeRecipe { gvisor_ready: true, ..recipe() });
-        assert!(matches!(lp.restart("cid").await, Err(RtError::Rejected(m)) if m == "runtime_mismatch"));
-        assert!(matches!(lp.unpause("cid").await, Err(RtError::Rejected(m)) if m == "runtime_mismatch"));
-        assert!(!has(&log, "POST /containers/cid/restart") && !has(&log, "POST /containers/cid/unpause"));
+        let lp = LocalPodman::new(
+            sock,
+            NodeRecipe {
+                gvisor_ready: true,
+                ..recipe()
+            },
+        );
+        assert!(
+            matches!(lp.restart("cid").await, Err(RtError::Rejected(m)) if m == "runtime_mismatch")
+        );
+        assert!(
+            matches!(lp.unpause("cid").await, Err(RtError::Rejected(m)) if m == "runtime_mismatch")
+        );
+        assert!(
+            !has(&log, "POST /containers/cid/restart")
+                && !has(&log, "POST /containers/cid/unpause")
+        );
         let (_d, sock, log) = rec(GVISOR_RUNTIME);
-        let lp = LocalPodman::new(sock, NodeRecipe { gvisor_ready: true, ..recipe() });
+        let lp = LocalPodman::new(
+            sock,
+            NodeRecipe {
+                gvisor_ready: true,
+                ..recipe()
+            },
+        );
         lp.restart("cid").await.unwrap();
         lp.unpause("cid").await.unwrap();
-        assert!(has(&log, "POST /containers/cid/restart") && has(&log, "POST /containers/cid/unpause"));
+        assert!(
+            has(&log, "POST /containers/cid/restart") && has(&log, "POST /containers/cid/unpause")
+        );
     }
 
     /// A late probe PASS (`set_gvisor`) must open the REAL `create` path of a node that started with a failed probe.
@@ -1665,20 +2327,40 @@ mod runtime_tests {
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
-            key: "k".into(), image: "img".into(), cpus: 1.0, cpu_weight: 100, memory_bytes: 64 << 20, swap_bytes: 0, pids: 32,
-            nofile: 1024, disk_bytes: 0, egress: EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None,
+            key: "k".into(),
+            image: "img".into(),
+            cpus: 1.0,
+            cpu_weight: 100,
+            memory_bytes: 64 << 20,
+            swap_bytes: 0,
+            pids: 32,
+            nofile: 1024,
+            disk_bytes: 0,
+            egress: EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
         r.gvisor_ready = false;
         let lp = LocalPodman::new(sock, r.clone());
-        assert!(matches!(lp.create(&s).await, Err(RtError::Rejected(m)) if m == "isolation_below_floor"));
+        assert!(
+            matches!(lp.create(&s).await, Err(RtError::Rejected(m)) if m == "isolation_below_floor")
+        );
         assert!(!has(&log, "POST /containers/create"));
         r.gvisor_ready = true;
         lp.set_gvisor(&r);
         let res = lp.create(&s).await;
-        assert!(!matches!(&res, Err(RtError::Rejected(m)) if m == "isolation_below_floor"), "{res:?}");
-        assert!(has(&log, "POST /containers/create") || has(&log, "/networks/create"), "{:?}", log.lock().unwrap());
+        assert!(
+            !matches!(&res, Err(RtError::Rejected(m)) if m == "isolation_below_floor"),
+            "{res:?}"
+        );
+        assert!(
+            has(&log, "POST /containers/create") || has(&log, "/networks/create"),
+            "{:?}",
+            log.lock().unwrap()
+        );
     }
 
     /// ctmgr-0026: self-host (gateway_guard) with no nft applier must refuse a networked sandbox before any container exists.
@@ -1687,42 +2369,99 @@ mod runtime_tests {
         let (_d, sock, log) = fake_podman(|m, p, _| match (m, p) {
             ("GET", p) if p.contains("/images/") => (200, "".into()),
             ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
-            ("POST", "/networks/create") => (200, json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]}).to_string()),
+            ("POST", "/networks/create") => (
+                200,
+                json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]}).to_string(),
+            ),
             ("GET", p) if p.starts_with("/containers/json") => (200, "[]".into()),
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
-            key: "k".into(), image: "img".into(), cpus: 1.0, cpu_weight: 100, memory_bytes: 64 << 20, swap_bytes: 0, pids: 32,
-            nofile: 1024, disk_bytes: 0, egress: EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None,
+            key: "k".into(),
+            image: "img".into(),
+            cpus: 1.0,
+            cpu_weight: 100,
+            memory_bytes: 64 << 20,
+            swap_bytes: 0,
+            pids: 32,
+            nofile: 1024,
+            disk_bytes: 0,
+            egress: EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
         r.gateway_guard = true;
-        let gate = Arc::new(crate::wire::Egress::new(r.clone(), Default::default(), None));
+        let gate = Arc::new(crate::wire::Egress::new(
+            r.clone(),
+            Default::default(),
+            None,
+        ));
         let lp = LocalPodman::new(sock, r).with_gate(gate);
         let res = lp.create(&s).await;
-        assert!(matches!(&res, Err(RtError::Rejected(m)) if m == "gateway-guard"), "{res:?}");
-        assert!(!has(&log, "POST /containers/create"), "{:?}", log.lock().unwrap());
+        assert!(
+            matches!(&res, Err(RtError::Rejected(m)) if m == "gateway-guard"),
+            "{res:?}"
+        );
+        assert!(
+            !has(&log, "POST /containers/create"),
+            "{:?}",
+            log.lock().unwrap()
+        );
     }
 
     async fn create_with_crun(vol_exists: bool) -> (RtResult<String>, Log) {
         let (_d, sock, log) = fake_podman(move |m, p, lg| {
-            let created = lg.lock().unwrap().iter().any(|l| l == "POST /containers/create") && !lg.lock().unwrap().iter().any(|l| l.starts_with("DELETE /containers/cid"));
+            let created = lg
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "POST /containers/create")
+                && !lg
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.starts_with("DELETE /containers/cid"));
             match (m, p) {
                 ("GET", p) if p.contains("/images/") => (200, "".into()),
-                ("GET", p) if p.contains("/volumes/") => (if vol_exists { 200 } else { 404 }, "{}".into()),
-                ("POST", "/networks/create") => (200, json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]}).to_string()),
-                ("POST", "/containers/create") => (200, json!({"Id": "cid"}).to_string()),
-                ("GET", p) if p.starts_with("/containers/json") => {
-                    (200, if created { json!([{"Id": "cid", "Names": ["k"], "State": "created", "Labels": {}}]).to_string() } else { "[]".into() })
+                ("GET", p) if p.contains("/volumes/") => {
+                    (if vol_exists { 200 } else { 404 }, "{}".into())
                 }
+                ("POST", "/networks/create") => (
+                    200,
+                    json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]})
+                        .to_string(),
+                ),
+                ("POST", "/containers/create") => (200, json!({"Id": "cid"}).to_string()),
+                ("GET", p) if p.starts_with("/containers/json") => (
+                    200,
+                    if created {
+                        json!([{"Id": "cid", "Names": ["k"], "State": "created", "Labels": {}}])
+                            .to_string()
+                    } else {
+                        "[]".into()
+                    },
+                ),
                 ("GET", p) if p.ends_with("/json") => (200, inspect_body("crun")),
                 _ => (200, "{}".into()),
             }
         });
         let s = SandboxSpec {
-            key: "k".into(), image: "img".into(), cpus: 1.0, cpu_weight: 100, memory_bytes: 64 << 20, swap_bytes: 0, pids: 32,
-            nofile: 1024, disk_bytes: 0, egress: EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None,
+            key: "k".into(),
+            image: "img".into(),
+            cpus: 1.0,
+            cpu_weight: 100,
+            memory_bytes: 64 << 20,
+            swap_bytes: 0,
+            pids: 32,
+            nofile: 1024,
+            disk_bytes: 0,
+            egress: EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -1732,7 +2471,11 @@ mod runtime_tests {
 
     /// Create under the tenant runtime whose userns range is `target` (uid, gid; None = inspect has no map);
     /// `volumes_dir` is a tempdir whose `_data` is owned by the test user.
-    async fn create_tenant(vol_exists: bool, marker: Option<&str>, target: Option<(u32, u32)>) -> (RtResult<String>, Log, tempfile::TempDir) {
+    async fn create_tenant(
+        vol_exists: bool,
+        marker: Option<&str>,
+        target: Option<(u32, u32)>,
+    ) -> (RtResult<String>, Log, tempfile::TempDir) {
         let vd = tempfile::tempdir().unwrap();
         let vol = names("k").1;
         std::fs::create_dir_all(vd.path().join(&vol).join("_data")).unwrap();
@@ -1741,12 +2484,18 @@ mod runtime_tests {
         }
         let (_d, sock, log) = fake_podman(move |m, p, _| match (m, p) {
             ("GET", p) if p.contains("/images/") => (200, "".into()),
-            ("GET", p) if p.contains("/volumes/") => (if vol_exists { 200 } else { 404 }, "{}".into()),
-            ("POST", "/networks/create") => (200, json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]}).to_string()),
+            ("GET", p) if p.contains("/volumes/") => {
+                (if vol_exists { 200 } else { 404 }, "{}".into())
+            }
+            ("POST", "/networks/create") => (
+                200,
+                json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]}).to_string(),
+            ),
             ("POST", "/containers/create") => (200, json!({"Id": "cid"}).to_string()),
             ("GET", p) if p.starts_with("/containers/json") => (200, "[]".into()),
             ("GET", p) if p.ends_with("/json") => {
-                let mut v: Value = serde_json::from_str(&inspect_body(crate::gvisor::RUNTIME_NAME)).unwrap();
+                let mut v: Value =
+                    serde_json::from_str(&inspect_body(crate::gvisor::RUNTIME_NAME)).unwrap();
                 if let Some((u, g)) = target {
                     v["HostConfig"] = json!({"IDMappings": {"UidMap": [format!("0:{u}:1024")], "GidMap": [format!("0:{g}:1024")]}});
                 }
@@ -1755,8 +2504,19 @@ mod runtime_tests {
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
-            key: "k".into(), image: "img".into(), cpus: 1.0, cpu_weight: 100, memory_bytes: 64 << 20, swap_bytes: 0, pids: 32,
-            nofile: 1024, disk_bytes: 0, egress: EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None,
+            key: "k".into(),
+            image: "img".into(),
+            cpus: 1.0,
+            cpu_weight: 100,
+            memory_bytes: 64 << 20,
+            swap_bytes: 0,
+            pids: 32,
+            nofile: 1024,
+            disk_bytes: 0,
+            egress: EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -1767,11 +2527,16 @@ mod runtime_tests {
     }
 
     /// Create with `[disk_quota]` on: helper answers via `reply`; root_in_node = a tempdir holding volumes + overlay.
-    async fn create_dq(reply: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> (RtResult<String>, Log, Vec<String>) {
+    async fn create_dq(
+        reply: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> (RtResult<String>, Log, Vec<String>) {
         create_dq_bytes(reply, 777).await
     }
 
-    async fn create_dq_bytes(reply: impl Fn(&str) -> Option<String> + Send + Sync + 'static, disk_bytes: u64) -> (RtResult<String>, Log, Vec<String>) {
+    async fn create_dq_bytes(
+        reply: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+        disk_bytes: u64,
+    ) -> (RtResult<String>, Log, Vec<String>) {
         let root = tempfile::tempdir().unwrap();
         let vols = root.path().join("storage/volumes");
         std::fs::create_dir_all(vols.join(names("k").1).join("_data")).unwrap();
@@ -1780,27 +2545,46 @@ mod runtime_tests {
         let (_d, sock, log) = fake_podman(move |m, p, _| match (m, p) {
             ("GET", p) if p.contains("/images/") => (200, "".into()),
             ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
-            ("POST", "/networks/create") => (200, json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]}).to_string()),
+            ("POST", "/networks/create") => (
+                200,
+                json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]}).to_string(),
+            ),
             ("POST", "/containers/create") => (200, json!({"Id": "cid"}).to_string()),
             ("GET", p) if p.starts_with("/containers/json") => (200, "[]".into()),
             ("GET", p) if p.ends_with("/json") => {
-                let mut v: Value = serde_json::from_str(&inspect_body(crate::gvisor::RUNTIME_NAME)).unwrap();
-                v["HostConfig"] = json!({"IDMappings": {"UidMap": ["0:5000:1024"], "GidMap": ["0:6000:1024"]}});
+                let mut v: Value =
+                    serde_json::from_str(&inspect_body(crate::gvisor::RUNTIME_NAME)).unwrap();
+                v["HostConfig"] =
+                    json!({"IDMappings": {"UidMap": ["0:5000:1024"], "GidMap": ["0:6000:1024"]}});
                 v["GraphDriver"] = json!({"Data": {"UpperDir": upper.to_string_lossy()}});
                 (200, v.to_string())
             }
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
-            key: "k".into(), image: "img".into(), cpus: 1.0, cpu_weight: 100, memory_bytes: 64 << 20, swap_bytes: 0, pids: 32,
-            nofile: 1024, disk_bytes, egress: EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None,
+            key: "k".into(),
+            image: "img".into(),
+            cpus: 1.0,
+            cpu_weight: 100,
+            memory_bytes: 64 << 20,
+            swap_bytes: 0,
+            pids: 32,
+            nofile: 1024,
+            disk_bytes,
+            egress: EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
         r.volumes_dir = vols;
         r.pkg_cache.dir = root.path().join("ctnode/pkgcache").to_string_lossy().into();
         std::fs::create_dir_all(root.path().join("ctnode/pkgcache-cfg")).unwrap();
-        r.disk_quota = crate::disk_quota::DiskQuotaCfg { socket: Some(hsock), root_in_node: root.path().to_path_buf() };
+        r.disk_quota = crate::disk_quota::DiskQuotaCfg {
+            socket: Some(hsock),
+            root_in_node: root.path().to_path_buf(),
+        };
         let res = LocalPodman::new(sock, r).create(&s).await;
         let reqs = seen.lock().unwrap().clone();
         (res, log, reqs)
@@ -1810,13 +2594,25 @@ mod runtime_tests {
     async fn create_with_disk_quota_sets_volume_and_upper_with_one_project() {
         let (res, log, reqs) = create_dq(|_| Some(r#"{"ok":true}"#.into())).await;
         res.unwrap();
-        let sets: Vec<Value> = reqs.iter().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|v| v["op"] == "set").collect();
+        let sets: Vec<Value> = reqs
+            .iter()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["op"] == "set")
+            .collect();
         assert_eq!(sets.len(), 3, "{reqs:?}");
         let pid = crate::disk_quota::project_id("k");
-        assert!(sets.iter().all(|v| v["project"] == pid && v["bytes"] == 777));
-        assert_eq!(sets[0]["rel"], "ctnode/sandbox-etc/k", "etc dir is tagged first, before its files exist");
+        assert!(sets
+            .iter()
+            .all(|v| v["project"] == pid && v["bytes"] == 777));
+        assert_eq!(
+            sets[0]["rel"], "ctnode/sandbox-etc/k",
+            "etc dir is tagged first, before its files exist"
+        );
         let sets = &sets[1..];
-        assert_eq!(sets[0]["rel"], format!("storage/volumes/{}/_data", names("k").1));
+        assert_eq!(
+            sets[0]["rel"],
+            format!("storage/volumes/{}/_data", names("k").1)
+        );
         // parent of UpperDir (holds diff AND work): XFS refuses cross-project renames (EXDEV) for overlay copy-up/whiteouts
         assert_eq!(sets[1]["rel"], "storage/overlay/x");
         assert!(has(&log, "POST /containers/cid/start"));
@@ -1826,13 +2622,19 @@ mod runtime_tests {
     async fn reapply_sets_unconfirmed_keys_once_and_skips_busy_ones() {
         let root = tempfile::tempdir().unwrap();
         let upper = root.path().join("storage/overlay/x/diff");
-        let (_h, hsock, seen) = crate::disk_quota::tests::fake_helper(|_| Some(r#"{"ok":true}"#.into()));
+        let (_h, hsock, seen) =
+            crate::disk_quota::tests::fake_helper(|_| Some(r#"{"ok":true}"#.into()));
         let l = NodeRecipe::default().managed_label;
         let labels = json!({l.clone(): "true", "ct.key": "k", "ct.disk": "777"});
         let (_d, sock, _log) = fake_podman(move |m, p, _| match (m, p) {
-            ("GET", p) if p.starts_with("/containers/json") => (200, json!([{"Id": "cid", "Names": ["k"], "State": "running", "Labels": labels}]).to_string()),
+            ("GET", p) if p.starts_with("/containers/json") => (
+                200,
+                json!([{"Id": "cid", "Names": ["k"], "State": "running", "Labels": labels}])
+                    .to_string(),
+            ),
             ("GET", p) if p.ends_with("/json") => {
-                let mut v: Value = serde_json::from_str(&inspect_body(crate::gvisor::RUNTIME_NAME)).unwrap();
+                let mut v: Value =
+                    serde_json::from_str(&inspect_body(crate::gvisor::RUNTIME_NAME)).unwrap();
                 v["GraphDriver"] = json!({"Data": {"UpperDir": upper.to_string_lossy()}});
                 (200, v.to_string())
             }
@@ -1840,9 +2642,18 @@ mod runtime_tests {
         });
         let mut r = recipe();
         r.volumes_dir = root.path().join("storage/volumes");
-        r.disk_quota = crate::disk_quota::DiskQuotaCfg { socket: Some(hsock), root_in_node: root.path().to_path_buf() };
+        r.disk_quota = crate::disk_quota::DiskQuotaCfg {
+            socket: Some(hsock),
+            root_in_node: root.path().to_path_buf(),
+        };
         let lp = LocalPodman::new(sock, r);
-        let sets = || seen.lock().unwrap().iter().filter(|l| l.contains("\"set\"")).count();
+        let sets = || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains("\"set\""))
+                .count()
+        };
         let guard = lp.hold("k").unwrap();
         lp.reapply_disk_quota().await;
         assert_eq!(sets(), 0, "busy key skipped");
@@ -1858,13 +2669,19 @@ mod runtime_tests {
     async fn reapply_also_tags_existing_etc_dir_with_same_project() {
         let root = tempfile::tempdir().unwrap();
         let upper = root.path().join("storage/overlay/x/diff");
-        let (_h, hsock, seen) = crate::disk_quota::tests::fake_helper(|_| Some(r#"{"ok":true}"#.into()));
+        let (_h, hsock, seen) =
+            crate::disk_quota::tests::fake_helper(|_| Some(r#"{"ok":true}"#.into()));
         let l = NodeRecipe::default().managed_label;
         let labels = json!({l.clone(): "true", "ct.key": "k", "ct.disk": "777"});
         let (_d, sock, _log) = fake_podman(move |m, p, _| match (m, p) {
-            ("GET", p) if p.starts_with("/containers/json") => (200, json!([{"Id": "cid", "Names": ["k"], "State": "running", "Labels": labels}]).to_string()),
+            ("GET", p) if p.starts_with("/containers/json") => (
+                200,
+                json!([{"Id": "cid", "Names": ["k"], "State": "running", "Labels": labels}])
+                    .to_string(),
+            ),
             ("GET", p) if p.ends_with("/json") => {
-                let mut v: Value = serde_json::from_str(&inspect_body(crate::gvisor::RUNTIME_NAME)).unwrap();
+                let mut v: Value =
+                    serde_json::from_str(&inspect_body(crate::gvisor::RUNTIME_NAME)).unwrap();
                 v["GraphDriver"] = json!({"Data": {"UpperDir": upper.to_string_lossy()}});
                 (200, v.to_string())
             }
@@ -1874,29 +2691,64 @@ mod runtime_tests {
         r.volumes_dir = root.path().join("storage/volumes");
         r.pkg_cache.dir = root.path().join("ctnode/pkgcache").to_string_lossy().into();
         std::fs::create_dir_all(root.path().join("ctnode/pkgcache-cfg")).unwrap();
-        r.disk_quota = crate::disk_quota::DiskQuotaCfg { socket: Some(hsock), root_in_node: root.path().to_path_buf() };
+        r.disk_quota = crate::disk_quota::DiskQuotaCfg {
+            socket: Some(hsock),
+            root_in_node: root.path().to_path_buf(),
+        };
         std::fs::create_dir_all(etc_dir(&r, "k")).unwrap();
         LocalPodman::new(sock, r).reapply_disk_quota().await;
-        let sets: Vec<Value> = seen.lock().unwrap().iter().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|v| v["op"] == "set").collect();
+        let sets: Vec<Value> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["op"] == "set")
+            .collect();
         assert_eq!(sets.len(), 3, "{sets:?}");
         assert_eq!(sets[2]["rel"], "ctnode/sandbox-etc/k");
-        assert!(sets.iter().all(|v| v["project"] == sets[0]["project"] && v["bytes"] == 777));
+        assert!(sets
+            .iter()
+            .all(|v| v["project"] == sets[0]["project"] && v["bytes"] == 777));
     }
 
     #[tokio::test]
     async fn create_with_zero_disk_bytes_fails_closed() {
         let (res, log, reqs) = create_dq_bytes(|_| Some(r#"{"ok":true}"#.into()), 0).await;
-        assert!(matches!(&res, Err(RtError::Unavailable(m)) if m.contains("disk quota") && m.contains(">= 1")), "{res:?}");
+        assert!(
+            matches!(&res, Err(RtError::Unavailable(m)) if m.contains("disk quota") && m.contains(">= 1")),
+            "{res:?}"
+        );
         assert!(reqs.iter().all(|l| !l.contains("\"set\"")), "{reqs:?}");
-        assert!(!has(&log, "POST /containers/cid/start"), "{:?}", log.lock().unwrap());
+        assert!(
+            !has(&log, "POST /containers/cid/start"),
+            "{:?}",
+            log.lock().unwrap()
+        );
     }
 
     #[tokio::test]
     async fn create_with_disk_quota_fails_closed_on_helper_error() {
-        let (res, log, reqs) = create_dq(|l| Some(if l.contains("clear") { r#"{"ok":true}"#.into() } else { r#"{"ok":false,"err":"boom"}"#.into() })).await;
-        assert!(matches!(&res, Err(RtError::Unavailable(m)) if m.contains("disk quota") && m.contains("boom")), "{res:?}");
-        assert!(!has(&log, "POST /containers/cid/start"), "{:?}", log.lock().unwrap());
-        assert!(reqs.iter().any(|l| l.contains("\"clear\"")), "rollback releases the project: {reqs:?}");
+        let (res, log, reqs) = create_dq(|l| {
+            Some(if l.contains("clear") {
+                r#"{"ok":true}"#.into()
+            } else {
+                r#"{"ok":false,"err":"boom"}"#.into()
+            })
+        })
+        .await;
+        assert!(
+            matches!(&res, Err(RtError::Unavailable(m)) if m.contains("disk quota") && m.contains("boom")),
+            "{res:?}"
+        );
+        assert!(
+            !has(&log, "POST /containers/cid/start"),
+            "{:?}",
+            log.lock().unwrap()
+        );
+        assert!(
+            reqs.iter().any(|l| l.contains("\"clear\"")),
+            "rollback releases the project: {reqs:?}"
+        );
     }
 
     fn me() -> (u32, u32) {
@@ -1907,7 +2759,10 @@ mod runtime_tests {
     }
 
     fn marker_of(vd: &tempfile::TempDir) -> String {
-        std::fs::read_to_string(vd.path().join(names("k").1).join(WORK_MARKER)).unwrap().trim().to_string()
+        std::fs::read_to_string(vd.path().join(names("k").1).join(WORK_MARKER))
+            .unwrap()
+            .trim()
+            .to_string()
     }
 
     #[tokio::test]
@@ -1921,7 +2776,11 @@ mod runtime_tests {
     async fn recreate_in_same_range_starts_without_shift() {
         let (res, log, vd) = create_tenant(true, Some("base 5000 6000"), Some((5000, 6000))).await;
         res.unwrap();
-        assert!(has(&log, "POST /containers/cid/start"), "{:?}", log.lock().unwrap());
+        assert!(
+            has(&log, "POST /containers/cid/start"),
+            "{:?}",
+            log.lock().unwrap()
+        );
         assert_eq!(marker_of(&vd), "base 5000 6000");
     }
 
@@ -1936,7 +2795,12 @@ mod runtime_tests {
     async fn recreate_in_another_range_shifts_then_records_base_then_starts() {
         let (u, g) = me();
         // old range elsewhere, files already in the target range: the walk runs, nothing needs chown (works without root)
-        let (res, log, vd) = create_tenant(true, Some(&format!("base {} {}", u + 5000, g + 5000)), Some((u, g))).await;
+        let (res, log, vd) = create_tenant(
+            true,
+            Some(&format!("base {} {}", u + 5000, g + 5000)),
+            Some((u, g)),
+        )
+        .await;
         res.unwrap();
         assert!(has(&log, "POST /containers/cid/start"));
         assert_eq!(marker_of(&vd), format!("base {u} {g}"));
@@ -1954,16 +2818,31 @@ mod runtime_tests {
     #[tokio::test]
     async fn overlapping_ranges_are_refused() {
         let (u, g) = me();
-        let (res, log, vd) = create_tenant(true, Some(&format!("base {} {}", u + 10, g + 10)), Some((u, g))).await;
+        let (res, log, vd) = create_tenant(
+            true,
+            Some(&format!("base {} {}", u + 10, g + 10)),
+            Some((u, g)),
+        )
+        .await;
         assert!(res.is_err(), "{res:?}");
         assert!(!has(&log, "/start"));
-        assert_eq!(marker_of(&vd), format!("base {} {}", u + 10, g + 10), "marker untouched");
+        assert_eq!(
+            marker_of(&vd),
+            format!("base {} {}", u + 10, g + 10),
+            "marker untouched"
+        );
     }
 
     #[tokio::test]
     async fn pending_marker_is_resumed_to_the_new_range() {
         let (u, g) = me();
-        let m = format!("pending {} {} {} {}", u + 5000, g + 5000, u + 9000, g + 9000);
+        let m = format!(
+            "pending {} {} {} {}",
+            u + 5000,
+            g + 5000,
+            u + 9000,
+            g + 9000
+        );
         let (res, log, vd) = create_tenant(true, Some(&m), Some((u, g))).await;
         res.unwrap();
         assert!(has(&log, "/start"));
@@ -1976,10 +2855,18 @@ mod runtime_tests {
         if u == 0 {
             return; // root can chown anywhere: nothing fails
         }
-        let (res, log, vd) = create_tenant(true, Some(&format!("base {u} {g}")), Some((u + 5000, g + 5000))).await;
+        let (res, log, vd) = create_tenant(
+            true,
+            Some(&format!("base {u} {g}")),
+            Some((u + 5000, g + 5000)),
+        )
+        .await;
         assert!(res.is_err(), "{res:?}");
         assert!(!has(&log, "/start"));
-        assert_eq!(marker_of(&vd), format!("pending {u} {g} {} {}", u + 5000, g + 5000));
+        assert_eq!(
+            marker_of(&vd),
+            format!("pending {u} {g} {} {}", u + 5000, g + 5000)
+        );
     }
 
     #[tokio::test]
@@ -1992,10 +2879,21 @@ mod runtime_tests {
     #[tokio::test]
     async fn create_with_wrong_runtime_rolls_back_new_volume() {
         let (res, log) = create_with_crun(false).await;
-        assert!(res.is_err(), "wrong runtime after create must fail: {res:?}");
+        assert!(
+            res.is_err(),
+            "wrong runtime after create must fail: {res:?}"
+        );
         assert!(!has(&log, "/start"), "{:?}", log.lock().unwrap());
-        assert!(has(&log, "DELETE /containers/cid"), "{:?}", log.lock().unwrap());
-        assert!(has(&log, &format!("DELETE /volumes/{}", names("k").1)), "new volume must go: {:?}", log.lock().unwrap());
+        assert!(
+            has(&log, "DELETE /containers/cid"),
+            "{:?}",
+            log.lock().unwrap()
+        );
+        assert!(
+            has(&log, &format!("DELETE /volumes/{}", names("k").1)),
+            "new volume must go: {:?}",
+            log.lock().unwrap()
+        );
     }
 
     #[tokio::test]
@@ -2003,7 +2901,11 @@ mod runtime_tests {
         let (res, log) = create_with_crun(true).await;
         assert!(res.is_err());
         assert!(has(&log, "DELETE /containers/cid"));
-        assert!(!has(&log, "DELETE /volumes/"), "existing volume must be kept: {:?}", log.lock().unwrap());
+        assert!(
+            !has(&log, "DELETE /volumes/"),
+            "existing volume must be kept: {:?}",
+            log.lock().unwrap()
+        );
     }
 
     /// Fake podman with an upgradable exec start: logs "METHOD path body" and captures raw stdin bytes (`n` expected).
@@ -2012,7 +2914,11 @@ mod runtime_tests {
     }
 
     /// `running`: `State.Running` reported by inspect (None = no State block).
-    fn fake_exec_state(exit: i64, n: usize, running: Option<bool>) -> (tempfile::TempDir, PathBuf, Log, Arc<Mutex<Vec<u8>>>) {
+    fn fake_exec_state(
+        exit: i64,
+        n: usize,
+        running: Option<bool>,
+    ) -> (tempfile::TempDir, PathBuf, Log, Arc<Mutex<Vec<u8>>>) {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("p.sock");
         let l = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -2021,7 +2927,9 @@ mod runtime_tests {
         let (lg, si) = (log.clone(), stdin.clone());
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = l.accept().await else { return };
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
                 let (lg, si) = (lg.clone(), si.clone());
                 tokio::spawn(async move {
                     let mut buf = vec![];
@@ -2039,7 +2947,11 @@ mod runtime_tests {
                     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
                     let clen: usize = head
                         .lines()
-                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
                         .unwrap_or(0);
                     while buf.len() < head_end + clen {
                         let k = s.read(&mut b).await.unwrap_or(0);
@@ -2071,7 +2983,9 @@ mod runtime_tests {
                     } else if p.starts_with("/exec/") {
                         (200, json!({"Running": false, "ExitCode": exit}).to_string())
                     } else if p.ends_with("/json") {
-                        let mut v: Value = serde_json::from_str(&inspect_body(crate::gvisor::RUNTIME_NAME)).unwrap();
+                        let mut v: Value =
+                            serde_json::from_str(&inspect_body(crate::gvisor::RUNTIME_NAME))
+                                .unwrap();
                         if let Some(r) = running {
                             v["State"] = json!({"Running": r, "Status": if r { "running" } else { "exited" }});
                         }
@@ -2091,27 +3005,56 @@ mod runtime_tests {
     async fn archive_put_streams_tar_through_exec_not_archive_api() {
         let tar: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
         let (_d, sock, log, stdin) = fake_exec(0, tar.len());
-        LocalPodman::new(sock, recipe()).archive_put("cid", "/work", tar.clone()).await.unwrap();
+        LocalPodman::new(sock, recipe())
+            .archive_put("cid", "/work", tar.clone())
+            .await
+            .unwrap();
         let l = log.lock().unwrap().clone();
-        assert!(!l.iter().any(|x| x.contains("/archive")), "archive API must not be used: {l:?}");
-        let c = l.iter().find(|x| x.starts_with("POST /containers/cid/exec")).expect("exec create");
+        assert!(
+            !l.iter().any(|x| x.contains("/archive")),
+            "archive API must not be used: {l:?}"
+        );
+        let c = l
+            .iter()
+            .find(|x| x.starts_with("POST /containers/cid/exec"))
+            .expect("exec create");
         let v: Value = serde_json::from_str(c.splitn(3, ' ').nth(2).unwrap()).unwrap();
         assert_eq!(v["AttachStdin"], true);
-        let cmd: Vec<&str> = v["Cmd"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
-        assert!(cmd[2].contains("tar -x") && cmd[2].contains("-C \"$0\""), "{cmd:?}");
-        assert_eq!(&cmd[3..], ["/work", "3000"], "dir and size are positional args, never interpolated");
+        let cmd: Vec<&str> = v["Cmd"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        assert!(
+            cmd[2].contains("tar -x") && cmd[2].contains("-C \"$0\""),
+            "{cmd:?}"
+        );
+        assert_eq!(
+            &cmd[3..],
+            ["/work", "3000"],
+            "dir and size are positional args, never interpolated"
+        );
         assert_eq!(*stdin.lock().unwrap(), tar);
     }
 
     #[tokio::test]
     async fn archive_put_nonzero_exit_is_error() {
         let (_d, sock, _l, _s) = fake_exec(2, 4);
-        let r = LocalPodman::new(sock, recipe()).archive_put("cid", "/nope", vec![1, 2, 3, 4]).await;
+        let r = LocalPodman::new(sock, recipe())
+            .archive_put("cid", "/nope", vec![1, 2, 3, 4])
+            .await;
         assert!(r.is_err(), "{r:?}");
     }
 
     fn xreq() -> ExecReq {
-        ExecReq { argv: vec!["true".into()], workdir: None, env: vec![], timeout_secs: 5, cap: 1024 }
+        ExecReq {
+            argv: vec!["true".into()],
+            workdir: None,
+            env: vec![],
+            timeout_secs: 5,
+            cap: 1024,
+        }
     }
 
     #[tokio::test]
@@ -2120,10 +3063,18 @@ mod runtime_tests {
         let (_d, sock, log, _s) = fake_exec_state(0, 0, Some(true));
         let _ = LocalPodman::new(sock, recipe()).exec("cid", xreq()).await;
         let l = log.lock().unwrap().clone();
-        let first = l.iter().find(|x| x.starts_with("POST /containers/cid/exec")).expect("exec create");
+        let first = l
+            .iter()
+            .find(|x| x.starts_with("POST /containers/cid/exec"))
+            .expect("exec create");
         let v: Value = serde_json::from_str(first.splitn(3, ' ').nth(2).unwrap()).unwrap();
         let script = v["Cmd"][2].as_str().unwrap();
-        assert!(script.contains("rm -f $f") && script.contains("exit $c") && script.contains("(exec \"$@\""), "{script}");
+        assert!(
+            script.contains("rm -f $f")
+                && script.contains("exit $c")
+                && script.contains("(exec \"$@\""),
+            "{script}"
+        );
     }
 
     #[tokio::test]
@@ -2131,7 +3082,10 @@ mod runtime_tests {
         // gVisor killed the sandbox (OOM/pids): the exec reports 128 (WaitPID EOF) and the container is no longer running
         let (_d, sock, _l, _s) = fake_exec_state(128, 0, Some(false));
         let r = LocalPodman::new(sock, recipe()).exec("cid", xreq()).await;
-        assert!(matches!(r, Err(RtError::Rejected(ref m)) if m == "sandbox_stopped"), "{r:?}");
+        assert!(
+            matches!(r, Err(RtError::Rejected(ref m)) if m == "sandbox_stopped"),
+            "{r:?}"
+        );
     }
 
     #[tokio::test]
@@ -2145,14 +3099,21 @@ mod runtime_tests {
     #[tokio::test]
     async fn failed_file_write_to_dead_container_is_sandbox_stopped() {
         let (_d, sock, _l, _s) = fake_exec_state(2, 4, Some(false));
-        let r = LocalPodman::new(sock, recipe()).archive_put("cid", "/work", vec![1, 2, 3, 4]).await;
-        assert!(matches!(r, Err(RtError::Rejected(ref m)) if m == "sandbox_stopped"), "{r:?}");
+        let r = LocalPodman::new(sock, recipe())
+            .archive_put("cid", "/work", vec![1, 2, 3, 4])
+            .await;
+        assert!(
+            matches!(r, Err(RtError::Rejected(ref m)) if m == "sandbox_stopped"),
+            "{r:?}"
+        );
     }
 
     #[tokio::test]
     async fn failed_file_write_without_state_info_stays_a_plain_error() {
         let (_d, sock, _l, _s) = fake_exec_state(2, 4, None);
-        let r = LocalPodman::new(sock, recipe()).archive_put("cid", "/work", vec![1, 2, 3, 4]).await;
+        let r = LocalPodman::new(sock, recipe())
+            .archive_put("cid", "/work", vec![1, 2, 3, 4])
+            .await;
         assert!(matches!(r, Err(RtError::Other(_))), "{r:?}");
     }
 }

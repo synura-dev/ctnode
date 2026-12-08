@@ -51,7 +51,10 @@ fn io(e: std::io::Error) -> RtError {
 impl FsStaging {
     pub fn new(dir: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir, slots: Mutex::new(HashMap::new()) })
+        Ok(Self {
+            dir,
+            slots: Mutex::new(HashMap::new()),
+        })
     }
     fn file(&self, id: &str) -> PathBuf {
         self.dir.join(id)
@@ -59,7 +62,9 @@ impl FsStaging {
     /// Removes files whose mtime is older than `ttl`, and forgets their slots.
     pub fn sweep_older(&self, ttl: Duration) {
         let now = SystemTime::now();
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
         let mut slots = self.slots.lock().unwrap();
         for e in rd.flatten() {
             let old = e
@@ -88,7 +93,14 @@ impl Staging for FsStaging {
         }
         let p = self.file(id);
         std::fs::File::create(&p).map_err(io)?;
-        slots.insert(id.to_string(), Slot { next_seq: 0, total: 0, max });
+        slots.insert(
+            id.to_string(),
+            Slot {
+                next_seq: 0,
+                total: 0,
+                max,
+            },
+        );
         Ok(p)
     }
 
@@ -104,7 +116,10 @@ impl Staging for FsStaging {
             let _ = std::fs::remove_file(self.file(id));
             return Err(RtError::Rejected("too_large".into()));
         }
-        let mut f = std::fs::OpenOptions::new().append(true).open(self.file(id)).map_err(io)?;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.file(id))
+            .map_err(io)?;
         f.write_all(data).map_err(io)?;
         s.next_seq += 1;
         s.total += data.len() as u64;
@@ -116,7 +131,9 @@ impl Staging for FsStaging {
         let mut f = std::fs::File::open(self.file(id)).map_err(|_| RtError::NotFound)?;
         f.seek(SeekFrom::Start(offset)).map_err(io)?;
         let mut buf = Vec::new();
-        f.take(len.min(XFER_CHUNK) as u64).read_to_end(&mut buf).map_err(io)?;
+        f.take(len.min(XFER_CHUNK) as u64)
+            .read_to_end(&mut buf)
+            .map_err(io)?;
         Ok(buf)
     }
 
@@ -160,7 +177,11 @@ mod tests {
     fn open_rejects_bad_id() {
         let (_d, s) = st();
         for b in ["", "../etc/passwd", "ZZ", "0123"] {
-            assert_eq!(s.open(b, u64::MAX).unwrap_err(), RtError::Rejected("bad_xfer_id".into()), "{b}");
+            assert_eq!(
+                s.open(b, u64::MAX).unwrap_err(),
+                RtError::Rejected("bad_xfer_id".into()),
+                "{b}"
+            );
         }
     }
 
@@ -170,7 +191,10 @@ mod tests {
         for n in 0..8 {
             s.open(&id(n), u64::MAX).unwrap();
         }
-        assert_eq!(s.open(&id(9), u64::MAX).unwrap_err(), RtError::Rejected("xfer_busy".into()));
+        assert_eq!(
+            s.open(&id(9), u64::MAX).unwrap_err(),
+            RtError::Rejected("xfer_busy".into())
+        );
         s.remove(&id(0));
         s.open(&id(9), u64::MAX).unwrap();
     }
@@ -185,7 +209,10 @@ mod tests {
         assert!(s.append(&i, 3, b"x").is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"abcd");
         // over max: error and file removed
-        assert_eq!(s.append(&i, 2, &[0; 7]).unwrap_err(), RtError::Rejected("too_large".into()));
+        assert_eq!(
+            s.append(&i, 2, &[0; 7]).unwrap_err(),
+            RtError::Rejected("too_large".into())
+        );
         assert!(!p.exists());
         assert_eq!(s.append(&i, 2, b"x").unwrap_err(), RtError::NotFound);
     }
@@ -196,7 +223,10 @@ mod tests {
         let i = id(6);
         let p = s.open(&i, 4).unwrap();
         s.append(&i, 0, b"abcd").unwrap();
-        assert_eq!(s.append(&i, 1, b"e").unwrap_err(), RtError::Rejected("too_large".into()));
+        assert_eq!(
+            s.append(&i, 1, b"e").unwrap_err(),
+            RtError::Rejected("too_large".into())
+        );
         assert!(!p.exists());
     }
 

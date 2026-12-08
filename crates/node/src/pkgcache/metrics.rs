@@ -56,7 +56,22 @@ mod tests {
         Metrics::inc(&m.hits);
         Metrics::inc(&m.misses);
         let v = m.snapshot();
-        for k in ["hits", "misses", "stale_served", "revalidated", "passthrough", "verify_fail", "upstream_err", "denied", "bytes_served", "bytes_upstream", "stored_bytes", "objects", "evictions", "store_skipped_low_disk"] {
+        for k in [
+            "hits",
+            "misses",
+            "stale_served",
+            "revalidated",
+            "passthrough",
+            "verify_fail",
+            "upstream_err",
+            "denied",
+            "bytes_served",
+            "bytes_upstream",
+            "stored_bytes",
+            "objects",
+            "evictions",
+            "store_skipped_low_disk",
+        ] {
             assert!(v.get(k).is_some(), "{k}");
         }
         assert_eq!(v["hits"], 2);

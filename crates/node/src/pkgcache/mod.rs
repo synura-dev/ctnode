@@ -23,7 +23,10 @@ pub const APT_HOST: &str = "deb.debian.org";
 pub const APT_SEC_HOST: &str = "security.debian.org";
 pub const GOPROXY_HOST: &str = "proxy.golang.org";
 /// GitHub release asset redirect (chỉ route pbs).
-pub const GH_ASSET_HOSTS: [&str; 2] = ["objects.githubusercontent.com", "release-assets.githubusercontent.com"];
+pub const GH_ASSET_HOSTS: [&str; 2] = [
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 
 /// Host (cổng 443) upstream được chạm tới (gồm redirect) cho một registry.
 pub fn allow_hosts(reg: Registry) -> Vec<String> {
@@ -123,7 +126,9 @@ impl Default for PkgCacheCfg {
             max_object_bytes: 1024 * 1024 * 1024,
             max_meta_bytes: 128 * 1024 * 1024,
             max_upstream: 32,
-            routes: ["npm", "pypi", "crates", "node", "pbs", "apt", "go"].map(String::from).to_vec(),
+            routes: ["npm", "pypi", "crates", "node", "pbs", "apt", "go"]
+                .map(String::from)
+                .to_vec(),
         }
     }
 }

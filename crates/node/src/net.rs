@@ -7,9 +7,14 @@ pub fn valid_key(k: &str) -> Result<(), String> {
     let ok = !k.is_empty()
         && k.len() <= 128
         && k.as_bytes()[0].is_ascii_alphanumeric()
-        && k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
         && !k.contains("..");
-    if ok { Ok(()) } else { Err(format!("invalid sandbox key {k:?}")) }
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("invalid sandbox key {k:?}"))
+    }
 }
 
 /// (network name, volume name) derived from the sandbox key.
@@ -18,7 +23,11 @@ pub fn names(key: &str) -> (String, String) {
 }
 
 /// Labels shared by container, network and volume: managed + key + recipe extras + spec extras.
-pub fn labels(key: &str, extra: &std::collections::BTreeMap<String, String>, r: &NodeRecipe) -> Value {
+pub fn labels(
+    key: &str,
+    extra: &std::collections::BTreeMap<String, String>,
+    r: &NodeRecipe,
+) -> Value {
     let mut m = serde_json::Map::new();
     for (k, v) in r.extra_labels.iter().chain(extra.iter()) {
         m.insert(k.clone(), json!(v));
@@ -30,7 +39,12 @@ pub fn labels(key: &str, extra: &std::collections::BTreeMap<String, String>, r: 
 
 /// libpod Network body, one per sandbox. ProxyAllowlist = internal (no default route, no DNS: the
 /// proxy is reached by IP, P0 R4); Direct = ordinary bridge. `isolate` always: no cross-sandbox traffic.
-pub fn network_spec(key: &str, egress: EgressPolicy, extra: &std::collections::BTreeMap<String, String>, r: &NodeRecipe) -> Value {
+pub fn network_spec(
+    key: &str,
+    egress: EgressPolicy,
+    extra: &std::collections::BTreeMap<String, String>,
+    r: &NodeRecipe,
+) -> Value {
     json!({
         "name": names(key).0,
         "driver": "bridge",
@@ -48,7 +62,12 @@ mod tests {
     #[test]
     fn network_free_is_internal() {
         let r = NodeRecipe::default();
-        let n = network_spec("u1-a", EgressPolicy::ProxyAllowlist, &Default::default(), &r);
+        let n = network_spec(
+            "u1-a",
+            EgressPolicy::ProxyAllowlist,
+            &Default::default(),
+            &r,
+        );
         assert_eq!(n["internal"], json!(true));
         assert_eq!(n["dns_enabled"], json!(false));
         assert_eq!(n["options"]["isolate"], json!("true"));
@@ -63,14 +82,26 @@ mod tests {
         for ok in ["u1-a", "t4-x.y_z", "a"] {
             assert!(valid_key(ok).is_ok(), "{ok}");
         }
-        for bad in ["", "../x", "a/b", "a..b", ".hidden", "-x", "a b", &"a".repeat(129)] {
+        for bad in [
+            "",
+            "../x",
+            "a/b",
+            "a..b",
+            ".hidden",
+            "-x",
+            "a b",
+            &"a".repeat(129),
+        ] {
             assert!(valid_key(bad).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn names_derived_from_key() {
-        assert_eq!(names("u12-foo"), ("ctn-u12-foo".into(), "ctv-u12-foo".into()));
+        assert_eq!(
+            names("u12-foo"),
+            ("ctn-u12-foo".into(), "ctv-u12-foo".into())
+        );
     }
 
     #[test]

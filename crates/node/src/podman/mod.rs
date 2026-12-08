@@ -2,8 +2,8 @@
 //! One short-lived HTTP/1 connection per request.
 
 mod archive;
-pub(crate) mod exec_stream;
 pub(crate) mod exec;
+pub(crate) mod exec_stream;
 mod pty;
 
 use anyhow::{anyhow, Context, Result};
@@ -43,7 +43,8 @@ impl std::error::Error for PodmanError {}
 
 /// True when the error is a podman 404 (unknown container/exec/image).
 pub fn is_not_found(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<PodmanError>().is_some_and(|e| e.status == 404)
+    err.downcast_ref::<PodmanError>()
+        .is_some_and(|e| e.status == 404)
 }
 
 #[derive(Debug, Clone)]
@@ -66,7 +67,10 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(30);
 const PULL_DEADLINE: Duration = Duration::from_secs(600);
 
 /// Runs `f` under a deadline; expiry is a clear "podman timeout" error.
-pub(crate) async fn within<T>(d: Duration, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn within<T>(
+    d: Duration,
+    f: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
     match tokio::time::timeout(d, f).await {
         Ok(r) => r,
         Err(_) => Err(anyhow!("podman timeout after {}s", d.as_secs_f32().ceil())),
@@ -108,7 +112,9 @@ impl Demux {
                 d = &d[n..];
                 if self.hdr.len() == 8 {
                     self.kind = self.hdr[0];
-                    self.left = u32::from_be_bytes([self.hdr[4], self.hdr[5], self.hdr[6], self.hdr[7]]) as usize;
+                    self.left =
+                        u32::from_be_bytes([self.hdr[4], self.hdr[5], self.hdr[6], self.hdr[7]])
+                            as usize;
                     self.hdr.clear();
                 }
             }
@@ -118,7 +124,10 @@ impl Demux {
 
 impl Podman {
     pub fn new(sock: PathBuf) -> Self {
-        Self { sock, logs_cap: LOGS_CAP }
+        Self {
+            sock,
+            logs_cap: LOGS_CAP,
+        }
     }
 
     /// Cap (bytes) for `logs` output; on overflow the tail is kept.
@@ -137,7 +146,8 @@ impl Podman {
         body: Vec<u8>,
         ok_extra: &[u16],
     ) -> Result<Response<Incoming>> {
-        self.send_t(DEADLINE, method, path, ctype, body, ok_extra).await
+        self.send_t(DEADLINE, method, path, ctype, body, ok_extra)
+            .await
     }
 
     async fn send_t(
@@ -180,17 +190,27 @@ impl Podman {
         if resp.status().is_success() || ok_extra.contains(&st) {
             return Ok(resp);
         }
-        let (b, _) = collect(resp.into_body(), ERR_BODY_CAP).await.unwrap_or_default();
+        let (b, _) = collect(resp.into_body(), ERR_BODY_CAP)
+            .await
+            .unwrap_or_default();
         let raw = String::from_utf8_lossy(&b).to_string();
         let message = serde_json::from_str::<Value>(&raw)
             .ok()
             .and_then(|v| v["message"].as_str().map(str::to_string))
             .unwrap_or(raw);
-        Err(PodmanError { status: st, message }.into())
+        Err(PodmanError {
+            status: st,
+            message,
+        }
+        .into())
     }
 
     /// POST with `Connection: Upgrade, Upgrade: tcp`; returns the hijacked stream after 101.
-    pub(crate) async fn send_upgrade(&self, path: &str, body: Vec<u8>) -> Result<hyper::upgrade::Upgraded> {
+    pub(crate) async fn send_upgrade(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<hyper::upgrade::Upgraded> {
         let stream = UnixStream::connect(&self.sock)
             .await
             .with_context(|| format!("connect podman socket {}", self.sock.display()))?;
@@ -213,15 +233,25 @@ impl Podman {
         }
         if resp.status().is_success() {
             // 2xx without upgrade: do not wait for a body that may stream forever
-            return Err(PodmanError { status: st, message: "expected 101 upgrade".into() }.into());
+            return Err(PodmanError {
+                status: st,
+                message: "expected 101 upgrade".into(),
+            }
+            .into());
         }
-        let (b, _) = collect(resp.into_body(), ERR_BODY_CAP).await.unwrap_or_default();
+        let (b, _) = collect(resp.into_body(), ERR_BODY_CAP)
+            .await
+            .unwrap_or_default();
         let raw = String::from_utf8_lossy(&b).to_string();
         let message = serde_json::from_str::<Value>(&raw)
             .ok()
             .and_then(|v| v["message"].as_str().map(str::to_string))
             .unwrap_or(raw);
-        Err(PodmanError { status: st, message }.into())
+        Err(PodmanError {
+            status: st,
+            message,
+        }
+        .into())
     }
 
     async fn json(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value> {
@@ -239,34 +269,60 @@ impl Podman {
 
     /// Creates a network from a libpod Network body; returns podman's Network JSON.
     pub async fn network_create(&self, spec: &Value) -> Result<Value> {
-        self.json(Method::POST, "/networks/create", Some(spec)).await
+        self.json(Method::POST, "/networks/create", Some(spec))
+            .await
     }
 
     pub async fn network_remove(&self, name: &str) -> Result<()> {
-        self.send(Method::DELETE, &format!("/networks/{}", idp(name)?), None, vec![], &[]).await?;
+        self.send(
+            Method::DELETE,
+            &format!("/networks/{}", idp(name)?),
+            None,
+            vec![],
+            &[],
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn network_exists(&self, name: &str) -> Result<bool> {
-        self.exists(&format!("/networks/{}/exists", idp(name)?)).await
+        self.exists(&format!("/networks/{}/exists", idp(name)?))
+            .await
     }
 
     /// Creates a named volume; an existing one is kept (idempotent). Returns true when newly created.
-    pub async fn volume_create(&self, name: &str, labels: &BTreeMap<String, String>) -> Result<bool> {
+    pub async fn volume_create(
+        &self,
+        name: &str,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<bool> {
         if self.volume_exists(name).await? {
             return Ok(false);
         }
-        self.json(Method::POST, "/volumes/create", Some(&json!({"Name": name, "Label": labels}))).await?;
+        self.json(
+            Method::POST,
+            "/volumes/create",
+            Some(&json!({"Name": name, "Label": labels})),
+        )
+        .await?;
         Ok(true)
     }
 
     pub async fn volume_remove(&self, name: &str) -> Result<()> {
-        self.send(Method::DELETE, &format!("/volumes/{}", idp(name)?), None, vec![], &[]).await?;
+        self.send(
+            Method::DELETE,
+            &format!("/volumes/{}", idp(name)?),
+            None,
+            vec![],
+            &[],
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn volume_exists(&self, name: &str) -> Result<bool> {
-        self.exists(&format!("/volumes/{}/exists", idp(name)?)).await
+        self.exists(&format!("/volumes/{}/exists", idp(name)?))
+            .await
     }
 
     pub async fn image_exists(&self, image: &str) -> Result<bool> {
@@ -286,22 +342,34 @@ impl Podman {
     /// Sum of image `Size` from libpod `images/json` (shared layers counted per image: overcounts, the safe side).
     pub async fn images_bytes(&self) -> Result<u64> {
         let v = self.json(Method::GET, "/images/json", None).await?;
-        let a = v.as_array().ok_or_else(|| anyhow::anyhow!("images/json: not an array"))?;
-        Ok(a.iter().fold(0u64, |t, i| t.saturating_add(i["Size"].as_u64().unwrap_or(0))))
+        let a = v
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("images/json: not an array"))?;
+        Ok(a.iter().fold(0u64, |t, i| {
+            t.saturating_add(i["Size"].as_u64().unwrap_or(0))
+        }))
     }
 
     pub async fn list(&self, labels: &[(&str, &str)], all: bool) -> Result<Vec<CtSummary>> {
         let l: Vec<String> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let f = json!({ "label": l }).to_string();
         let v = self
-            .json(Method::GET, &format!("/containers/json?all={all}&filters={}", enc(&f)), None)
+            .json(
+                Method::GET,
+                &format!("/containers/json?all={all}&filters={}", enc(&f)),
+                None,
+            )
             .await?;
         let mut out = vec![];
         for c in v.as_array().cloned().unwrap_or_default() {
             let s = |k: &str| c[k].as_str().unwrap_or_default().to_string();
             let labels = c["Labels"]
                 .as_object()
-                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+                        .collect()
+                })
                 .unwrap_or_default();
             out.push(CtSummary {
                 id: s("Id"),
@@ -315,47 +383,96 @@ impl Podman {
     }
 
     pub async fn inspect(&self, id: &str) -> Result<Value> {
-        self.json(Method::GET, &format!("/containers/{}/json", idp(id)?), None).await
+        self.json(Method::GET, &format!("/containers/{}/json", idp(id)?), None)
+            .await
     }
 
     pub async fn create(&self, spec: &Value) -> Result<String> {
-        let v = self.json(Method::POST, "/containers/create", Some(spec)).await?;
-        v["Id"].as_str().map(str::to_string).ok_or_else(|| anyhow!("create: no Id in response"))
+        let v = self
+            .json(Method::POST, "/containers/create", Some(spec))
+            .await?;
+        v["Id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("create: no Id in response"))
     }
 
     pub async fn start(&self, id: &str) -> Result<()> {
         // 304 = already started
-        self.send(Method::POST, &format!("/containers/{}/start", idp(id)?), None, vec![], &[304]).await?;
+        self.send(
+            Method::POST,
+            &format!("/containers/{}/start", idp(id)?),
+            None,
+            vec![],
+            &[304],
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn stop(&self, id: &str, timeout_secs: u32) -> Result<()> {
         // 304 = already stopped
         let dl = DEADLINE + Duration::from_secs(timeout_secs as u64);
-        self.send_t(dl, Method::POST, &format!("/containers/{}/stop?timeout={timeout_secs}", idp(id)?), None, vec![], &[304])
-            .await?;
+        self.send_t(
+            dl,
+            Method::POST,
+            &format!("/containers/{}/stop?timeout={timeout_secs}", idp(id)?),
+            None,
+            vec![],
+            &[304],
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn pause(&self, id: &str) -> Result<()> {
-        self.send(Method::POST, &format!("/containers/{}/pause", idp(id)?), None, vec![], &[]).await?;
+        self.send(
+            Method::POST,
+            &format!("/containers/{}/pause", idp(id)?),
+            None,
+            vec![],
+            &[],
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn unpause(&self, id: &str) -> Result<()> {
-        self.send(Method::POST, &format!("/containers/{}/unpause", idp(id)?), None, vec![], &[]).await?;
+        self.send(
+            Method::POST,
+            &format!("/containers/{}/unpause", idp(id)?),
+            None,
+            vec![],
+            &[],
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn restart(&self, id: &str) -> Result<()> {
         // podman's default stop timeout (10s) is part of a restart
         let dl = DEADLINE + Duration::from_secs(30);
-        self.send_t(dl, Method::POST, &format!("/containers/{}/restart", idp(id)?), None, vec![], &[]).await?;
+        self.send_t(
+            dl,
+            Method::POST,
+            &format!("/containers/{}/restart", idp(id)?),
+            None,
+            vec![],
+            &[],
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn remove(&self, id: &str, force: bool) -> Result<()> {
-        self.send(Method::DELETE, &format!("/containers/{}?force={force}&v=true", idp(id)?), None, vec![], &[]).await?;
+        self.send(
+            Method::DELETE,
+            &format!("/containers/{}?force={force}&v=true", idp(id)?),
+            None,
+            vec![],
+            &[],
+        )
+        .await?;
         Ok(())
     }
 
@@ -393,7 +510,8 @@ impl Podman {
                 if let Ok(d) = f?.into_data() {
                     for &b in d.iter() {
                         if b == b'\n' {
-                            pull_line_err(&line).map_or(Ok(()), |e| Err(anyhow!("pull {image}: {e}")))?;
+                            pull_line_err(&line)
+                                .map_or(Ok(()), |e| Err(anyhow!("pull {image}: {e}")))?;
                             line.clear();
                         } else if line.len() < 64 * 1024 {
                             line.push(b);
@@ -411,7 +529,10 @@ impl Podman {
         let r = self
             .send(
                 Method::GET,
-                &format!("/containers/{}/logs?stdout=true&stderr=true&tail={tail}", idp(id)?),
+                &format!(
+                    "/containers/{}/logs?stdout=true&stderr=true&tail={tail}",
+                    idp(id)?
+                ),
                 None,
                 vec![],
                 &[],
@@ -440,27 +561,49 @@ impl Podman {
             trunc = true;
         }
         let s = String::from_utf8_lossy(&out).into_owned();
-        Ok(if trunc { format!("{TRUNC_PREFIX}{s}") } else { s })
+        Ok(if trunc {
+            format!("{TRUNC_PREFIX}{s}")
+        } else {
+            s
+        })
     }
 
     pub async fn stats(&self, id: &str) -> Result<Value> {
-        self.json(Method::GET, &format!("/containers/{}/stats?stream=false", idp(id)?), None).await
+        self.json(
+            Method::GET,
+            &format!("/containers/{}/stats?stream=false", idp(id)?),
+            None,
+        )
+        .await
     }
 
     /// Writable-layer size (SizeRw) of one container (per-container so one failure skips only that one).
     pub async fn size_rw(&self, id: &str) -> Result<u64> {
-        let v = self.json(Method::GET, &format!("/containers/{}/json?size=true", idp(id)?), None).await?;
+        let v = self
+            .json(
+                Method::GET,
+                &format!("/containers/{}/json?size=true", idp(id)?),
+                None,
+            )
+            .await?;
         Ok(v["SizeRw"].as_u64().unwrap_or(0))
     }
 
     /// Writable-layer size (SizeRw) per container id.
     pub async fn sizes(&self) -> Result<HashMap<String, u64>> {
-        let v = self.json(Method::GET, "/containers/json?all=true&size=true", None).await?;
+        let v = self
+            .json(Method::GET, "/containers/json?all=true&size=true", None)
+            .await?;
         Ok(v.as_array()
             .cloned()
             .unwrap_or_default()
             .iter()
-            .filter_map(|c| Some((c["Id"].as_str()?.to_string(), c["SizeRw"].as_u64().unwrap_or(0))))
+            .filter_map(|c| {
+                Some((
+                    c["Id"].as_str()?.to_string(),
+                    c["SizeRw"].as_u64().unwrap_or(0),
+                ))
+            })
             .collect())
     }
 }
@@ -475,7 +618,10 @@ pub(crate) fn idp(s: &str) -> Result<String> {
 
 fn pull_line_err(line: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(line).ok()?;
-    v["error"].as_str().filter(|e| !e.is_empty()).map(str::to_string)
+    v["error"]
+        .as_str()
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
 }
 
 /// Reads a body, keeping at most `cap` bytes; returns (data, exceeded). Keeps draining

@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 
 /// 32 lowercase hex; immutable, never reused. Node uses it as a directory name.
 pub fn vol_id_ok(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,13 +40,18 @@ mod tests {
 
     #[test]
     fn req_msg_format() {
-        assert_eq!(node_req_msg("n1", "PUT", "/snap/x", 42), "ctmgr-v2-req|n1|PUT|/snap/x|42");
+        assert_eq!(
+            node_req_msg("n1", "PUT", "/snap/x", 42),
+            "ctmgr-v2-req|n1|PUT|/snap/x|42"
+        );
     }
 
     #[test]
     fn data_mount_denies_unknown() {
         let m: DataMount = serde_json::from_str(r#"{"vol_id":"a","quota_bytes":1}"#).unwrap();
         assert_eq!(m.quota_bytes, 1);
-        assert!(serde_json::from_str::<DataMount>(r#"{"vol_id":"a","quota_bytes":1,"x":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<DataMount>(r#"{"vol_id":"a","quota_bytes":1,"x":1}"#).is_err()
+        );
     }
 }

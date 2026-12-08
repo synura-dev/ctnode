@@ -39,7 +39,10 @@ pub fn parse_map(s: &str) -> Option<(u32, u32)> {
 /// New host base and size of the container's uid/gid range from `podman inspect`, if it has a userns map at all.
 pub fn new_range(inspect: &Value) -> Option<((u32, u32), u32)> {
     let one = |k: &str, alt: &str| {
-        let a = inspect.pointer(&format!("/HostConfig/IDMappings/{k}")).or_else(|| inspect.pointer(&format!("/HostConfig/IDMappings/{alt}")))?.as_array()?;
+        let a = inspect
+            .pointer(&format!("/HostConfig/IDMappings/{k}"))
+            .or_else(|| inspect.pointer(&format!("/HostConfig/IDMappings/{alt}")))?
+            .as_array()?;
         if a.len() != 1 {
             return None; // several segments: not a single contiguous range
         }
@@ -73,7 +76,12 @@ impl Mark {
         }
     }
     pub fn render(&self) -> String {
-        let j = |v: &[(u32, u32)]| v.iter().map(|(u, g)| format!("{u} {g}")).collect::<Vec<_>>().join(" ");
+        let j = |v: &[(u32, u32)]| {
+            v.iter()
+                .map(|(u, g)| format!("{u} {g}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         match self {
             Mark::Base(b) => format!("base {} {}\n", b.0, b.1),
             Mark::Pending(v) => format!("pending {}\n", j(v)),
@@ -84,8 +92,16 @@ impl Mark {
 /// Source ranges that must be moved to `target`: `sources` minus ranges equal to the target (already there).
 /// Error when a source overlaps the target (or another source) only partially: an id could not be attributed.
 /// Returns the ranges that may hold files after the shift starts: sources + target (the pending list to persist).
-pub fn plan(sources: &[(u32, u32)], target: (u32, u32), size: u32) -> Result<Vec<(u32, u32)>, String> {
-    let part = |a: u32, b: u32| a != b && u64::from(a) < u64::from(b) + u64::from(size) && u64::from(b) < u64::from(a) + u64::from(size);
+pub fn plan(
+    sources: &[(u32, u32)],
+    target: (u32, u32),
+    size: u32,
+) -> Result<Vec<(u32, u32)>, String> {
+    let part = |a: u32, b: u32| {
+        a != b
+            && u64::from(a) < u64::from(b) + u64::from(size)
+            && u64::from(b) < u64::from(a) + u64::from(size)
+    };
     let mut src: Vec<(u32, u32)> = vec![];
     for &s in sources {
         if !src.contains(&s) {
@@ -96,7 +112,10 @@ pub fn plan(sources: &[(u32, u32)], target: (u32, u32), size: u32) -> Result<Vec
         if part(a.0, target.0) || part(a.1, target.1) {
             return Err(format!("range {a:?} overlaps target {target:?} partially"));
         }
-        if src[i + 1..].iter().any(|b| part(a.0, b.0) || part(a.1, b.1)) {
+        if src[i + 1..]
+            .iter()
+            .any(|b| part(a.0, b.0) || part(a.1, b.1))
+        {
             return Err(format!("range {a:?} overlaps another source range"));
         }
     }
@@ -104,7 +123,11 @@ pub fn plan(sources: &[(u32, u32)], target: (u32, u32), size: u32) -> Result<Vec
         src.push(target);
     }
     // sources == {target} (or empty): nothing to move
-    Ok(if src.iter().all(|s| *s == target) { vec![] } else { src })
+    Ok(if src.iter().all(|s| *s == target) {
+        vec![]
+    } else {
+        src
+    })
 }
 
 /// Walks `root` (never following symlinks, never leaving root's device) and calls `chown(path, uid, gid)` for every
@@ -118,7 +141,13 @@ pub fn shift_tree(
     chown: &mut dyn FnMut(&Path, u32, u32) -> io::Result<()>,
 ) -> io::Result<u64> {
     let t0 = Instant::now();
-    let tick = || if t0.elapsed() >= timeout { Err(io::Error::new(io::ErrorKind::TimedOut, "workshift timeout")) } else { Ok(()) };
+    let tick = || {
+        if t0.elapsed() >= timeout {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "workshift timeout"))
+        } else {
+            Ok(())
+        }
+    };
     let mut n = 0u64;
     let mut seen: std::collections::HashSet<(u64, u64)> = Default::default();
     let mut one = |p: &Path, m: &std::fs::Metadata| -> io::Result<()> {
@@ -126,7 +155,11 @@ pub fn shift_tree(
             return Ok(()); // another name of an inode we already handled
         }
         let first = |id: u32, f: &dyn Fn(&Shift) -> (u32, u32)| {
-            shifts.iter().map(|s| shift(id, f(s).0, f(s).1, s.size)).find(|&x| x != id).unwrap_or(id)
+            shifts
+                .iter()
+                .map(|s| shift(id, f(s).0, f(s).1, s.size))
+                .find(|&x| x != id)
+                .unwrap_or(id)
         };
         let (u, g) = (first(m.uid(), &|s| s.uid), first(m.gid(), &|s| s.gid));
         if (u, g) != (m.uid(), m.gid()) {
@@ -137,7 +170,10 @@ pub fn shift_tree(
     };
     let rm = std::fs::symlink_metadata(root)?;
     if !rm.is_dir() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "workshift root is not a directory"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workshift root is not a directory",
+        ));
     }
     let dev = rm.dev();
     let mut stack = vec![root.to_path_buf()];
@@ -180,13 +216,21 @@ mod tests {
         assert_eq!(shift(999, 1000, 5000, 1024), 999);
         assert_eq!(shift(65534, 1000, 5000, 1024), 65534);
         assert_eq!(shift(u32::MAX, 0, 1, u32::MAX), u32::MAX, "no overflow");
-        assert_eq!(shift(10, 0, u32::MAX, 100), 10, "result that does not fit stays");
+        assert_eq!(
+            shift(10, 0, u32::MAX, 100),
+            10,
+            "result that does not fit stays"
+        );
     }
 
     #[test]
     fn parses_inspect_maps() {
         assert_eq!(parse_map("0:1001:1024"), Some((1001, 1024)));
-        assert_eq!(parse_map("1:1001:1024"), None, "container side must start at 0");
+        assert_eq!(
+            parse_map("1:1001:1024"),
+            None,
+            "container side must start at 0"
+        );
         assert_eq!(parse_map("0:x:1"), None);
         assert_eq!(parse_map("0:1:2:3"), None);
         let v = json!({"HostConfig": {"IDMappings": {"UidMap": ["0:2000:1024"], "GidMap": ["0:3000:1024"]}}});
@@ -202,11 +246,19 @@ mod tests {
         (f.uid(), f.gid())
     }
 
-    fn run(root: &Path, s: &Shift, t: Duration) -> (io::Result<u64>, Vec<(std::path::PathBuf, u32, u32)>) {
+    fn run(
+        root: &Path,
+        s: &Shift,
+        t: Duration,
+    ) -> (io::Result<u64>, Vec<(std::path::PathBuf, u32, u32)>) {
         run_all(root, &[*s], t)
     }
 
-    fn run_all(root: &Path, s: &[Shift], t: Duration) -> (io::Result<u64>, Vec<(std::path::PathBuf, u32, u32)>) {
+    fn run_all(
+        root: &Path,
+        s: &[Shift],
+        t: Duration,
+    ) -> (io::Result<u64>, Vec<(std::path::PathBuf, u32, u32)>) {
         let mut calls = vec![];
         let r = shift_tree(root, s, t, &mut |p, u, g| {
             calls.push((p.to_path_buf(), u, g));
@@ -227,18 +279,40 @@ mod tests {
         std::fs::write(root.join("top"), b"2").unwrap();
         symlink(outside.path(), root.join("link")).unwrap();
         symlink("/etc/passwd", root.join("a/pw")).unwrap();
-        let s = Shift { uid: (u, u + 5000), gid: (g, g + 7000), size: 1 };
+        let s = Shift {
+            uid: (u, u + 5000),
+            gid: (g, g + 7000),
+            size: 1,
+        };
         let (r, calls) = run(&root, &s, Duration::from_secs(10));
         assert_eq!(r.unwrap() as usize, calls.len());
-        assert!(calls.iter().all(|(p, nu, ng)| p.starts_with(&root) && *nu == u + 5000 && *ng == g + 7000), "{calls:?}");
-        assert!(!calls.iter().any(|(p, _, _)| p.starts_with(outside.path())), "never leaves the volume dir: {calls:?}");
-        let paths: Vec<_> = calls.iter().map(|(p, _, _)| p.strip_prefix(&root).unwrap().to_string_lossy().to_string()).collect();
+        assert!(
+            calls
+                .iter()
+                .all(|(p, nu, ng)| p.starts_with(&root) && *nu == u + 5000 && *ng == g + 7000),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(p, _, _)| p.starts_with(outside.path())),
+            "never leaves the volume dir: {calls:?}"
+        );
+        let paths: Vec<_> = calls
+            .iter()
+            .map(|(p, _, _)| p.strip_prefix(&root).unwrap().to_string_lossy().to_string())
+            .collect();
         for want in ["a/b/f", "top", "link", "a/pw", "a/b", "a"] {
-            assert!(paths.iter().any(|p| p == want), "{want} missing in {paths:?}");
+            assert!(
+                paths.iter().any(|p| p == want),
+                "{want} missing in {paths:?}"
+            );
         }
         assert_eq!(paths.last().unwrap(), "", "root dir last: {paths:?}");
         // ids outside the range: nothing to do
-        let s = Shift { uid: (u + 1, u + 9), gid: (g + 1, g + 9), size: 1 };
+        let s = Shift {
+            uid: (u + 1, u + 9),
+            gid: (g + 1, g + 9),
+            size: 1,
+        };
         let (r, calls) = run(&root, &s, Duration::from_secs(10));
         assert_eq!(r.unwrap(), 0);
         assert!(calls.is_empty());
@@ -249,10 +323,17 @@ mod tests {
         let (u, g) = me();
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("f"), b"1").unwrap();
-        let s = Shift { uid: (u, u + 1), gid: (g, g + 1), size: 1 };
+        let s = Shift {
+            uid: (u, u + 1),
+            gid: (g, g + 1),
+            size: 1,
+        };
         let (r, calls) = run(d.path(), &s, Duration::ZERO);
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert!(!calls.iter().any(|(p, _, _)| p == d.path()), "root is shifted last: {calls:?}");
+        assert!(
+            !calls.iter().any(|(p, _, _)| p == d.path()),
+            "root is shifted last: {calls:?}"
+        );
     }
 
     #[test]
@@ -260,8 +341,14 @@ mod tests {
         let (u, g) = me();
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("f"), b"1").unwrap();
-        let s = Shift { uid: (u, u + 1), gid: (g, g + 1), size: 1 };
-        let r = shift_tree(d.path(), &[s], Duration::from_secs(5), &mut |_, _, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+        let s = Shift {
+            uid: (u, u + 1),
+            gid: (g, g + 1),
+            size: 1,
+        };
+        let r = shift_tree(d.path(), &[s], Duration::from_secs(5), &mut |_, _, _| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
@@ -271,7 +358,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a"), b"1").unwrap();
         std::fs::hard_link(d.path().join("a"), d.path().join("b")).unwrap();
-        let s = Shift { uid: (u, u + 5000), gid: (g, g + 5000), size: 1 };
+        let s = Shift {
+            uid: (u, u + 5000),
+            gid: (g, g + 5000),
+            size: 1,
+        };
         let (r, calls) = run(d.path(), &s, Duration::from_secs(5));
         let files = calls.iter().filter(|(p, _, _)| p != d.path()).count();
         assert_eq!(files, 1, "{calls:?}");
@@ -284,20 +375,56 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a"), b"1").unwrap();
         // first source does not contain the owner, second does
-        let s = [Shift { uid: (u + 9, u + 5000), gid: (g + 9, g + 5000), size: 1 }, Shift { uid: (u, u + 5000), gid: (g, g + 5000), size: 1 }];
+        let s = [
+            Shift {
+                uid: (u + 9, u + 5000),
+                gid: (g + 9, g + 5000),
+                size: 1,
+            },
+            Shift {
+                uid: (u, u + 5000),
+                gid: (g, g + 5000),
+                size: 1,
+            },
+        ];
         let (_, calls) = run_all(d.path(), &s, Duration::from_secs(5));
-        assert!(calls.iter().any(|(p, nu, ng)| p.ends_with("a") && *nu == u + 5000 && *ng == g + 5000), "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .any(|(p, nu, ng)| p.ends_with("a") && *nu == u + 5000 && *ng == g + 5000),
+            "{calls:?}"
+        );
     }
 
     #[test]
     fn plan_drops_equal_target_and_rejects_partial_overlap() {
-        assert_eq!(plan(&[(1000, 1000)], (1000, 1000), 1024).unwrap(), vec![], "same range: nothing to do");
+        assert_eq!(
+            plan(&[(1000, 1000)], (1000, 1000), 1024).unwrap(),
+            vec![],
+            "same range: nothing to do"
+        );
         let p = plan(&[(1000, 1000), (3000, 3000)], (5000, 5000), 1024).unwrap();
-        assert_eq!(p, vec![(1000, 1000), (3000, 3000), (5000, 5000)], "target joins the pending list");
-        assert_eq!(plan(&[(1000, 1000), (5000, 5000)], (5000, 5000), 1024).unwrap(), vec![(1000, 1000), (5000, 5000)]);
-        assert!(plan(&[(1000, 1000)], (1500, 1500), 1024).is_err(), "uid overlap");
-        assert!(plan(&[(1000, 9000)], (20000, 9500), 1024).is_err(), "gid overlap");
-        assert!(plan(&[(1000, 1000), (1100, 5000)], (9000, 9000), 1024).is_err(), "sources overlap each other");
+        assert_eq!(
+            p,
+            vec![(1000, 1000), (3000, 3000), (5000, 5000)],
+            "target joins the pending list"
+        );
+        assert_eq!(
+            plan(&[(1000, 1000), (5000, 5000)], (5000, 5000), 1024).unwrap(),
+            vec![(1000, 1000), (5000, 5000)]
+        );
+        assert!(
+            plan(&[(1000, 1000)], (1500, 1500), 1024).is_err(),
+            "uid overlap"
+        );
+        assert!(
+            plan(&[(1000, 9000)], (20000, 9500), 1024).is_err(),
+            "gid overlap"
+        );
+        assert!(
+            plan(&[(1000, 1000), (1100, 5000)], (9000, 9000), 1024).is_err(),
+            "sources overlap each other"
+        );
     }
 
     #[test]
@@ -305,7 +432,15 @@ mod tests {
         for m in [Mark::Base((5, 6)), Mark::Pending(vec![(1, 2), (3, 4)])] {
             assert_eq!(Mark::parse(&m.render()), Some(m));
         }
-        for bad in ["", "garbage", "base 1", "base 1 2 3 4", "pending 1", "pending x y", "5000 6000"] {
+        for bad in [
+            "",
+            "garbage",
+            "base 1",
+            "base 1 2 3 4",
+            "pending 1",
+            "pending x y",
+            "5000 6000",
+        ] {
             assert_eq!(Mark::parse(bad), None, "{bad}");
         }
     }

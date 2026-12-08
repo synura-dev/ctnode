@@ -225,6 +225,8 @@ pub enum CompatStatus {
 }
 
 /// Parse YAML or JSON (JSON is a YAML subset). Unknown `version` -> `layer=spec` error.
+// reason: LayerError is the public spec-v1 error type; boxing would change the public API.
+#[allow(clippy::result_large_err)]
 pub fn parse_spec(src: &str) -> Result<SpecV1, LayerError> {
     let spec_err = |field: &str, asked: String, reason: &str, hint: &str| LayerError {
         error: "rejected".into(),
@@ -265,14 +267,31 @@ pub fn field_of(msg: &str) -> String {
         .unwrap_or_default()
 }
 
-fn rej(layer: Layer, field: &str, asked: String, limit: String, reason: &str, hint: &str) -> LayerError {
-    LayerError { error: "rejected".into(), layer, field: field.into(), asked, limit, reason: reason.into(), hint: hint.into() }
+fn rej(
+    layer: Layer,
+    field: &str,
+    asked: String,
+    limit: String,
+    reason: &str,
+    hint: &str,
+) -> LayerError {
+    LayerError {
+        error: "rejected".into(),
+        layer,
+        field: field.into(),
+        asked,
+        limit,
+        reason: reason.into(),
+        hint: hint.into(),
+    }
 }
 
 /// `512MiB`, `2GiB`, `100MB`, `64B` -> bytes.
 pub fn parse_size(s: &str) -> Option<f64> {
     let s = s.trim();
-    let i = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let i = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
     let n: f64 = s[..i].parse().ok()?;
     let m = match &s[i..] {
         "B" | "" => 1.0,
@@ -297,15 +316,22 @@ fn nums(r: &Resources) -> [Option<f64>; 3] {
 /// Raw text of malformed limits (cpus not finite/positive, unparsable sizes, memory < 1MiB,
 /// disk 0). A zero limit means "unlimited" to the runtime, so it must never pass.
 fn lim_bad(r: &Resources) -> [Option<String>; 3] {
-    let sz = |s: &Option<String>, min: f64| s.clone().filter(|s| parse_size(s).is_none_or(|b| b < min));
-    [r.cpus.filter(|c| !c.is_finite() || *c <= 0.0).map(|c| c.to_string()), sz(&r.memory, 1048576.0), sz(&r.disk, 1.0)]
+    let sz =
+        |s: &Option<String>, min: f64| s.clone().filter(|s| parse_size(s).is_none_or(|b| b < min));
+    [
+        r.cpus
+            .filter(|c| !c.is_finite() || *c <= 0.0)
+            .map(|c| c.to_string()),
+        sz(&r.memory, 1048576.0),
+        sz(&r.disk, 1.0),
+    ]
 }
 
 /// Bytes as `8GiB` / `512MiB` / `64KiB` / `N B` (largest exact binary unit).
 fn fmt_bytes(v: f64) -> String {
     let n = v as u64;
     for (u, s) in [(1u64 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")] {
-        if n >= u && n % u == 0 {
+        if n >= u && n.is_multiple_of(u) {
             return format!("{}{s}", n / u);
         }
     }
@@ -313,12 +339,19 @@ fn fmt_bytes(v: f64) -> String {
 }
 
 fn fmt_val(i: usize, v: f64) -> String {
-    if i == 0 { v.to_string() } else { fmt_bytes(v) }
+    if i == 0 {
+        v.to_string()
+    } else {
+        fmt_bytes(v)
+    }
 }
 
 /// Serde (kebab-case) name of an isolation level.
 fn kebab(l: IsolationLevel) -> String {
-    serde_json::to_value(l).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+    serde_json::to_value(l)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default()
 }
 
 /// Disk used when neither spec nor profile sets one (same as the free-tier plan); still clamped to every limit.
@@ -329,8 +362,10 @@ const RES_FIELDS: [&str; 3] = ["resources.cpus", "resources.memory", "resources.
 /// Volume names: `[a-z0-9][a-z0-9_.-]*`, no `..`.
 fn volume_name_ok(n: &str) -> bool {
     let mut c = n.chars();
-    c.next().is_some_and(|f| f.is_ascii_lowercase() || f.is_ascii_digit())
-        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c))
+    c.next()
+        .is_some_and(|f| f.is_ascii_lowercase() || f.is_ascii_digit())
+        && n.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c))
         && !n.contains("..")
 }
 
@@ -348,35 +383,96 @@ pub fn resolve(
 ) -> Result<Effective, Vec<LayerError>> {
     let mut errs = vec![];
     if spec.image.is_none() && spec.dir.is_none() {
-        errs.push(rej(Layer::Spec, "image", String::new(), "image or dir".into(), "spec.missing_image", "set image, or dir with cmd"));
+        errs.push(rej(
+            Layer::Spec,
+            "image",
+            String::new(),
+            "image or dir".into(),
+            "spec.missing_image",
+            "set image, or dir with cmd",
+        ));
     }
     let asked = spec.resources.clone().unwrap_or_default();
     if let Some(c) = asked.cpus.filter(|c| !c.is_finite() || *c <= 0.0) {
-        errs.push(rej(Layer::Spec, "resources.cpus", c.to_string(), "> 0".into(), "spec.bad_cpus", "cpus must be a positive number"));
+        errs.push(rej(
+            Layer::Spec,
+            "resources.cpus",
+            c.to_string(),
+            "> 0".into(),
+            "spec.bad_cpus",
+            "cpus must be a positive number",
+        ));
     }
-    for (f, s, min) in [("resources.memory", &asked.memory, 1048576.0), ("resources.disk", &asked.disk, 1.0)] {
-        if let Some(s) = s.as_deref().filter(|s| parse_size(s).is_none_or(|b| b < min)) {
-            errs.push(rej(Layer::Spec, f, s.into(), "e.g. 512MiB".into(), "spec.bad_size", "use B, KiB, MiB, GiB, KB, MB or GB; memory >= 1MiB, disk >= 1B"));
+    for (f, s, min) in [
+        ("resources.memory", &asked.memory, 1048576.0),
+        ("resources.disk", &asked.disk, 1.0),
+    ] {
+        if let Some(s) = s
+            .as_deref()
+            .filter(|s| parse_size(s).is_none_or(|b| b < min))
+        {
+            errs.push(rej(
+                Layer::Spec,
+                f,
+                s.into(),
+                "e.g. 512MiB".into(),
+                "spec.bad_size",
+                "use B, KiB, MiB, GiB, KB, MB or GB; memory >= 1MiB, disk >= 1B",
+            ));
         }
     }
     if spec.volumes.iter().any(|v| !volume_name_ok(&v.name)) {
-        let bad: Vec<&str> = spec.volumes.iter().filter(|v| !volume_name_ok(&v.name)).map(|v| v.name.as_str()).collect();
-        errs.push(rej(Layer::Spec, "volumes", bad.join(","), "[a-z0-9][a-z0-9_.-]*".into(), "invalid_volume_name", "use a plain lowercase name; no /, .., $ or ~"));
+        let bad: Vec<&str> = spec
+            .volumes
+            .iter()
+            .filter(|v| !volume_name_ok(&v.name))
+            .map(|v| v.name.as_str())
+            .collect();
+        errs.push(rej(
+            Layer::Spec,
+            "volumes",
+            bad.join(","),
+            "[a-z0-9][a-z0-9_.-]*".into(),
+            "invalid_volume_name",
+            "use a plain lowercase name; no /, .., $ or ~",
+        ));
     }
     let want = nums(&asked);
     let limits = [
-        (Layer::Profile, "exceeds_profile_max", nums(&profile.max_resources)),
-        (Layer::Policy, "exceeds_policy_max", nums(&policy.max_resources)),
+        (
+            Layer::Profile,
+            "exceeds_profile_max",
+            nums(&profile.max_resources),
+        ),
+        (
+            Layer::Policy,
+            "exceeds_policy_max",
+            nums(&policy.max_resources),
+        ),
         (Layer::Node, "exceeds_node_free", nums(&node.free_resources)),
     ];
     for (layer, reason, lim) in &limits {
         match layer {
             Layer::Profile => {
                 if !profile.allow_ports && !spec.ports.is_empty() {
-                    errs.push(rej(Layer::Profile, "ports", spec.ports.len().to_string(), "0".into(), "ports_not_allowed", "this profile takes no ports"));
+                    errs.push(rej(
+                        Layer::Profile,
+                        "ports",
+                        spec.ports.len().to_string(),
+                        "0".into(),
+                        "ports_not_allowed",
+                        "this profile takes no ports",
+                    ));
                 }
                 if let Some(e) = spec.egress.filter(|e| (*e as u8) > (profile.egress as u8)) {
-                    errs.push(rej(Layer::Profile, "egress", lower(e), lower(profile.egress), "egress_exceeds_profile", "pick a lower egress or another profile"));
+                    errs.push(rej(
+                        Layer::Profile,
+                        "egress",
+                        lower(e),
+                        lower(profile.egress),
+                        "egress_exceeds_profile",
+                        "pick a lower egress or another profile",
+                    ));
                 }
             }
             // `allow_unsafe` is read from policy only; spec/profile cannot enable it.
@@ -392,13 +488,27 @@ pub fn resolve(
         let bads = lim_bad(src);
         for (i, bad) in bads.iter().cloned().enumerate() {
             if let Some(raw) = bad {
-                errs.push(rej(*layer, RES_FIELDS[i], raw, "e.g. 4GiB".into(), "invalid_limit", "fix the size format: B, KiB, MiB, GiB, KB, MB or GB"));
+                errs.push(rej(
+                    *layer,
+                    RES_FIELDS[i],
+                    raw,
+                    "e.g. 4GiB".into(),
+                    "invalid_limit",
+                    "fix the size format: B, KiB, MiB, GiB, KB, MB or GB",
+                ));
             }
         }
         for i in 0..3 {
             if let (Some(w), Some(l)) = (want[i], lim[i]) {
                 if bads[i].is_none() && w > l {
-                    errs.push(rej(*layer, RES_FIELDS[i], fmt_val(i, w), fmt_val(i, l), reason, "lower the value"));
+                    errs.push(rej(
+                        *layer,
+                        RES_FIELDS[i],
+                        fmt_val(i, w),
+                        fmt_val(i, l),
+                        reason,
+                        "lower the value",
+                    ));
                 }
             }
         }
@@ -410,27 +520,56 @@ pub fn resolve(
     // is still reported; `none` never replaces it.
     let unsafe_ok = policy.allow_unsafe.iter().any(|u| u == "crun");
     let floor = policy.min_isolation.max(profile.min_isolation);
-    let named: Vec<&NodeRuntime> = profile.runtime_prefs.iter().filter_map(|p| node.runtimes.iter().find(|r| &r.name == p)).collect();
+    let named: Vec<&NodeRuntime> = profile
+        .runtime_prefs
+        .iter()
+        .filter_map(|p| node.runtimes.iter().find(|r| &r.name == p))
+        .collect();
     let meets: Vec<&NodeRuntime> = named
         .iter()
         .copied()
         .filter(|r| r.isolation >= floor && r.isolation != IsolationLevel::None)
         .collect();
-    let pick = meets.iter().copied().find(|r| !r.caps.needs_kvm || node.kvm).or_else(|| {
-        if unsafe_ok && meets.is_empty() {
-            named.iter().copied().find(|r| r.isolation == IsolationLevel::None && (!r.caps.needs_kvm || node.kvm))
-        } else {
-            None
-        }
-    });
+    let pick = meets
+        .iter()
+        .copied()
+        .find(|r| !r.caps.needs_kvm || node.kvm)
+        .or_else(|| {
+            if unsafe_ok && meets.is_empty() {
+                named.iter().copied().find(|r| {
+                    r.isolation == IsolationLevel::None && (!r.caps.needs_kvm || node.kvm)
+                })
+            } else {
+                None
+            }
+        });
     let Some(rt) = pick else {
         let (reason, asked, limit, hint) = if named.is_empty() {
-            ("no_runtime_matches_prefs", profile.runtime_prefs.join(","), node.runtimes.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(","), "install a runtime listed in the profile's runtime_prefs")
+            (
+                "no_runtime_matches_prefs",
+                profile.runtime_prefs.join(","),
+                node.runtimes
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                "install a runtime listed in the profile's runtime_prefs",
+            )
         } else if meets.is_empty() {
             let best = named.iter().map(|r| r.isolation).max();
-            ("isolation_below_floor", kebab(floor), best.map_or("none-available".into(), kebab), "install a runtime that meets the floor, or lower policy min_isolation")
+            (
+                "isolation_below_floor",
+                kebab(floor),
+                best.map_or("none-available".into(), kebab),
+                "install a runtime that meets the floor, or lower policy min_isolation",
+            )
         } else {
-            ("kvm_required", "kvm".into(), "false".into(), "enable KVM on this machine or pick a profile without a microvm runtime")
+            (
+                "kvm_required",
+                "kvm".into(),
+                "false".into(),
+                "enable KVM on this machine or pick a profile without a microvm runtime",
+            )
         };
         errs.push(rej(Layer::Node, "runtime", asked, limit, reason, hint));
         return Err(errs);
@@ -441,20 +580,52 @@ pub fn resolve(
     // Defaults fill gaps and are clamped silently to every limit.
     let defaults = nums(&profile.default_resources);
     let eff: [Option<f64>; 3] = std::array::from_fn(|i| {
-        let cap = limits.iter().filter_map(|(_, _, l)| l[i]).fold(f64::INFINITY, f64::min);
+        let cap = limits
+            .iter()
+            .filter_map(|(_, _, l)| l[i])
+            .fold(f64::INFINITY, f64::min);
         // disk never stays unset: no quota means unlimited disk to the node
-        let v = want[i].or(defaults[i]).or(if i == 2 { Some(DEFAULT_DISK_BYTES) } else { None });
+        let v = want[i].or(defaults[i]).or(if i == 2 {
+            Some(DEFAULT_DISK_BYTES)
+        } else {
+            None
+        });
         v.map(|v| v.min(cap))
     });
     // Limit 0 means "unlimited" to the runtime: effective memory must be >= 1MiB.
     match eff[1] {
-        None => return Err(vec![rej(Layer::Profile, "resources.memory", String::new(), "e.g. 512MiB".into(), "memory_unset", "set resources.memory in the spec or the profile default")]),
-        Some(v) if v < 1048576.0 => return Err(vec![rej(Layer::Profile, "resources.memory", fmt_bytes(v), "1MiB".into(), "below_min", "memory must be at least 1MiB")]),
+        None => {
+            return Err(vec![rej(
+                Layer::Profile,
+                "resources.memory",
+                String::new(),
+                "e.g. 512MiB".into(),
+                "memory_unset",
+                "set resources.memory in the spec or the profile default",
+            )])
+        }
+        Some(v) if v < 1048576.0 => {
+            return Err(vec![rej(
+                Layer::Profile,
+                "resources.memory",
+                fmt_bytes(v),
+                "1MiB".into(),
+                "below_min",
+                "memory must be at least 1MiB",
+            )])
+        }
         _ => {}
     }
     // Disk 0 also means "no quota" on the node: effective disk must be >= 1B (profile default of 0, or a cap clamping to 0).
     if eff[2].is_none_or(|v| v < 1.0) {
-        return Err(vec![rej(Layer::Profile, "resources.disk", eff[2].map_or(String::new(), fmt_bytes), "1B".into(), "below_min", "disk must be at least 1B")]);
+        return Err(vec![rej(
+            Layer::Profile,
+            "resources.disk",
+            eff[2].map_or(String::new(), fmt_bytes),
+            "1B".into(),
+            "below_min",
+            "disk must be at least 1B",
+        )]);
     }
     let bytes = |v: Option<f64>| v.map(|v| format!("{}B", v as u64));
     let egress = spec.egress.unwrap_or(profile.egress);
@@ -468,7 +639,11 @@ pub fn resolve(
         secrets: spec.secrets.clone(),
         ports: spec.ports.clone(),
         volumes: spec.volumes.clone(),
-        resources: Resources { cpus: eff[0], memory: bytes(eff[1]), disk: bytes(eff[2]) },
+        resources: Resources {
+            cpus: eff[0],
+            memory: bytes(eff[1]),
+            disk: bytes(eff[2]),
+        },
         egress,
         runtime: rt.name.clone(),
         isolation: Some(rt.isolation),
@@ -489,18 +664,41 @@ pub fn resolve(
 
 /// Policy-only checks: image allowlist and direct egress.
 fn policy_checks(spec: &SpecV1, profile: &Profile, policy: &Policy, errs: &mut Vec<LayerError>) {
-    if let Some(img) = spec.image.as_deref().filter(|_| !policy.image_allowlist.is_empty()) {
+    if let Some(img) = spec
+        .image
+        .as_deref()
+        .filter(|_| !policy.image_allowlist.is_empty())
+    {
         // `*` counts only as a trailing `/*`; any other pattern matches the exact string.
-        let ok = policy.image_allowlist.iter().any(|a| match a.strip_suffix('*') {
-            Some(p) if p.ends_with('/') => img.starts_with(p),
-            _ => a == img,
-        });
+        let ok = policy
+            .image_allowlist
+            .iter()
+            .any(|a| match a.strip_suffix('*') {
+                Some(p) if p.ends_with('/') => img.starts_with(p),
+                _ => a == img,
+            });
         if !ok {
-            errs.push(rej(Layer::Policy, "image", img.into(), policy.image_allowlist.join(","), "image_not_allowed", "ask the owner to allow this image"));
+            errs.push(rej(
+                Layer::Policy,
+                "image",
+                img.into(),
+                policy.image_allowlist.join(","),
+                "image_not_allowed",
+                "ask the owner to allow this image",
+            ));
         }
     }
-    if spec.egress.unwrap_or(profile.egress) == Egress::Direct &&!policy.allow_unsafe.iter().any(|u| u == "hostinet") {
-        errs.push(rej(Layer::Policy, "egress", "direct".into(), "allowlist".into(), "egress_direct_needs_allow_unsafe", "owner must add hostinet to allow_unsafe"));
+    if spec.egress.unwrap_or(profile.egress) == Egress::Direct
+        && !policy.allow_unsafe.iter().any(|u| u == "hostinet")
+    {
+        errs.push(rej(
+            Layer::Policy,
+            "egress",
+            "direct".into(),
+            "allowlist".into(),
+            "egress_direct_needs_allow_unsafe",
+            "owner must add hostinet to allow_unsafe",
+        ));
     }
 }
 
@@ -533,7 +731,8 @@ mod tests {
     fn round_trip_yaml_and_json() {
         let y = "version: v1\nname: blog\nprofile: web\nimage: ghcr.io/x/blog:1.2\ncmd: [node, server.js]\nenv: {NODE_ENV: production}\nsecrets: [DB_PASSWORD]\nports: [{container: 8080, publish: tunnel}]\nresources: {cpus: 1, memory: 512MiB, disk: 2GiB}\nvolumes: [{name: data, mount: /data}]\negress: allowlist\n";
         let s = parse_spec(y).unwrap();
-        let again: SpecV1 = serde_yaml_ng::from_str(&serde_yaml_ng::to_string(&s).unwrap()).unwrap();
+        let again: SpecV1 =
+            serde_yaml_ng::from_str(&serde_yaml_ng::to_string(&s).unwrap()).unwrap();
         assert_eq!(s, again);
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(s, parse_spec(&j).unwrap());
@@ -541,7 +740,11 @@ mod tests {
     }
 
     fn res(cpus: f64, mem: &str) -> Resources {
-        Resources { cpus: Some(cpus), memory: Some(mem.into()), disk: None }
+        Resources {
+            cpus: Some(cpus),
+            memory: Some(mem.into()),
+            disk: None,
+        }
     }
     fn prof() -> Profile {
         Profile {
@@ -555,16 +758,30 @@ mod tests {
         }
     }
     fn rt(name: &str, iso: IsolationLevel, kvm: bool) -> NodeRuntime {
-        NodeRuntime { name: name.into(), isolation: iso, caps: RuntimeCaps { needs_kvm: kvm, ..Default::default() } }
+        NodeRuntime {
+            name: name.into(),
+            isolation: iso,
+            caps: RuntimeCaps {
+                needs_kvm: kvm,
+                ..Default::default()
+            },
+        }
     }
     fn node() -> NodeCaps {
-        NodeCaps { runtimes: vec![rt("ct-runsc", IsolationLevel::Gvisor, false)], ..Default::default() }
+        NodeCaps {
+            runtimes: vec![rt("ct-runsc", IsolationLevel::Gvisor, false)],
+            ..Default::default()
+        }
     }
     fn sp(y: &str) -> SpecV1 {
         parse_spec(&format!("version: v1\nimage: nginx\n{y}")).unwrap()
     }
     fn errs(s: &SpecV1, p: &Profile, po: &Policy, n: &NodeCaps) -> Vec<(Layer, String, String)> {
-        resolve(s, p, po, n).unwrap_err().into_iter().map(|e| (e.layer, e.field, e.reason)).collect()
+        resolve(s, p, po, n)
+            .unwrap_err()
+            .into_iter()
+            .map(|e| (e.layer, e.field, e.reason))
+            .collect()
     }
 
     #[test]
@@ -579,10 +796,19 @@ mod tests {
 
     #[test]
     fn tighter_ask_kept_and_defaults_clamped() {
-        let e = resolve(&sp("resources: {cpus: 0.5, memory: 128MiB}"), &prof(), &Policy::default(), &node()).unwrap();
+        let e = resolve(
+            &sp("resources: {cpus: 0.5, memory: 128MiB}"),
+            &prof(),
+            &Policy::default(),
+            &node(),
+        )
+        .unwrap();
         assert_eq!(e.resources.cpus, Some(0.5));
         assert_eq!(e.resources.memory.as_deref(), Some("134217728B"));
-        let po = Policy { max_resources: res(0.25, "64MiB"), ..Default::default() };
+        let po = Policy {
+            max_resources: res(0.25, "64MiB"),
+            ..Default::default()
+        };
         let e = resolve(&sp(""), &prof(), &po, &node()).unwrap();
         assert_eq!(e.resources.cpus, Some(0.25));
         assert_eq!(e.resources.memory.as_deref(), Some("67108864B"));
@@ -591,75 +817,187 @@ mod tests {
     #[test]
     fn each_layer_rejects_its_own() {
         let big = sp("resources: {cpus: 8}");
-        assert_eq!(errs(&big, &prof(), &Policy::default(), &node()), vec![(Layer::Profile, "resources.cpus".into(), "exceeds_profile_max".into())]);
-        let po = Policy { max_resources: res(2.0, "1GiB"), ..Default::default() };
+        assert_eq!(
+            errs(&big, &prof(), &Policy::default(), &node()),
+            vec![(
+                Layer::Profile,
+                "resources.cpus".into(),
+                "exceeds_profile_max".into()
+            )]
+        );
+        let po = Policy {
+            max_resources: res(2.0, "1GiB"),
+            ..Default::default()
+        };
         let mid = sp("resources: {cpus: 3}");
-        assert_eq!(errs(&mid, &prof(), &po, &node()), vec![(Layer::Policy, "resources.cpus".into(), "exceeds_policy_max".into())]);
-        let n = NodeCaps { free_resources: res(2.0, "1GiB"), ..node() };
-        assert_eq!(errs(&mid, &prof(), &Policy::default(), &n), vec![(Layer::Node, "resources.cpus".into(), "exceeds_node_free".into())]);
-        let po = Policy { image_allowlist: vec!["ghcr.io/*".into()], ..Default::default() };
+        assert_eq!(
+            errs(&mid, &prof(), &po, &node()),
+            vec![(
+                Layer::Policy,
+                "resources.cpus".into(),
+                "exceeds_policy_max".into()
+            )]
+        );
+        let n = NodeCaps {
+            free_resources: res(2.0, "1GiB"),
+            ..node()
+        };
+        assert_eq!(
+            errs(&mid, &prof(), &Policy::default(), &n),
+            vec![(
+                Layer::Node,
+                "resources.cpus".into(),
+                "exceeds_node_free".into()
+            )]
+        );
+        let po = Policy {
+            image_allowlist: vec!["ghcr.io/*".into()],
+            ..Default::default()
+        };
         assert_eq!(errs(&sp(""), &prof(), &po, &node())[0].0, Layer::Policy);
-        let po = Policy { image_allowlist: vec!["nginx".into()], ..Default::default() };
+        let po = Policy {
+            image_allowlist: vec!["nginx".into()],
+            ..Default::default()
+        };
         assert!(resolve(&sp(""), &prof(), &po, &node()).is_ok());
         let mut p = prof();
         p.allow_ports = false;
-        assert_eq!(errs(&sp("ports: [{container: 80, publish: local}]"), &p, &Policy::default(), &node())[0].0, Layer::Profile);
+        assert_eq!(
+            errs(
+                &sp("ports: [{container: 80, publish: local}]"),
+                &p,
+                &Policy::default(),
+                &node()
+            )[0]
+            .0,
+            Layer::Profile
+        );
     }
 
     #[test]
     fn policy_wins_over_profile_and_reports_both() {
-        let po = Policy { max_resources: res(2.0, "1GiB"), ..Default::default() };
+        let po = Policy {
+            max_resources: res(2.0, "1GiB"),
+            ..Default::default()
+        };
         let e = errs(&sp("resources: {cpus: 8}"), &prof(), &po, &node());
-        assert_eq!(e.iter().map(|x| x.0).collect::<Vec<_>>(), vec![Layer::Profile, Layer::Policy]);
+        assert_eq!(
+            e.iter().map(|x| x.0).collect::<Vec<_>>(),
+            vec![Layer::Profile, Layer::Policy]
+        );
     }
 
     #[test]
     fn direct_egress_needs_policy_allow_unsafe() {
         let mut p = prof();
         p.egress = Egress::Direct;
-        assert_eq!(errs(&sp("egress: direct"), &p, &Policy::default(), &node()), vec![(Layer::Policy, "egress".into(), "egress_direct_needs_allow_unsafe".into())]);
-        let po = Policy { allow_unsafe: vec!["hostinet".into()], ..Default::default() };
-        assert_eq!(resolve(&sp("egress: direct"), &p, &po, &node()).unwrap().egress, Egress::Direct);
+        assert_eq!(
+            errs(&sp("egress: direct"), &p, &Policy::default(), &node()),
+            vec![(
+                Layer::Policy,
+                "egress".into(),
+                "egress_direct_needs_allow_unsafe".into()
+            )]
+        );
+        let po = Policy {
+            allow_unsafe: vec!["hostinet".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve(&sp("egress: direct"), &p, &po, &node())
+                .unwrap()
+                .egress,
+            Egress::Direct
+        );
         // spec cannot raise egress above the profile
-        assert_eq!(errs(&sp("egress: direct"), &prof(), &po, &node())[0].0, Layer::Profile);
+        assert_eq!(
+            errs(&sp("egress: direct"), &prof(), &po, &node())[0].0,
+            Layer::Profile
+        );
     }
 
     #[test]
     fn isolation_floor() {
-        let low = NodeCaps { runtimes: vec![rt("ct-runsc", IsolationLevel::UsernsContainer, false)], ..Default::default() };
+        let low = NodeCaps {
+            runtimes: vec![rt("ct-runsc", IsolationLevel::UsernsContainer, false)],
+            ..Default::default()
+        };
         let e = resolve(&sp(""), &prof(), &Policy::default(), &low).unwrap_err();
-        assert_eq!((e[0].layer, e[0].reason.as_str()), (Layer::Node, "isolation_below_floor"));
+        assert_eq!(
+            (e[0].layer, e[0].reason.as_str()),
+            (Layer::Node, "isolation_below_floor")
+        );
         // profile floor higher than policy floor wins (max)
         let mut p = prof();
         p.min_isolation = IsolationLevel::Microvm;
-        assert_eq!(errs(&sp(""), &p, &Policy::default(), &node())[0].2, "isolation_below_floor");
+        assert_eq!(
+            errs(&sp(""), &p, &Policy::default(), &node())[0].2,
+            "isolation_below_floor"
+        );
         // none only through policy allow_unsafe crun
-        let crun = NodeCaps { runtimes: vec![rt("ct-runsc", IsolationLevel::None, false)], ..Default::default() };
+        let crun = NodeCaps {
+            runtimes: vec![rt("ct-runsc", IsolationLevel::None, false)],
+            ..Default::default()
+        };
         let mut p = prof();
         p.min_isolation = IsolationLevel::None;
-        let none = Policy { min_isolation: IsolationLevel::None, ..Default::default() };
-        assert_eq!(errs(&sp(""), &p, &none, &crun)[0].2, "isolation_below_floor");
-        let ok = Policy { allow_unsafe: vec!["crun".into()], ..none };
+        let none = Policy {
+            min_isolation: IsolationLevel::None,
+            ..Default::default()
+        };
+        assert_eq!(
+            errs(&sp(""), &p, &none, &crun)[0].2,
+            "isolation_below_floor"
+        );
+        let ok = Policy {
+            allow_unsafe: vec!["crun".into()],
+            ..none
+        };
         let e = resolve(&sp(""), &p, &ok, &crun).unwrap();
-        assert_eq!((e.isolation, e.unsafe_labels), (Some(IsolationLevel::None), vec!["crun".to_string()]));
+        assert_eq!(
+            (e.isolation, e.unsafe_labels),
+            (Some(IsolationLevel::None), vec!["crun".to_string()])
+        );
     }
 
     #[test]
     fn runtime_follows_profile_preference_and_kvm() {
         let two = |kvm| NodeCaps {
             kvm,
-            runtimes: vec![rt("ct-runsc", IsolationLevel::Gvisor, false), rt("ct-kata", IsolationLevel::Microvm, true)],
+            runtimes: vec![
+                rt("ct-runsc", IsolationLevel::Gvisor, false),
+                rt("ct-kata", IsolationLevel::Microvm, true),
+            ],
             ..Default::default()
         };
-        assert_eq!(resolve(&sp(""), &prof(), &Policy::default(), &two(true)).unwrap().runtime, "ct-kata");
-        assert_eq!(resolve(&sp(""), &prof(), &Policy::default(), &two(false)).unwrap().runtime, "ct-runsc");
+        assert_eq!(
+            resolve(&sp(""), &prof(), &Policy::default(), &two(true))
+                .unwrap()
+                .runtime,
+            "ct-kata"
+        );
+        assert_eq!(
+            resolve(&sp(""), &prof(), &Policy::default(), &two(false))
+                .unwrap()
+                .runtime,
+            "ct-runsc"
+        );
     }
 
     #[test]
     fn spec_errors_and_full_ordered_report() {
         for c in ["0", ".nan", "-1"] {
-            let e = errs(&sp(&format!("resources: {{cpus: {c}}}")), &prof(), &Policy::default(), &node());
-            assert_eq!(e[0], (Layer::Spec, "resources.cpus".into(), "spec.bad_cpus".into()), "{c}");
+            let e = errs(
+                &sp(&format!("resources: {{cpus: {c}}}")),
+                &prof(),
+                &Policy::default(),
+                &node(),
+            );
+            assert_eq!(
+                e[0],
+                (Layer::Spec, "resources.cpus".into(), "spec.bad_cpus".into()),
+                "{c}"
+            );
         }
         let s = parse_spec("version: v1\nresources: {memory: lots}").unwrap();
         let none = NodeCaps::default();
@@ -667,15 +1005,24 @@ mod tests {
         let layers: Vec<_> = e.iter().map(|x| x.0).collect();
         assert_eq!(layers, vec![Layer::Spec, Layer::Spec, Layer::Node]);
         // spec + profile + policy + node all reported, in fixed order
-        let po = Policy { max_resources: res(2.0, "1GiB"), image_allowlist: vec!["x".into()], ..Default::default() };
+        let po = Policy {
+            max_resources: res(2.0, "1GiB"),
+            image_allowlist: vec!["x".into()],
+            ..Default::default()
+        };
         let e = errs(&sp("resources: {cpus: 8}"), &prof(), &po, &none);
         let layers: Vec<_> = e.iter().map(|x| x.0).collect();
-        assert_eq!(layers, vec![Layer::Profile, Layer::Policy, Layer::Policy, Layer::Node]);
+        assert_eq!(
+            layers,
+            vec![Layer::Profile, Layer::Policy, Layer::Policy, Layer::Node]
+        );
     }
 
     #[test]
     fn policy_typo_rejected_and_default_gvisor() {
-        let e = serde_yaml_ng::from_str::<Policy>("max_resorces: {}").unwrap_err().to_string();
+        let e = serde_yaml_ng::from_str::<Policy>("max_resorces: {}")
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("unknown field"), "{e}");
         let p: Policy = serde_yaml_ng::from_str("{}").unwrap();
         assert_eq!(p.min_isolation, IsolationLevel::Gvisor);
@@ -690,30 +1037,71 @@ mod tests {
 
     #[test]
     fn compat_entry_serde() {
-        let c = CompatEntry { runtime: "ct-runsc".into(), feature: "checkpoint".into(), status: CompatStatus::Unknown };
-        assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"runtime":"ct-runsc","feature":"checkpoint","status":"unknown"}"#);
+        let c = CompatEntry {
+            runtime: "ct-runsc".into(),
+            feature: "checkpoint".into(),
+            status: CompatStatus::Unknown,
+        };
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"runtime":"ct-runsc","feature":"checkpoint","status":"unknown"}"#
+        );
         assert!(unsupported_kind(RuntimeKind::Driver) && !unsupported_kind(RuntimeKind::Oci));
     }
 
     #[test]
     fn disk_zero_is_rejected_at_every_source() {
         // spec
-        let e = errs(&sp("resources: {disk: \"0\"}"), &prof(), &Policy::default(), &node());
-        assert_eq!((e[0].0, e[0].1.as_str(), e[0].2.as_str()), (Layer::Spec, "resources.disk", "spec.bad_size"));
+        let e = errs(
+            &sp("resources: {disk: \"0\"}"),
+            &prof(),
+            &Policy::default(),
+            &node(),
+        );
+        assert_eq!(
+            (e[0].0, e[0].1.as_str(), e[0].2.as_str()),
+            (Layer::Spec, "resources.disk", "spec.bad_size")
+        );
         // profile default
         let mut p = prof();
         p.default_resources.disk = Some("0B".into());
         let e = errs(&sp(""), &p, &Policy::default(), &node());
-        assert_eq!((e[0].0, e[0].1.as_str(), e[0].2.as_str()), (Layer::Profile, "resources.disk", "below_min"));
+        assert_eq!(
+            (e[0].0, e[0].1.as_str(), e[0].2.as_str()),
+            (Layer::Profile, "resources.disk", "below_min")
+        );
         // policy / profile / node ceilings of 0
         let mut p = prof();
         p.max_resources.disk = Some("0".into());
-        assert_eq!(errs(&sp(""), &p, &Policy::default(), &node())[0].2, "invalid_limit");
-        let po = Policy { max_resources: Resources { cpus: None, memory: None, disk: Some("0B".into()) }, ..Default::default() };
+        assert_eq!(
+            errs(&sp(""), &p, &Policy::default(), &node())[0].2,
+            "invalid_limit"
+        );
+        let po = Policy {
+            max_resources: Resources {
+                cpus: None,
+                memory: None,
+                disk: Some("0B".into()),
+            },
+            ..Default::default()
+        };
         let e = errs(&sp(""), &prof(), &po, &node());
-        assert_eq!((e[0].0, e[0].1.as_str(), e[0].2.as_str()), (Layer::Policy, "resources.disk", "invalid_limit"));
-        let n = NodeCaps { free_resources: Resources { cpus: None, memory: None, disk: Some("0B".into()) }, ..node() };
-        assert_eq!(errs(&sp(""), &prof(), &Policy::default(), &n)[0].0, Layer::Node);
+        assert_eq!(
+            (e[0].0, e[0].1.as_str(), e[0].2.as_str()),
+            (Layer::Policy, "resources.disk", "invalid_limit")
+        );
+        let n = NodeCaps {
+            free_resources: Resources {
+                cpus: None,
+                memory: None,
+                disk: Some("0B".into()),
+            },
+            ..node()
+        };
+        assert_eq!(
+            errs(&sp(""), &prof(), &Policy::default(), &n)[0].0,
+            Layer::Node
+        );
     }
 
     #[test]
@@ -721,24 +1109,56 @@ mod tests {
         let e = resolve(&sp(""), &prof(), &Policy::default(), &node()).unwrap();
         assert_eq!(e.disk_bytes, Some(DEFAULT_DISK_BYTES as u64));
         // the default is clamped to the limits like any other value
-        let po = Policy { max_resources: Resources { cpus: None, memory: None, disk: Some("1GiB".into()) }, ..Default::default() };
-        assert_eq!(resolve(&sp(""), &prof(), &po, &node()).unwrap().disk_bytes, Some(1 << 30));
+        let po = Policy {
+            max_resources: Resources {
+                cpus: None,
+                memory: None,
+                disk: Some("1GiB".into()),
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve(&sp(""), &prof(), &po, &node()).unwrap().disk_bytes,
+            Some(1 << 30)
+        );
     }
 
     #[test]
     fn malformed_limits_fail_closed_per_layer() {
-        let bad = |m: &str| Resources { cpus: None, memory: Some(m.into()), disk: None };
+        let bad = |m: &str| Resources {
+            cpus: None,
+            memory: Some(m.into()),
+            disk: None,
+        };
         for m in ["4G", "4g", "8 GiB"] {
             let mut p = prof();
             p.max_resources = bad(m);
             let e = resolve(&sp(""), &p, &Policy::default(), &node()).unwrap_err();
-            assert_eq!((e[0].layer, e[0].field.as_str(), e[0].reason.as_str()), (Layer::Profile, "resources.memory", "invalid_limit"), "{m}");
-            let po = Policy { max_resources: bad(m), ..Default::default() };
+            assert_eq!(
+                (e[0].layer, e[0].field.as_str(), e[0].reason.as_str()),
+                (Layer::Profile, "resources.memory", "invalid_limit"),
+                "{m}"
+            );
+            let po = Policy {
+                max_resources: bad(m),
+                ..Default::default()
+            };
             let e = resolve(&sp(""), &prof(), &po, &node()).unwrap_err();
-            assert_eq!((e[0].layer, e[0].reason.as_str()), (Layer::Policy, "invalid_limit"), "{m}");
-            let n = NodeCaps { free_resources: bad(m), ..node() };
+            assert_eq!(
+                (e[0].layer, e[0].reason.as_str()),
+                (Layer::Policy, "invalid_limit"),
+                "{m}"
+            );
+            let n = NodeCaps {
+                free_resources: bad(m),
+                ..node()
+            };
             let e = resolve(&sp(""), &prof(), &Policy::default(), &n).unwrap_err();
-            assert_eq!((e[0].layer, e[0].reason.as_str()), (Layer::Node, "invalid_limit"), "{m}");
+            assert_eq!(
+                (e[0].layer, e[0].reason.as_str()),
+                (Layer::Node, "invalid_limit"),
+                "{m}"
+            );
         }
     }
 
@@ -746,32 +1166,65 @@ mod tests {
     fn hostinet_label_and_crun_floor() {
         let mut p = prof();
         p.egress = Egress::Direct;
-        let po = Policy { allow_unsafe: vec!["hostinet".into()], ..Default::default() };
+        let po = Policy {
+            allow_unsafe: vec!["hostinet".into()],
+            ..Default::default()
+        };
         let e = resolve(&sp("egress: direct"), &p, &po, &node()).unwrap();
         assert_eq!(e.unsafe_labels, vec!["hostinet".to_string()]);
         // profile default direct without spec egress still needs hostinet
-        assert_eq!(errs(&sp(""), &p, &Policy::default(), &node())[0].2, "egress_direct_needs_allow_unsafe");
+        assert_eq!(
+            errs(&sp(""), &p, &Policy::default(), &node())[0].2,
+            "egress_direct_needs_allow_unsafe"
+        );
         // crun in allow_unsafe lets runtime none through default floors
-        let crun = NodeCaps { runtimes: vec![rt("crun-none", IsolationLevel::None, false)], ..Default::default() };
+        let crun = NodeCaps {
+            runtimes: vec![rt("crun-none", IsolationLevel::None, false)],
+            ..Default::default()
+        };
         let mut pn = prof();
         pn.runtime_prefs = vec!["crun-none".into()];
-        let po = Policy { allow_unsafe: vec!["crun".into()], ..Default::default() };
+        let po = Policy {
+            allow_unsafe: vec!["crun".into()],
+            ..Default::default()
+        };
         let e = resolve(&sp(""), &pn, &po, &crun).unwrap();
         assert_eq!(e.unsafe_labels, vec!["crun".to_string()]);
-        assert_eq!(errs(&sp(""), &pn, &Policy::default(), &crun)[0].2, "isolation_below_floor");
+        assert_eq!(
+            errs(&sp(""), &pn, &Policy::default(), &crun)[0].2,
+            "isolation_below_floor"
+        );
     }
 
     #[test]
     fn crun_keeps_floor_and_kvm_error() {
-        let po = Policy { allow_unsafe: vec!["crun".into()], ..Default::default() };
+        let po = Policy {
+            allow_unsafe: vec!["crun".into()],
+            ..Default::default()
+        };
         let mut p = prof();
         p.min_isolation = IsolationLevel::Microvm;
-        let n = NodeCaps { runtimes: vec![rt("ct-kata", IsolationLevel::Microvm, true), rt("ct-runsc", IsolationLevel::Gvisor, false)], ..Default::default() };
-        assert_eq!(errs(&sp(""), &p, &po, &n)[0], (Layer::Node, "runtime".into(), "kvm_required".into()));
+        let n = NodeCaps {
+            runtimes: vec![
+                rt("ct-kata", IsolationLevel::Microvm, true),
+                rt("ct-runsc", IsolationLevel::Gvisor, false),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            errs(&sp(""), &p, &po, &n)[0],
+            (Layer::Node, "runtime".into(), "kvm_required".into())
+        );
         // none is chosen only when nothing meets the floor; gvisor wins over none
         let mut p = prof();
         p.runtime_prefs = vec!["none-rt".into(), "gvisor-rt".into()];
-        let n = NodeCaps { runtimes: vec![rt("none-rt", IsolationLevel::None, false), rt("gvisor-rt", IsolationLevel::Gvisor, false)], ..Default::default() };
+        let n = NodeCaps {
+            runtimes: vec![
+                rt("none-rt", IsolationLevel::None, false),
+                rt("gvisor-rt", IsolationLevel::Gvisor, false),
+            ],
+            ..Default::default()
+        };
         assert_eq!(resolve(&sp(""), &p, &po, &n).unwrap().runtime, "gvisor-rt");
     }
 
@@ -782,55 +1235,137 @@ mod tests {
         for m in ["0", "512KiB"] {
             let mut p = prof();
             p.max_resources.memory = Some(m.into());
-            assert_eq!(errs(&sp(""), &p, &po, &n)[0], (Layer::Profile, "resources.memory".into(), "invalid_limit".into()), "{m}");
-            let pol = Policy { max_resources: res(2.0, m), ..Default::default() };
-            assert_eq!(errs(&sp(""), &prof(), &pol, &n)[0].2, "invalid_limit", "{m}");
+            assert_eq!(
+                errs(&sp(""), &p, &po, &n)[0],
+                (
+                    Layer::Profile,
+                    "resources.memory".into(),
+                    "invalid_limit".into()
+                ),
+                "{m}"
+            );
+            let pol = Policy {
+                max_resources: res(2.0, m),
+                ..Default::default()
+            };
+            assert_eq!(
+                errs(&sp(""), &prof(), &pol, &n)[0].2,
+                "invalid_limit",
+                "{m}"
+            );
             let mut nn = node();
             nn.free_resources.memory = Some(m.into());
-            assert_eq!(errs(&sp(""), &prof(), &po, &nn)[0], (Layer::Node, "resources.memory".into(), "invalid_limit".into()), "{m}");
+            assert_eq!(
+                errs(&sp(""), &prof(), &po, &nn)[0],
+                (
+                    Layer::Node,
+                    "resources.memory".into(),
+                    "invalid_limit".into()
+                ),
+                "{m}"
+            );
         }
         let mut p = prof();
         p.default_resources.memory = None;
-        assert_eq!(errs(&sp(""), &p, &po, &n)[0], (Layer::Profile, "resources.memory".into(), "memory_unset".into()));
+        assert_eq!(
+            errs(&sp(""), &p, &po, &n)[0],
+            (
+                Layer::Profile,
+                "resources.memory".into(),
+                "memory_unset".into()
+            )
+        );
         let mut p = prof();
         p.default_resources.memory = Some("100KiB".into());
-        assert_eq!(errs(&sp(""), &p, &po, &n)[0], (Layer::Profile, "resources.memory".into(), "below_min".into()));
+        assert_eq!(
+            errs(&sp(""), &p, &po, &n)[0],
+            (
+                Layer::Profile,
+                "resources.memory".into(),
+                "below_min".into()
+            )
+        );
     }
 
     #[test]
     fn cpus_zero_cap_only_invalid_limit_and_huge_size_bad() {
-        let pol = Policy { max_resources: res(0.0, "1GiB"), ..Default::default() };
+        let pol = Policy {
+            max_resources: res(0.0, "1GiB"),
+            ..Default::default()
+        };
         let e = errs(&sp("resources: {cpus: 1}"), &prof(), &pol, &node());
-        assert_eq!(e.iter().filter(|x| x.1 == "resources.cpus").map(|x| x.2.as_str()).collect::<Vec<_>>(), vec!["invalid_limit"]);
+        assert_eq!(
+            e.iter()
+                .filter(|x| x.1 == "resources.cpus")
+                .map(|x| x.2.as_str())
+                .collect::<Vec<_>>(),
+            vec!["invalid_limit"]
+        );
         assert_eq!(parse_size("1e300GiB"), None);
         assert_eq!(parse_size("99999999999999GiB"), None);
     }
 
     #[test]
     fn other_layers_still_checked_with_spec_errors() {
-        let po = Policy { max_resources: res(2.0, "1GiB"), ..Default::default() };
+        let po = Policy {
+            max_resources: res(2.0, "1GiB"),
+            ..Default::default()
+        };
         let s = parse_spec("version: v1\nresources: {cpus: 3, memory: lots}").unwrap();
         let e = errs(&s, &prof(), &po, &node());
-        assert!(e.contains(&(Layer::Spec, "resources.memory".into(), "spec.bad_size".into())));
+        assert!(e.contains(&(
+            Layer::Spec,
+            "resources.memory".into(),
+            "spec.bad_size".into()
+        )));
         assert!(e.contains(&(Layer::Spec, "image".into(), "spec.missing_image".into())));
-        assert!(e.contains(&(Layer::Policy, "resources.cpus".into(), "exceeds_policy_max".into())));
+        assert!(e.contains(&(
+            Layer::Policy,
+            "resources.cpus".into(),
+            "exceeds_policy_max".into()
+        )));
     }
 
     #[test]
     fn tiny_memory_rejected_and_bytes_exposed() {
         for m in ["0", "0MiB", "1KiB", "1000KB"] {
-            let e = errs(&sp(&format!("resources: {{memory: \"{m}\"}}")), &prof(), &Policy::default(), &node());
-            assert_eq!(e[0], (Layer::Spec, "resources.memory".into(), "spec.bad_size".into()), "{m}");
+            let e = errs(
+                &sp(&format!("resources: {{memory: \"{m}\"}}")),
+                &prof(),
+                &Policy::default(),
+                &node(),
+            );
+            assert_eq!(
+                e[0],
+                (
+                    Layer::Spec,
+                    "resources.memory".into(),
+                    "spec.bad_size".into()
+                ),
+                "{m}"
+            );
         }
-        let e = resolve(&sp("resources: {memory: 128MiB, disk: 1GiB}"), &prof(), &Policy::default(), &node()).unwrap();
-        assert_eq!((e.memory_bytes, e.disk_bytes), (Some(128 << 20), Some(1 << 30)));
+        let e = resolve(
+            &sp("resources: {memory: 128MiB, disk: 1GiB}"),
+            &prof(),
+            &Policy::default(),
+            &node(),
+        )
+        .unwrap();
+        assert_eq!(
+            (e.memory_bytes, e.disk_bytes),
+            (Some(128 << 20), Some(1 << 30))
+        );
         assert_eq!(parse_size("2GiB"), Some((2u64 << 30) as f64));
     }
 
     #[test]
     fn allowlist_star_only_after_slash() {
         let ok = |a: &str, img: &str| {
-            let po = Policy { image_allowlist: vec![a.into()], ..Default::default() };
+            let po = Policy {
+                image_allowlist: vec![a.into()],
+                ..Default::default()
+            };
             let s = parse_spec(&format!("version: v1\nimage: {img}")).unwrap();
             resolve(&s, &prof(), &po, &node()).is_ok()
         };
@@ -844,26 +1379,74 @@ mod tests {
 
     #[test]
     fn runtime_error_reasons_and_serde_names() {
-        let one = |n: NodeCaps| resolve(&sp(""), &prof(), &Policy::default(), &n).unwrap_err().remove(0);
-        let e = one(NodeCaps { runtimes: vec![rt("other", IsolationLevel::Gvisor, false)], ..Default::default() });
+        let one = |n: NodeCaps| {
+            resolve(&sp(""), &prof(), &Policy::default(), &n)
+                .unwrap_err()
+                .remove(0)
+        };
+        let e = one(NodeCaps {
+            runtimes: vec![rt("other", IsolationLevel::Gvisor, false)],
+            ..Default::default()
+        });
         assert_eq!(e.reason, "no_runtime_matches_prefs");
-        let e = one(NodeCaps { runtimes: vec![rt("ct-kata", IsolationLevel::Microvm, true)], kvm: false, ..Default::default() });
+        let e = one(NodeCaps {
+            runtimes: vec![rt("ct-kata", IsolationLevel::Microvm, true)],
+            kvm: false,
+            ..Default::default()
+        });
         assert_eq!(e.reason, "kvm_required");
-        let e = one(NodeCaps { runtimes: vec![rt("ct-runsc", IsolationLevel::UsernsContainer, false)], ..Default::default() });
-        assert_eq!((e.reason.as_str(), e.asked.as_str(), e.limit.as_str()), ("isolation_below_floor", "gvisor", "userns-container"));
-        let n = NodeCaps { free_resources: res(2.0, "1GiB"), ..node() };
-        let e = resolve(&sp("resources: {memory: 2GiB}"), &prof(), &Policy::default(), &n).unwrap_err().remove(0);
+        let e = one(NodeCaps {
+            runtimes: vec![rt("ct-runsc", IsolationLevel::UsernsContainer, false)],
+            ..Default::default()
+        });
+        assert_eq!(
+            (e.reason.as_str(), e.asked.as_str(), e.limit.as_str()),
+            ("isolation_below_floor", "gvisor", "userns-container")
+        );
+        let n = NodeCaps {
+            free_resources: res(2.0, "1GiB"),
+            ..node()
+        };
+        let e = resolve(
+            &sp("resources: {memory: 2GiB}"),
+            &prof(),
+            &Policy::default(),
+            &n,
+        )
+        .unwrap_err()
+        .remove(0);
         assert_eq!((e.asked.as_str(), e.limit.as_str()), ("2GiB", "1GiB"));
     }
 
     #[test]
     fn volume_names_validated() {
         for v in ["data", "a1_b.c-d"] {
-            assert!(resolve(&sp(&format!("volumes: [{{name: {v}, mount: /d}}]")), &prof(), &Policy::default(), &node()).is_ok(), "{v}");
+            assert!(
+                resolve(
+                    &sp(&format!("volumes: [{{name: {v}, mount: /d}}]")),
+                    &prof(),
+                    &Policy::default(),
+                    &node()
+                )
+                .is_ok(),
+                "{v}"
+            );
         }
         for v in ["../x", "a/b", "a..b/", "$HOME", "~x", "-x", "Data", "''"] {
-            let e = errs(&sp(&format!("volumes: [{{name: \"{}\", mount: /d}}]", v.trim_matches('\''))), &prof(), &Policy::default(), &node());
-            assert_eq!(e[0], (Layer::Spec, "volumes".into(), "invalid_volume_name".into()), "{v}");
+            let e = errs(
+                &sp(&format!(
+                    "volumes: [{{name: \"{}\", mount: /d}}]",
+                    v.trim_matches('\'')
+                )),
+                &prof(),
+                &Policy::default(),
+                &node(),
+            );
+            assert_eq!(
+                e[0],
+                (Layer::Spec, "volumes".into(), "invalid_volume_name".into()),
+                "{v}"
+            );
         }
     }
 
@@ -871,12 +1454,18 @@ mod tests {
     fn json_schema_matches_committed_file() {
         let schema = schemars::schema_for!(SpecV1);
         let got = serde_json::to_string_pretty(&schema).unwrap() + "\n";
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schema/spec-v1.schema.json");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schema/spec-v1.schema.json"
+        );
         let want = std::fs::read_to_string(path).unwrap_or_default();
         if got != want {
             // regenerate: mv schema/spec-v1.schema.json.new schema/spec-v1.schema.json
             std::fs::write(format!("{path}.new"), &got).unwrap();
         }
-        assert_eq!(got, want, "schema drift: see schema/spec-v1.schema.json.new");
+        assert_eq!(
+            got, want,
+            "schema drift: see schema/spec-v1.schema.json.new"
+        );
     }
 }

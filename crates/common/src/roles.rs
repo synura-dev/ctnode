@@ -41,7 +41,9 @@ impl FromStr for NodeRole {
             "compute" => Ok(Self::Compute),
             "storage" => Ok(Self::Storage),
             "edge" => Ok(Self::Edge),
-            _ => Err(format!("invalid node role '{s}' (expected compute, storage, or edge)")),
+            _ => Err(format!(
+                "invalid node role '{s}' (expected compute, storage, or edge)"
+            )),
         }
     }
 }
@@ -78,7 +80,9 @@ impl FromStr for NodeTier {
         match s {
             "burst" => Ok(Self::Burst),
             "dedicated" => Ok(Self::Dedicated),
-            _ => Err(format!("invalid node tier '{s}' (expected burst or dedicated)")),
+            _ => Err(format!(
+                "invalid node tier '{s}' (expected burst or dedicated)"
+            )),
         }
     }
 }
@@ -112,7 +116,10 @@ pub fn has_role(features: &[String], role: NodeRole) -> bool {
 
 /// Parses `tier:*` from `Hello.features`. Defaults to `NodeTier::Burst`.
 pub fn tier_from_features(features: &[String]) -> NodeTier {
-    if features.iter().any(|f| f == NodeTier::Dedicated.feature_tag()) {
+    if features
+        .iter()
+        .any(|f| f == NodeTier::Dedicated.feature_tag())
+    {
         NodeTier::Dedicated
     } else {
         NodeTier::Burst
@@ -122,7 +129,11 @@ pub fn tier_from_features(features: &[String]) -> NodeTier {
 /// Builds normalized `role:*` + `tier:*` capability tags (empty `roles` expands to all roles).
 pub fn capability_tags(roles: &[NodeRole], tier: NodeTier) -> Vec<String> {
     let all = NodeRole::all();
-    let src = if roles.is_empty() { all.as_slice() } else { roles };
+    let src = if roles.is_empty() {
+        all.as_slice()
+    } else {
+        roles
+    };
     let mut tags = Vec::with_capacity(src.len() + 1);
     for &r in src {
         let tag = r.feature_tag().to_string();
@@ -159,7 +170,12 @@ mod tests {
         assert!(has_role(&legacy, NodeRole::Storage));
         assert!(has_role(&legacy, NodeRole::Edge));
 
-        let storage_only: Vec<String> = vec!["gvisor".into(), "role:storage".into(), "role:storage".into(), "role:bogus".into()];
+        let storage_only: Vec<String> = vec![
+            "gvisor".into(),
+            "role:storage".into(),
+            "role:storage".into(),
+            "role:bogus".into(),
+        ];
         assert_eq!(roles_from_features(&storage_only), vec![NodeRole::Storage]);
         assert!(has_role(&storage_only, NodeRole::Storage));
         assert!(!has_role(&storage_only, NodeRole::Compute));
@@ -173,7 +189,10 @@ mod tests {
     fn tier_from_features_defaults_to_burst() {
         assert_eq!(tier_from_features(&[]), NodeTier::Burst);
         assert_eq!(tier_from_features(&["tier:burst".into()]), NodeTier::Burst);
-        assert_eq!(tier_from_features(&["gvisor".into(), "tier:dedicated".into()]), NodeTier::Dedicated);
+        assert_eq!(
+            tier_from_features(&["gvisor".into(), "tier:dedicated".into()]),
+            NodeTier::Dedicated
+        );
     }
 
     #[test]
@@ -183,7 +202,10 @@ mod tests {
             vec!["role:compute", "role:storage", "role:edge", "tier:burst"]
         );
         assert_eq!(
-            capability_tags(&[NodeRole::Compute, NodeRole::Compute, NodeRole::Edge], NodeTier::Dedicated),
+            capability_tags(
+                &[NodeRole::Compute, NodeRole::Compute, NodeRole::Edge],
+                NodeTier::Dedicated
+            ),
             vec!["role:compute", "role:edge", "tier:dedicated"]
         );
     }

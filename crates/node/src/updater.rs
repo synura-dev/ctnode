@@ -86,11 +86,17 @@ pub fn apply_verified_update(
         return Ok(UpdateOutcome::VerifiedDryRun { sha256 });
     }
 
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| anyhow!("target path {} has no parent directory", target_path.display()))?;
+    let parent = target_path.parent().ok_or_else(|| {
+        anyhow!(
+            "target path {} has no parent directory",
+            target_path.display()
+        )
+    })?;
     let rand_id: u64 = rand::random();
-    let tmp_path = parent.join(format!(".ctnode-update.{}.{rand_id:016x}.tmp", std::process::id()));
+    let tmp_path = parent.join(format!(
+        ".ctnode-update.{}.{rand_id:016x}.tmp",
+        std::process::id()
+    ));
 
     let write_res: Result<()> = (|| {
         let mut f = std::fs::OpenOptions::new()
@@ -128,8 +134,9 @@ pub fn apply_verified_update(
                 .with_context(|| format!("create backup temp {}", bak_tmp.display()))?;
             std::io::copy(&mut src, &mut dst).context("copy target to backup temp")?;
             dst.sync_all().context("sync backup temp")?;
-            std::fs::rename(&bak_tmp, &bak)
-                .with_context(|| format!("atomic rename {} -> {}", bak_tmp.display(), bak.display()))?;
+            std::fs::rename(&bak_tmp, &bak).with_context(|| {
+                format!("atomic rename {} -> {}", bak_tmp.display(), bak.display())
+            })?;
             Ok(())
         })();
         if let Err(e) = bak_res {
@@ -142,9 +149,13 @@ pub fn apply_verified_update(
         None
     };
 
-    if let Err(e) = std::fs::rename(&tmp_path, target_path)
-        .with_context(|| format!("atomic rename {} -> {}", tmp_path.display(), target_path.display()))
-    {
+    if let Err(e) = std::fs::rename(&tmp_path, target_path).with_context(|| {
+        format!(
+            "atomic rename {} -> {}",
+            tmp_path.display(),
+            target_path.display()
+        )
+    }) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
@@ -160,8 +171,13 @@ async fn fetch_url(url_str: &str, max_bytes: usize) -> Result<Vec<u8>> {
     let url = Url::parse(url_str).with_context(|| format!("invalid URL: {url_str}"))?;
     crate::join::check_scheme(&url)?;
 
-    let host = url.host_str().ok_or_else(|| anyhow!("URL missing host"))?.to_string();
-    let port = url.port_or_known_default().ok_or_else(|| anyhow!("URL missing port"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("URL missing host"))?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("URL missing port"))?;
     let host_header = if url.port().is_some() {
         format!("{host}:{port}")
     } else {
@@ -226,13 +242,20 @@ async fn fetch_url(url_str: &str, max_bytes: usize) -> Result<Vec<u8>> {
         let collected = Limited::new(resp.into_body(), max_bytes)
             .collect()
             .await
-            .map_err(|e| anyhow!("read response body from {url_str} (limit {max_bytes} bytes): {e}"))?;
+            .map_err(|e| {
+                anyhow!("read response body from {url_str} (limit {max_bytes} bytes): {e}")
+            })?;
         Ok::<Vec<u8>, anyhow::Error>(collected.to_bytes().to_vec())
     };
 
     tokio::time::timeout(FETCH_TIMEOUT, io_fut)
         .await
-        .with_context(|| format!("fetch {url_str} timed out after {}s", FETCH_TIMEOUT.as_secs()))?
+        .with_context(|| {
+            format!(
+                "fetch {url_str} timed out after {}s",
+                FETCH_TIMEOUT.as_secs()
+            )
+        })?
 }
 
 /// Download `sig_url` and `binary_url`, verify via `minisign`, and apply the update.
@@ -240,7 +263,13 @@ pub async fn fetch_and_update(spec: &UpdateSpec) -> Result<UpdateOutcome> {
     let sig_bytes = fetch_url(&spec.sig_url, MAX_SIG_BYTES).await?;
     let sig_str = String::from_utf8(sig_bytes).context("signature file is not valid UTF-8")?;
     let new_bytes = fetch_url(&spec.binary_url, MAX_UPDATE_BYTES).await?;
-    apply_verified_update(&new_bytes, &sig_str, &spec.pubkey, &spec.target_path, spec.dry_run)
+    apply_verified_update(
+        &new_bytes,
+        &sig_str,
+        &spec.pubkey,
+        &spec.target_path,
+        spec.dry_run,
+    )
 }
 
 #[cfg(test)]
@@ -269,7 +298,8 @@ QiUZB4w+XhGWH2MEwZf6CCkdFAJJt3jBeaYfmfQ87On4bTkDcj6ucyVHoOqp4yj+YNBBiNT6d6mBo0sg
         let target = dir.path().join("ctnode");
         std::fs::write(&target, b"old-binary").unwrap();
 
-        let outcome = apply_verified_update(TEST_PAYLOAD, TEST_SIG, TEST_PK, &target, false).unwrap();
+        let outcome =
+            apply_verified_update(TEST_PAYLOAD, TEST_SIG, TEST_PK, &target, false).unwrap();
         let expected_sha = sha256_hex(TEST_PAYLOAD);
         let expected_bak = dir.path().join("ctnode.bak");
         assert_eq!(
@@ -310,7 +340,8 @@ QiUZB4w+XhGWH2MEwZf6CCkdFAJJt3jBeaYfmfQ87On4bTkDcj6ucyVHoOqp4yj+YNBBiNT6d6mBo0sg
         let target = dir.path().join("ctnode");
         std::fs::write(&target, b"old-binary").unwrap();
 
-        let outcome = apply_verified_update(TEST_PAYLOAD, TEST_SIG, TEST_PK, &target, true).unwrap();
+        let outcome =
+            apply_verified_update(TEST_PAYLOAD, TEST_SIG, TEST_PK, &target, true).unwrap();
         assert_eq!(
             outcome,
             UpdateOutcome::VerifiedDryRun {

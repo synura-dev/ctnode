@@ -3,7 +3,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Ordered isolation level. `None` (crun) < `UsernsContainer` < `Gvisor` < `Microvm`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum IsolationLevel {
     None,
@@ -64,7 +66,10 @@ impl RuntimeDecl {
     /// Load-time check: a runtime may not declare isolation `none`.
     pub fn validate(&self) -> Result<(), String> {
         if self.isolation == IsolationLevel::None {
-            return Err(format!("runtime {}: isolation `none` is not allowed", self.name));
+            return Err(format!(
+                "runtime {}: isolation `none` is not allowed",
+                self.name
+            ));
         }
         Ok(())
     }
@@ -83,7 +88,12 @@ pub struct ProbeVerdict {
 #[async_trait::async_trait]
 pub trait IsolationProbe: Send + Sync {
     /// `bin` is the verified copy under the state dir and `args` the whitelist-filtered args; never probe the extension dir.
-    async fn probe(&self, decl: &RuntimeDecl, bin: &std::path::Path, args: &[String]) -> ProbeVerdict;
+    async fn probe(
+        &self,
+        decl: &RuntimeDecl,
+        bin: &std::path::Path,
+        args: &[String],
+    ) -> ProbeVerdict;
 }
 
 #[cfg(test)]
@@ -95,7 +105,10 @@ mod tests {
         assert!(IsolationLevel::None < IsolationLevel::UsernsContainer);
         assert!(IsolationLevel::UsernsContainer < IsolationLevel::Gvisor);
         assert!(IsolationLevel::Gvisor < IsolationLevel::Microvm);
-        assert_eq!(serde_json::to_string(&IsolationLevel::UsernsContainer).unwrap(), "\"userns-container\"");
+        assert_eq!(
+            serde_json::to_string(&IsolationLevel::UsernsContainer).unwrap(),
+            "\"userns-container\""
+        );
         let l: IsolationLevel = serde_json::from_str("\"gvisor\"").unwrap();
         assert_eq!(l, IsolationLevel::Gvisor);
     }

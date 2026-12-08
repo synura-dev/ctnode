@@ -73,14 +73,23 @@ pub fn validate_targz(path: &Path, unpacked_max: u64) -> Result<u64, &'static st
     let raw = Rc::new(Cell::new(0u64));
     let cap = unpacked_max.saturating_add(MAX_ENTRIES.saturating_mul(PER_ENTRY_OVERHEAD));
     let dec = flate2::read::GzDecoder::new(std::io::BufReader::new(f));
-    let limited = Counting { inner: dec.take(cap), n: raw.clone() };
+    let limited = Counting {
+        inner: dec.take(cap),
+        n: raw.clone(),
+    };
     let mut ar = tar::Archive::new(limited);
 
     let mut total = 0u64;
     let mut count = 0u64;
     let mut links: HashSet<Vec<u8>> = HashSet::new();
     // Any I/O error: if we hit the decompression cap it is a bomb, else corrupt/truncated.
-    let io_err = |raw: &Cell<u64>| if raw.get() >= cap { "too_large" } else { "bad_gzip_or_tar" };
+    let io_err = |raw: &Cell<u64>| {
+        if raw.get() >= cap {
+            "too_large"
+        } else {
+            "bad_gzip_or_tar"
+        }
+    };
     {
         let entries = ar.entries().map_err(|_| io_err(&raw))?;
         for e in entries {
@@ -173,10 +182,14 @@ mod tests {
     #[test]
     fn ok_files_dirs_and_inner_symlink() {
         let mut b = Builder::new(Vec::new());
-        b.append(&hdr(b"a/", EntryType::Directory, 0, None), &b""[..]).unwrap();
-        b.append(&hdr(b"a/f", EntryType::Regular, 5, None), &b"hello"[..]).unwrap();
-        b.append(&hdr(b"b", EntryType::Regular, 3, None), &b"abc"[..]).unwrap();
-        b.append(&hdr(b"a/l", EntryType::Symlink, 0, Some(b"../b")), &b""[..]).unwrap();
+        b.append(&hdr(b"a/", EntryType::Directory, 0, None), &b""[..])
+            .unwrap();
+        b.append(&hdr(b"a/f", EntryType::Regular, 5, None), &b"hello"[..])
+            .unwrap();
+        b.append(&hdr(b"b", EntryType::Regular, 3, None), &b"abc"[..])
+            .unwrap();
+        b.append(&hdr(b"a/l", EntryType::Symlink, 0, Some(b"../b")), &b""[..])
+            .unwrap();
         assert_eq!(run(&gz(b), 1000), Ok(8));
     }
 
@@ -213,15 +226,23 @@ mod tests {
     #[test]
     fn rejects_write_through_symlink_dir() {
         let mut b = Builder::new(Vec::new());
-        b.append(&hdr(b"x/s", EntryType::Symlink, 0, Some(b"../a/b")), &b""[..]).unwrap();
-        b.append(&hdr(b"x/s/m", EntryType::Regular, 0, None), &b""[..]).unwrap();
+        b.append(
+            &hdr(b"x/s", EntryType::Symlink, 0, Some(b"../a/b")),
+            &b""[..],
+        )
+        .unwrap();
+        b.append(&hdr(b"x/s/m", EntryType::Regular, 0, None), &b""[..])
+            .unwrap();
         assert!(run(&gz(b), 1000).is_err());
     }
 
     #[test]
     fn rejects_pax_global_header() {
         // GNU tar applies a global path/linkpath to later entries, tar-rs ignores it: refuse instead of disagreeing
-        assert_eq!(run(&one(b"g", EntryType::XGlobalHeader, None), 1000), Err("bad_entry_type"));
+        assert_eq!(
+            run(&one(b"g", EntryType::XGlobalHeader, None), 1000),
+            Err("bad_entry_type")
+        );
     }
 
     #[test]
@@ -240,7 +261,11 @@ mod tests {
     fn rejects_gzip_bomb() {
         let mut b = Builder::new(Vec::new());
         let zeros = vec![0u8; 50 * 1024 * 1024];
-        b.append(&hdr(b"z", EntryType::Regular, zeros.len() as u64, None), &zeros[..]).unwrap();
+        b.append(
+            &hdr(b"z", EntryType::Regular, zeros.len() as u64, None),
+            &zeros[..],
+        )
+        .unwrap();
         let g = gz(b);
         assert!(g.len() < 1024 * 1024);
         assert_eq!(run(&g, 10 * 1024 * 1024), Err("too_large"));
@@ -250,7 +275,11 @@ mod tests {
     fn rejects_too_many_entries() {
         let mut b = Builder::new(Vec::new());
         for i in 0..=MAX_ENTRIES {
-            b.append(&hdr(format!("f{i}").as_bytes(), EntryType::Regular, 0, None), &b""[..]).unwrap();
+            b.append(
+                &hdr(format!("f{i}").as_bytes(), EntryType::Regular, 0, None),
+                &b""[..],
+            )
+            .unwrap();
         }
         assert_eq!(run(&gz(b), 1000), Err("too_many_entries"));
     }
@@ -258,8 +287,14 @@ mod tests {
     #[test]
     fn rejects_truncated_gzip() {
         let mut b = Builder::new(Vec::new());
-        let data = (0..200_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect::<Vec<_>>();
-        b.append(&hdr(b"f", EntryType::Regular, data.len() as u64, None), &data[..]).unwrap();
+        let data = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+            .collect::<Vec<_>>();
+        b.append(
+            &hdr(b"f", EntryType::Regular, data.len() as u64, None),
+            &data[..],
+        )
+        .unwrap();
         let g = gz(b);
         assert!(run(&g[..g.len() / 2], 1 << 30).is_err());
         assert!(run(&g[..g.len() - 4], 1 << 30).is_err());
@@ -274,7 +309,10 @@ mod tests {
     #[test]
     fn rejects_nul_in_name_and_backslash_is_literal() {
         // ustar names are NUL-terminated: "a\0..", is read as "a" (cannot smuggle a NUL past the parser).
-        assert_eq!(run(&one(b"a\0../../x", EntryType::Regular, None), 1000), Ok(0));
+        assert_eq!(
+            run(&one(b"a\0../../x", EntryType::Regular, None), 1000),
+            Ok(0)
+        );
         assert!(clean(b"a\0b").is_none());
         // backslash is an ordinary byte on Linux: "..\\x" is a file named that, not an escape.
         assert_eq!(run(&one(b"..\\x", EntryType::Regular, None), 1000), Ok(0));

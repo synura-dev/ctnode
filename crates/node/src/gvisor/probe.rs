@@ -32,8 +32,20 @@ pub mod criteria {
 }
 
 pub const CODES: [&str; 14] = [
-    "not-embedded", "hash", "runsc-exec", "cgroup-cpuset", "cgroup-memory", "cgroup-pids",
-    "cgroup-cpu", "swap", "canary-image", "canary-mem", "canary-pids", "leak-meminfo", "leak-cpu", "leak-dmi",
+    "not-embedded",
+    "hash",
+    "runsc-exec",
+    "cgroup-cpuset",
+    "cgroup-memory",
+    "cgroup-pids",
+    "cgroup-cpu",
+    "swap",
+    "canary-image",
+    "canary-mem",
+    "canary-pids",
+    "leak-meminfo",
+    "leak-cpu",
+    "leak-dmi",
 ];
 
 /// Shell script of the leak canary (one container). Prints parseable `KEY=value` lines read by `parse_leaks`.
@@ -42,7 +54,9 @@ echo NPROC=$(nproc 2>/dev/null); echo CPUINFO=$(grep -c '^processor' /proc/cpuin
 echo DMI=$(cat /sys/class/dmi/id/product_name 2>/dev/null)";
 
 fn kv<'a>(out: &'a str, key: &str) -> Option<&'a str> {
-    out.lines().rev().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+    out.lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
 }
 
 /// gVisor never shows a guest fewer cpus than this (G0c: `--cpus 0.25/0.5/1/2` all give nproc=2).
@@ -61,7 +75,11 @@ pub fn parse_leaks(out: &str, mem_limit: u64, cpus: f64) -> Vec<&'static str> {
     // gVisor floor (G0c): a guest never sees fewer than 2 cpus, so quota 1 still shows 2. A host with more
     // cpus is still exposed when the guest shows them all (> bound); a host with <= 2 cannot leak above it.
     let max = GVISOR_MIN_CPUS.max(cpus.ceil() as u64);
-    let cpu_ok = ["NPROC", "CPUINFO"].iter().all(|k| kv(out, k).and_then(|x| x.trim().parse::<u64>().ok()).is_some_and(|n| n <= max));
+    let cpu_ok = ["NPROC", "CPUINFO"].iter().all(|k| {
+        kv(out, k)
+            .and_then(|x| x.trim().parse::<u64>().ok())
+            .is_some_and(|n| n <= max)
+    });
     if !cpu_ok {
         v.push("leak-cpu");
     }
@@ -110,20 +128,34 @@ pub trait Canary: Send + Sync {
     async fn leaks(&self) -> Result<String, String>;
 }
 
-pub async fn probe(v: Arc<dyn CgroupView>, c: &dyn Canary, cfg: &GvisorCfg) -> Result<Ready, Vec<Refusal>> {
+pub async fn probe(
+    v: Arc<dyn CgroupView>,
+    c: &dyn Canary,
+    cfg: &GvisorCfg,
+) -> Result<Ready, Vec<Refusal>> {
     let mut bad: Vec<Refusal> = vec![];
     let mut warnings = vec![];
     fn add(bad: &mut Vec<Refusal>, code: &'static str, detail: &str) {
-        bad.push(Refusal { code, detail: detail.into() });
+        bad.push(Refusal {
+            code,
+            detail: detail.into(),
+        });
     }
     let v2 = v.clone();
     // extraction/hash/exec are sync + slow: keep them off the async worker
-    let rc = tokio::task::spawn_blocking(move || v2.runsc()).await.unwrap_or(Err("runsc-exec"));
+    let rc = tokio::task::spawn_blocking(move || v2.runsc())
+        .await
+        .unwrap_or(Err("runsc-exec"));
     if let Err(code) = rc {
         add(&mut bad, code, "runsc check failed");
     }
     let have = v.controllers();
-    for (ctl, code) in [("cpu", "cgroup-cpu"), ("cpuset", "cgroup-cpuset"), ("memory", "cgroup-memory"), ("pids", "cgroup-pids")] {
+    for (ctl, code) in [
+        ("cpu", "cgroup-cpu"),
+        ("cpuset", "cgroup-cpuset"),
+        ("memory", "cgroup-memory"),
+        ("pids", "cgroup-pids"),
+    ] {
         if !have.iter().any(|h| h == ctl) {
             add(&mut bad, code, &format!("controller {ctl} missing"));
         }
@@ -142,10 +174,18 @@ pub async fn probe(v: Arc<dyn CgroupView>, c: &dyn Canary, cfg: &GvisorCfg) -> R
     let mut platform = if kvm { "kvm" } else { "systrap" };
     loop {
         if let Err(e) = v.apply_platform(platform) {
-            return Err(vec![Refusal { code: "runsc-exec", detail: e }]);
+            return Err(vec![Refusal {
+                code: "runsc-exec",
+                detail: e,
+            }]);
         }
         match run_canaries(c).await {
-            Ok(()) => return Ok(Ready { platform: platform.into(), warnings }),
+            Ok(()) => {
+                return Ok(Ready {
+                    platform: platform.into(),
+                    warnings,
+                })
+            }
             Err(_) if platform == "kvm" => platform = "systrap",
             Err(e) => return Err(e),
         }
@@ -154,7 +194,10 @@ pub async fn probe(v: Arc<dyn CgroupView>, c: &dyn Canary, cfg: &GvisorCfg) -> R
 
 /// A canary that cannot run is `canary-image`; keep the codes collected so far and stop (the next runs would fail too).
 fn cannot_run(mut bad: Vec<Refusal>, e: String) -> Result<(), Vec<Refusal>> {
-    bad.push(Refusal { code: "canary-image", detail: e });
+    bad.push(Refusal {
+        code: "canary-image",
+        detail: e,
+    });
     Err(bad)
 }
 
@@ -170,20 +213,31 @@ async fn run_canaries(c: &dyn Canary) -> Result<(), Vec<Refusal>> {
     }
     match c.fork_bomb().await {
         Err(e) => return cannot_run(bad, e),
-        Ok(n) if n > criteria::PIDS_LIMIT => {
-            bad.push(Refusal { code: "canary-pids", detail: format!("{n} procs > {} (u32::MAX = not measurable)", criteria::PIDS_LIMIT) })
-        }
+        Ok(n) if n > criteria::PIDS_LIMIT => bad.push(Refusal {
+            code: "canary-pids",
+            detail: format!(
+                "{n} procs > {} (u32::MAX = not measurable)",
+                criteria::PIDS_LIMIT
+            ),
+        }),
         Ok(_) => {}
     }
     match c.leaks().await {
         Err(e) => return cannot_run(bad, e),
         Ok(out) => {
             for code in parse_leaks(&out, criteria::MEM_LIMIT, criteria::CANARY_CPUS) {
-                bad.push(Refusal { code, detail: "guest sees host resources".into() });
+                bad.push(Refusal {
+                    code,
+                    detail: "guest sees host resources".into(),
+                });
             }
         }
     }
-    if bad.is_empty() { Ok(()) } else { Err(bad) }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad)
+    }
 }
 
 /// Apply a probe result to the recipe. Runtime stays `ct-runsc` (spec::tenant_runtime); oci_runtime is untouched.
@@ -191,7 +245,11 @@ pub fn gate_gvisor(r: &mut NodeRecipe, res: &Result<Ready, Vec<Refusal>>) {
     r.gvisor_ready = res.is_ok();
     r.probe_unsupported = match res {
         Ok(_) => vec![],
-        Err(e) => e.iter().filter_map(|x| x.code.strip_prefix("cgroup-")).map(str::to_string).collect(),
+        Err(e) => e
+            .iter()
+            .filter_map(|x| x.code.strip_prefix("cgroup-"))
+            .map(str::to_string)
+            .collect(),
     };
 }
 
@@ -235,14 +293,22 @@ pub const DOCTOR_FAILED_EXIT: i32 = 2;
 /// Disk cap level reported by `doctor`: hard = kernel project quota, soft = the daemon's monitor stops the sandbox
 /// (default, OSS D4; the monitor always runs).
 pub fn disk_cap_level(hard_quota: bool) -> &'static str {
-    if hard_quota { "hard" } else { "soft" }
+    if hard_quota {
+        "hard"
+    } else {
+        "soft"
+    }
 }
 
 /// `swap-enforced` / `disk-cap` lines appended to the doctor output. Swap is enforced unless the probe refused
 /// with code `swap` (memory.swap.max missing).
 pub fn enforcement_lines(res: &Result<Ready, Vec<Refusal>>, hard_quota: bool) -> String {
     let swap = !matches!(res, Err(e) if e.iter().any(|x| x.code == "swap"));
-    format!("swap-enforced: {}\ndisk-cap: {}\n", if swap { "yes" } else { "no" }, disk_cap_level(hard_quota))
+    format!(
+        "swap-enforced: {}\ndisk-cap: {}\n",
+        if swap { "yes" } else { "no" },
+        disk_cap_level(hard_quota)
+    )
 }
 
 /// Text printed by `ctnode doctor` and the exit code to use (0 ok, 1 not ready).
@@ -263,7 +329,9 @@ pub fn doctor_report(res: &Result<Ready, Vec<Refusal>>) -> (String, i32) {
             for x in e {
                 s += &format!("{}: {}\n", x.code, x.detail);
             }
-            if e.iter().any(|x| x.code.starts_with("cgroup-") || x.code == "swap") {
+            if e.iter()
+                .any(|x| x.code.starts_with("cgroup-") || x.code == "swap")
+            {
                 s += &format!("\nfix cgroup delegation:\n{SUDO_HINT}\n");
             }
             for x in e {
@@ -292,8 +360,11 @@ pub struct HostView {
 impl HostView {
     pub fn new(state: std::path::PathBuf, cfg: GvisorCfg) -> Self {
         Self {
-            state, cfg, root: "/sys/fs/cgroup".into(),
-            kvm: "/dev/kvm".into(), dir: Default::default(),
+            state,
+            cfg,
+            root: "/sys/fs/cgroup".into(),
+            kvm: "/dev/kvm".into(),
+            dir: Default::default(),
         }
     }
 
@@ -315,12 +386,24 @@ impl CgroupView for HostView {
         self.tenant_parent().join("memory.swap.max").exists()
     }
     fn kvm_rw(&self) -> bool {
-        std::fs::OpenOptions::new().read(true).write(true).open(&self.kvm).is_ok()
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.kvm)
+            .is_ok()
     }
     fn apply_platform(&self, platform: &str) -> Result<(), String> {
-        let dir = self.dir.lock().map_err(|e| e.to_string())?.clone().ok_or("runsc dir unknown")?;
+        let dir = self
+            .dir
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or("runsc dir unknown")?;
         let f = dir.join("flags.json");
-        let mut cfg: super::wrap::Cfg = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut cfg: super::wrap::Cfg = std::fs::read(&f)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         cfg.platform = platform.into();
         let bytes = serde_json::to_vec(&cfg).map_err(|e| e.to_string())?;
         super::write_atomic(&f, &bytes, 0o444).map_err(|e| e.to_string())
@@ -331,8 +414,15 @@ impl CgroupView for HostView {
             None => {
                 let e = super::embed::embedded().ok_or("not-embedded")?;
                 // only a pin mismatch is `hash`; IO errors (extract, disk, perms) are `runsc-exec`
-                super::embed::ensure_extracted(&self.state, e.bytes, e.version, e.sha512)
-                    .map_err(|e| if e.to_string().starts_with("hash") { "hash" } else { "runsc-exec" })?
+                super::embed::ensure_extracted(&self.state, e.bytes, e.version, e.sha512).map_err(
+                    |e| {
+                        if e.to_string().starts_with("hash") {
+                            "hash"
+                        } else {
+                            "runsc-exec"
+                        }
+                    },
+                )?
             }
         };
         *self.dir.lock().map_err(|_| "runsc-exec")? = Some(dir.clone());
@@ -362,68 +452,151 @@ impl CgroupView for HostView {
 mod tests {
     use super::*;
 
-    struct V { ctl: Vec<&'static str>, swap: bool, kvm: bool, runsc: Result<(), &'static str>, applied: std::sync::Mutex<Vec<String>> }
-    impl CgroupView for V {
-        fn controllers(&self) -> Vec<String> { self.ctl.iter().map(|s| s.to_string()).collect() }
-        fn apply_platform(&self, p: &str) -> Result<(), String> { self.applied.lock().unwrap().push(p.into()); Ok(()) }
-        fn has_swap_max(&self) -> bool { self.swap }
-        fn kvm_rw(&self) -> bool { self.kvm }
-        fn runsc(&self) -> Result<(), &'static str> { self.runsc }
+    struct V {
+        ctl: Vec<&'static str>,
+        swap: bool,
+        kvm: bool,
+        runsc: Result<(), &'static str>,
+        applied: std::sync::Mutex<Vec<String>>,
     }
-    fn av(v: V) -> Arc<dyn CgroupView> { Arc::new(v) }
+    impl CgroupView for V {
+        fn controllers(&self) -> Vec<String> {
+            self.ctl.iter().map(|s| s.to_string()).collect()
+        }
+        fn apply_platform(&self, p: &str) -> Result<(), String> {
+            self.applied.lock().unwrap().push(p.into());
+            Ok(())
+        }
+        fn has_swap_max(&self) -> bool {
+            self.swap
+        }
+        fn kvm_rw(&self) -> bool {
+            self.kvm
+        }
+        fn runsc(&self) -> Result<(), &'static str> {
+            self.runsc
+        }
+    }
+    fn av(v: V) -> Arc<dyn CgroupView> {
+        Arc::new(v)
+    }
     const GOOD_LEAKS: &str = "MEMTOTAL_KB=65536\nNPROC=1\nCPUINFO=1\nDMI=\n";
-    struct C { mem: Result<i64, String>, pids: Result<u32, String>, first_fails: bool, n: std::sync::atomic::AtomicU32, leaks: Result<String, String> }
+    struct C {
+        mem: Result<i64, String>,
+        pids: Result<u32, String>,
+        first_fails: bool,
+        n: std::sync::atomic::AtomicU32,
+        leaks: Result<String, String>,
+    }
     #[async_trait::async_trait]
     impl Canary for C {
         async fn mem_hog(&self) -> Result<i64, String> {
             let n = self.n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.first_fails && n == 0 { return Ok(0); }
+            if self.first_fails && n == 0 {
+                return Ok(0);
+            }
             self.mem.clone()
         }
-        async fn fork_bomb(&self) -> Result<u32, String> { self.pids.clone() }
-        async fn leaks(&self) -> Result<String, String> { self.leaks.clone() }
+        async fn fork_bomb(&self) -> Result<u32, String> {
+            self.pids.clone()
+        }
+        async fn leaks(&self) -> Result<String, String> {
+            self.leaks.clone()
+        }
     }
-    fn good_v() -> V { V { ctl: vec!["cpu", "cpuset", "io", "memory", "pids"], swap: true, kvm: false, runsc: Ok(()), applied: Default::default() } }
-    fn good_c() -> C { C { mem: Ok(137), pids: Ok(20), first_fails: false, n: Default::default(), leaks: Ok(GOOD_LEAKS.into()) } }
+    fn good_v() -> V {
+        V {
+            ctl: vec!["cpu", "cpuset", "io", "memory", "pids"],
+            swap: true,
+            kvm: false,
+            runsc: Ok(()),
+            applied: Default::default(),
+        }
+    }
+    fn good_c() -> C {
+        C {
+            mem: Ok(137),
+            pids: Ok(20),
+            first_fails: false,
+            n: Default::default(),
+            leaks: Ok(GOOD_LEAKS.into()),
+        }
+    }
     fn codes(r: &Result<Ready, Vec<Refusal>>) -> Vec<&'static str> {
-        r.as_ref().err().map(|e| e.iter().map(|x| x.code).collect()).unwrap_or_default()
+        r.as_ref()
+            .err()
+            .map(|e| e.iter().map(|x| x.code).collect())
+            .unwrap_or_default()
     }
 
     #[tokio::test]
     async fn all_ok_is_ready_systrap() {
         let r = probe(av(good_v()), &good_c(), &GvisorCfg::default()).await;
-        assert_eq!(r, Ok(Ready { platform: "systrap".into(), warnings: vec![] }));
+        assert_eq!(
+            r,
+            Ok(Ready {
+                platform: "systrap".into(),
+                warnings: vec![]
+            })
+        );
     }
 
     #[tokio::test]
     async fn missing_cpuset_refused() {
-        let v = V { ctl: vec!["cpu", "io", "memory", "pids"], ..good_v() };
-        assert_eq!(codes(&probe(av(v), &good_c(), &GvisorCfg::default()).await), vec!["cgroup-cpuset"]);
+        let v = V {
+            ctl: vec!["cpu", "io", "memory", "pids"],
+            ..good_v()
+        };
+        assert_eq!(
+            codes(&probe(av(v), &good_c(), &GvisorCfg::default()).await),
+            vec!["cgroup-cpuset"]
+        );
     }
 
     #[tokio::test]
     async fn missing_io_is_warning_only() {
-        let v = V { ctl: vec!["cpu", "cpuset", "memory", "pids"], ..good_v() };
-        let r = probe(av(v), &good_c(), &GvisorCfg::default()).await.unwrap();
+        let v = V {
+            ctl: vec!["cpu", "cpuset", "memory", "pids"],
+            ..good_v()
+        };
+        let r = probe(av(v), &good_c(), &GvisorCfg::default())
+            .await
+            .unwrap();
         assert_eq!(r.warnings.len(), 1);
     }
 
     #[tokio::test]
     async fn swap_and_runsc_codes() {
-        let v = V { swap: false, runsc: Err("hash"), ..good_v() };
-        assert_eq!(codes(&probe(av(v), &good_c(), &GvisorCfg::default()).await), vec!["hash", "swap"]);
+        let v = V {
+            swap: false,
+            runsc: Err("hash"),
+            ..good_v()
+        };
+        assert_eq!(
+            codes(&probe(av(v), &good_c(), &GvisorCfg::default()).await),
+            vec!["hash", "swap"]
+        );
     }
 
     #[tokio::test]
     async fn canary_mem_not_137() {
-        let c = C { mem: Ok(0), ..good_c() };
-        assert_eq!(codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await), vec!["canary-mem"]);
+        let c = C {
+            mem: Ok(0),
+            ..good_c()
+        };
+        assert_eq!(
+            codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await),
+            vec!["canary-mem"]
+        );
     }
 
     #[tokio::test]
     async fn canary_pids_boundaries() {
         for (n, ok) in [(0u32, true), (128, true), (129, false), (u32::MAX, false)] {
-            let c = C { pids: Ok(n), ..good_c() };
+            let c = C {
+                pids: Ok(n),
+                ..good_c()
+            };
             let got = codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await);
             assert_eq!(got.is_empty(), ok, "count {n}: {got:?}");
         }
@@ -431,8 +604,14 @@ mod tests {
 
     #[tokio::test]
     async fn canary_pids_exceeded() {
-        let c = C { pids: Ok(300), ..good_c() };
-        assert_eq!(codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await), vec!["canary-pids"]);
+        let c = C {
+            pids: Ok(300),
+            ..good_c()
+        };
+        assert_eq!(
+            codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await),
+            vec!["canary-pids"]
+        );
     }
 
     #[test]
@@ -440,16 +619,37 @@ mod tests {
         let l = |o: &str| parse_leaks(o, 64 << 20, 1.0);
         assert!(l(GOOD_LEAKS).is_empty());
         // G0 C5/C6 shapes: host RAM, 8 cpus, host DMI
-        assert_eq!(l("MEMTOTAL_KB=23496588\nNPROC=1\nCPUINFO=1\nDMI=\n"), vec!["leak-meminfo"]);
-        assert_eq!(l("MEMTOTAL_KB=65536\nNPROC=8\nCPUINFO=1\nDMI=\n"), vec!["leak-cpu"]);
-        assert_eq!(l("MEMTOTAL_KB=65536\nNPROC=1\nCPUINFO=8\nDMI=\n"), vec!["leak-cpu"]);
+        assert_eq!(
+            l("MEMTOTAL_KB=23496588\nNPROC=1\nCPUINFO=1\nDMI=\n"),
+            vec!["leak-meminfo"]
+        );
+        assert_eq!(
+            l("MEMTOTAL_KB=65536\nNPROC=8\nCPUINFO=1\nDMI=\n"),
+            vec!["leak-cpu"]
+        );
+        assert_eq!(
+            l("MEMTOTAL_KB=65536\nNPROC=1\nCPUINFO=8\nDMI=\n"),
+            vec!["leak-cpu"]
+        );
         // any non-empty product_name is a leak, whatever the host says
-        assert_eq!(l("MEMTOTAL_KB=65536\nNPROC=1\nCPUINFO=1\nDMI=TUF Gaming FX505\n"), vec!["leak-dmi"]);
-        assert_eq!(l("MEMTOTAL_KB=65536\nNPROC=1\nCPUINFO=1\nDMI=gVisor\n"), vec!["leak-dmi"]);
+        assert_eq!(
+            l("MEMTOTAL_KB=65536\nNPROC=1\nCPUINFO=1\nDMI=TUF Gaming FX505\n"),
+            vec!["leak-dmi"]
+        );
+        assert_eq!(
+            l("MEMTOTAL_KB=65536\nNPROC=1\nCPUINFO=1\nDMI=gVisor\n"),
+            vec!["leak-dmi"]
+        );
         // limit + margin boundary (no overflow); fractional quota rounds up; garbage fails closed
         assert!(l("MEMTOTAL_KB=81920\nNPROC=1\nCPUINFO=1\n").is_empty());
-        assert_eq!(l("MEMTOTAL_KB=81921\nNPROC=1\nCPUINFO=1\n"), vec!["leak-meminfo"]);
-        assert_eq!(l("MEMTOTAL_KB=18446744073709551615\nNPROC=1\nCPUINFO=1\n"), vec!["leak-meminfo"]);
+        assert_eq!(
+            l("MEMTOTAL_KB=81921\nNPROC=1\nCPUINFO=1\n"),
+            vec!["leak-meminfo"]
+        );
+        assert_eq!(
+            l("MEMTOTAL_KB=18446744073709551615\nNPROC=1\nCPUINFO=1\n"),
+            vec!["leak-meminfo"]
+        );
         assert!(parse_leaks("MEMTOTAL_KB=65536\nNPROC=2\nCPUINFO=2\n", 64 << 20, 1.5).is_empty());
         assert_eq!(l("garbage"), vec!["leak-meminfo", "leak-cpu"]);
     }
@@ -459,25 +659,51 @@ mod tests {
     fn leak_cpu_floor_is_two() {
         let l = |o: &str| parse_leaks(o, 64 << 20, criteria::CANARY_CPUS);
         assert!(l("MEMTOTAL_KB=65536\nNPROC=2\nCPUINFO=2\n").is_empty());
-        assert_eq!(l("MEMTOTAL_KB=65536\nNPROC=3\nCPUINFO=2\n"), vec!["leak-cpu"]);
-        assert_eq!(l("MEMTOTAL_KB=65536\nNPROC=8\nCPUINFO=8\n"), vec!["leak-cpu"]);
+        assert_eq!(
+            l("MEMTOTAL_KB=65536\nNPROC=3\nCPUINFO=2\n"),
+            vec!["leak-cpu"]
+        );
+        assert_eq!(
+            l("MEMTOTAL_KB=65536\nNPROC=8\nCPUINFO=8\n"),
+            vec!["leak-cpu"]
+        );
         // quota above the floor still bounds by ceil(quota)
         assert!(parse_leaks("MEMTOTAL_KB=65536\nNPROC=4\nCPUINFO=4\n", 64 << 20, 3.5).is_empty());
-        assert_eq!(parse_leaks("MEMTOTAL_KB=65536\nNPROC=5\nCPUINFO=5\n", 64 << 20, 3.5), vec!["leak-cpu"]);
+        assert_eq!(
+            parse_leaks("MEMTOTAL_KB=65536\nNPROC=5\nCPUINFO=5\n", 64 << 20, 3.5),
+            vec!["leak-cpu"]
+        );
     }
 
     /// The real script, run by the test host's sh: the KEY=value format must parse.
     #[test]
     fn leak_script_output_parses() {
-        let Ok(o) = std::process::Command::new("sh").arg("-c").arg(LEAK_SCRIPT).output() else { return };
+        let Ok(o) = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(LEAK_SCRIPT)
+            .output()
+        else {
+            return;
+        };
         let out = String::from_utf8_lossy(&o.stdout).to_string();
-        assert!(kv(&out, "MEMTOTAL_KB").is_some_and(|x| x.trim().parse::<u64>().is_ok()), "{out}");
-        assert!(kv(&out, "NPROC").is_some() && kv(&out, "CPUINFO").is_some() && kv(&out, "DMI").is_some(), "{out}");
+        assert!(
+            kv(&out, "MEMTOTAL_KB").is_some_and(|x| x.trim().parse::<u64>().is_ok()),
+            "{out}"
+        );
+        assert!(
+            kv(&out, "NPROC").is_some()
+                && kv(&out, "CPUINFO").is_some()
+                && kv(&out, "DMI").is_some(),
+            "{out}"
+        );
     }
 
     #[tokio::test]
     async fn leaks_refuse_with_fixed_codes() {
-        let c = C { leaks: Ok("MEMTOTAL_KB=23496588\nNPROC=8\nCPUINFO=8\nDMI=TUF\n".into()), ..good_c() };
+        let c = C {
+            leaks: Ok("MEMTOTAL_KB=23496588\nNPROC=8\nCPUINFO=8\nDMI=TUF\n".into()),
+            ..good_c()
+        };
         let r = probe(av(good_v()), &c, &GvisorCfg::default()).await;
         assert_eq!(codes(&r), vec!["leak-meminfo", "leak-cpu", "leak-dmi"]);
         assert!(codes(&r).iter().all(|x| CODES.contains(x)));
@@ -485,43 +711,117 @@ mod tests {
         gate_gvisor(&mut rec, &r);
         assert!(!rec.gvisor_ready);
         assert_eq!(features_for(&r)[0], "gvisor-err:leak-meminfo");
-        let c = C { leaks: Err("boom".into()), ..good_c() };
-        assert_eq!(codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await), vec!["canary-image"]);
+        let c = C {
+            leaks: Err("boom".into()),
+            ..good_c()
+        };
+        assert_eq!(
+            codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await),
+            vec!["canary-image"]
+        );
         // a canary that cannot run must not drop codes already collected
-        let c = C { mem: Ok(0), leaks: Err("boom".into()), ..good_c() };
-        assert_eq!(codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await), vec!["canary-mem", "canary-image"]);
-        let c = C { mem: Ok(0), pids: Err("boom".into()), ..good_c() };
-        assert_eq!(codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await), vec!["canary-mem", "canary-image"]);
+        let c = C {
+            mem: Ok(0),
+            leaks: Err("boom".into()),
+            ..good_c()
+        };
+        assert_eq!(
+            codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await),
+            vec!["canary-mem", "canary-image"]
+        );
+        let c = C {
+            mem: Ok(0),
+            pids: Err("boom".into()),
+            ..good_c()
+        };
+        assert_eq!(
+            codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await),
+            vec!["canary-mem", "canary-image"]
+        );
     }
 
     #[tokio::test]
     async fn canary_cannot_run_is_image_code() {
-        let c = C { mem: Err("/secret/path: boom".into()), ..good_c() };
-        assert_eq!(codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await), vec!["canary-image"]);
+        let c = C {
+            mem: Err("/secret/path: boom".into()),
+            ..good_c()
+        };
+        assert_eq!(
+            codes(&probe(av(good_v()), &c, &GvisorCfg::default()).await),
+            vec!["canary-image"]
+        );
     }
 
     #[tokio::test]
     async fn kvm_rw_selects_kvm_unless_systrap_forced() {
-        let v = V { kvm: true, ..good_v() };
-        assert_eq!(probe(av(v), &good_c(), &GvisorCfg::default()).await.unwrap().platform, "kvm");
-        let v = V { kvm: true, ..good_v() };
-        let cfg = GvisorCfg { platform: GvisorPlatform::Systrap, ..GvisorCfg::default() };
-        assert_eq!(probe(av(v), &good_c(), &cfg).await.unwrap().platform, "systrap");
+        let v = V {
+            kvm: true,
+            ..good_v()
+        };
+        assert_eq!(
+            probe(av(v), &good_c(), &GvisorCfg::default())
+                .await
+                .unwrap()
+                .platform,
+            "kvm"
+        );
+        let v = V {
+            kvm: true,
+            ..good_v()
+        };
+        let cfg = GvisorCfg {
+            platform: GvisorPlatform::Systrap,
+            ..GvisorCfg::default()
+        };
+        assert_eq!(
+            probe(av(v), &good_c(), &cfg).await.unwrap().platform,
+            "systrap"
+        );
     }
 
     #[tokio::test]
     async fn platform_is_applied_and_kvm_falls_back_once() {
-        let v = Arc::new(V { kvm: true, ..good_v() });
-        let r = probe(v.clone(), &good_c(), &GvisorCfg::default()).await.unwrap();
-        assert_eq!((r.platform.as_str(), v.applied.lock().unwrap().clone()), ("kvm", vec!["kvm".to_string()]));
-        let v = Arc::new(V { kvm: true, ..good_v() });
-        let c = C { first_fails: true, ..good_c() };
+        let v = Arc::new(V {
+            kvm: true,
+            ..good_v()
+        });
+        let r = probe(v.clone(), &good_c(), &GvisorCfg::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.platform.as_str(), v.applied.lock().unwrap().clone()),
+            ("kvm", vec!["kvm".to_string()])
+        );
+        let v = Arc::new(V {
+            kvm: true,
+            ..good_v()
+        });
+        let c = C {
+            first_fails: true,
+            ..good_c()
+        };
         let r = probe(v.clone(), &c, &GvisorCfg::default()).await.unwrap();
         assert_eq!(r.platform, "systrap");
         assert_eq!(*v.applied.lock().unwrap(), vec!["kvm", "systrap"]);
         // systrap that fails is final (no further retry)
-        let c = C { mem: Ok(0), ..good_c() };
-        assert_eq!(codes(&probe(av(V { kvm: true, ..good_v() }), &c, &GvisorCfg::default()).await), vec!["canary-mem"]);
+        let c = C {
+            mem: Ok(0),
+            ..good_c()
+        };
+        assert_eq!(
+            codes(
+                &probe(
+                    av(V {
+                        kvm: true,
+                        ..good_v()
+                    }),
+                    &c,
+                    &GvisorCfg::default()
+                )
+                .await
+            ),
+            vec!["canary-mem"]
+        );
     }
 
     #[test]
@@ -548,12 +848,19 @@ mod tests {
         let root = t.path().join("cg");
         std::fs::create_dir_all(root.join("init")).unwrap();
         std::fs::write(root.join("init/cgroup.subtree_control"), "").unwrap();
-        std::fs::write(root.join("cgroup.subtree_control"), "cpu cpuset io memory pids\n").unwrap();
+        std::fs::write(
+            root.join("cgroup.subtree_control"),
+            "cpu cpuset io memory pids\n",
+        )
+        .unwrap();
         std::fs::write(root.join("memory.swap.max"), "max\n").unwrap();
         let mut h = HostView::new(t.path().join("state"), GvisorCfg::default());
         h.root = root.clone();
         assert_eq!(h.tenant_parent(), root);
-        assert_eq!(h.controllers(), vec!["cpu", "cpuset", "io", "memory", "pids"]);
+        assert_eq!(
+            h.controllers(),
+            vec!["cpu", "cpuset", "io", "memory", "pids"]
+        );
     }
 
     /// HostView over a tempdir: `controllers` = cgroup.controllers, `subtree` = cgroup.subtree_control of the tenant parent.
@@ -568,7 +875,13 @@ mod tests {
         std::fs::create_dir_all(&rd).unwrap();
         std::fs::write(rd.join("runsc"), "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(rd.join("runsc"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut h = HostView::new(t.join("state"), GvisorCfg { runsc_dir: Some(rd), ..GvisorCfg::default() });
+        let mut h = HostView::new(
+            t.join("state"),
+            GvisorCfg {
+                runsc_dir: Some(rd),
+                ..GvisorCfg::default()
+            },
+        );
         h.root = t.join("cg");
         h.kvm = t.join("nokvm");
         Arc::new(h)
@@ -581,7 +894,10 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         // own controllers have cpuset, what tenants get does not -> refuse
         let h = host_fixture(t.path(), all, no_cpuset);
-        assert_eq!(codes(&probe(h, &good_c(), &GvisorCfg::default()).await), vec!["cgroup-cpuset"]);
+        assert_eq!(
+            codes(&probe(h, &good_c(), &GvisorCfg::default()).await),
+            vec!["cgroup-cpuset"]
+        );
         // reverse: subtree has it, own controllers do not -> ready
         let t = tempfile::tempdir().unwrap();
         let h = host_fixture(t.path(), no_cpuset, all);
@@ -590,38 +906,74 @@ mod tests {
 
     #[tokio::test]
     async fn missing_subtree_controller_is_refused() {
-        let v = V { ctl: vec!["cpu", "memory", "pids"], ..good_v() };
-        assert_eq!(codes(&probe(av(v), &good_c(), &GvisorCfg::default()).await), vec!["cgroup-cpuset"]);
+        let v = V {
+            ctl: vec!["cpu", "memory", "pids"],
+            ..good_v()
+        };
+        assert_eq!(
+            codes(&probe(av(v), &good_c(), &GvisorCfg::default()).await),
+            vec!["cgroup-cpuset"]
+        );
     }
 
     #[test]
     fn host_view_apply_platform_rewrites_flags() {
         let t = tempfile::tempdir().unwrap();
-        let mut h = HostView::new(t.path().join("state"), GvisorCfg { runsc_dir: Some(t.path().into()), ..GvisorCfg::default() });
+        let mut h = HostView::new(
+            t.path().join("state"),
+            GvisorCfg {
+                runsc_dir: Some(t.path().into()),
+                ..GvisorCfg::default()
+            },
+        );
         h.kvm = t.path().join("nokvm");
-        assert!(h.apply_platform("kvm").is_err(), "dir unknown before runsc()");
+        assert!(
+            h.apply_platform("kvm").is_err(),
+            "dir unknown before runsc()"
+        );
         let _ = h.runsc(); // runsc binary absent: Err, but the dir is recorded first
         h.apply_platform("kvm").unwrap();
-        let c: super::super::wrap::Cfg = serde_json::from_slice(&std::fs::read(t.path().join("flags.json")).unwrap()).unwrap();
+        let c: super::super::wrap::Cfg =
+            serde_json::from_slice(&std::fs::read(t.path().join("flags.json")).unwrap()).unwrap();
         assert_eq!(c.platform, "kvm");
         h.apply_platform("systrap").unwrap();
-        let c: super::super::wrap::Cfg = serde_json::from_slice(&std::fs::read(t.path().join("flags.json")).unwrap()).unwrap();
+        let c: super::super::wrap::Cfg =
+            serde_json::from_slice(&std::fs::read(t.path().join("flags.json")).unwrap()).unwrap();
         assert_eq!(c.platform, "systrap");
     }
 
     #[test]
     fn doctor_sudo_hint_only_for_cgroup_codes() {
-        let (s, _) = doctor_report(&Err(vec![Refusal { code: "hash", detail: "x".into() }]));
+        let (s, _) = doctor_report(&Err(vec![Refusal {
+            code: "hash",
+            detail: "x".into(),
+        }]));
         assert!(!s.contains("Delegate=") && s.contains("hint (hash)"));
-        let (s, _) = doctor_report(&Err(vec![Refusal { code: "cgroup-pids", detail: "x".into() }]));
+        let (s, _) = doctor_report(&Err(vec![Refusal {
+            code: "cgroup-pids",
+            detail: "x".into(),
+        }]));
         assert!(s.contains("Delegate="));
     }
 
     #[tokio::test]
     async fn codes_are_fixed_set_without_slash() {
-        let v = V { ctl: vec![], swap: false, kvm: false, runsc: Err("not-embedded"), applied: Default::default() };
-        for x in probe(av(v), &good_c(), &GvisorCfg::default()).await.unwrap_err() {
-            assert!(CODES.contains(&x.code) && !x.code.contains('/'), "{}", x.code);
+        let v = V {
+            ctl: vec![],
+            swap: false,
+            kvm: false,
+            runsc: Err("not-embedded"),
+            applied: Default::default(),
+        };
+        for x in probe(av(v), &good_c(), &GvisorCfg::default())
+            .await
+            .unwrap_err()
+        {
+            assert!(
+                CODES.contains(&x.code) && !x.code.contains('/'),
+                "{}",
+                x.code
+            );
         }
     }
 
@@ -631,9 +983,15 @@ mod tests {
         let ok = probe(av(good_v()), &good_c(), &GvisorCfg::default()).await;
         gate_gvisor(&mut r, &ok);
         assert!(r.gvisor_ready && r.oci_runtime.is_none());
-        assert_eq!(crate::spec::tenant_runtime(&r).as_deref(), Some(super::super::RUNTIME_NAME));
+        assert_eq!(
+            crate::spec::tenant_runtime(&r).as_deref(),
+            Some(super::super::RUNTIME_NAME)
+        );
         assert_eq!(features_for(&ok), vec!["gvisor"]);
-        let v = V { ctl: vec!["cpu", "io", "memory", "pids"], ..good_v() };
+        let v = V {
+            ctl: vec!["cpu", "io", "memory", "pids"],
+            ..good_v()
+        };
         let err = probe(av(v), &good_c(), &GvisorCfg::default()).await;
         gate_gvisor(&mut r, &err);
         assert!(!r.gvisor_ready && r.oci_runtime.is_none());
@@ -643,20 +1001,35 @@ mod tests {
 
     #[test]
     fn doctor_enforcement_lines() {
-        let ok: Result<Ready, Vec<Refusal>> = Ok(Ready { platform: "systrap".into(), warnings: vec![] });
-        assert_eq!(enforcement_lines(&ok, false), "swap-enforced: yes\ndisk-cap: soft\n");
+        let ok: Result<Ready, Vec<Refusal>> = Ok(Ready {
+            platform: "systrap".into(),
+            warnings: vec![],
+        });
+        assert_eq!(
+            enforcement_lines(&ok, false),
+            "swap-enforced: yes\ndisk-cap: soft\n"
+        );
         assert!(enforcement_lines(&ok, true).contains("disk-cap: hard"));
-        let bad = Err(vec![Refusal { code: "swap", detail: "x".into() }]);
+        let bad = Err(vec![Refusal {
+            code: "swap",
+            detail: "x".into(),
+        }]);
         assert!(enforcement_lines(&bad, false).contains("swap-enforced: no"));
     }
 
     #[test]
     fn doctor_report_exit_codes_and_hints() {
-        let ok: Result<Ready, Vec<Refusal>> = Ok(Ready { platform: "systrap".into(), warnings: vec![] });
+        let ok: Result<Ready, Vec<Refusal>> = Ok(Ready {
+            platform: "systrap".into(),
+            warnings: vec![],
+        });
         let (s, c) = doctor_report(&ok);
         assert_eq!(c, 0);
         assert!(s.starts_with("ok") && s.contains("/dev/kvm"));
-        let (s, c) = doctor_report(&Err(vec![Refusal { code: "swap", detail: "x".into() }]));
+        let (s, c) = doctor_report(&Err(vec![Refusal {
+            code: "swap",
+            detail: "x".into(),
+        }]));
         assert_eq!(c, 1);
         assert!(s.contains("swap") && s.contains("Delegate=cpu cpuset io memory pids"));
     }

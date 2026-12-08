@@ -27,7 +27,11 @@ fn digest(token: &str) -> String {
 
 /// Compare without branching on byte values (length is public: both are 64 hex chars).
 fn ct_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
 }
 
 fn load(path: &Path) -> Result<Vec<Entry>> {
@@ -41,7 +45,12 @@ fn load(path: &Path) -> Result<Vec<Entry>> {
 fn save(path: &Path, v: &[Entry]) -> Result<()> {
     let tmp = path.with_extension(format!("tmp{:016x}", rand::random::<u64>()));
     let r = (|| -> Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
         f.write_all(serde_json::to_string_pretty(v)?.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
@@ -85,8 +94,15 @@ pub fn new(state: &Path) -> Result<(String, String)> {
                 break id;
             }
         };
-        let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        v.push(Entry { id: id.clone(), sha256: digest(&token), created });
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        v.push(Entry {
+            id: id.clone(),
+            sha256: digest(&token),
+            created,
+        });
         save(p, &v)?;
         Ok((id, token))
     })
@@ -94,7 +110,10 @@ pub fn new(state: &Path) -> Result<(String, String)> {
 
 /// `(id, created unix secs)`.
 pub fn list(state: &Path) -> Result<Vec<(String, u64)>> {
-    Ok(load(&state.join(FILE))?.into_iter().map(|e| (e.id, e.created)).collect())
+    Ok(load(&state.join(FILE))?
+        .into_iter()
+        .map(|e| (e.id, e.created))
+        .collect())
 }
 
 /// Returns whether an entry was removed.
@@ -111,16 +130,21 @@ pub fn revoke(state: &Path, id: &str) -> Result<bool> {
     })
 }
 
+type FileId = (i64, i64, u64, u64);
+
 /// Reading cache: reloads when the file's identity (mtime/size/inode) changes, so a revoke by
 /// another process applies on the next `verify`.
 pub struct TokenStore {
     path: PathBuf,
-    cache: Mutex<(Option<(i64, i64, u64, u64)>, Vec<Entry>)>,
+    cache: Mutex<(Option<FileId>, Vec<Entry>)>,
 }
 
 impl TokenStore {
     pub fn new(state: &Path) -> Self {
-        Self { path: state.join(FILE), cache: Mutex::new((None, vec![])) }
+        Self {
+            path: state.join(FILE),
+            cache: Mutex::new((None, vec![])),
+        }
     }
 
     /// Number of loaded tokens after a reload check; a broken/missing file counts as 0 (fail closed).
@@ -135,7 +159,9 @@ impl TokenStore {
 
     /// Token id when valid. Any read/parse failure fails closed (None).
     pub fn verify(&self, token: &str) -> Option<String> {
-        let sig = std::fs::metadata(&self.path).ok().map(|m| (m.mtime(), m.mtime_nsec(), m.len(), m.ino()));
+        let sig = std::fs::metadata(&self.path)
+            .ok()
+            .map(|m| (m.mtime(), m.mtime_nsec(), m.len(), m.ino()));
         let mut c = self.cache.lock().ok()?;
         if c.0 != sig {
             match (sig, load(&self.path)) {
@@ -164,7 +190,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (_, t) = new(d.path()).unwrap();
         let p = d.path().join(FILE);
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(!std::fs::read_to_string(&p).unwrap().contains(&t));
         assert!(t.len() >= 64, "32 bytes hex");
     }
@@ -211,12 +240,18 @@ mod tests {
                 revoke(&p2, &v2).unwrap();
             }
         });
-        let ids: Vec<String> = creators.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let ids: Vec<String> = creators
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
         rev.join().unwrap();
         let listed: Vec<String> = list(d.path()).unwrap().into_iter().map(|x| x.0).collect();
         assert!(!listed.contains(&victim), "revoked entry came back");
         assert_eq!(listed.len(), 40);
-        assert!(ids.iter().all(|i| listed.contains(i)), "a new entry was lost");
+        assert!(
+            ids.iter().all(|i| listed.contains(i)),
+            "a new entry was lost"
+        );
         assert_eq!(TokenStore::new(d.path()).verify(&vt), None);
         let m = std::fs::metadata(d.path().join("mcp-tokens.lock")).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o600);

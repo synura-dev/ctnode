@@ -83,6 +83,8 @@ fn validate_rlimits(limits: &AppLimits) -> Result<(libc::rlim_t, libc::rlim_t), 
         .ok_or_else(|| AppError::ResourceLimit("mem_mb overflow".into()))?;
     let mem_rlim = libc::rlim_t::try_from(mem_bytes)
         .map_err(|_| AppError::ResourceLimit("mem_mb exceeds rlim_t".into()))?;
+    // reason: rlim_t is u64 on this target so `>=` equals `==`; kept to stay correct where RLIM_INFINITY is not MAX.
+    #[allow(clippy::absurd_extreme_comparisons)]
     if mem_rlim >= libc::RLIM_INFINITY {
         return Err(AppError::ResourceLimit(
             "mem_mb must be < RLIM_INFINITY".into(),
@@ -90,6 +92,7 @@ fn validate_rlimits(limits: &AppLimits) -> Result<(libc::rlim_t, libc::rlim_t), 
     }
     let cpu_rlim = libc::rlim_t::try_from(limits.cpu_secs)
         .map_err(|_| AppError::ResourceLimit("cpu_secs exceeds rlim_t".into()))?;
+    #[allow(clippy::absurd_extreme_comparisons)] // reason: see mem_rlim above
     if cpu_rlim >= libc::RLIM_INFINITY {
         return Err(AppError::ResourceLimit(
             "cpu_secs must be < RLIM_INFINITY".into(),
@@ -325,19 +328,33 @@ fn verify_manifest(path: &Path, raw: &[u8], trusted: &[Vec<u8>]) -> Result<(), &
     let key_id = sig_str
         .lines()
         .nth(1)
-        .and_then(|l| base64::engine::general_purpose::STANDARD.decode(l.trim()).ok())
+        .and_then(|l| {
+            base64::engine::general_purpose::STANDARD
+                .decode(l.trim())
+                .ok()
+        })
         .filter(|b| b.len() >= 10)
         .map(|b| b[2..10].to_vec())
         .ok_or(E_BAD_SIGNATURE)?;
     let mut id_matched = false;
-    for k in trusted.iter().filter(|k| k.len() >= 10 && k[2..10] == key_id[..]) {
+    for k in trusted
+        .iter()
+        .filter(|k| k.len() >= 10 && k[2..10] == key_id[..])
+    {
         id_matched = true;
         let b64 = base64::engine::general_purpose::STANDARD.encode(k);
-        if PublicKey::from_base64(&b64).map(|pk| pk.verify(raw, &sig, true).is_ok()).unwrap_or(false) {
+        if PublicKey::from_base64(&b64)
+            .map(|pk| pk.verify(raw, &sig, true).is_ok())
+            .unwrap_or(false)
+        {
             return Ok(());
         }
     }
-    Err(if id_matched { E_BAD_SIGNATURE } else { E_UNTRUSTED_KEY })
+    Err(if id_matched {
+        E_BAD_SIGNATURE
+    } else {
+        E_UNTRUSTED_KEY
+    })
 }
 
 impl ExtensionRegistry {
@@ -347,12 +364,18 @@ impl ExtensionRegistry {
 
     /// Doctor lines for extensions skipped at load (name + error code).
     pub fn rejected_report(&self) -> String {
-        self.rejected.iter().map(|(n, c)| format!("warning: extension rejected: {n} ({c})\n")).collect()
+        self.rejected
+            .iter()
+            .map(|(n, c)| format!("warning: extension rejected: {n} ({c})\n"))
+            .collect()
     }
 
     /// Reason text of a `manifest_invalid` entry (by manifest stem).
     pub fn invalid_reason(&self, stem: &str) -> Option<&str> {
-        self.invalid_reasons.iter().find(|(n, _)| n == stem).map(|(_, r)| r.as_str())
+        self.invalid_reasons
+            .iter()
+            .find(|(n, _)| n == stem)
+            .map(|(_, r)| r.as_str())
     }
 
     pub fn rejected(&self) -> &[(String, &'static str)] {
@@ -404,7 +427,11 @@ impl ExtensionRegistry {
             let raw_bytes = std::fs::read(&path)
                 .map_err(|e| AppError::Io(format!("read manifest {}: {e}", path.display())))?;
             // The manifest itself must be signed by a trusted key (`<file>.toml.minisig`): it declares mounts and env.
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("?")
+                .to_string();
             if let Err(code) = verify_manifest(&path, &raw_bytes, &trusted) {
                 if trusted.is_empty() && !warned_empty {
                     warned_empty = true;
@@ -416,150 +443,153 @@ impl ExtensionRegistry {
             }
             // A manifest that is signed but broken (parse/name/api/tag/dest/rlimits) skips only that extension (code `manifest_invalid`).
             let outcome = (|| -> Result<Option<LoadedExtension>, AppError> {
-            let raw = String::from_utf8(raw_bytes)
-                .map_err(|e| AppError::Io(format!("read manifest {}: {e}", path.display())))?;
-            let m: ExtensionManifest = toml::from_str(&raw)
-                .map_err(|e| AppError::Protocol(format!("parse manifest {}: {e}", path.display())))?;
-            validate_extension_name(&m.name)?;
-            if m.api.unwrap_or(1) != 1 {
-                return Err(AppError::Protocol(format!(
-                    "extension {}: unsupported api {:?} (only 1)",
-                    m.name, m.api
-                )));
-            }
-            if let Some(rt) = &m.runtime {
-                if ctcommon::sbspec::unsupported_kind(rt.kind) {
+                let raw = String::from_utf8(raw_bytes)
+                    .map_err(|e| AppError::Io(format!("read manifest {}: {e}", path.display())))?;
+                let m: ExtensionManifest = toml::from_str(&raw).map_err(|e| {
+                    AppError::Protocol(format!("parse manifest {}: {e}", path.display()))
+                })?;
+                validate_extension_name(&m.name)?;
+                if m.api.unwrap_or(1) != 1 {
                     return Err(AppError::Protocol(format!(
-                        "extension {}: {}: kind {:?}",
-                        m.name,
-                        ctcommon::isolation::RUNTIME_KIND_UNSUPPORTED,
-                        rt.kind
+                        "extension {}: unsupported api {:?} (only 1)",
+                        m.name, m.api
                     )));
                 }
-                rt.validate()
-                    .map_err(|e| AppError::Protocol(format!("extension {}: {e}", m.name)))?;
-            }
-            if let Some(rt) = &m.runtime {
-                if seen_runtime_names.contains(&rt.name) {
-                    return Err(AppError::Protocol(format!(
-                        "extension {}: duplicate runtime name: {}",
-                        m.name, rt.name
-                    )));
+                if let Some(rt) = &m.runtime {
+                    if ctcommon::sbspec::unsupported_kind(rt.kind) {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: {}: kind {:?}",
+                            m.name,
+                            ctcommon::isolation::RUNTIME_KIND_UNSUPPORTED,
+                            rt.kind
+                        )));
+                    }
+                    rt.validate()
+                        .map_err(|e| AppError::Protocol(format!("extension {}: {e}", m.name)))?;
                 }
-            }
-            if seen_names.contains(&m.name) {
-                return Err(AppError::Protocol(format!(
-                    "duplicate extension name: {}",
-                    m.name
-                )));
-            }
-            for f in &m.features {
-                let t = f.trim();
-                if !t.is_empty() && !t.starts_with("ext:") {
-                    return Err(AppError::Protocol(format!(
-                        "extension {}: feature tag {:?} must start with \"ext:\"",
-                        m.name, t
-                    )));
-                }
-            }
-
-            let resolve = |p: PathBuf| if p.is_absolute() { p } else { dir.join(p) };
-            let mut ro_mounts = Vec::with_capacity(m.ro_mounts.len());
-            let mut mount_outside = false;
-            let mut local_dests: HashSet<String> = HashSet::new();
-            for rm in m.ro_mounts {
-                if !rm.destination.starts_with('/')
-                    || rm.destination.len() < 2
-                    || Path::new(&rm.destination)
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return Err(AppError::Protocol(format!(
-                        "extension {}: invalid mount destination {:?}",
-                        m.name, rm.destination
-                    )));
-                }
-                if rm
-                    .source
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return Err(AppError::Protocol(format!(
-                        "extension {}: mount source {:?} must not contain '..'",
-                        m.name, rm.source
-                    )));
-                }
-                if seen_dests.contains(&rm.destination) || !local_dests.insert(rm.destination.clone()) {
-                    return Err(AppError::Protocol(format!(
-                        "extension {}: duplicate mount destination {:?}",
-                        m.name, rm.destination
-                    )));
-                }
-                // Canonicalize (follows symlinks) and require the source to live under the ext-dir.
-                match resolve(rm.source).canonicalize() {
-                    Ok(c) if c.starts_with(&canon_dir) => ro_mounts.push(ExtensionMount {
-                        source: c,
-                        destination: rm.destination,
-                    }),
-                    _ => {
-                        mount_outside = true;
-                        break;
+                if let Some(rt) = &m.runtime {
+                    if seen_runtime_names.contains(&rt.name) {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: duplicate runtime name: {}",
+                            m.name, rt.name
+                        )));
                     }
                 }
-            }
-            if mount_outside {
-                tracing::warn!("extension {}: {E_MOUNT_OUTSIDE}: ro_mounts source must exist inside {}; skipped", m.name, dir.display());
-                rejected.push((m.name.clone(), E_MOUNT_OUTSIDE));
-                return Ok(None);
-            }
-
-            let (binary_path, sig_path, pubkey) = match (m.binary, m.sig, m.pubkey) {
-                (None, None, None) => (None, None, None),
-                (Some(b), Some(s), Some(pk)) => {
-                    let is_trusted = decode_key(&pk)
-                        .map(|k| trusted.contains(&k))
-                        .unwrap_or(false);
-                    if !is_trusted {
-                        if trusted.is_empty() && !warned_empty {
-                            warned_empty = true;
-                            tracing::warn!("no trusted extension keys configured (--ext-trusted-key): signed extensions will not load");
-                        }
-                        tracing::warn!("extension {}: {E_UNTRUSTED_KEY}: manifest pubkey is not in the node's trusted keys; skipped", m.name);
-                        rejected.push((m.name.clone(), E_UNTRUSTED_KEY));
-                        return Ok(None);
-                    }
-                    let b = resolve(b);
-                    let s = resolve(s);
-                    if let Err(e) = verify_extension_signature(&b, &s, &pk) {
-                        tracing::warn!("extension {}: {E_BAD_SIGNATURE}: {e}; skipped", m.name);
-                        rejected.push((m.name.clone(), E_BAD_SIGNATURE));
-                        return Ok(None);
-                    }
-                    (Some(b), Some(s), Some(pk))
-                }
-                _ => {
-                    return Err(AppError::SignatureInvalid(format!(
-                        "extension {}: binary, sig, and pubkey must all be set together",
+                if seen_names.contains(&m.name) {
+                    return Err(AppError::Protocol(format!(
+                        "duplicate extension name: {}",
                         m.name
                     )));
                 }
-            };
+                for f in &m.features {
+                    let t = f.trim();
+                    if !t.is_empty() && !t.starts_with("ext:") {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: feature tag {:?} must start with \"ext:\"",
+                            m.name, t
+                        )));
+                    }
+                }
 
-            let limits = m.limits.unwrap_or_default();
-            validate_rlimits(&limits)?;
+                let resolve = |p: PathBuf| if p.is_absolute() { p } else { dir.join(p) };
+                let mut ro_mounts = Vec::with_capacity(m.ro_mounts.len());
+                let mut mount_outside = false;
+                let mut local_dests: HashSet<String> = HashSet::new();
+                for rm in m.ro_mounts {
+                    if !rm.destination.starts_with('/')
+                        || rm.destination.len() < 2
+                        || Path::new(&rm.destination)
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: invalid mount destination {:?}",
+                            m.name, rm.destination
+                        )));
+                    }
+                    if rm
+                        .source
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: mount source {:?} must not contain '..'",
+                            m.name, rm.source
+                        )));
+                    }
+                    if seen_dests.contains(&rm.destination)
+                        || !local_dests.insert(rm.destination.clone())
+                    {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: duplicate mount destination {:?}",
+                            m.name, rm.destination
+                        )));
+                    }
+                    // Canonicalize (follows symlinks) and require the source to live under the ext-dir.
+                    match resolve(rm.source).canonicalize() {
+                        Ok(c) if c.starts_with(&canon_dir) => ro_mounts.push(ExtensionMount {
+                            source: c,
+                            destination: rm.destination,
+                        }),
+                        _ => {
+                            mount_outside = true;
+                            break;
+                        }
+                    }
+                }
+                if mount_outside {
+                    tracing::warn!("extension {}: {E_MOUNT_OUTSIDE}: ro_mounts source must exist inside {}; skipped", m.name, dir.display());
+                    rejected.push((m.name.clone(), E_MOUNT_OUTSIDE));
+                    return Ok(None);
+                }
 
-            Ok(Some(LoadedExtension {
-                runtime: m.runtime,
-                name: m.name,
-                features: m.features,
-                ro_mounts,
-                env: m.env,
-                binary_path,
-                sig_path,
-                pubkey,
-                limits,
-                startup_timeout_ms: m.startup_timeout_ms.unwrap_or(DEFAULT_STARTUP_TIMEOUT_MS),
-            }))
+                let (binary_path, sig_path, pubkey) = match (m.binary, m.sig, m.pubkey) {
+                    (None, None, None) => (None, None, None),
+                    (Some(b), Some(s), Some(pk)) => {
+                        let is_trusted = decode_key(&pk)
+                            .map(|k| trusted.contains(&k))
+                            .unwrap_or(false);
+                        if !is_trusted {
+                            if trusted.is_empty() && !warned_empty {
+                                warned_empty = true;
+                                tracing::warn!("no trusted extension keys configured (--ext-trusted-key): signed extensions will not load");
+                            }
+                            tracing::warn!("extension {}: {E_UNTRUSTED_KEY}: manifest pubkey is not in the node's trusted keys; skipped", m.name);
+                            rejected.push((m.name.clone(), E_UNTRUSTED_KEY));
+                            return Ok(None);
+                        }
+                        let b = resolve(b);
+                        let s = resolve(s);
+                        if let Err(e) = verify_extension_signature(&b, &s, &pk) {
+                            tracing::warn!("extension {}: {E_BAD_SIGNATURE}: {e}; skipped", m.name);
+                            rejected.push((m.name.clone(), E_BAD_SIGNATURE));
+                            return Ok(None);
+                        }
+                        (Some(b), Some(s), Some(pk))
+                    }
+                    _ => {
+                        return Err(AppError::SignatureInvalid(format!(
+                            "extension {}: binary, sig, and pubkey must all be set together",
+                            m.name
+                        )));
+                    }
+                };
+
+                let limits = m.limits.unwrap_or_default();
+                validate_rlimits(&limits)?;
+
+                Ok(Some(LoadedExtension {
+                    runtime: m.runtime,
+                    name: m.name,
+                    features: m.features,
+                    ro_mounts,
+                    env: m.env,
+                    binary_path,
+                    sig_path,
+                    pubkey,
+                    limits,
+                    startup_timeout_ms: m.startup_timeout_ms.unwrap_or(DEFAULT_STARTUP_TIMEOUT_MS),
+                }))
             })();
             match outcome {
                 Ok(Some(e)) => {
@@ -573,13 +603,20 @@ impl ExtensionRegistry {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    tracing::warn!("extension manifest {}: {E_MANIFEST_INVALID}: {e}; skipped", path.display());
+                    tracing::warn!(
+                        "extension manifest {}: {E_MANIFEST_INVALID}: {e}; skipped",
+                        path.display()
+                    );
                     invalid_reasons.push((stem.clone(), e.to_string()));
                     rejected.push((stem, E_MANIFEST_INVALID));
                 }
             }
         }
-        Ok(Self { extensions, rejected, invalid_reasons })
+        Ok(Self {
+            extensions,
+            rejected,
+            invalid_reasons,
+        })
     }
 
     /// Capability/role tags to advertise in `Hello.features`: `ext:<name>` plus each extension's declared `features`.
@@ -604,7 +641,11 @@ impl ExtensionRegistry {
     pub fn sandbox_ro_mounts(&self) -> Vec<(String, PathBuf)> {
         self.extensions
             .iter()
-            .flat_map(|e| e.ro_mounts.iter().map(|m| (m.destination.clone(), m.source.clone())))
+            .flat_map(|e| {
+                e.ro_mounts
+                    .iter()
+                    .map(|m| (m.destination.clone(), m.source.clone()))
+            })
             .collect()
     }
 
@@ -855,11 +896,7 @@ impl AppRunner for UnixSocketAppRunner {
                 self.name
             )));
         }
-        let has_child = self
-            .child
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false);
+        let has_child = self.child.lock().map(|g| g.is_some()).unwrap_or(false);
         if !has_child {
             return Err(AppError::Unavailable("extension stopped".into()));
         }
@@ -909,7 +946,11 @@ pub(crate) mod test_sign {
         let mut g = sig.as_ref().to_vec();
         g.extend_from_slice(b"t");
         let global = k.sign(&g);
-        format!("untrusted comment: x\n{}\ntrusted comment: t\n{}\n", b64(&line), b64(global.as_ref()))
+        format!(
+            "untrusted comment: x\n{}\ntrusted comment: t\n{}\n",
+            b64(&line),
+            b64(global.as_ref())
+        )
     }
     /// Write `<path>.minisig` signing the current bytes of `path`.
     pub(crate) fn sign_file(seed: u8, path: &std::path::Path) {
@@ -928,7 +969,9 @@ mod tests {
     fn load_signed(dir: &Path, keys: &[String]) -> Result<ExtensionRegistry, AppError> {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("toml") && !p.with_extension("toml.minisig").exists() {
+            if p.extension().and_then(|s| s.to_str()) == Some("toml")
+                && !p.with_extension("toml.minisig").exists()
+            {
                 test_sign::sign_file(test_sign::MK_SEED, &p);
             }
         }
@@ -939,16 +982,25 @@ mod tests {
 
     /// A manifest that is signed but invalid is skipped with `manifest_invalid`; load_dir itself succeeds (node keeps running).
     fn assert_skipped_invalid(dir: &Path, stem: &str, want: &str) {
-        let reg = load_signed(dir, &[TEST_PK.to_string()]).expect("load_dir must not fail on a broken manifest");
+        let reg = load_signed(dir, &[TEST_PK.to_string()])
+            .expect("load_dir must not fail on a broken manifest");
         assert!(reg.extensions().len() < 2, "{:?}", reg.extensions());
-        assert!(reg.rejected().iter().any(|(_, c)| *c == E_MANIFEST_INVALID), "{:?}", reg.rejected());
-        let why = reg.invalid_reason(stem).unwrap_or_else(|| panic!("no reason for {stem}: {:?}", reg.rejected()));
+        assert!(
+            reg.rejected().iter().any(|(_, c)| *c == E_MANIFEST_INVALID),
+            "{:?}",
+            reg.rejected()
+        );
+        let why = reg
+            .invalid_reason(stem)
+            .unwrap_or_else(|| panic!("no reason for {stem}: {:?}", reg.rejected()));
         assert!(why.contains(want), "reason {why:?} lacks {want:?}");
     }
 
     #[test]
     fn duplicate_runtime_name_is_skipped_and_broken_one_holds_no_slot() {
-        let rt = |ext: &str, extra: &str, n: &str| format!("name = \"{ext}\"\n{extra}[runtime]\nkind = \"oci\"\nname = \"{n}\"\nbinary = \"x\"\nsig = \"s\"\nsha256 = \"{}\"\nisolation = \"gvisor\"\n", "ab".repeat(32));
+        let rt = |ext: &str, extra: &str, n: &str| {
+            format!("name = \"{ext}\"\n{extra}[runtime]\nkind = \"oci\"\nname = \"{n}\"\nbinary = \"x\"\nsig = \"s\"\nsha256 = \"{}\"\nisolation = \"gvisor\"\n", "ab".repeat(32))
+        };
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), rt("e1", "", "same")).unwrap();
         std::fs::write(d.path().join("02.toml"), rt("e2", "", "same")).unwrap();
@@ -968,12 +1020,27 @@ mod tests {
     #[test]
     fn manifest_must_be_signed_by_trusted_key() {
         let d = tempfile::tempdir().unwrap();
-        let w = |n: &str| std::fs::write(d.path().join(n), format!("name = \"{}\"\n", n.trim_end_matches(".toml"))).unwrap();
-        for n in ["unsigned.toml", "tampered.toml", "foreign.toml", "good.toml"] {
+        let w = |n: &str| {
+            std::fs::write(
+                d.path().join(n),
+                format!("name = \"{}\"\n", n.trim_end_matches(".toml")),
+            )
+            .unwrap()
+        };
+        for n in [
+            "unsigned.toml",
+            "tampered.toml",
+            "foreign.toml",
+            "good.toml",
+        ] {
             w(n);
         }
         test_sign::sign_file(test_sign::MK_SEED, &d.path().join("tampered.toml"));
-        std::fs::write(d.path().join("tampered.toml"), "name = \"tampered\"\n# evil\n").unwrap();
+        std::fs::write(
+            d.path().join("tampered.toml"),
+            "name = \"tampered\"\n# evil\n",
+        )
+        .unwrap();
         test_sign::sign_file(5, &d.path().join("foreign.toml"));
         test_sign::sign_file(test_sign::MK_SEED, &d.path().join("good.toml"));
         let reg = ExtensionRegistry::load_dir(d.path(), &[test_sign::mk_pub()]).unwrap();
@@ -1007,10 +1074,22 @@ mod tests {
         mf("sym", "link");
         let reg = load_signed(d.path(), &[]).unwrap();
         assert_eq!(names(&reg), vec!["ok"]);
-        assert_eq!(reg.sandbox_ro_mounts(), vec![("/opt/ok".into(), d.path().canonicalize().unwrap().join("share"))]);
+        assert_eq!(
+            reg.sandbox_ro_mounts(),
+            vec![(
+                "/opt/ok".into(),
+                d.path().canonicalize().unwrap().join("share")
+            )]
+        );
         let mut r: Vec<_> = reg.rejected().to_vec();
         r.sort();
-        assert_eq!(r, vec![("abs".to_string(), E_MOUNT_OUTSIDE), ("sym".to_string(), E_MOUNT_OUTSIDE)]);
+        assert_eq!(
+            r,
+            vec![
+                ("abs".to_string(), E_MOUNT_OUTSIDE),
+                ("sym".to_string(), E_MOUNT_OUTSIDE)
+            ]
+        );
     }
 
     #[test]
@@ -1027,7 +1106,10 @@ mod tests {
         let reg = load_signed(d.path(), &[TEST_PK.to_string()]).unwrap();
         assert_eq!(names(&reg), vec!["good"]);
         assert_eq!(reg.rejected(), &[("bad".to_string(), E_BAD_SIGNATURE)]);
-        assert_eq!(reg.rejected_report(), "warning: extension rejected: bad (bad_signature)\n");
+        assert_eq!(
+            reg.rejected_report(),
+            "warning: extension rejected: bad (bad_signature)\n"
+        );
     }
 
     const TEST_PK: &str = "RWQBAgMEBQYHCHm1Vi6P5lT5QHixEuipi6eQH4U65pW+1+DjkQutBJZk";
@@ -1183,7 +1265,10 @@ KhTxwXzD1L5K1FsMsdalJmasck8omW1jsqV5qx8YnqGVmSrFcWXsSRej9VpUBTTyHpAcSHRC/MqQXnyZ
             limits: AppLimits::default(),
             startup_timeout_ms: 1_000,
         };
-        let err = UnixSocketAppRunner::start(bad_sig_spec).await.err().unwrap();
+        let err = UnixSocketAppRunner::start(bad_sig_spec)
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(err, AppError::SignatureInvalid(_)));
         assert!(!sock.exists());
 
@@ -1322,9 +1407,15 @@ METRICS_ENABLED = "1"
         assert_eq!(reg.feature_tags(), vec!["ext:metrics-1", "ext:metrics-v1"]);
         assert_eq!(
             reg.sandbox_ro_mounts(),
-            vec![("/opt/metrics".into(), dir.path().canonicalize().unwrap().join("share"))]
+            vec![(
+                "/opt/metrics".into(),
+                dir.path().canonicalize().unwrap().join("share")
+            )]
         );
-        assert_eq!(reg.sandbox_env(), vec![("METRICS_ENABLED".into(), "1".into())]);
+        assert_eq!(
+            reg.sandbox_env(),
+            vec![("METRICS_ENABLED".into(), "1".into())]
+        );
         let spec = reg.extensions()[0].to_spec(dir.path()).unwrap();
         assert_eq!(spec.name, "metrics-1");
         assert_eq!(spec.socket_path, dir.path().join("ext-metrics-1.sock"));
@@ -1389,7 +1480,11 @@ pubkey = "{WRONG_PK}"
 
         // 5. Non-ext: feature tag rejected
         let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("01.toml"), "name = \"e1\"\nfeatures = [\"gvisor\"]\n").unwrap();
+        std::fs::write(
+            d.path().join("01.toml"),
+            "name = \"e1\"\nfeatures = [\"gvisor\"]\n",
+        )
+        .unwrap();
         assert_skipped_invalid(d.path(), "01", "must start with");
     }
 
@@ -1401,14 +1496,19 @@ pubkey = "{WRONG_PK}"
             "name = \"rt\"\napi = 1\n[runtime]\nkind = \"driver\"\nname = \"fc\"\nbinary = \"fc\"\nsig = \"fc.minisig\"\nsha256 = \"ab\"\nisolation = \"microvm\"\n[runtime.caps]\nneeds_kvm = true\n",
         )
         .unwrap();
-        assert_eq!(new.runtime.unwrap().kind, ctcommon::isolation::RuntimeKind::Driver);
+        assert_eq!(
+            new.runtime.unwrap().kind,
+            ctcommon::isolation::RuntimeKind::Driver
+        );
     }
 
     fn signed_fixture(pk: &str) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("ext.bin"), TEST_PAYLOAD).unwrap();
         std::fs::write(d.path().join("ext.bin.minisig"), TEST_SIG).unwrap();
-        let m = format!("name = \"s1\"\nbinary = \"ext.bin\"\nsig = \"ext.bin.minisig\"\npubkey = \"{pk}\"\n");
+        let m = format!(
+            "name = \"s1\"\nbinary = \"ext.bin\"\nsig = \"ext.bin.minisig\"\npubkey = \"{pk}\"\n"
+        );
         std::fs::write(d.path().join("01.toml"), m).unwrap();
         std::fs::write(d.path().join("02-plain.toml"), "name = \"plain\"\n").unwrap();
         d
@@ -1419,7 +1519,13 @@ pubkey = "{WRONG_PK}"
         let d = signed_fixture(TEST_PK);
         // Owner trusts a different key: s1 is skipped (untrusted_key), unsigned `plain` still loads.
         let reg = load_signed(d.path(), &[WRONG_PK.to_string()]).unwrap();
-        assert_eq!(reg.extensions().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["plain"]);
+        assert_eq!(
+            reg.extensions()
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plain"]
+        );
         assert_eq!(reg.rejected(), &[("s1".to_string(), E_UNTRUSTED_KEY)]);
     }
 
@@ -1442,7 +1548,10 @@ pubkey = "{WRONG_PK}"
         let rt = |kind: &str, iso: &str| {
             format!("name = \"rt\"\n[runtime]\nkind = \"{kind}\"\nname = \"x\"\nbinary = \"x\"\nsig = \"s\"\nsha256 = \"ab\"\nisolation = \"{iso}\"\n")
         };
-        for (k, i, want) in [("driver", "microvm", "runtime_kind_unsupported"), ("oci", "none", "isolation `none`")] {
+        for (k, i, want) in [
+            ("driver", "microvm", "runtime_kind_unsupported"),
+            ("oci", "none", "isolation `none`"),
+        ] {
             let d = tempfile::tempdir().unwrap();
             std::fs::write(d.path().join("01.toml"), rt(k, i)).unwrap();
             assert_skipped_invalid(d.path(), "01", want);
@@ -1462,10 +1571,16 @@ pubkey = "{WRONG_PK}"
         std::fs::create_dir(d.path().join("share")).unwrap();
         let mf = |f: &str, body: &str| std::fs::write(d.path().join(f), body).unwrap();
         mf("01-a.toml", "name = \"a\"\nfeatures = [\"nope\"]\n[[ro_mounts]]\nsource = \"share\"\ndestination = \"/opt/x\"\n");
-        mf("02-a.toml", "name = \"a\"\n[[ro_mounts]]\nsource = \"share\"\ndestination = \"/opt/x\"\n");
+        mf(
+            "02-a.toml",
+            "name = \"a\"\n[[ro_mounts]]\nsource = \"share\"\ndestination = \"/opt/x\"\n",
+        );
         let reg = load_signed(d.path(), &[]).unwrap();
         assert_eq!(names(&reg), vec!["a"], "{:?}", reg.rejected());
         assert_eq!(reg.rejected(), &[("01-a".to_string(), E_MANIFEST_INVALID)]);
-        assert!(reg.invalid_reason("01-a").unwrap().contains("must start with"));
+        assert!(reg
+            .invalid_reason("01-a")
+            .unwrap()
+            .contains("must start with"));
     }
 }

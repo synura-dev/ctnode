@@ -13,7 +13,9 @@ use super::{
 };
 use crate::egress::proxy::{LogSink, PolicyLookup};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, StreamBody};
-use hyper::{body::Bytes, body::Frame, server::conn::http1, service::service_fn, Request, Response};
+use hyper::{
+    body::Bytes, body::Frame, server::conn::http1, service::service_fn, Request, Response,
+};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     collections::HashMap,
@@ -22,8 +24,8 @@ use std::{
     future::Future,
     io::{self, Read},
     net::SocketAddr,
-    pin::Pin,
     os::unix::fs::FileExt,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering as AtomicOrdering},
         Arc, Mutex,
@@ -78,7 +80,12 @@ impl ServerCfg {
             client_idle: Duration::from_secs(300),
             log_sink: None,
             enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            now: Arc::new(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)),
+            now: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            }),
         }
     }
 }
@@ -150,13 +157,39 @@ impl Flights {
     fn join(self: &Arc<Self>, key: &str) -> (FlightRx, Option<Leader>) {
         let mut m = self.map.lock().unwrap();
         if let Some(f) = m.get(key) {
-            return (FlightRx { res: f.res.subscribe(), prog: f.prog.subscribe() }, None);
+            return (
+                FlightRx {
+                    res: f.res.subscribe(),
+                    prog: f.prog.subscribe(),
+                },
+                None,
+            );
         }
-        let prog = Prog { end: End::Running, written: 0, released: 0, head: None, file: None };
-        let fl = Arc::new(Flight { res: watch::channel::<Option<FlightRes>>(None).0, prog: watch::channel(prog).0 });
+        let prog = Prog {
+            end: End::Running,
+            written: 0,
+            released: 0,
+            head: None,
+            file: None,
+        };
+        let fl = Arc::new(Flight {
+            res: watch::channel::<Option<FlightRes>>(None).0,
+            prog: watch::channel(prog).0,
+        });
         m.insert(key.to_string(), fl.clone());
-        let rx = FlightRx { res: fl.res.subscribe(), prog: fl.prog.subscribe() };
-        (rx, Some(Leader { flights: self.clone(), key: key.to_string(), fl, done: false }))
+        let rx = FlightRx {
+            res: fl.res.subscribe(),
+            prog: fl.prog.subscribe(),
+        };
+        (
+            rx,
+            Some(Leader {
+                flights: self.clone(),
+                key: key.to_string(),
+                fl,
+                done: false,
+            }),
+        )
     }
 }
 
@@ -281,11 +314,19 @@ pub async fn serve_bound(
     let l = TcpListener::bind(cfg.listen).await?;
     let addr = l.local_addr()?;
     let sh = Arc::new(Shared {
-        conns: Arc::new(Conns { per_source: cfg.max_conns_per_source, total: cfg.max_conns_total, st: Mutex::new((0, HashMap::new())) }),
+        conns: Arc::new(Conns {
+            per_source: cfg.max_conns_per_source,
+            total: cfg.max_conns_total,
+            st: Mutex::new((0, HashMap::new())),
+        }),
         upsem: Arc::new(Semaphore::new(cfg.pkg.max_upstream.max(1))),
         // shortcut: cap/nguồn = max_upstream/4 cố định; 4 nguồn vẫn chiếm hết `upsem`, và follower của một leader
         // vượt cap thừa hưởng Busy của leader (không tự thử lại bằng permit của mình).
-        upsrc: Arc::new(Conns { per_source: (cfg.pkg.max_upstream / 4).max(1), total: usize::MAX, st: Mutex::new((0, HashMap::new())) }),
+        upsrc: Arc::new(Conns {
+            per_source: (cfg.pkg.max_upstream / 4).max(1),
+            total: usize::MAX,
+            st: Mutex::new((0, HashMap::new())),
+        }),
         rwsem: Arc::new(Semaphore::new(cfg.max_rewrite.max(1))),
         rambudget: Arc::new(Semaphore::new(cfg.ram_budget_mib.max(1))),
         ramsrc: Arc::new(Mutex::new(HashMap::new())),
@@ -343,7 +384,11 @@ fn status_only(code: u16) -> Resp {
         .status(code)
         .header("content-length", "0")
         .header("connection", "close")
-        .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed_unsync())
+        .body(
+            Full::new(Bytes::new())
+                .map_err(|e| match e {})
+                .boxed_unsync(),
+        )
         .unwrap()
 }
 
@@ -391,7 +436,10 @@ impl Drop for RamPermit {
     }
 }
 
-struct UpPermit(#[allow(dead_code)] OwnedSemaphorePermit, #[allow(dead_code)] Option<ConnGuard>);
+struct UpPermit(
+    #[allow(dead_code)] OwnedSemaphorePermit,
+    #[allow(dead_code)] Option<ConnGuard>,
+);
 
 tokio::task_local! {
     /// Nguồn (sandbox) của request đang xử lý (chỉ là khoá phạm vi, không giữ trạng thái); tác vụ nội bộ không có => không áp trần theo nguồn.
@@ -441,7 +489,9 @@ fn verdict(e: &Expect, digest: &[u8]) -> Option<bool> {
             Sri::NoSha512 => Some(false),
             Sri::Mismatch => None,
         },
-        Expect::Sha256(hex) => verify::to_hex(digest).eq_ignore_ascii_case(hex.trim()).then_some(true),
+        Expect::Sha256(hex) => verify::to_hex(digest)
+            .eq_ignore_ascii_case(hex.trim())
+            .then_some(true),
     }
 }
 
@@ -456,7 +506,10 @@ struct Out {
 impl Out {
     /// Client không nhận quá `idle` => false (producer bỏ, nhả tài nguyên, không `finish`).
     async fn send(&self, b: Bytes, idle: Duration) -> bool {
-        matches!(tokio::time::timeout(idle, self.tx.send(Ok(b))).await, Ok(Ok(())))
+        matches!(
+            tokio::time::timeout(idle, self.tx.send(Ok(b))).await,
+            Ok(Ok(()))
+        )
     }
     fn finish(&self) {
         self.done.store(true, AtomicOrdering::Release);
@@ -488,7 +541,9 @@ fn mib(bytes: usize) -> u32 {
 }
 
 fn empty_body() -> RespBody {
-    Full::new(Bytes::new()).map_err(|e| match e {}).boxed_unsync()
+    Full::new(Bytes::new())
+        .map_err(|e| match e {})
+        .boxed_unsync()
 }
 
 fn kind(r: &Route) -> &'static str {
@@ -528,7 +583,9 @@ fn pypi_project(f: &str) -> Option<String> {
     let raw = if f.ends_with(".whl") {
         f.split('-').next()?
     } else {
-        let s = [".tar.gz", ".zip", ".tar.bz2"].iter().find_map(|e| f.strip_suffix(e))?;
+        let s = [".tar.gz", ".zip", ".tar.bz2"]
+            .iter()
+            .find_map(|e| f.strip_suffix(e))?;
         s.rsplit_once('-')?.0
     };
     let (mut o, mut sep) = (String::new(), false);
@@ -549,8 +606,15 @@ fn pypi_project(f: &str) -> Option<String> {
 fn npm_integrity(body: &[u8], pkg: &str, file: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     let base = pkg.rsplit('/').next()?;
-    let ver = file.strip_prefix(&format!("{base}-"))?.strip_suffix(".tgz")?;
-    v.get("versions")?.get(ver)?.get("dist")?.get("integrity")?.as_str().map(String::from)
+    let ver = file
+        .strip_prefix(&format!("{base}-"))?
+        .strip_suffix(".tgz")?;
+    v.get("versions")?
+        .get(ver)?
+        .get("dist")?
+        .get("integrity")?
+        .as_str()
+        .map(String::from)
 }
 
 fn needs_rewrite(r: &Route) -> bool {
@@ -566,7 +630,11 @@ fn rewrite_body(r: &Route, body: &[u8], host: &str, port: u16) -> Option<Vec<u8>
     match r.reg {
         Registry::Npm => rewrite::npm_packument(body, host, port),
         Registry::Pypi if r.variant == "json" => rewrite::pypi_json(body, host, port).map(|x| x.0),
-        Registry::Pypi => Some(rewrite::pypi_html(&String::from_utf8_lossy(body), host, port).0.into_bytes()),
+        Registry::Pypi => Some(
+            rewrite::pypi_html(&String::from_utf8_lossy(body), host, port)
+                .0
+                .into_bytes(),
+        ),
         _ => rewrite::crates_config(body, host, port),
     }
 }
@@ -592,7 +660,11 @@ fn content_type(r: &Route) -> &'static str {
 
 fn bytes_resp(ct: &str, body: Vec<u8>, head: bool) -> Resp {
     let n = body.len();
-    let b = if head { Bytes::new() } else { Bytes::from(body) };
+    let b = if head {
+        Bytes::new()
+    } else {
+        Bytes::from(body)
+    };
     Response::builder()
         .header("content-type", ct)
         .header("content-length", n)
@@ -644,7 +716,12 @@ impl Shared {
         self.lookup(&key, false).await.ok_or(Fail::Upstream)
     }
 
-    async fn ensure(self: &Arc<Self>, r: &Route, auth: Option<&str>, want_stream: bool) -> Result<Served, Fail> {
+    async fn ensure(
+        self: &Arc<Self>,
+        r: &Route,
+        auth: Option<&str>,
+        want_stream: bool,
+    ) -> Result<Served, Fail> {
         if auth.is_some() {
             return self.pass(r, auth, Expect::Skip).await;
         }
@@ -714,7 +791,11 @@ impl Shared {
         }
         // shortcut: không có single-flight: mỗi request tự pass-through (mỗi cái một permit upstream).
         // Blob vẫn phải kiểm hash (spec §121); lỗi lấy hash => 502 (nhất quán với fill).
-        let ex = if matches!(r.class, Class::Blob) { self.expected(r).await? } else { Expect::Skip };
+        let ex = if matches!(r.class, Class::Blob) {
+            self.expected(r).await?
+        } else {
+            Expect::Skip
+        };
         self.pass(r, None, ex).await
     }
 
@@ -725,7 +806,12 @@ impl Shared {
 
     /// Leader tải trong task riêng, không phụ thuộc client nào. `want_tail`: requester (leader hay follower)
     /// tail file tmp theo tiến độ công bố thay vì chờ commit.
-    async fn flight(self: &Arc<Self>, key: &str, r: &Route, want_tail: bool) -> Result<Flown, Fail> {
+    async fn flight(
+        self: &Arc<Self>,
+        key: &str,
+        r: &Route,
+        want_tail: bool,
+    ) -> Result<Flown, Fail> {
         let (mut rx, leader) = self.flights.join(key);
         if let Some(l) = leader {
             let (sh, k, r, fl) = (self.clone(), key.to_string(), r.clone(), l.fl.clone());
@@ -742,7 +828,11 @@ impl Shared {
             loop {
                 let p = rx.prog.borrow().clone();
                 if let (Some(head), Some(file)) = (p.head, p.file) {
-                    return Ok(Flown::Tail(Tail { head, file, prog: rx.prog }));
+                    return Ok(Flown::Tail(Tail {
+                        head,
+                        file,
+                        prog: rx.prog,
+                    }));
                 }
                 if p.end != End::Running || rx.prog.changed().await.is_err() {
                     break;
@@ -758,12 +848,17 @@ impl Shared {
             Ok(s) => Some(self.upsrc.acquire(&s).ok_or(Fail::Busy)?),
             Err(_) => None,
         };
-        let p = self.upsem.clone().try_acquire_owned().map_err(|_| Fail::Busy)?;
+        let p = self
+            .upsem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Fail::Busy)?;
         Ok(UpPermit(p, g))
     }
 
     fn stale_ok(&self, old: &Option<Meta>) -> bool {
-        old.as_ref().is_some_and(|m| self.now().saturating_sub(m.fetched_at) < self.cfg.stale_secs)
+        old.as_ref()
+            .is_some_and(|m| self.now().saturating_sub(m.fetched_at) < self.cfg.stale_secs)
     }
 
     fn stale_or(&self, old: Option<Meta>, count_err: bool) -> FlightRes {
@@ -799,9 +894,17 @@ impl Shared {
             return Ok(Outcome::Stored); // người khác vừa commit
         }
         // Hash kỳ vọng lấy TRƯỚC khi giữ permit upstream (nó tự cần permit cho fetch của nó).
-        let expect = if matches!(r.class, Class::Blob) { self.expected(r).await? } else { Expect::Skip };
+        let expect = if matches!(r.class, Class::Blob) {
+            self.expected(r).await?
+        } else {
+            Expect::Skip
+        };
         let Ok(_permit) = self.up_permit() else {
-            return if self.stale_ok(&old) { Ok(Outcome::Stale) } else { Err(Fail::Busy) };
+            return if self.stale_ok(&old) {
+                Ok(Outcome::Stale)
+            } else {
+                Err(Fail::Busy)
+            };
         };
         let mut req = self.up_req(r, None);
         req.if_none_match = old.as_ref().and_then(|m| m.etag.clone());
@@ -812,9 +915,16 @@ impl Shared {
         };
         match resp.status {
             304 if old.is_some() => {
-                let (e, lm) = (header(&resp.headers, "etag"), header(&resp.headers, "last-modified"));
+                let (e, lm) = (
+                    header(&resp.headers, "etag"),
+                    header(&resp.headers, "last-modified"),
+                );
                 let ok = self.refresh(key, old.unwrap(), e, lm).await;
-                return Ok(if ok { Outcome::Revalidated } else { Outcome::Stale });
+                return Ok(if ok {
+                    Outcome::Revalidated
+                } else {
+                    Outcome::Stale
+                });
             }
             200 => {}
             _ if old.is_some() => return self.stale_or(old, true), // 4xx/429/5xx: stale-if-error
@@ -837,7 +947,10 @@ impl Shared {
         };
         let tail = matches!(r.class, Class::Blob);
         let (sh, k) = (self.clone(), key.to_string());
-        let res = tokio::task::spawn_blocking(move || sh.store_body(&k, resp, expect, meta, fl, tail)).await.map_err(|_| Fail::Upstream)?;
+        let res =
+            tokio::task::spawn_blocking(move || sh.store_body(&k, resp, expect, meta, fl, tail))
+                .await
+                .map_err(|_| Fail::Upstream)?;
         match res {
             Err(Fail::Upstream) if old.is_some() => self.stale_or(old, false), // đứt giữa body
             r => r,
@@ -845,7 +958,15 @@ impl Shared {
     }
 
     /// Chạy trong luồng blocking, ghi tmp theo tốc độ upstream (không bị client nào cản) và công bố tiến độ.
-    fn store_body(&self, key: &str, resp: UpstreamResp, expect: Expect, meta: Meta, fl: Arc<Flight>, tail: bool) -> FlightRes {
+    fn store_body(
+        &self,
+        key: &str,
+        resp: UpstreamResp,
+        expect: Expect,
+        meta: Meta,
+        fl: Arc<Flight>,
+        tail: bool,
+    ) -> FlightRes {
         let r = self.store_body_in(key, resp, expect, meta, &fl, tail);
         if r.is_err() {
             fl.prog.send_modify(|p| {
@@ -857,9 +978,20 @@ impl Shared {
         r
     }
 
-    fn store_body_in(&self, key: &str, mut resp: UpstreamResp, expect: Expect, mut meta: Meta, fl: &Flight, tail: bool) -> FlightRes {
+    fn store_body_in(
+        &self,
+        key: &str,
+        mut resp: UpstreamResp,
+        expect: Expect,
+        mut meta: Meta,
+        fl: &Flight,
+        tail: bool,
+    ) -> FlightRes {
         // Head chỉ công bố SAU khi writer mở được; writer lỗi (blob) => không cache, mỗi requester tự passthrough.
-        let mut w = self.store.writer(key).map_err(|_| if tail { Fail::Pass } else { Fail::NoRoom })?;
+        let mut w = self
+            .store
+            .writer(key)
+            .map_err(|_| if tail { Fail::Pass } else { Fail::NoRoom })?;
         if w.skipped() {
             // Hết chỗ đĩa (spec §121): không ghi gì (kể cả spool); requester tự pass-through (blob vẫn kiểm hash).
             Metrics::inc(&self.m.store_skipped_low_disk);
@@ -868,7 +1000,10 @@ impl Shared {
         // Tail thẳng file tmp của store (được tính vào inflight/max_bytes/min_free_pct), không spool riêng.
         if tail {
             let rd = Arc::new(w.reader().map_err(|_| Fail::Pass)?);
-            let head = Head { etag: meta.etag.clone(), len: header(&resp.headers, "content-length") };
+            let head = Head {
+                etag: meta.etag.clone(),
+                len: header(&resp.headers, "content-length"),
+            };
             fl.prog.send_modify(|p| {
                 p.head = Some(head);
                 p.file = Some(rd);
@@ -934,11 +1069,21 @@ impl Shared {
 
     /// 304: ghi lại bản cũ với `fetched_at` (và ETag/Last-Modified) mới (store không có API đổi meta tại chỗ).
     /// `false` nếu ghi lại thất bại (không được báo Revalidated).
-    async fn refresh(self: &Arc<Self>, key: &str, mut meta: Meta, etag: Option<String>, lm: Option<String>) -> bool {
+    async fn refresh(
+        self: &Arc<Self>,
+        key: &str,
+        mut meta: Meta,
+        etag: Option<String>,
+        lm: Option<String>,
+    ) -> bool {
         let (sh, k, now) = (self.clone(), key.to_string(), self.now());
         tokio::task::spawn_blocking(move || {
-            let Some((mut f, _)) = sh.store.get(&k) else { return false };
-            let Ok(mut w) = sh.store.writer(&k) else { return false };
+            let Some((mut f, _)) = sh.store.get(&k) else {
+                return false;
+            };
+            let Ok(mut w) = sh.store.writer(&k) else {
+                return false;
+            };
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 match f.read(&mut buf) {
@@ -964,7 +1109,12 @@ impl Shared {
         .unwrap_or(false)
     }
 
-    async fn pass(self: &Arc<Self>, r: &Route, auth: Option<&str>, expect: Expect) -> Result<Served, Fail> {
+    async fn pass(
+        self: &Arc<Self>,
+        r: &Route,
+        auth: Option<&str>,
+        expect: Expect,
+    ) -> Result<Served, Fail> {
         let permit = self.up_permit()?;
         Metrics::inc(&self.m.passthrough);
         match upstream::fetch(&self.up, &self.up_req(r, auth.map(String::from))).await {
@@ -988,12 +1138,22 @@ impl Shared {
             }
             *g.entry(s.clone()).or_insert(0) += mib;
         }
-        let mut p = RamPermit { sem: None, src: None, n: 0, map: self.ramsrc.clone() };
+        let mut p = RamPermit {
+            sem: None,
+            src: None,
+            n: 0,
+            map: self.ramsrc.clone(),
+        };
         if let Some(s) = src {
             p.src = Some(s);
             p.n = mib;
         }
-        p.sem = Some(self.rambudget.clone().try_acquire_many_owned(mib).map_err(|_| Fail::Busy)?); // lỗi => Drop trả phần nguồn
+        p.sem = Some(
+            self.rambudget
+                .clone()
+                .try_acquire_many_owned(mib)
+                .map_err(|_| Fail::Busy)?,
+        ); // lỗi => Drop trả phần nguồn
         Ok(p)
     }
 
@@ -1015,8 +1175,16 @@ impl Shared {
         if size > self.cfg.pkg.max_meta_bytes {
             return Err(Fail::Upstream);
         }
-        let ram = self.ram_take((mib(size as usize) * mult).min(self.cfg.ram_budget_mib.max(1) as u32), 0)?;
-        let _p = self.rwsem.clone().acquire_owned().await.map_err(|_| Fail::Busy)?;
+        let ram = self.ram_take(
+            (mib(size as usize) * mult).min(self.cfg.ram_budget_mib.max(1) as u32),
+            0,
+        )?;
+        let _p = self
+            .rwsem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Fail::Busy)?;
         let r = tokio::task::spawn_blocking(move || {
             let mut b = Vec::with_capacity(size as usize);
             file.read_to_end(&mut b).map_err(|_| Fail::Upstream)?;
@@ -1028,28 +1196,41 @@ impl Shared {
     }
 
     /// Đường parse (serde_json::Value ~ 3x): dùng cho hash/metadata nội bộ.
-    async fn heavy_file<T: Send + 'static>(self: &Arc<Self>, file: File, size: u64, f: impl FnOnce(Vec<u8>) -> T + Send + 'static) -> Result<T, Fail> {
+    async fn heavy_file<T: Send + 'static>(
+        self: &Arc<Self>,
+        file: File,
+        size: u64,
+        f: impl FnOnce(Vec<u8>) -> T + Send + 'static,
+    ) -> Result<T, Fail> {
         Ok(self.heavy_file_p(file, size, 3, f).await?.0)
     }
 
     /// Hết chỗ đĩa: tải metadata thẳng vào RAM (trần `max_meta_bytes`), không lưu. Fetch KHÔNG giữ `rwsem`;
     /// RAM tính dần vào ngân sách (cộng headroom tới `mult` x cho rewrite/parse, không quá budget) và trả kèm permit.
-    async fn ram_fetch(self: &Arc<Self>, r: &Route, mult: u32) -> Result<Option<(Vec<u8>, RamPermit)>, Fail> {
+    async fn ram_fetch(
+        self: &Arc<Self>,
+        r: &Route,
+        mult: u32,
+    ) -> Result<Option<(Vec<u8>, RamPermit)>, Fail> {
         let budget = self.cfg.ram_budget_mib.max(1) as u32;
         let mut permit = self.ram_take(1, 0)?;
         let mut charged = 1u32;
         let _up = self.up_permit()?;
-        let mut resp = upstream::fetch(&self.up, &self.up_req(r, None)).await.map_err(|_| {
-            Metrics::inc(&self.m.upstream_err);
-            Fail::Upstream
-        })?;
+        let mut resp = upstream::fetch(&self.up, &self.up_req(r, None))
+            .await
+            .map_err(|_| {
+                Metrics::inc(&self.m.upstream_err);
+                Fail::Upstream
+            })?;
         match resp.status {
             200 if !resp.set_cookie && !no_store(&resp.headers) => {}
             404 | 410 => return Ok(None),
             _ => return Err(Fail::Upstream),
         }
         let cap = self.cfg.pkg.max_meta_bytes as usize;
-        let hint = header(&resp.headers, "content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let hint = header(&resp.headers, "content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
         // Tính ngân sách theo content-length TRƯỚC khi cấp phát (quá ngân sách => Busy, không cấp phát).
         let want = mib(hint.min(cap));
         if want > charged {
@@ -1081,9 +1262,17 @@ impl Shared {
         Ok(Some((buf, permit)))
     }
 
-    async fn ram_body<T: Send + 'static>(self: &Arc<Self>, r: &Route, f: impl FnOnce(Vec<u8>) -> T + Send + 'static) -> Result<Option<T>, Fail> {
-        let Some((b, _ram)) = self.ram_fetch(r, 3).await? else { return Ok(None) };
-        tokio::task::spawn_blocking(move || Some(f(b))).await.map_err(|_| Fail::Upstream)
+    async fn ram_body<T: Send + 'static>(
+        self: &Arc<Self>,
+        r: &Route,
+        f: impl FnOnce(Vec<u8>) -> T + Send + 'static,
+    ) -> Result<Option<T>, Fail> {
+        let Some((b, _ram)) = self.ram_fetch(r, 3).await? else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || Some(f(b)))
+            .await
+            .map_err(|_| Fail::Upstream)
     }
 
     /// Gửi body RAM theo khúc qua `chan`; permit RAM nhả khi gửi xong, client im quá `client_idle`, hoặc quá
@@ -1095,7 +1284,8 @@ impl Shared {
         let n = body.len();
         let (out, rb) = chan();
         let (m, idle) = (self.m.clone(), self.cfg.client_idle);
-        let deadline = self.cfg.ram_send_base + Duration::from_secs(n as u64 / self.cfg.ram_send_min_bps.max(1));
+        let deadline = self.cfg.ram_send_base
+            + Duration::from_secs(n as u64 / self.cfg.ram_send_min_bps.max(1));
         tokio::spawn(async move {
             let _ram = ram;
             let body = Bytes::from(body);
@@ -1115,14 +1305,28 @@ impl Shared {
                 out.finish();
             }
         });
-        Response::builder().header("content-type", ct).header("content-length", n).body(rb).unwrap_or_else(|_| status_only(502))
+        Response::builder()
+            .header("content-type", ct)
+            .header("content-length", n)
+            .body(rb)
+            .unwrap_or_else(|_| status_only(502))
     }
 
     /// `None` = nguồn hash trả 404/410: blob vẫn phục vụ, verified=false. Lỗi khác (5xx, 429, 403, set-cookie, mạng) => Err.
-    async fn cached_body<T: Send + 'static>(self: &Arc<Self>, r: &Route, f: impl FnOnce(Vec<u8>) -> T + Send + 'static) -> Result<Option<T>, Fail> {
+    async fn cached_body<T: Send + 'static>(
+        self: &Arc<Self>,
+        r: &Route,
+        f: impl FnOnce(Vec<u8>) -> T + Send + 'static,
+    ) -> Result<Option<T>, Fail> {
         match self.ensure_boxed(r).await {
             Ok((file, m)) => Ok(Some(self.heavy_file(file, m.size, f).await?)),
-            Err(Fail::NoRoom) => self.ram_body(r, f).await.map_err(|e| if matches!(e, Fail::Pass) { Fail::Upstream } else { e }), // hết chỗ đĩa: đọc vào RAM, không lưu
+            Err(Fail::NoRoom) => self.ram_body(r, f).await.map_err(|e| {
+                if matches!(e, Fail::Pass) {
+                    Fail::Upstream
+                } else {
+                    e
+                }
+            }), // hết chỗ đĩa: đọc vào RAM, không lưu
             Err(Fail::NotFound) => Ok(None),
             Err(Fail::Pass) => Err(Fail::Upstream), // 5xx/429/403/set-cookie: không lưu blob chưa kiểm
             Err(e) => Err(e),
@@ -1135,7 +1339,9 @@ impl Shared {
         pick: impl FnOnce(&str) -> Option<String> + Send + 'static,
     ) -> Result<Expect, Fail> {
         let r = sub(&path, None)?;
-        let got = self.cached_body(&r, move |b| pick(&String::from_utf8_lossy(&b))).await?;
+        let got = self
+            .cached_body(&r, move |b| pick(&String::from_utf8_lossy(&b)))
+            .await?;
         Ok(got.flatten().map_or(Expect::Skip, Expect::Sha256))
     }
 
@@ -1144,15 +1350,25 @@ impl Shared {
         match &r.verify {
             VerifyHint::None => Ok(Expect::Skip),
             VerifyHint::NpmIntegrity { pkg, file } => {
-                let pr = sub(&format!("/npm/{}", pkg.replace('/', "%2f")), Some(NPM_ABBREV))?;
+                let pr = sub(
+                    &format!("/npm/{}", pkg.replace('/', "%2f")),
+                    Some(NPM_ABBREV),
+                )?;
                 let (p, f) = (pkg.clone(), file.clone());
-                let got = self.cached_body(&pr, move |b| npm_integrity(&b, &p, &f)).await?;
+                let got = self
+                    .cached_body(&pr, move |b| npm_integrity(&b, &p, &f))
+                    .await?;
                 Ok(got.flatten().map_or(Expect::Skip, Expect::Sri))
             }
             VerifyHint::PypiFile { filename } => {
-                let Some(proj) = pypi_project(filename) else { return Ok(Expect::Skip) };
+                let Some(proj) = pypi_project(filename) else {
+                    return Ok(Expect::Skip);
+                };
                 let f = filename.clone();
-                self.hash_from(format!("/pypi/simple/{proj}/"), move |t| rewrite::pypi_html(t, "ctcache", 0).1.remove(&f)).await
+                self.hash_from(format!("/pypi/simple/{proj}/"), move |t| {
+                    rewrite::pypi_html(t, "ctcache", 0).1.remove(&f)
+                })
+                .await
             }
             VerifyHint::CrateCksum { name, vers } => {
                 let n = name.to_ascii_lowercase();
@@ -1163,30 +1379,53 @@ impl Shared {
                     _ => format!("{}/{}/{n}", &n[..2], &n[2..4]),
                 };
                 let (nm, v) = (name.clone(), vers.clone());
-                self.hash_from(format!("/crates/index/{p}"), move |t| verify::crate_cksum(t, &nm, &v)).await
+                self.hash_from(format!("/crates/index/{p}"), move |t| {
+                    verify::crate_cksum(t, &nm, &v)
+                })
+                .await
             }
             VerifyHint::NodeShasums { version, file } => {
                 let f = file.clone();
-                self.hash_from(format!("/node/dist/{version}/SHASUMS256.txt"), move |t| verify::parse_sums(t).remove(&f)).await
+                self.hash_from(format!("/node/dist/{version}/SHASUMS256.txt"), move |t| {
+                    verify::parse_sums(t).remove(&f)
+                })
+                .await
             }
             VerifyHint::PbsSums { tag, asset } => {
                 let a = asset.clone();
-                self.hash_from(format!("/pbs/{tag}/SHA256SUMS"), move |t| verify::parse_sums(t).remove(&a)).await
+                self.hash_from(format!("/pbs/{tag}/SHA256SUMS"), move |t| {
+                    verify::parse_sums(t).remove(&a)
+                })
+                .await
             }
         }
     }
 
-    async fn file_resp(self: &Arc<Self>, r: &Route, file: File, meta: Meta, head: bool, host: Option<String>) -> Resp {
+    async fn file_resp(
+        self: &Arc<Self>,
+        r: &Route,
+        file: File,
+        meta: Meta,
+        head: bool,
+        host: Option<String>,
+    ) -> Resp {
         let ct = content_type(r);
         if needs_rewrite(r) {
             let (rt, port, host) = (r.clone(), self.port, host.unwrap_or_default());
-            return match self.heavy_file_p(file, meta.size, 2, move |b| rewrite_body(&rt, &b, &host, port)).await {
+            return match self
+                .heavy_file_p(file, meta.size, 2, move |b| {
+                    rewrite_body(&rt, &b, &host, port)
+                })
+                .await
+            {
                 Ok((Some(body), ram)) => self.ram_resp(ct, body, head, ram),
                 Err(Fail::Busy) => status_only(503),
                 _ => status_only(502),
             };
         }
-        let mut b = Response::builder().header("content-type", ct).header("content-length", meta.size);
+        let mut b = Response::builder()
+            .header("content-type", ct)
+            .header("content-length", meta.size);
         if let Some(e) = &meta.etag {
             b = b.header("etag", e.as_str());
         }
@@ -1194,7 +1433,11 @@ impl Shared {
             return b.body(empty_body()).unwrap_or_else(|_| status_only(502));
         }
         let (out, body) = chan();
-        let (m, mut f, idle) = (self.m.clone(), tokio::fs::File::from_std(file), self.cfg.client_idle);
+        let (m, mut f, idle) = (
+            self.m.clone(),
+            tokio::fs::File::from_std(file),
+            self.cfg.client_idle,
+        );
         tokio::spawn(async move {
             let mut buf = vec![0u8; 64 * 1024];
             loop {
@@ -1219,7 +1462,11 @@ impl Shared {
     /// Mọi requester của một blob đang tải (leader lẫn follower) tail file tmp tới offset đã công bố.
     /// Client chậm chỉ làm chậm chính nó: không giữ permit upstream, không giữ luồng blocking khi chờ.
     fn tail_resp(self: &Arc<Self>, r: &Route, t: Tail) -> Resp {
-        let Tail { head, file, mut prog } = t;
+        let Tail {
+            head,
+            file,
+            mut prog,
+        } = t;
         let (out, body) = chan();
         let (m, idle) = (self.m.clone(), self.cfg.client_idle);
         tokio::spawn(async move {
@@ -1274,8 +1521,19 @@ impl Shared {
         b.body(body).unwrap_or_else(|_| status_only(502))
     }
 
-    fn pass_resp(self: &Arc<Self>, resp: UpstreamResp, permit: UpPermit, head: bool, expect: Expect) -> Resp {
-        let UpstreamResp { status, headers, mut body, .. } = resp;
+    fn pass_resp(
+        self: &Arc<Self>,
+        resp: UpstreamResp,
+        permit: UpPermit,
+        head: bool,
+        expect: Expect,
+    ) -> Resp {
+        let UpstreamResp {
+            status,
+            headers,
+            mut body,
+            ..
+        } = resp;
         let mut b = Response::builder().status(status);
         for (k, v) in &headers {
             b = b.header(k.as_str(), v.as_str());
@@ -1314,7 +1572,11 @@ impl Shared {
                     hs.update(&c);
                 }
                 // Có hash: giữ lại chunk cuối tới khi verify xong.
-                let o = if hasher.is_some() { held.replace(c) } else { Some(c) };
+                let o = if hasher.is_some() {
+                    held.replace(c)
+                } else {
+                    Some(c)
+                };
                 if let Some(o) = o {
                     let n = o.len() as u64;
                     if !out.send(o, idle).await {
@@ -1337,7 +1599,12 @@ async fn handle(sh: Arc<Shared>, admit: Arc<Admit>, req: Request<hyper::body::In
     }
     let method = req.method().as_str().to_string();
     let target = req.uri().to_string();
-    let hdr = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let hdr = |n: &str| {
+        req.headers()
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
     let (accept, auth, host) = (hdr("accept"), hdr("authorization"), hdr("host"));
     let r = match route(&method, &target, accept.as_deref()) {
         Ok(r) if sh.cfg.pkg.routes.iter().any(|x| x == r.reg.as_str()) => r,
@@ -1354,7 +1621,11 @@ async fn handle(sh: Arc<Shared>, admit: Arc<Admit>, req: Request<hyper::body::In
                 .status(301)
                 .header("location", loc)
                 .header("content-length", "0")
-                .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed_unsync())
+                .body(
+                    Full::new(Bytes::new())
+                        .map_err(|e| match e {})
+                        .boxed_unsync(),
+                )
                 .unwrap_or_else(|_| status_only(502));
         }
     };
@@ -1406,10 +1677,7 @@ mod tests {
         net::IpAddr,
         sync::atomic::{AtomicBool, AtomicU64, Ordering},
     };
-    use tokio::{
-        io::AsyncWriteExt,
-        net::TcpStream,
-    };
+    use tokio::{io::AsyncWriteExt, net::TcpStream};
 
     const PUB: &str = "93.184.216.34";
 
@@ -1433,13 +1701,20 @@ mod tests {
             Some(ctcommon::EgressPolicy::ProxyAllowlist)
         }
         fn source_policy(&self, ip: IpAddr) -> Option<SourcePolicy> {
-            self.0.then(|| SourcePolicy { key: ip.to_string(), allow: Arc::new(Allowlist::new(&[])) })
+            self.0.then(|| SourcePolicy {
+                key: ip.to_string(),
+                allow: Arc::new(Allowlist::new(&[])),
+            })
         }
     }
 
     fn http(status: &str, hdrs: &[&str], body: &[u8]) -> Vec<u8> {
         let h: String = hdrs.iter().map(|h| format!("{h}\r\n")).collect();
-        let mut v = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\n{h}\r\n", body.len()).into_bytes();
+        let mut v = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\n{h}\r\n",
+            body.len()
+        )
+        .into_bytes();
         v.extend_from_slice(body);
         v
     }
@@ -1449,20 +1724,28 @@ mod tests {
     fn sri(b: &[u8]) -> String {
         let mut h = verify::Hasher::sha512();
         h.update(b);
-        format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(h.finish()))
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(h.finish())
+        )
     }
 
     type Log = Arc<Mutex<Vec<String>>>;
 
     /// Upstream thô: mỗi kết nối một request; ghi lại request (nguyên văn).
-    async fn fake(h: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static, delay_ms: u64) -> (SocketAddr, Log) {
+    async fn fake(
+        h: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+        delay_ms: u64,
+    ) -> (SocketAddr, Log) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let log: Log = Arc::new(Mutex::new(vec![]));
         let (lg, h) = (log.clone(), Arc::new(h));
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = l.accept().await else { return };
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
                 let (lg, h) = (lg.clone(), h.clone());
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
@@ -1497,7 +1780,12 @@ mod tests {
         _h: JoinHandle<()>,
     }
 
-    async fn start(h: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static, delay_ms: u64, known: bool, tune: impl FnOnce(&mut ServerCfg)) -> H {
+    async fn start(
+        h: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+        delay_ms: u64,
+        known: bool,
+        tune: impl FnOnce(&mut ServerCfg),
+    ) -> H {
         start_free(h, delay_ms, known, tune, None).await
     }
 
@@ -1510,7 +1798,10 @@ mod tests {
     ) -> H {
         let (ua, up) = fake(h, delay_ms).await;
         let d = tempfile::tempdir().unwrap();
-        let pkg = PkgCacheCfg { min_free_pct: 0, ..Default::default() };
+        let pkg = PkgCacheCfg {
+            min_free_pct: 0,
+            ..Default::default()
+        };
         let upc = UpstreamCfg::new(Arc::new(Res), Arc::new(Conn(ua))).plain();
         let clock = Arc::new(AtomicU64::new(1_000_000));
         let sink: Log = Arc::new(Mutex::new(vec![]));
@@ -1518,21 +1809,43 @@ mod tests {
         let c2 = clock.clone();
         cfg.now = Arc::new(move || c2.load(Ordering::Relaxed));
         let s2 = sink.clone();
-        cfg.log_sink = Some(Arc::new(move |l: &str| s2.lock().unwrap().push(l.to_string())));
+        cfg.log_sink = Some(Arc::new(move |l: &str| {
+            s2.lock().unwrap().push(l.to_string())
+        }));
         tune(&mut cfg);
         let store = Arc::new(match free {
             Some(f) => Store::open_with(d.path(), cfg.pkg.clone(), f).unwrap(),
             None => Store::open(d.path(), cfg.pkg.clone()).unwrap(),
         });
         let m = Arc::new(Metrics::default());
-        let (addr, _h) = serve_bound(cfg, store.clone(), Arc::new(Pol(known)), Arc::new(upc), m.clone()).await.unwrap();
-        H { addr, store, m, up, sink, clock, _d: d, _h }
+        let (addr, _h) = serve_bound(
+            cfg,
+            store.clone(),
+            Arc::new(Pol(known)),
+            Arc::new(upc),
+            m.clone(),
+        )
+        .await
+        .unwrap();
+        H {
+            addr,
+            store,
+            m,
+            up,
+            sink,
+            clock,
+            _d: d,
+            _h,
+        }
     }
 
     /// Phân tích phản hồi thô: (code, head, body đã giải chunked, trọn vẹn). Trọn vẹn = đủ content-length
     /// hoặc thấy chunk 0; cụt (reset giữa chừng) thì false.
     fn parse(buf: &[u8], head_only: bool) -> (u16, String, Vec<u8>, bool) {
-        let i = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("no head");
+        let i = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("no head");
         let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
         let code = head[9..12].parse().unwrap();
         let raw = &buf[i + 4..];
@@ -1542,8 +1855,13 @@ mod tests {
         if head.contains("transfer-encoding: chunked") {
             let (mut out, mut p) = (vec![], 0usize);
             loop {
-                let Some(e) = raw[p..].windows(2).position(|w| w == b"\r\n") else { return (code, head, out, false) };
-                let Ok(n) = usize::from_str_radix(std::str::from_utf8(&raw[p..p + e]).unwrap_or("x").trim(), 16) else {
+                let Some(e) = raw[p..].windows(2).position(|w| w == b"\r\n") else {
+                    return (code, head, out, false);
+                };
+                let Ok(n) = usize::from_str_radix(
+                    std::str::from_utf8(&raw[p..p + e]).unwrap_or("x").trim(),
+                    16,
+                ) else {
                     return (code, head, out, false);
                 };
                 p += e + 2;
@@ -1558,7 +1876,10 @@ mod tests {
                 p += n + 2;
             }
         }
-        let cl = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse::<usize>().ok());
+        let cl = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .and_then(|v| v.trim().parse::<usize>().ok());
         match cl {
             Some(n) => (code, head, raw[..raw.len().min(n)].to_vec(), raw.len() >= n),
             None => (code, head, raw.to_vec(), true),
@@ -1566,7 +1887,12 @@ mod tests {
     }
 
     /// Như `req` nhưng trả thêm cờ trọn vẹn (phân biệt reset/cụt với kết thúc sạch; lỗi đọc = cụt).
-    async fn req4(addr: SocketAddr, method: &str, target: &str, hdrs: &[(&str, &str)]) -> (u16, String, Vec<u8>, bool) {
+    async fn req4(
+        addr: SocketAddr,
+        method: &str,
+        target: &str,
+        hdrs: &[(&str, &str)],
+    ) -> (u16, String, Vec<u8>, bool) {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut s = TcpStream::connect(addr).await.unwrap();
             let mut r = format!("{method} {target} HTTP/1.1\r\n");
@@ -1588,7 +1914,12 @@ mod tests {
     }
 
     /// Phản hồi phải trọn vẹn (cụt/reset làm test fail); test mong cụt dùng `req4`.
-    async fn req(addr: SocketAddr, method: &str, target: &str, hdrs: &[(&str, &str)]) -> (u16, String, Vec<u8>) {
+    async fn req(
+        addr: SocketAddr,
+        method: &str,
+        target: &str,
+        hdrs: &[(&str, &str)],
+    ) -> (u16, String, Vec<u8>) {
         let (c, h, b, full) = req4(addr, method, target, hdrs).await;
         assert!(full, "phản hồi bị cụt/reset: {c}");
         (c, h, b)
@@ -1621,7 +1952,10 @@ mod tests {
     async fn wait_ups(h: &H, n: usize) {
         let t0 = tokio::time::Instant::now();
         while ups(h) < n {
-            assert!(t0.elapsed() < Duration::from_secs(60), "upstream không nhận đủ request");
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "upstream không nhận đủ request"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -1630,7 +1964,13 @@ mod tests {
         let mut acc = vec![];
         let mut b = [0u8; 1];
         while !acc.ends_with(b"\r\n\r\n") {
-            assert_eq!(tokio::time::timeout(Duration::from_secs(60), s.read(&mut b)).await.expect("timeout").unwrap(), 1);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(60), s.read(&mut b))
+                    .await
+                    .expect("timeout")
+                    .unwrap(),
+                1
+            );
             acc.push(b[0]);
         }
     }
@@ -1638,7 +1978,10 @@ mod tests {
     async fn until_status(a: SocketAddr, path: &str, want: u16) {
         let t0 = tokio::time::Instant::now();
         while get(a, path).await.0 != want {
-            assert!(t0.elapsed() < Duration::from_secs(60), "không bao giờ thấy {want}");
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "không bao giờ thấy {want}"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -1658,7 +2001,12 @@ mod tests {
     async fn method_and_route_errors() {
         let h = start(|_| http("200 OK", &[], b"x"), 0, true, |_| {}).await;
         assert_eq!(req(h.addr, "POST", "/npm/x", &[]).await.0, 405);
-        assert_eq!(req(h.addr, "CONNECT", "registry.npmjs.org:443", &[]).await.0, 405);
+        assert_eq!(
+            req(h.addr, "CONNECT", "registry.npmjs.org:443", &[])
+                .await
+                .0,
+            405
+        );
         assert_eq!(get(h.addr, "/etc/passwd").await.0, 404);
         assert_eq!(get(h.addr, "/npm/x/../y").await.0, 404);
         let (c, head, _) = get(h.addr, "/pypi/simple/Foo_Bar/").await;
@@ -1666,14 +2014,32 @@ mod tests {
         assert!(head.contains("location: /pypi/simple/foo-bar/"));
         assert_eq!(ups(&h), 0);
         // route bị tắt trong cfg -> 404
-        let h = start(|_| http("200 OK", &[], b"x"), 0, true, |c| c.pkg.routes = vec!["npm".into()]).await;
+        let h = start(
+            |_| http("200 OK", &[], b"x"),
+            0,
+            true,
+            |c| c.pkg.routes = vec!["npm".into()],
+        )
+        .await;
         assert_eq!(get(h.addr, DEB).await.0, 404);
         assert_eq!(ups(&h), 0);
     }
 
     #[tokio::test]
     async fn miss_then_hit_and_head() {
-        let h = start(|_| http("200 OK", &["content-type: application/octet-stream"], b"debbytes"), 0, true, |_| {}).await;
+        let h = start(
+            |_| {
+                http(
+                    "200 OK",
+                    &["content-type: application/octet-stream"],
+                    b"debbytes",
+                )
+            },
+            0,
+            true,
+            |_| {},
+        )
+        .await;
         let (c, _, b) = get(h.addr, DEB).await;
         assert_eq!((c, b.as_slice()), (200, &b"debbytes"[..]));
         let (c, _, b) = get(h.addr, DEB).await;
@@ -1708,15 +2074,25 @@ mod tests {
         )
         .into_bytes()
     }
-    fn npm_up(integ: String, tgz: &'static [u8]) -> impl Fn(&str) -> Vec<u8> + Send + Sync + 'static {
+    fn npm_up(
+        integ: String,
+        tgz: &'static [u8],
+    ) -> impl Fn(&str) -> Vec<u8> + Send + Sync + 'static {
         move |r: &str| match path_of(r) {
-            "/x" => http("200 OK", &["content-type: application/json", "etag: \"e1\""], &packument(&integ)),
+            "/x" => http(
+                "200 OK",
+                &["content-type: application/json", "etag: \"e1\""],
+                &packument(&integ),
+            ),
             "/x/-/x-1.0.0.tgz" => http("200 OK", &[], tgz),
             _ => http("404 Not Found", &[], b""),
         }
     }
     fn tgz_key(h: &H) -> String {
-        h.store.key(&url::Url::parse("https://registry.npmjs.org/x/-/x-1.0.0.tgz").unwrap(), "")
+        h.store.key(
+            &url::Url::parse("https://registry.npmjs.org/x/-/x-1.0.0.tgz").unwrap(),
+            "",
+        )
     }
 
     #[tokio::test]
@@ -1785,7 +2161,9 @@ mod tests {
             assert_eq!(ld(&h.m.passthrough), n);
             assert_eq!(ups(&h), n as usize);
         }
-        assert!(h.up.lock().unwrap()[0].to_lowercase().contains("authorization: bearer sekret"));
+        assert!(h.up.lock().unwrap()[0]
+            .to_lowercase()
+            .contains("authorization: bearer sekret"));
         assert_eq!(h.store.stats().entries, 0);
         // không Authorization: vẫn miss (không lấy từ passthrough)
         assert_eq!(get(h.addr, DEB).await.0, 200);
@@ -1805,7 +2183,13 @@ mod tests {
 
     #[tokio::test]
     async fn per_source_cap_503() {
-        let h = start(|_| http("200 OK", &[], b"x"), 0, true, |c| c.max_conns_per_source = 1).await;
+        let h = start(
+            |_| http("200 OK", &[], b"x"),
+            0,
+            true,
+            |c| c.max_conns_per_source = 1,
+        )
+        .await;
         let _hold = TcpStream::connect(h.addr).await.unwrap();
         until_status(h.addr, DEB, 503).await; // accept chậm dưới tải: poll thay vì sleep
         drop(_hold);
@@ -1817,10 +2201,16 @@ mod tests {
         let h = start(npm_up("sha1-A".into(), pkg()), 0, true, |_| {}).await;
         let (_, _, b) = req(h.addr, "GET", "/npm/x", &[("Host", "10.1.2.3:3129")]).await;
         let t = String::from_utf8(b).unwrap();
-        assert!(t.contains("http://10.1.2.3:3129/npm/x/-/x-1.0.0.tgz"), "{t}");
+        assert!(
+            t.contains("http://10.1.2.3:3129/npm/x/-/x-1.0.0.tgz"),
+            "{t}"
+        );
         let (_, _, b) = req(h.addr, "GET", "/npm/x", &[("Host", "Bad Host!")]).await;
         let t = String::from_utf8(b).unwrap();
-        assert!(t.contains(&format!("http://ctcache:{}/npm/", h.addr.port())), "{t}");
+        assert!(
+            t.contains(&format!("http://ctcache:{}/npm/", h.addr.port())),
+            "{t}"
+        );
         assert_eq!(ups(&h), 1);
     }
 
@@ -1829,11 +2219,20 @@ mod tests {
         let h = start(|_| http("200 OK", &[], b"{}"), 0, true, |_| {}).await;
         get(h.addr, "/npm/secretpkg").await;
         get(h.addr, "/npm/secretpkg").await;
-        req(h.addr, "GET", "/npm/secretpkg", &[("Authorization", "Bearer tok")]).await;
+        req(
+            h.addr,
+            "GET",
+            "/npm/secretpkg",
+            &[("Authorization", "Bearer tok")],
+        )
+        .await;
         get(h.addr, "/nope/secretpkg").await;
         let s = h.sink.lock().unwrap().join("\n");
         assert!(!s.is_empty());
-        assert!(!s.contains("secretpkg") && !s.contains("tok") && !s.contains("10.0.0.1"), "{s}");
+        assert!(
+            !s.contains("secretpkg") && !s.contains("tok") && !s.contains("10.0.0.1"),
+            "{s}"
+        );
         assert!(s.lines().all(|l| l.starts_with("pkgcache ")));
     }
 
@@ -1842,7 +2241,13 @@ mod tests {
     #[tokio::test]
     async fn hash_source_404_serves_unverified() {
         let h = start(
-            |r: &str| if path_of(r).ends_with("SHA256SUMS") { http("404 Not Found", &[], b"") } else { http("200 OK", &[], b"pbsbytes") },
+            |r: &str| {
+                if path_of(r).ends_with("SHA256SUMS") {
+                    http("404 Not Found", &[], b"")
+                } else {
+                    http("200 OK", &[], b"pbsbytes")
+                }
+            },
             0,
             true,
             |_| {},
@@ -1861,7 +2266,13 @@ mod tests {
     #[tokio::test]
     async fn per_source_upstream_cap_spares_other_sources() {
         const N: usize = 24 << 20;
-        let h = start(|_| http("200 OK", &[], &vec![7u8; N]), 0, true, |c| c.pkg.max_upstream = 8).await; // cap/nguồn = 2
+        let h = start(
+            |_| http("200 OK", &[], &vec![7u8; N]),
+            0,
+            true,
+            |c| c.pkg.max_upstream = 8,
+        )
+        .await; // cap/nguồn = 2
         let rq = format!("GET {DEB} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\n\r\n");
         let mut hold = vec![];
         for _ in 0..2 {
@@ -1870,13 +2281,22 @@ mod tests {
             hold.push(s); // không đọc
         }
         wait_ups(&h, 2).await; // cả hai request giữ đã tới upstream (đã giữ permit)
-        assert_eq!(req(h.addr, "GET", DEB, &[("Authorization", "Bearer a")]).await.0, 503);
+        assert_eq!(
+            req(h.addr, "GET", DEB, &[("Authorization", "Bearer a")])
+                .await
+                .0,
+            503
+        );
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
         sock.bind("127.0.0.2:0".parse().unwrap()).unwrap();
         let mut b = sock.connect(h.addr).await.unwrap();
-        b.write_all(format!("GET {DEB} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+        b.write_all(format!("GET {DEB} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
         let mut head = [0u8; 12];
-        tokio::io::AsyncReadExt::read_exact(&mut b, &mut head).await.unwrap();
+        tokio::io::AsyncReadExt::read_exact(&mut b, &mut head)
+            .await
+            .unwrap();
         assert_eq!(&head, b"HTTP/1.1 200");
         drop(hold);
     }
@@ -1884,13 +2304,22 @@ mod tests {
     #[tokio::test]
     async fn idle_client_releases_upstream_permit() {
         const N: usize = 24 << 20;
-        let h = start(|_| http("200 OK", &[], &vec![7u8; N]), 0, true, |c| {
-            c.pkg.max_upstream = 1;
-            c.client_idle = Duration::from_millis(300);
-        })
+        let h = start(
+            |_| http("200 OK", &[], &vec![7u8; N]),
+            0,
+            true,
+            |c| {
+                c.pkg.max_upstream = 1;
+                c.client_idle = Duration::from_millis(300);
+            },
+        )
         .await;
         let mut s = TcpStream::connect(h.addr).await.unwrap();
-        s.write_all(format!("GET {DEB} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\n\r\n").as_bytes()).await.unwrap();
+        s.write_all(
+            format!("GET {DEB} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(1500)).await; // client không đọc
         let (c, _, b) = req(h.addr, "GET", DEB, &[("Authorization", "Bearer a")]).await;
         assert_eq!((c, b.len()), (200, N));
@@ -1926,18 +2355,42 @@ mod tests {
 
     #[tokio::test]
     async fn pass_counts_only_as_passthrough() {
-        let h = start(|_| http("200 OK", &["set-cookie: a=b"], b"dyn"), 0, true, |_| {}).await;
+        let h = start(
+            |_| http("200 OK", &["set-cookie: a=b"], b"dyn"),
+            0,
+            true,
+            |_| {},
+        )
+        .await;
         assert_eq!(get(h.addr, DEB).await.0, 200);
         assert_eq!((ld(&h.m.passthrough), ld(&h.m.misses)), (1, 0));
     }
 
     #[tokio::test]
     async fn low_disk_meta_is_passthrough_200() {
-        let h = start(|_| http("200 OK", &[], &packument("sha1-A")), 0, true, |c| c.pkg.min_free_pct = 100).await;
+        let h = start(
+            |_| http("200 OK", &[], &packument("sha1-A")),
+            0,
+            true,
+            |c| c.pkg.min_free_pct = 100,
+        )
+        .await;
         let (c, _, b) = req(h.addr, "GET", "/npm/x", &[("Host", "10.1.2.3:3129")]).await;
         let t = String::from_utf8(b).unwrap();
-        assert!(c == 200 && t.contains("http://10.1.2.3:3129/npm/x/-/x-1.0.0.tgz") && !t.contains("registry.npmjs.org"), "{t}");
-        assert_eq!((ld(&h.m.store_skipped_low_disk), ld(&h.m.passthrough), h.store.stats().entries), (1, 1, 0));
+        assert!(
+            c == 200
+                && t.contains("http://10.1.2.3:3129/npm/x/-/x-1.0.0.tgz")
+                && !t.contains("registry.npmjs.org"),
+            "{t}"
+        );
+        assert_eq!(
+            (
+                ld(&h.m.store_skipped_low_disk),
+                ld(&h.m.passthrough),
+                h.store.stats().entries
+            ),
+            (1, 1, 0)
+        );
     }
 
     #[tokio::test]
@@ -1947,7 +2400,12 @@ mod tests {
         let h = start(npm_up(sri(pkg()), pkg()), 0, true, move |c| c.enabled = e2).await;
         let (c, _, b) = req(h.addr, "GET", "/npm/x", &[("Host", "10.1.2.3:3129")]).await;
         let t = String::from_utf8(b).unwrap();
-        assert!(c == 200 && t.contains("http://10.1.2.3:3129/npm/x/-/x-1.0.0.tgz") && !t.contains("registry.npmjs.org"), "{t}");
+        assert!(
+            c == 200
+                && t.contains("http://10.1.2.3:3129/npm/x/-/x-1.0.0.tgz")
+                && !t.contains("registry.npmjs.org"),
+            "{t}"
+        );
         for _ in 0..2 {
             let (c, _, b, full) = req4(h.addr, "GET", "/npm/x/-/x-1.0.0.tgz", &[]).await;
             assert!(c == 200 && full && b == pkg());
@@ -1967,7 +2425,13 @@ mod tests {
         for off in [false, true] {
             let en = Arc::new(std::sync::atomic::AtomicBool::new(!off));
             let e2 = en.clone();
-            let h = start(|_| http("404 Not Found", &[], b"nope"), 0, true, move |c| c.enabled = e2).await;
+            let h = start(
+                |_| http("404 Not Found", &[], b"nope"),
+                0,
+                true,
+                move |c| c.enabled = e2,
+            )
+            .await;
             let (c, _, _) = req(h.addr, "GET", "/npm/missing", &[("Host", "10.1.2.3:3129")]).await;
             assert_eq!(c, 404, "off={off}");
             assert_eq!(h.store.stats().entries, 0);
@@ -1976,7 +2440,13 @@ mod tests {
 
     #[tokio::test]
     async fn low_disk_blob_serves_correct_bytes_no_store() {
-        let h = start(|_| http("200 OK", &[], pkg()), 0, true, |c| c.pkg.min_free_pct = 100).await;
+        let h = start(
+            |_| http("200 OK", &[], pkg()),
+            0,
+            true,
+            |c| c.pkg.min_free_pct = 100,
+        )
+        .await;
         let (c, _, b, full) = req4(h.addr, "GET", DEB, &[]).await;
         assert!(c == 200 && full && b == pkg());
         assert_eq!(h.store.stats().entries, 0);
@@ -1984,11 +2454,17 @@ mod tests {
 
     #[tokio::test]
     async fn low_disk_hashed_blob_ok_and_mismatch_rejected() {
-        let h = start(npm_up(sri(pkg()), pkg()), 0, true, |c| c.pkg.min_free_pct = 100).await;
+        let h = start(npm_up(sri(pkg()), pkg()), 0, true, |c| {
+            c.pkg.min_free_pct = 100
+        })
+        .await;
         let (c, _, b, full) = req4(h.addr, "GET", "/npm/x/-/x-1.0.0.tgz", &[]).await;
         assert!(c == 200 && full && b == pkg());
         assert_eq!(h.store.stats().entries, 0);
-        let h = start(npm_up(sri(b"other"), pkg()), 0, true, |c| c.pkg.min_free_pct = 100).await;
+        let h = start(npm_up(sri(b"other"), pkg()), 0, true, |c| {
+            c.pkg.min_free_pct = 100
+        })
+        .await;
         let (_, _, b, full) = req4(h.addr, "GET", "/npm/x/-/x-1.0.0.tgz", &[]).await;
         assert!(!full && b.len() < pkg().len());
         assert_eq!(ld(&h.m.verify_fail), 1);
@@ -2006,8 +2482,13 @@ mod tests {
         for _ in 0..8 {
             tokio::time::sleep(Duration::from_millis(60)).await;
             for e in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
-                let Ok(p) = std::fs::read_link(e.path()) else { continue };
-                if !p.is_absolute() || !std::fs::metadata(&p).is_ok_and(|m| m.is_file()) && !p.to_string_lossy().ends_with("(deleted)") {
+                let Ok(p) = std::fs::read_link(e.path()) else {
+                    continue;
+                };
+                if !p.is_absolute()
+                    || !std::fs::metadata(&p).is_ok_and(|m| m.is_file())
+                        && !p.to_string_lossy().ends_with("(deleted)")
+                {
                     continue;
                 }
                 if p.starts_with(&store_dir) {
@@ -2033,22 +2514,31 @@ mod tests {
 
     #[tokio::test]
     async fn ram_budget_rejects_over_budget_and_releases_after_body() {
-        let h = start(|_| http("200 OK", &[], &fat(20)), 0, true, |c| {
-            c.pkg.min_free_pct = 100; // luôn hết chỗ: metadata đi đường RAM
-            c.ram_budget_mib = 192; // trần nguồn = 48; một request giữ ~42 MiB (21 gốc + 21 rewrite)
-        })
+        let h = start(
+            |_| http("200 OK", &[], &fat(20)),
+            0,
+            true,
+            |c| {
+                c.pkg.min_free_pct = 100; // luôn hết chỗ: metadata đi đường RAM
+                c.ram_budget_mib = 192; // trần nguồn = 48; một request giữ ~42 MiB (21 gốc + 21 rewrite)
+            },
+        )
         .await;
         // A: gửi request rồi không đọc => body rewrite nằm trong ngân sách của nguồn A.
         let mut a = TcpStream::connect(h.addr).await.unwrap();
-        a.write_all(b"GET /npm/x HTTP/1.1\r\nHost: 10.1.2.3:3129\r\n\r\n").await.unwrap();
+        a.write_all(b"GET /npm/x HTTP/1.1\r\nHost: 10.1.2.3:3129\r\n\r\n")
+            .await
+            .unwrap();
         head_only(&mut a).await; // A da giu ngan sach (nhan header), khong doc body
-        // Cùng nguồn A vượt trần nguồn => 503, không đệm thêm (A đã giữ ngân sách).
+                                 // Cùng nguồn A vượt trần nguồn => 503, không đệm thêm (A đã giữ ngân sách).
         assert_eq!(get(h.addr, "/npm/x").await.0, 503);
         // Nguồn B (127.0.0.2) vẫn được phục vụ.
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
         sock.bind("127.0.0.2:0".parse().unwrap()).unwrap();
         let mut b = sock.connect(h.addr).await.unwrap();
-        b.write_all(b"GET /npm/x HTTP/1.1\r\nHost: 10.1.2.3:3129\r\nConnection: close\r\n\r\n").await.unwrap();
+        b.write_all(b"GET /npm/x HTTP/1.1\r\nHost: 10.1.2.3:3129\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
         let mut buf = vec![];
         b.read_to_end(&mut buf).await.unwrap();
         assert_eq!(parse(&buf, false).0, 200);
@@ -2067,20 +2557,29 @@ mod tests {
 
     #[tokio::test]
     async fn lone_request_may_exceed_source_cap_second_may_not() {
-        let h = start(|_| http("200 OK", &[], &fat(40)), 0, true, |c| {
-            c.pkg.min_free_pct = 100;
-            c.ram_budget_mib = 192; // trần nguồn 48 < ~82 cần cho packument 40 MiB
-        })
+        let h = start(
+            |_| http("200 OK", &[], &fat(40)),
+            0,
+            true,
+            |c| {
+                c.pkg.min_free_pct = 100;
+                c.ram_budget_mib = 192; // trần nguồn 48 < ~82 cần cho packument 40 MiB
+            },
+        )
         .await;
         assert_eq!(get(h.addr, "/npm/x").await.0, 200); // nguồn không giữ gì khác => được vượt trần
         let mut a = TcpStream::connect(h.addr).await.unwrap(); // A giữ, không đọc
-        a.write_all(b"GET /npm/x HTTP/1.1\r\nHost: 10.1.2.3:3129\r\n\r\n").await.unwrap();
+        a.write_all(b"GET /npm/x HTTP/1.1\r\nHost: 10.1.2.3:3129\r\n\r\n")
+            .await
+            .unwrap();
         head_only(&mut a).await; // A da giu ngan sach (nhan header), khong doc body
         assert_eq!(get(h.addr, "/npm/x").await.0, 503); // request thứ hai cùng nguồn (khi A đã giữ)
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
         sock.bind("127.0.0.2:0".parse().unwrap()).unwrap();
         let mut b = sock.connect(h.addr).await.unwrap();
-        b.write_all(b"GET /npm/x HTTP/1.1\r\nHost: 10.1.2.3:3129\r\nConnection: close\r\n\r\n").await.unwrap();
+        b.write_all(b"GET /npm/x HTTP/1.1\r\nHost: 10.1.2.3:3129\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
         let mut buf = vec![];
         b.read_to_end(&mut buf).await.unwrap();
         assert_eq!(parse(&buf, false).0, 200);
@@ -2089,15 +2588,22 @@ mod tests {
 
     #[tokio::test]
     async fn trickle_reader_cut_at_total_deadline_and_budget_released() {
-        let h = start(|_| http("200 OK", &[], &fat(20)), 0, true, |c| {
-            c.pkg.min_free_pct = 100;
-            c.ram_budget_mib = 192;
-            c.ram_send_base = Duration::from_millis(800);
-            c.ram_send_min_bps = 1 << 30;
-        })
+        let h = start(
+            |_| http("200 OK", &[], &fat(20)),
+            0,
+            true,
+            |c| {
+                c.pkg.min_free_pct = 100;
+                c.ram_budget_mib = 192;
+                c.ram_send_base = Duration::from_millis(800);
+                c.ram_send_min_bps = 1 << 30;
+            },
+        )
         .await;
         let mut a = TcpStream::connect(h.addr).await.unwrap(); // không bao giờ đọc, không đóng
-        a.write_all(b"GET /npm/x HTTP/1.1\r\nHost: 10.1.2.3:3129\r\n\r\n").await.unwrap();
+        a.write_all(b"GET /npm/x HTTP/1.1\r\nHost: 10.1.2.3:3129\r\n\r\n")
+            .await
+            .unwrap();
         head_only(&mut a).await; // A da giu ngan sach (nhan header), khong doc body
         assert_eq!(get(h.addr, "/npm/x").await.0, 503); // đang giữ trần nguồn
         let mut ok = false;
@@ -2116,11 +2622,18 @@ mod tests {
     async fn slow_low_disk_ram_fetch_does_not_block_cached_hit() {
         let room = Arc::new(AtomicBool::new(true));
         let r2 = room.clone();
-        let free: crate::pkgcache::store::FreeFn = Box::new(move |_| Ok((1000, if r2.load(Ordering::Relaxed) { 1000 } else { 0 })));
-        let h = start_free(|_| http("200 OK", &[], &packument("sha1-A")), 400, true, |c| {
-            c.pkg.min_free_pct = 10;
-            c.max_rewrite = 1;
-        }, Some(free))
+        let free: crate::pkgcache::store::FreeFn =
+            Box::new(move |_| Ok((1000, if r2.load(Ordering::Relaxed) { 1000 } else { 0 })));
+        let h = start_free(
+            |_| http("200 OK", &[], &packument("sha1-A")),
+            400,
+            true,
+            |c| {
+                c.pkg.min_free_pct = 10;
+                c.max_rewrite = 1;
+            },
+            Some(free),
+        )
         .await;
         assert_eq!(get(h.addr, "/npm/y").await.0, 200); // lưu vào cache
         room.store(false, Ordering::Relaxed);
@@ -2129,22 +2642,43 @@ mod tests {
         wait_ups(&h, 2).await; // slow đã tới upstream (đang chờ delay 400ms)
         let t = std::time::Instant::now();
         assert_eq!(get(h.addr, "/npm/y").await.0, 200);
-        assert!(t.elapsed() < Duration::from_millis(250), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_millis(250),
+            "{:?}",
+            t.elapsed()
+        );
         assert_eq!(slow.await.unwrap().0, 200);
     }
 
     #[tokio::test]
     async fn evictions_metric_counts() {
-        let h = start(|_| http("200 OK", &[], &[7u8; 600]), 0, true, |c| c.pkg.max_bytes = 1000).await;
+        let h = start(
+            |_| http("200 OK", &[], &[7u8; 600]),
+            0,
+            true,
+            |c| c.pkg.max_bytes = 1000,
+        )
+        .await;
         for p in ["a", "b", "c"] {
-            assert_eq!(get(h.addr, &format!("/debian/pool/main/a/a/{p}_1_all.deb")).await.0, 200);
+            assert_eq!(
+                get(h.addr, &format!("/debian/pool/main/a/a/{p}_1_all.deb"))
+                    .await
+                    .0,
+                200
+            );
         }
         assert!(ld(&h.m.evictions) >= 1);
     }
 
     #[tokio::test]
     async fn leader_panic_fails_followers() {
-        let h = start(|_| http("200 OK", &[], &packument("sha1-A")), 200, true, |c| c.now = Arc::new(|| panic!("boom"))).await;
+        let h = start(
+            |_| http("200 OK", &[], &packument("sha1-A")),
+            200,
+            true,
+            |c| c.now = Arc::new(|| panic!("boom")),
+        )
+        .await;
         let a = h.addr;
         let rs = futures_util::future::join_all((0..3).map(|_| get(a, "/npm/x"))).await;
         assert!(rs.iter().all(|r| r.0 == 502));
@@ -2172,7 +2706,10 @@ mod tests {
         h.clock.fetch_add(301, Ordering::Relaxed);
         *st.lock().unwrap() = "304 Not Modified";
         get(h.addr, "/npm/x").await;
-        let k = h.store.key(&url::Url::parse("https://registry.npmjs.org/x").unwrap(), "full");
+        let k = h.store.key(
+            &url::Url::parse("https://registry.npmjs.org/x").unwrap(),
+            "full",
+        );
         assert_eq!(h.store.get(&k).unwrap().1.etag.as_deref(), Some("\"e2\""));
         h.clock.fetch_add(301, Ordering::Relaxed);
         *st.lock().unwrap() = "404 Not Found";
@@ -2184,7 +2721,13 @@ mod tests {
     #[tokio::test]
     async fn hash_source_5xx_is_502_nothing_stored() {
         let h = start(
-            |r: &str| if path_of(r).ends_with("SHA256SUMS") { http("503 Service Unavailable", &[], b"") } else { http("200 OK", &[], b"pbsbytes") },
+            |r: &str| {
+                if path_of(r).ends_with("SHA256SUMS") {
+                    http("503 Service Unavailable", &[], b"")
+                } else {
+                    http("200 OK", &[], b"pbsbytes")
+                }
+            },
             0,
             true,
             |_| {},
@@ -2197,10 +2740,15 @@ mod tests {
     #[tokio::test]
     async fn idle_client_aborts_chunked_body() {
         const N: usize = 24 << 20;
-        let h = start(|_| chunked(&big(N)), 0, true, |c| {
-            c.pkg.max_upstream = 1;
-            c.client_idle = Duration::from_millis(300);
-        })
+        let h = start(
+            |_| chunked(&big(N)),
+            0,
+            true,
+            |c| {
+                c.pkg.max_upstream = 1;
+                c.client_idle = Duration::from_millis(300);
+            },
+        )
         .await;
         let mut s = TcpStream::connect(h.addr).await.unwrap();
         s.write_all(format!("GET {DEB} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
@@ -2216,13 +2764,22 @@ mod tests {
             } else if cur > 0 && since.elapsed() >= Duration::from_millis(1000) {
                 break;
             }
-            assert!(t0.elapsed() < Duration::from_secs(60), "upstream không dừng");
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "upstream không dừng"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let mut buf = vec![];
-        let ok = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut buf)).await.expect("timeout").is_ok();
+        let ok = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut buf))
+            .await
+            .expect("timeout")
+            .is_ok();
         let (_, _, b, full) = parse(&buf, false);
-        assert!(!(full && ok) && b.len() < N, "body cụt phải bị reset, không kết thúc sạch");
+        assert!(
+            !(full && ok) && b.len() < N,
+            "body cụt phải bị reset, không kết thúc sạch"
+        );
     }
 
     #[tokio::test]
@@ -2244,7 +2801,9 @@ mod tests {
         const N: usize = 24 << 20;
         let h = start(|_| http("200 OK", &[], &big(N)), 0, true, |_| {}).await;
         let mut slow = TcpStream::connect(h.addr).await.unwrap();
-        slow.write_all(format!("GET {DEB} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+        slow.write_all(format!("GET {DEB} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await; // client chậm không đọc gì
         let (c, _, b) = get(h.addr, DEB).await;
         assert_eq!((c, b.len()), (200, N));
@@ -2261,7 +2820,13 @@ mod tests {
 
     #[tokio::test]
     async fn no_room_blob_served_fully_uncached() {
-        let h = start(|_| http("200 OK", &[], &big(500_000)), 0, true, |c| c.pkg.min_free_pct = 100).await;
+        let h = start(
+            |_| http("200 OK", &[], &big(500_000)),
+            0,
+            true,
+            |c| c.pkg.min_free_pct = 100,
+        )
+        .await;
         let (c, _, b) = get(h.addr, DEB).await; // `get` đòi trọn vẹn: không 200 rồi reset
         assert_eq!((c, b.len()), (200, 500_000));
         assert_eq!(h.store.stats().entries, 0);

@@ -9,7 +9,13 @@ impl Podman {
     /// Tar of `path` from the container. Errors (never truncates) when larger than `max`.
     pub async fn archive_get(&self, id: &str, path: &str, max: usize) -> Result<Vec<u8>> {
         let r = self
-            .send(Method::GET, &format!("/containers/{}/archive?path={}", idp(id)?, enc(path)), None, vec![], &[])
+            .send(
+                Method::GET,
+                &format!("/containers/{}/archive?path={}", idp(id)?, enc(path)),
+                None,
+                vec![],
+                &[],
+            )
             .await?;
         let mut body = r.into_body();
         let mut out = Vec::new();
@@ -39,11 +45,23 @@ impl Podman {
             "Cmd": ["/bin/sh", "-c", r#"head -c "$1" | tar -x -C "$0""#, dir, tar.len().to_string()],
             "Tty": false, "AttachStdin": true, "AttachStdout": true, "AttachStderr": true, "User": "0",
         });
-        let v = self.json(Method::POST, &format!("/containers/{}/exec", idp(id)?), Some(&spec)).await?;
-        let eid = v["Id"].as_str().ok_or_else(|| anyhow!("exec create: no Id"))?.to_string();
+        let v = self
+            .json(
+                Method::POST,
+                &format!("/containers/{}/exec", idp(id)?),
+                Some(&spec),
+            )
+            .await?;
+        let eid = v["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("exec create: no Id"))?
+            .to_string();
         let body = serde_json::to_vec(&json!({"Detach": false, "Tty": false}))?;
         within(Duration::from_secs(120), async {
-            let mut io = hyper_util::rt::TokioIo::new(self.send_upgrade(&format!("/exec/{}/start", idp(&eid)?), body).await?);
+            let mut io = hyper_util::rt::TokioIo::new(
+                self.send_upgrade(&format!("/exec/{}/start", idp(&eid)?), body)
+                    .await?,
+            );
             // a failed write (e.g. broken pipe: tar died early) is reported AFTER the real reason (stderr/exit code) is read
             let wrote = match io.write_all(&tar).await {
                 Ok(()) => io.flush().await,
@@ -69,7 +87,10 @@ impl Podman {
             }
             match within(DEADLINE, self.exec_code(&eid)).await? {
                 Some(0) => wrote.map_err(|e| anyhow!("tar stdin write failed: {e}")),
-                c => Err(anyhow!("tar extract failed (exit {c:?}): {}", String::from_utf8_lossy(&err).trim())),
+                c => Err(anyhow!(
+                    "tar extract failed (exit {c:?}): {}",
+                    String::from_utf8_lossy(&err).trim()
+                )),
             }
         })
         .await

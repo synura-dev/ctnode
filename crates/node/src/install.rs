@@ -1,8 +1,8 @@
 //! `ctnode install` / `ctnode uninstall`: run as the current user; one-time sudo only to delegate cgroup controllers.
 //! Pure decisions (controllers -> missing, plan) + injected `Runner` so tests never touch sudo or /etc.
 use anyhow::{anyhow, bail, Result};
-use std::path::{Path, PathBuf};
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 /// Controllers gVisor limits need delegated to the user manager.
 pub const NEED: [&str; 5] = ["cpu", "cpuset", "io", "memory", "pids"];
@@ -24,8 +24,14 @@ pub trait Runner {
 pub struct SudoRunner;
 impl Runner for SudoRunner {
     fn sudo_sh(&self, script: &str) -> Result<()> {
-        let st = std::process::Command::new("sudo").args(["sh", "-c", script]).status()?;
-        if st.success() { Ok(()) } else { bail!("sudo sh failed: {st}") }
+        let st = std::process::Command::new("sudo")
+            .args(["sh", "-c", script])
+            .status()?;
+        if st.success() {
+            Ok(())
+        } else {
+            bail!("sudo sh failed: {st}")
+        }
     }
 }
 
@@ -42,8 +48,12 @@ impl Paths {
     pub fn for_uid(uid: u32) -> Self {
         Paths {
             uid,
-            controllers: format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers").into(),
-            delegate: format!("/etc/systemd/system/user@{uid}.service.d/ctnode-delegate.conf").into(),
+            controllers: format!(
+                "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers"
+            )
+            .into(),
+            delegate: format!("/etc/systemd/system/user@{uid}.service.d/ctnode-delegate.conf")
+                .into(),
         }
     }
 }
@@ -90,7 +100,10 @@ pub fn ensure_delegation(p: &Paths, r: &dyn Runner) -> Result<Delegation> {
         return Ok(Delegation::AlreadyOk);
     }
     if !std::fs::read_to_string(&p.delegate).is_ok_and(|s| s == delegate_content()) {
-        let dir = p.delegate.parent().ok_or_else(|| anyhow!("bad delegate path"))?;
+        let dir = p
+            .delegate
+            .parent()
+            .ok_or_else(|| anyhow!("bad delegate path"))?;
         eprintln!(
             "cgroup controllers [{}] are not delegated to your user manager; gVisor needs them for sandbox limits.\n\
              Running ONE sudo command to write {} and reload systemd.",
@@ -108,7 +121,12 @@ pub fn ensure_delegation(p: &Paths, r: &dyn Runner) -> Result<Delegation> {
     match read_controllers(p).as_deref().map(missing) {
         None => Ok(Delegation::PendingLogin),
         Some(m) if m.is_empty() => Ok(Delegation::Applied),
-        Some(m) => bail!("controllers still missing: {}. {} then re-run `ctnode install` (user@{}.service)", m.join(" "), relogin_hint(p.uid), p.uid),
+        Some(m) => bail!(
+            "controllers still missing: {}. {} then re-run `ctnode install` (user@{}.service)",
+            m.join(" "),
+            relogin_hint(p.uid),
+            p.uid
+        ),
     }
 }
 
@@ -123,9 +141,19 @@ pub fn remove_delegation(p: &Paths, r: &dyn Runner) -> Result<bool> {
     if ours.is_empty() {
         return Ok(false);
     }
-    let dir = p.delegate.parent().ok_or_else(|| anyhow!("bad delegate path"))?;
-    let files = ours.iter().map(|f| format!("'{}'", f.display())).collect::<Vec<_>>().join(" ");
-    r.sudo_sh(&format!("rm -f {files} && rmdir --ignore-fail-on-non-empty '{d}' && systemctl daemon-reload", d = dir.display()))?;
+    let dir = p
+        .delegate
+        .parent()
+        .ok_or_else(|| anyhow!("bad delegate path"))?;
+    let files = ours
+        .iter()
+        .map(|f| format!("'{}'", f.display()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    r.sudo_sh(&format!(
+        "rm -f {files} && rmdir --ignore-fail-on-non-empty '{d}' && systemctl daemon-reload",
+        d = dir.display()
+    ))?;
     Ok(true)
 }
 
@@ -139,14 +167,26 @@ pub fn check_host(in_container: bool) -> Result<()> {
 
 /// True when running inside a podman/docker container.
 pub fn in_container() -> bool {
-    let markers = ["/run/.containerenv", "/.dockerenv", "/run/systemd/container"].map(|p| Path::new(p).exists());
+    let markers = [
+        "/run/.containerenv",
+        "/.dockerenv",
+        "/run/systemd/container",
+    ]
+    .map(|p| Path::new(p).exists());
     // unreadable /proc/1/environ (not root) is ignored
-    container_from(&markers, std::fs::read("/proc/1/environ").ok().map(|b| String::from_utf8_lossy(&b).into_owned()).as_deref())
+    container_from(
+        &markers,
+        std::fs::read("/proc/1/environ")
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .as_deref(),
+    )
 }
 
 /// Pure part of `in_container`: any marker file present, or `container=` in PID 1's environment.
 pub fn container_from(markers: &[bool], pid1_environ: Option<&str>) -> bool {
-    markers.iter().any(|&m| m) || pid1_environ.is_some_and(|e| e.split('\0').any(|v| v.starts_with("container=")))
+    markers.iter().any(|&m| m)
+        || pid1_environ.is_some_and(|e| e.split('\0').any(|v| v.starts_with("container=")))
 }
 
 /// `ctnode install` (host, current user): delegate controllers (one sudo at most). Runtime/drop-in/cache are
@@ -182,8 +222,12 @@ pub fn parse_size(s: &str) -> Result<u64> {
         Some('T' | 't') => (&s[..s.len() - 1], 1 << 40),
         _ => (s, 1),
     };
-    let n: u64 = num.parse().map_err(|_| anyhow!("bad size {s:?} (use e.g. 50G)"))?;
-    let b = n.checked_mul(mul).ok_or_else(|| anyhow!("size too large"))?;
+    let n: u64 = num
+        .parse()
+        .map_err(|_| anyhow!("bad size {s:?} (use e.g. 50G)"))?;
+    let b = n
+        .checked_mul(mul)
+        .ok_or_else(|| anyhow!("size too large"))?;
     if b < 64 << 20 {
         bail!("size must be at least 64M");
     }
@@ -200,7 +244,9 @@ pub fn escape_path(p: &str) -> String {
     for (i, c) in t.chars().enumerate() {
         match c {
             '/' => o.push('-'),
-            c if c.is_ascii_alphanumeric() || c == '_' || c == ':' || (c == '.' && i > 0) => o.push(c),
+            c if c.is_ascii_alphanumeric() || c == '_' || c == ':' || (c == '.' && i > 0) => {
+                o.push(c)
+            }
             c => o.push_str(&format!("\\x{:02x}", c as u32)),
         }
     }
@@ -254,16 +300,32 @@ pub fn check_space(need: u64, avail: u64, fs_total: u64, dir: &Path) -> Result<(
     Ok(())
 }
 
-pub const DISK_TOOLS: [(&str, &str); 5] = [("mkfs.xfs", "xfsprogs"), ("xfs_growfs", "xfsprogs"), ("losetup", "util-linux"), ("fallocate", "util-linux"), ("findmnt", "util-linux")];
+pub const DISK_TOOLS: [(&str, &str); 5] = [
+    ("mkfs.xfs", "xfsprogs"),
+    ("xfs_growfs", "xfsprogs"),
+    ("losetup", "util-linux"),
+    ("fallocate", "util-linux"),
+    ("findmnt", "util-linux"),
+];
 
 /// Message for missing tools (None: all present). Names the package to install.
 pub fn missing_tools_message(missing: &[&str]) -> Option<String> {
     if missing.is_empty() {
         return None;
     }
-    let mut pk: Vec<&str> = DISK_TOOLS.iter().filter(|(t, _)| missing.contains(t)).map(|(_, p)| *p).collect();
+    let mut pk: Vec<&str> = DISK_TOOLS
+        .iter()
+        .filter(|(t, _)| missing.contains(t))
+        .map(|(_, p)| *p)
+        .collect();
     pk.dedup();
-    Some(format!("missing tools: {} (install: {}, e.g. apt install {} / dnf install {})", missing.join(", "), pk.join(" + "), pk.join(" "), pk.join(" ")))
+    Some(format!(
+        "missing tools: {} (install: {}, e.g. apt install {} / dnf install {})",
+        missing.join(", "),
+        pk.join(" + "),
+        pk.join(" "),
+        pk.join(" ")
+    ))
 }
 
 pub fn refuse_message(current: u64, want: u64) -> String {
@@ -272,7 +334,10 @@ pub fn refuse_message(current: u64, want: u64) -> String {
 
 fn tool_found(t: &str) -> bool {
     let path = std::env::var("PATH").unwrap_or_default();
-    let found = path.split(':').chain(["/usr/local/sbin", "/usr/sbin", "/sbin"]).any(|d| !d.is_empty() && Path::new(d).join(t).is_file());
+    let found = path
+        .split(':')
+        .chain(["/usr/local/sbin", "/usr/sbin", "/sbin"])
+        .any(|d| !d.is_empty() && Path::new(d).join(t).is_file());
     found
 }
 
@@ -295,7 +360,10 @@ fn space_ok(o: &DiskOpts, need: u64) -> Result<()> {
     let dir = o.image.parent().unwrap_or(Path::new("/"));
     match fs_space(dir) {
         Some((avail, total)) => check_space(need, avail, total, dir),
-        None => bail!("cannot read free space of {} (statvfs failed); refusing to preallocate blindly", dir.display()),
+        None => bail!(
+            "cannot read free space of {} (statvfs failed); refusing to preallocate blindly",
+            dir.display()
+        ),
     }
 }
 
@@ -303,12 +371,20 @@ fn space_ok(o: &DiskOpts, need: u64) -> Result<()> {
 pub fn prepare_disk(o: &mut DiskOpts, in_container: bool) -> Result<()> {
     check_host(in_container)?;
     o.validate()?;
-    let missing: Vec<&str> = DISK_TOOLS.iter().map(|(t, _)| *t).filter(|t| !tool_found(t)).collect();
+    let missing: Vec<&str> = DISK_TOOLS
+        .iter()
+        .map(|(t, _)| *t)
+        .filter(|t| !tool_found(t))
+        .collect();
     if let Some(m) = missing_tools_message(&missing) {
         bail!(m);
     }
     let md = std::fs::metadata(&o.image).ok();
-    let (plan, need) = plan_and_need(md.as_ref().map(|m| m.len()), md.as_ref().map_or(0, |m| m.blocks() * 512), o.size_bytes);
+    let (plan, need) = plan_and_need(
+        md.as_ref().map(|m| m.len()),
+        md.as_ref().map_or(0, |m| m.blocks() * 512),
+        o.size_bytes,
+    );
     o.plan = plan;
     match plan {
         DiskPlan::Refuse { current } => bail!(refuse_message(current, o.size_bytes)),
@@ -352,16 +428,32 @@ impl DiskOpts {
     }
     /// Paths go into single-quoted sh and unit files: refuse anything that could break out.
     pub fn validate(&self) -> Result<()> {
-        for p in [self.image.to_string_lossy(), self.mountpoint.to_string_lossy(), self.socket.to_string_lossy(), self.subdir.as_str().into()] {
-            if p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)) {
+        for p in [
+            self.image.to_string_lossy(),
+            self.mountpoint.to_string_lossy(),
+            self.socket.to_string_lossy(),
+            self.subdir.as_str().into(),
+        ] {
+            if p.is_empty()
+                || !p
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+            {
                 bail!("unsupported characters in {p:?} (allowed: letters digits / . _ -)");
             }
         }
-        if !self.image.is_absolute() || !self.mountpoint.is_absolute() || !self.socket.is_absolute() || self.subdir.contains('/') || self.subdir.starts_with('.') {
+        if !self.image.is_absolute()
+            || !self.mountpoint.is_absolute()
+            || !self.socket.is_absolute()
+            || self.subdir.contains('/')
+            || self.subdir.starts_with('.')
+        {
             bail!("image/mount/socket must be absolute paths and subdir a plain name");
         }
         // the unit has a fixed RuntimeDirectory=ctnode-quota: a socket elsewhere would leave the helper unable to start
-        if self.socket.components().any(|c| c.as_os_str() == "..") || self.socket.parent() != Some(Path::new("/run/ctnode-quota")) {
+        if self.socket.components().any(|c| c.as_os_str() == "..")
+            || self.socket.parent() != Some(Path::new("/run/ctnode-quota"))
+        {
             bail!("socket must be directly under /run/ctnode-quota/");
         }
         Ok(())
@@ -380,7 +472,13 @@ pub fn mount_unit_text(o: &DiskOpts) -> String {
 pub const DISK_CONF: &str = "/etc/ctnode/disk-quota.conf";
 
 pub fn disk_conf_text(o: &DiskOpts) -> String {
-    format!("{MARKER}\nimage={}\nmount={}\nsubdir={}\nsocket={}\n", o.image.display(), o.mountpoint.display(), o.subdir, o.socket.display())
+    format!(
+        "{MARKER}\nimage={}\nmount={}\nsubdir={}\nsocket={}\n",
+        o.image.display(),
+        o.mountpoint.display(),
+        o.subdir,
+        o.socket.display()
+    )
 }
 
 /// Options recorded by `install` (None: no/foreign/invalid file -> caller falls back to defaults). Size/uid/gid are not needed to uninstall.
@@ -427,7 +525,12 @@ pub fn loop_direct_io_cmd(mp: &str) -> String {
 /// - LimitNOFILE/CPUQuota/IOWeight bound a walk storm; Restart=always with no start limit: a crash must never leave the
 ///   node without its cap helper (the node fails closed on create meanwhile).
 pub fn service_unit_text(o: &DiskOpts) -> String {
-    let sock_dir = o.socket.parent().unwrap_or(Path::new("/run")).display().to_string();
+    let sock_dir = o
+        .socket
+        .parent()
+        .unwrap_or(Path::new("/run"))
+        .display()
+        .to_string();
     format!(
         "{MARKER}\n[Unit]\nDescription=ctnode disk quota helper\nRequires={m}\nAfter={m}\nStartLimitIntervalSec=0\n\n[Service]\nExecStartPre=-/bin/sh -c \"{dio}\"\nExecStart={QUOTA_BIN} quota-helper --root {r} --socket {s} --group {g} --allow-uid {u}\nRuntimeDirectory=ctnode-quota\nRuntimeDirectoryMode=0755\nRestart=always\nRestartSec=2\nNoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths={mp} {sd}\nProtectHome=yes\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nCapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN\nLimitNOFILE=1024\nMemoryMax=256M\nCPUQuota=50%\nIOWeight=50\n\n[Install]\nWantedBy=multi-user.target\n",
         dio = loop_direct_io_cmd(&o.mountpoint.to_string_lossy()),
@@ -451,7 +554,11 @@ pub fn disk_install_script(o: &DiskOpts, unit_dir: &Path, exe: &Path) -> String 
     // (Grow and Noop: Noop recovers a half-done grow), once mounted refresh the loop device and grow XFS online (both
     // idempotent). The device comes from the mount itself (findmnt, first line only: a stacked mount prints several),
     // never `losetup -j` (may name another loop). Last, the helper restarts: a re-run may have replaced its binary/unit.
-    let pre = if matches!(o.plan, DiskPlan::Grow { .. } | DiskPlan::Noop) { format!("fallocate -l {} '{}'; ", o.size_bytes, o.image.display()) } else { String::new() };
+    let pre = if matches!(o.plan, DiskPlan::Grow { .. } | DiskPlan::Noop) {
+        format!("fallocate -l {} '{}'; ", o.size_bytes, o.image.display())
+    } else {
+        String::new()
+    };
     let post = if matches!(o.plan, DiskPlan::Grow { .. } | DiskPlan::Noop) {
         format!(
             "; dev=$(findmnt -no SOURCE '{mp}' | head -n1 || true); case \"$dev\" in /dev/loop*) ;; *) echo \"ctnode: {mp} is not mounted from a loop device: '$dev'\" >&2; exit 1;; esac; losetup -c \"$dev\"; xfs_growfs '{mp}'; systemctl restart '{svc}'",
@@ -503,10 +610,18 @@ pub fn disk_uninstall_script(o: &DiskOpts, unit_dir: &Path, purge: bool) -> Opti
     }
     let mut s = String::from("set +e; ");
     if mine_s {
-        s += &format!("systemctl disable --now '{QUOTA_SERVICE}'; rm -f '{}' '{QUOTA_BIN}'; rmdir '{}'; ", sf.display(), Path::new(QUOTA_BIN).parent().unwrap().display());
+        s += &format!(
+            "systemctl disable --now '{QUOTA_SERVICE}'; rm -f '{}' '{QUOTA_BIN}'; rmdir '{}'; ",
+            sf.display(),
+            Path::new(QUOTA_BIN).parent().unwrap().display()
+        );
     }
     if mine_m {
-        s += &format!("systemctl disable --now '{}'; rm -f '{}'; ", o.mount_unit(), mf.display());
+        s += &format!(
+            "systemctl disable --now '{}'; rm -f '{}'; ",
+            o.mount_unit(),
+            mf.display()
+        );
     }
     s += &format!("rm -f '{DISK_CONF}'; ");
     if purge {
@@ -517,21 +632,45 @@ pub fn disk_uninstall_script(o: &DiskOpts, unit_dir: &Path, purge: bool) -> Opti
 }
 
 /// `install --disk-quota`: one sudo.
-pub fn install_disk(o: &DiskOpts, unit_dir: &Path, exe: &Path, r: &dyn Runner, in_container: bool) -> Result<()> {
+pub fn install_disk(
+    o: &DiskOpts,
+    unit_dir: &Path,
+    exe: &Path,
+    r: &dyn Runner,
+    in_container: bool,
+) -> Result<()> {
     check_host(in_container)?;
     o.validate()?;
-    if !exe.to_string_lossy().chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)) {
-        bail!("unsupported characters in executable path {}", exe.display());
+    if !exe
+        .to_string_lossy()
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
+        bail!(
+            "unsupported characters in executable path {}",
+            exe.display()
+        );
     }
     if let DiskPlan::Grow { from } = o.plan {
-        eprintln!("Growing {} from {} to {} MiB online (no unmount).", o.image.display(), from >> 20, o.size_bytes >> 20);
+        eprintln!(
+            "Growing {} from {} to {} MiB online (no unmount).",
+            o.image.display(),
+            from >> 20,
+            o.size_bytes >> 20
+        );
     }
     eprintln!("Running ONE sudo command: create {} ({} bytes, preallocated), XFS, mount at {}, start {QUOTA_SERVICE}.", o.image.display(), o.size_bytes, o.mountpoint.display());
     r.sudo_sh(&disk_install_script(o, unit_dir, exe))
 }
 
 /// Returns whether anything was removed (a sudo call happened).
-pub fn uninstall_disk(o: &DiskOpts, unit_dir: &Path, purge: bool, r: &dyn Runner, in_container: bool) -> Result<bool> {
+pub fn uninstall_disk(
+    o: &DiskOpts,
+    unit_dir: &Path,
+    purge: bool,
+    r: &dyn Runner,
+    in_container: bool,
+) -> Result<bool> {
     check_host(in_container)?;
     match disk_uninstall_script(o, unit_dir, purge) {
         Some(s) => r.sudo_sh(&s).map(|_| true),
@@ -565,7 +704,11 @@ mod tests {
     }
 
     fn paths(t: &Path) -> Paths {
-        Paths { controllers: t.join("cgroup.controllers"), delegate: t.join("d/ctnode-delegate.conf"), uid: 1000 }
+        Paths {
+            controllers: t.join("cgroup.controllers"),
+            delegate: t.join("d/ctnode-delegate.conf"),
+            uid: 1000,
+        }
     }
 
     #[test]
@@ -590,12 +733,25 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = paths(t.path());
         std::fs::write(&p.controllers, "memory pids\n").unwrap();
-        let f = Fake { grant: Some((p.controllers.clone(), "cpu cpuset io memory pids".into())), ..Default::default() };
+        let f = Fake {
+            grant: Some((p.controllers.clone(), "cpu cpuset io memory pids".into())),
+            ..Default::default()
+        };
         assert_eq!(ensure_delegation(&p, &f).unwrap(), Delegation::Applied);
         let c = f.calls.borrow();
         assert_eq!(c.len(), 1);
-        assert!(c[0].contains("Delegate=cpu cpuset io memory pids"), "{}", c[0]);
-        assert!(c[0].contains(MARKER) && c[0].contains("daemon-reload") && c[0].contains(p.delegate.to_str().unwrap()), "{}", c[0]);
+        assert!(
+            c[0].contains("Delegate=cpu cpuset io memory pids"),
+            "{}",
+            c[0]
+        );
+        assert!(
+            c[0].contains(MARKER)
+                && c[0].contains("daemon-reload")
+                && c[0].contains(p.delegate.to_str().unwrap()),
+            "{}",
+            c[0]
+        );
         drop(c);
         // idempotent: second run needs no sudo
         assert_eq!(ensure_delegation(&p, &f).unwrap(), Delegation::AlreadyOk);
@@ -609,7 +765,10 @@ mod tests {
         std::fs::write(&p.controllers, "memory\n").unwrap();
         let e = ensure_delegation(&p, &Fake::default()).unwrap_err();
         let s = format!("{e:#}");
-        assert!(s.contains("cpu") && s.contains("pids") && s.contains("user@"), "{s}");
+        assert!(
+            s.contains("cpu") && s.contains("pids") && s.contains("user@"),
+            "{s}"
+        );
     }
 
     #[test]
@@ -623,7 +782,10 @@ mod tests {
         assert!(!remove_delegation(&p, &f).unwrap(), "foreign file");
         assert!(f.calls.borrow().is_empty());
         std::fs::write(&p.delegate, delegate_content()).unwrap();
-        let f = Fake { rm: Some(p.delegate.clone()), ..Default::default() };
+        let f = Fake {
+            rm: Some(p.delegate.clone()),
+            ..Default::default()
+        };
         assert!(remove_delegation(&p, &f).unwrap());
         assert_eq!(f.calls.borrow().len(), 1);
         assert!(f.calls.borrow()[0].contains("daemon-reload"));
@@ -631,10 +793,11 @@ mod tests {
         assert_eq!(f.calls.borrow().len(), 1);
     }
 
-
     #[test]
     fn own_dropin_name_and_foreign_delegate_conf_untouched() {
-        assert!(Paths::for_uid(1000).delegate.ends_with("user@1000.service.d/ctnode-delegate.conf"));
+        assert!(Paths::for_uid(1000)
+            .delegate
+            .ends_with("user@1000.service.d/ctnode-delegate.conf"));
         let t = tempfile::tempdir().unwrap();
         let p = paths(t.path());
         let d = p.delegate.parent().unwrap();
@@ -642,11 +805,20 @@ mod tests {
         let foreign = d.join("delegate.conf");
         std::fs::write(&foreign, "[Service]\nDelegate=yes\n").unwrap();
         std::fs::write(&p.controllers, "memory pids\n").unwrap();
-        let f = Fake { grant: Some((p.controllers.clone(), "cpu cpuset io memory pids".into())), ..Default::default() };
+        let f = Fake {
+            grant: Some((p.controllers.clone(), "cpu cpuset io memory pids".into())),
+            ..Default::default()
+        };
         ensure_delegation(&p, &f).unwrap();
         assert!(!f.calls.borrow()[0].contains(foreign.to_str().unwrap()));
-        assert!(!remove_delegation(&p, &f).unwrap(), "our file absent -> nothing removed");
-        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "[Service]\nDelegate=yes\n");
+        assert!(
+            !remove_delegation(&p, &f).unwrap(),
+            "our file absent -> nothing removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&foreign).unwrap(),
+            "[Service]\nDelegate=yes\n"
+        );
         assert_eq!(f.calls.borrow().len(), 1);
     }
 
@@ -702,7 +874,10 @@ mod tests {
         let p = paths(t.path());
         std::fs::create_dir_all(p.delegate.parent().unwrap()).unwrap();
         std::fs::write(&p.delegate, delegate_content()).unwrap();
-        let f = Fake { rm: Some(p.delegate.clone()), ..Default::default() };
+        let f = Fake {
+            rm: Some(p.delegate.clone()),
+            ..Default::default()
+        };
         assert!(uninstall(&p, &f, false).unwrap());
         assert_eq!(f.calls.borrow().len(), 1);
         assert!(f.calls.borrow()[0].contains("rmdir --ignore-fail-on-non-empty"));
@@ -717,7 +892,10 @@ mod tests {
         let old = p.delegate.with_file_name("ctmgr-delegate.conf");
         std::fs::create_dir_all(old.parent().unwrap()).unwrap();
         std::fs::write(&old, format!("{LEGACY_MARKER}\n[Service]\nDelegate=cpu\n")).unwrap();
-        let f = Fake { rm: Some(old.clone()), ..Default::default() };
+        let f = Fake {
+            rm: Some(old.clone()),
+            ..Default::default()
+        };
         assert!(uninstall(&p, &f, false).unwrap());
         assert!(!old.exists());
         assert!(f.calls.borrow()[0].contains("ctmgr-delegate.conf"));
@@ -749,7 +927,11 @@ mod tests {
         let (m, s) = (mount_unit_text(&o), service_unit_text(&o));
         assert_eq!(m.lines().next(), Some(MARKER));
         assert_eq!(s.lines().next(), Some(MARKER));
-        assert!(m.contains("Options=loop,prjquota") && m.contains("What=/var/lib/ctnode/disk.img") && m.contains("Where=/var/lib/ctnode/disk\n"));
+        assert!(
+            m.contains("Options=loop,prjquota")
+                && m.contains("What=/var/lib/ctnode/disk.img")
+                && m.contains("Where=/var/lib/ctnode/disk\n")
+        );
         assert!(s.contains("ExecStart=/usr/local/libexec/ctnode/ctnode quota-helper --root /var/lib/ctnode/disk/node --socket /run/ctnode-quota/quota.sock --group 1001 --allow-uid 1000"));
         assert!(s.contains("Requires=var-lib-ctnode-disk.mount"));
     }
@@ -759,31 +941,57 @@ mod tests {
         let g = 1u64 << 30;
         assert_eq!(plan_disk(None, 40 * g), DiskPlan::Create);
         assert_eq!(plan_disk(Some(40 * g), 40 * g), DiskPlan::Noop);
-        assert_eq!(plan_disk(Some(40 * g), 60 * g), DiskPlan::Grow { from: 40 * g });
-        assert_eq!(plan_disk(Some(40 * g), 20 * g), DiskPlan::Refuse { current: 40 * g });
+        assert_eq!(
+            plan_disk(Some(40 * g), 60 * g),
+            DiskPlan::Grow { from: 40 * g }
+        );
+        assert_eq!(
+            plan_disk(Some(40 * g), 20 * g),
+            DiskPlan::Refuse { current: 40 * g }
+        );
         assert_eq!(reserve_bytes(100 * g), 5 * g);
         assert_eq!(reserve_bytes(1000 * g), 50 * g);
         let d = Path::new("/var/lib/ctnode");
         assert!(check_space(20 * g, 25 * g, 100 * g, d).is_ok());
-        assert!(check_space(20 * g, 24 * g, 100 * g, d).unwrap_err().to_string().contains("not enough free space"));
+        assert!(check_space(20 * g, 24 * g, 100 * g, d)
+            .unwrap_err()
+            .to_string()
+            .contains("not enough free space"));
         assert!(check_space(u64::MAX, u64::MAX - 1, 100 * g, d).is_err());
         assert!(missing_tools_message(&[]).is_none());
         let m = missing_tools_message(&["mkfs.xfs", "xfs_growfs"]).unwrap();
-        assert!(m.contains("xfsprogs") && !m.contains("util-linux") && m.matches("xfsprogs").count() == 3, "{m}");
-        assert!(missing_tools_message(&["fallocate", "mkfs.xfs"]).unwrap().contains("xfsprogs + util-linux"));
+        assert!(
+            m.contains("xfsprogs")
+                && !m.contains("util-linux")
+                && m.matches("xfsprogs").count() == 3,
+            "{m}"
+        );
+        assert!(missing_tools_message(&["fallocate", "mkfs.xfs"])
+            .unwrap()
+            .contains("xfsprogs + util-linux"));
         assert!(refuse_message(40 * g, 20 * g).contains("cannot shrink"));
     }
 
     #[test]
     fn create_preallocates_and_checks_space() {
         let s = disk_install_script(&dopts(), Path::new(UNIT_DIR), Path::new("/x"));
-        assert!(s.contains("fallocate -l 53687091200 '/var/lib/ctnode/disk.img'") && !s.contains("truncate"), "{s}");
+        assert!(
+            s.contains("fallocate -l 53687091200 '/var/lib/ctnode/disk.img'")
+                && !s.contains("truncate"),
+            "{s}"
+        );
         let mut o = dopts();
         o.size_bytes = u64::MAX / 2; // cannot fit any real fs: Create must hit the space check
         o.image = "/var/lib/ctnode-nonexistent-test/disk.img".into();
         let e = space_ok(&o, o.size_bytes).unwrap_err();
         assert!(e.to_string().contains("not enough free space"), "{e}");
-        assert!(prepare_disk(&mut dopts(), true).unwrap_err().to_string().contains("HOST command"), "container check comes first");
+        assert!(
+            prepare_disk(&mut dopts(), true)
+                .unwrap_err()
+                .to_string()
+                .contains("HOST command"),
+            "container check comes first"
+        );
     }
 
     #[test]
@@ -791,13 +999,29 @@ mod tests {
         let mut o = dopts();
         o.plan = DiskPlan::Noop;
         let n = disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x"));
-        assert!(n.contains("losetup -c") && n.contains("xfs_growfs '/var/lib/ctnode/disk'"), "{n}");
-        assert_eq!(n.matches("fallocate").count(), 2, "Noop fills holes of a sparse image (idempotent): {n}");
+        assert!(
+            n.contains("losetup -c") && n.contains("xfs_growfs '/var/lib/ctnode/disk'"),
+            "{n}"
+        );
+        assert_eq!(
+            n.matches("fallocate").count(),
+            2,
+            "Noop fills holes of a sparse image (idempotent): {n}"
+        );
         o.plan = DiskPlan::Grow { from: 10 << 30 };
         let g = disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x"));
-        assert_eq!(g.matches("fallocate").count(), 2, "Grow adds fallocate: {g}");
+        assert_eq!(
+            g.matches("fallocate").count(),
+            2,
+            "Grow adds fallocate: {g}"
+        );
         for s in [&n, &g] {
-            assert!(s.contains("findmnt -no SOURCE '/var/lib/ctnode/disk'") && s.contains("/dev/loop*") && !s.contains("losetup -j"), "{s}");
+            assert!(
+                s.contains("findmnt -no SOURCE '/var/lib/ctnode/disk'")
+                    && s.contains("/dev/loop*")
+                    && !s.contains("losetup -j"),
+                "{s}"
+            );
         }
     }
 
@@ -813,10 +1037,16 @@ mod tests {
         for absent in ["losetup -c", "xfs_growfs", "systemctl restart", "findmnt"] {
             assert!(!c.contains(absent), "Create must not contain {absent}: {c}");
         }
-        assert!(c.contains("mkfs.xfs") && c.contains("enable --now 'ctnode-quota.service'"), "{c}");
+        assert!(
+            c.contains("mkfs.xfs") && c.contains("enable --now 'ctnode-quota.service'"),
+            "{c}"
+        );
         for plan in [DiskPlan::Grow { from: 10 << 30 }, DiskPlan::Noop] {
             let s = script(plan);
-            let at = |p: &str| s.find(p).unwrap_or_else(|| panic!("{plan:?}: missing {p}: {s}"));
+            let at = |p: &str| {
+                s.find(p)
+                    .unwrap_or_else(|| panic!("{plan:?}: missing {p}: {s}"))
+            };
             let steps = [
                 at("fallocate -l 53687091200 '/var/lib/ctnode/disk.img'"),
                 at("install -m 0755 -o root -g root '/x'"),
@@ -826,42 +1056,85 @@ mod tests {
                 at("xfs_growfs '/var/lib/ctnode/disk'"),
                 at("systemctl restart 'ctnode-quota.service'"),
             ];
-            assert!(steps.windows(2).all(|w| w[0] < w[1]), "{plan:?} order {steps:?}: {s}");
+            assert!(
+                steps.windows(2).all(|w| w[0] < w[1]),
+                "{plan:?} order {steps:?}: {s}"
+            );
         }
     }
 
     #[test]
     fn plan_and_need_uses_apparent_for_plan_allocated_for_need() {
         let g = 1u64 << 30;
-        assert_eq!(plan_and_need(Some(40 * g), 41 * g, 40 * g), (DiskPlan::Noop, 0), "allocated > apparent is not a shrink");
-        assert_eq!(plan_and_need(Some(40 * g), 10 * g, 40 * g), (DiskPlan::Noop, 30 * g), "sparse: holes still to fill");
-        assert_eq!(plan_and_need(Some(40 * g), 40 * g, 50 * g), (DiskPlan::Grow { from: 40 * g }, 10 * g));
-        assert_eq!(plan_and_need(Some(40 * g), 41 * g, 50 * g), (DiskPlan::Grow { from: 40 * g }, 10 * g));
+        assert_eq!(
+            plan_and_need(Some(40 * g), 41 * g, 40 * g),
+            (DiskPlan::Noop, 0),
+            "allocated > apparent is not a shrink"
+        );
+        assert_eq!(
+            plan_and_need(Some(40 * g), 10 * g, 40 * g),
+            (DiskPlan::Noop, 30 * g),
+            "sparse: holes still to fill"
+        );
+        assert_eq!(
+            plan_and_need(Some(40 * g), 40 * g, 50 * g),
+            (DiskPlan::Grow { from: 40 * g }, 10 * g)
+        );
+        assert_eq!(
+            plan_and_need(Some(40 * g), 41 * g, 50 * g),
+            (DiskPlan::Grow { from: 40 * g }, 10 * g)
+        );
         assert_eq!(plan_and_need(None, 0, 40 * g), (DiskPlan::Create, 40 * g));
-        assert_eq!(plan_and_need(Some(40 * g), 40 * g, 30 * g), (DiskPlan::Refuse { current: 40 * g }, 0));
+        assert_eq!(
+            plan_and_need(Some(40 * g), 40 * g, 30 * g),
+            (DiskPlan::Refuse { current: 40 * g }, 0)
+        );
     }
 
     #[test]
     fn install_scripts_parse_with_sh() {
-        if std::process::Command::new("sh").arg("-c").arg(":").status().is_err() {
+        if std::process::Command::new("sh")
+            .arg("-c")
+            .arg(":")
+            .status()
+            .is_err()
+        {
             return; // no sh here: skip
         }
-        for plan in [DiskPlan::Create, DiskPlan::Grow { from: 10 << 30 }, DiskPlan::Noop] {
+        for plan in [
+            DiskPlan::Create,
+            DiskPlan::Grow { from: 10 << 30 },
+            DiskPlan::Noop,
+        ] {
             let mut o = dopts();
             o.plan = plan;
             let s = disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x"));
-            let r = std::process::Command::new("sh").args(["-n", "-c", &s]).output().unwrap();
-            assert!(r.status.success(), "{plan:?}: {} in {s}", String::from_utf8_lossy(&r.stderr));
+            let r = std::process::Command::new("sh")
+                .args(["-n", "-c", &s])
+                .output()
+                .unwrap();
+            assert!(
+                r.status.success(),
+                "{plan:?}: {} in {s}",
+                String::from_utf8_lossy(&r.stderr)
+            );
         }
     }
 
     #[test]
     fn grow_script_extends_online_only_when_growing() {
         let mut o = dopts();
-        assert!(!disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x")).contains("xfs_growfs"));
+        assert!(
+            !disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x")).contains("xfs_growfs")
+        );
         o.plan = DiskPlan::Grow { from: 10 << 30 };
         let s = disk_install_script(&o, Path::new(UNIT_DIR), Path::new("/x"));
-        let (a, b, c, d) = (s.find("fallocate -l 53687091200 '/var/lib/ctnode/disk.img'"), s.find("enable --now 'var-lib-ctnode-disk.mount'"), s.find("losetup -c"), s.find("xfs_growfs '/var/lib/ctnode/disk'"));
+        let (a, b, c, d) = (
+            s.find("fallocate -l 53687091200 '/var/lib/ctnode/disk.img'"),
+            s.find("enable --now 'var-lib-ctnode-disk.mount'"),
+            s.find("losetup -c"),
+            s.find("xfs_growfs '/var/lib/ctnode/disk'"),
+        );
         assert!(a.is_some() && a < b && b < c && c < d, "{s}");
         assert!(!s.contains("umount") && !s.contains("stop"));
     }
@@ -869,10 +1142,25 @@ mod tests {
     #[test]
     fn disk_install_is_one_sudo_and_validates() {
         let f = Fake::default();
-        install_disk(&dopts(), Path::new(UNIT_DIR), Path::new("/home/u/ctnode"), &f, false).unwrap();
+        install_disk(
+            &dopts(),
+            Path::new(UNIT_DIR),
+            Path::new("/home/u/ctnode"),
+            &f,
+            false,
+        )
+        .unwrap();
         let c = f.calls.borrow();
         assert_eq!(c.len(), 1);
-        for want in ["fallocate -l 53687091200", "mkfs.xfs", "install -m 0755 -o root", "systemctl enable --now 'var-lib-ctnode-disk.mount'", "chown 1000:1001 '/var/lib/ctnode/disk/node'", "ctnode-quota.service", MARKER] {
+        for want in [
+            "fallocate -l 53687091200",
+            "mkfs.xfs",
+            "install -m 0755 -o root",
+            "systemctl enable --now 'var-lib-ctnode-disk.mount'",
+            "chown 1000:1001 '/var/lib/ctnode/disk/node'",
+            "ctnode-quota.service",
+            MARKER,
+        ] {
             assert!(c[0].contains(want), "{want}: {}", c[0]);
         }
         drop(c);
@@ -888,22 +1176,44 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let o = dopts();
         let f = Fake::default();
-        assert!(!uninstall_disk(&o, t.path(), false, &f, false).unwrap(), "nothing of ours");
-        std::fs::write(t.path().join(QUOTA_SERVICE), "[Service]\nExecStart=/bin/true\n").unwrap();
-        assert!(!uninstall_disk(&o, t.path(), true, &f, false).unwrap(), "foreign unit untouched");
+        assert!(
+            !uninstall_disk(&o, t.path(), false, &f, false).unwrap(),
+            "nothing of ours"
+        );
+        std::fs::write(
+            t.path().join(QUOTA_SERVICE),
+            "[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        assert!(
+            !uninstall_disk(&o, t.path(), true, &f, false).unwrap(),
+            "foreign unit untouched"
+        );
         assert!(f.calls.borrow().is_empty());
         std::fs::write(t.path().join(QUOTA_SERVICE), service_unit_text(&o)).unwrap();
         std::fs::write(t.path().join(o.mount_unit()), mount_unit_text(&o)).unwrap();
         assert!(uninstall_disk(&o, t.path(), false, &f, false).unwrap());
         let c = f.calls.borrow()[0].clone();
-        assert!(c.contains("disable --now 'ctnode-quota.service'") && c.contains("var-lib-ctnode-disk.mount") && !c.contains("disk.img"), "{c}");
-        assert!(disk_uninstall_script(&o, t.path(), true).unwrap().contains("rm -f '/var/lib/ctnode/disk.img'"));
+        assert!(
+            c.contains("disable --now 'ctnode-quota.service'")
+                && c.contains("var-lib-ctnode-disk.mount")
+                && !c.contains("disk.img"),
+            "{c}"
+        );
+        assert!(disk_uninstall_script(&o, t.path(), true)
+            .unwrap()
+            .contains("rm -f '/var/lib/ctnode/disk.img'"));
     }
 
     #[test]
     fn socket_must_be_under_runtime_dir() {
         assert!(dopts().validate().is_ok());
-        for bad in ["/run/x/q.sock", "/run/ctnode-quota/../x/q.sock", "/run/ctnode-quota2/q.sock", "/run/ctnode-quota/a/q.sock"] {
+        for bad in [
+            "/run/x/q.sock",
+            "/run/ctnode-quota/../x/q.sock",
+            "/run/ctnode-quota2/q.sock",
+            "/run/ctnode-quota/a/q.sock",
+        ] {
             let mut o = dopts();
             o.socket = bad.into();
             assert!(o.validate().is_err(), "{bad}");
@@ -913,22 +1223,49 @@ mod tests {
     #[test]
     fn loop_direct_io_in_service_unit() {
         let u = service_unit_text(&dopts());
-        let pre = u.lines().find(|l| l.starts_with("ExecStartPre=-")).expect(&u);
-        assert!(pre.contains("df --output=source '/var/lib/ctnode/disk' | tail -n1") && pre.contains("/dev/loop*") && pre.contains("losetup --direct-io=on"), "{pre}");
-        assert!(pre.contains("$$dev") && !pre.replace("$$", "").contains('$'), "systemd needs $$: {pre}");
-        assert!(u.find("After=").unwrap() < u.find("ExecStartPre").unwrap() && u.find("ExecStartPre").unwrap() < u.find("ExecStart=").unwrap());
+        let pre = u
+            .lines()
+            .find(|l| l.starts_with("ExecStartPre=-"))
+            .expect(&u);
+        assert!(
+            pre.contains("df --output=source '/var/lib/ctnode/disk' | tail -n1")
+                && pre.contains("/dev/loop*")
+                && pre.contains("losetup --direct-io=on"),
+            "{pre}"
+        );
+        assert!(
+            pre.contains("$$dev") && !pre.replace("$$", "").contains('$'),
+            "systemd needs $$: {pre}"
+        );
+        assert!(
+            u.find("After=").unwrap() < u.find("ExecStartPre").unwrap()
+                && u.find("ExecStartPre").unwrap() < u.find("ExecStart=").unwrap()
+        );
         // no separate script step: enable --now / the final restart start the helper after the mount, running ExecStartPre
         // for every plan; the script carries the unit text, so it has the step too
-        assert!(disk_install_script(&dopts(), Path::new(UNIT_DIR), Path::new("/x")).contains("losetup --direct-io=on"));
+        assert!(
+            disk_install_script(&dopts(), Path::new(UNIT_DIR), Path::new("/x"))
+                .contains("losetup --direct-io=on")
+        );
     }
 
     #[test]
     fn helper_unit_is_hardened() {
         let s = service_unit_text(&dopts());
         for want in [
-            "NoNewPrivileges=yes", "ProtectSystem=strict", "ReadWritePaths=/var/lib/ctnode/disk /run/ctnode-quota", "ProtectHome=yes", "PrivateNetwork=yes",
-            "RestrictAddressFamilies=AF_UNIX", "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN", "LimitNOFILE=1024",
-            "CPUQuota=50%", "IOWeight=50", "Restart=always", "RestartSec=2", "StartLimitIntervalSec=0",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ReadWritePaths=/var/lib/ctnode/disk /run/ctnode-quota",
+            "ProtectHome=yes",
+            "PrivateNetwork=yes",
+            "RestrictAddressFamilies=AF_UNIX",
+            "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN",
+            "LimitNOFILE=1024",
+            "CPUQuota=50%",
+            "IOWeight=50",
+            "Restart=always",
+            "RestartSec=2",
+            "StartLimitIntervalSec=0",
         ] {
             assert!(s.contains(want), "{want}\n{s}");
         }
@@ -948,10 +1285,25 @@ mod tests {
         let p = t.path().join("disk-quota.conf");
         std::fs::write(&p, disk_conf_text(&o)).unwrap();
         let r = load_disk_opts(&p).unwrap();
-        assert_eq!((r.mountpoint, r.image, r.subdir, r.socket), (o.mountpoint, o.image, o.subdir, o.socket));
-        std::fs::write(&p, format!("{MARKER}\nimage=/srv/ctdisk.img\nmount=/srv/ctdisk\nsocket=/tmp/old.sock\n")).unwrap();
+        assert_eq!(
+            (r.mountpoint, r.image, r.subdir, r.socket),
+            (o.mountpoint, o.image, o.subdir, o.socket)
+        );
+        std::fs::write(
+            &p,
+            format!("{MARKER}\nimage=/srv/ctdisk.img\nmount=/srv/ctdisk\nsocket=/tmp/old.sock\n"),
+        )
+        .unwrap();
         let r = load_disk_opts(&p).unwrap();
-        assert_eq!((r.mountpoint, r.image, r.socket), ("/srv/ctdisk".into(), "/srv/ctdisk.img".into(), crate::quota_helper::DEFAULT_SOCKET.into()), "old conf with foreign socket still honored");
+        assert_eq!(
+            (r.mountpoint, r.image, r.socket),
+            (
+                "/srv/ctdisk".into(),
+                "/srv/ctdisk.img".into(),
+                crate::quota_helper::DEFAULT_SOCKET.into()
+            ),
+            "old conf with foreign socket still honored"
+        );
         std::fs::write(&p, "image=/etc/passwd\n").unwrap();
         assert!(load_disk_opts(&p).is_none(), "no marker");
         std::fs::write(&p, format!("{MARKER}\nimage=/a b\n")).unwrap();

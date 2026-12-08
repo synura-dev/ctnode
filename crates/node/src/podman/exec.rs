@@ -74,16 +74,34 @@ fn map_no_sh(e: anyhow::Error) -> anyhow::Error {
 }
 
 impl Podman {
-    async fn exec_create(&self, id: &str, cmd: &[String], workdir: Option<&str>, env: &[(String, String)]) -> Result<String> {
+    async fn exec_create(
+        &self,
+        id: &str,
+        cmd: &[String],
+        workdir: Option<&str>,
+        env: &[(String, String)],
+    ) -> Result<String> {
         let mut spec = json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "AttachStdin": false, "Tty": false});
         if let Some(w) = workdir {
             spec["WorkingDir"] = json!(w);
         }
         if !env.is_empty() {
-            spec["Env"] = json!(env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>());
+            spec["Env"] = json!(env
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>());
         }
-        let v = self.json(Method::POST, &format!("/containers/{}/exec", idp(id)?), Some(&spec)).await?;
-        v["Id"].as_str().map(str::to_string).ok_or_else(|| anyhow!("exec create: no Id"))
+        let v = self
+            .json(
+                Method::POST,
+                &format!("/containers/{}/exec", idp(id)?),
+                Some(&spec),
+            )
+            .await?;
+        v["Id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("exec create: no Id"))
     }
 
     /// Starts the session and reads the multiplexed stream, storing at most `max`
@@ -103,7 +121,11 @@ impl Podman {
         while let Some(f) = body.frame().await {
             if let Ok(d) = f?.into_data() {
                 dm.feed(&d, |k, p| {
-                    let (buf, trunc) = if k == 2 { (&mut out.stderr, &mut out.truncated) } else { (&mut out.stdout, &mut out.truncated) };
+                    let (buf, trunc) = if k == 2 {
+                        (&mut out.stderr, &mut out.truncated)
+                    } else {
+                        (&mut out.stdout, &mut out.truncated)
+                    };
                     let room = max.saturating_sub(buf.len());
                     if p.len() > room {
                         *trunc = true;
@@ -116,7 +138,9 @@ impl Podman {
     }
 
     pub(crate) async fn exec_code(&self, eid: &str) -> Result<Option<i64>> {
-        let v: Value = self.json(Method::GET, &format!("/exec/{}/json", idp(eid)?), None).await?;
+        let v: Value = self
+            .json(Method::GET, &format!("/exec/{}/json", idp(eid)?), None)
+            .await?;
         if v["Running"].as_bool() == Some(true) {
             return Ok(None);
         }
@@ -131,7 +155,8 @@ impl Podman {
     }
 
     pub(crate) async fn sh_quick(&self, id: &str, script: String) -> Result<()> {
-        self.exec_quick(id, &["/bin/sh".into(), "-c".into(), script]).await
+        self.exec_quick(id, &["/bin/sh".into(), "-c".into(), script])
+            .await
     }
 
     /// Runs argv inside the container. libpod cannot kill an exec session, so the
@@ -155,21 +180,21 @@ impl Podman {
         let mut env = env.to_vec();
         env.push(("CTNODE_EXEC".into(), n.clone()));
         let env = &env[..];
-        let mut cmd: Vec<String> = vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            WRAPPER.into(),
-            n.clone(),
-        ];
+        let mut cmd: Vec<String> = vec!["/bin/sh".into(), "-c".into(), WRAPPER.into(), n.clone()];
         cmd.extend_from_slice(argv);
-        let eid = self.exec_create(id, &cmd, workdir, env).await.map_err(map_no_sh)?;
+        let eid = self
+            .exec_create(id, &cmd, workdir, env)
+            .await
+            .map_err(map_no_sh)?;
         let mut out = ExecOut::default();
         let res = tokio::time::timeout(timeout, self.exec_stream(&eid, max_out, &mut out)).await;
         let pidf = format!("/tmp/.ctnode-{n}.pid");
         let mut failed = None;
         match res {
             Ok(Err(e)) => failed = Some(e),
-            Ok(Ok(())) => out.exit_code = within(DEADLINE, self.exec_code(&eid)).await.unwrap_or(None),
+            Ok(Ok(())) => {
+                out.exit_code = within(DEADLINE, self.exec_code(&eid)).await.unwrap_or(None)
+            }
             Err(_) => out.timed_out = true,
         }
         let timed_out = out.timed_out;
@@ -198,8 +223,14 @@ mod tests {
 
     /// Runs the real wrapper under `sh` (dash on most hosts) and `bash` when present: (exit code, stderr).
     fn run(shell: &str, nonce: &str, cmd: &str) -> (Option<i32>, String) {
-        let o = Command::new(shell).args(["-c", WRAPPER, nonce, "sh", "-c", cmd]).output().expect("spawn");
-        (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned())
+        let o = Command::new(shell)
+            .args(["-c", WRAPPER, nonce, "sh", "-c", cmd])
+            .output()
+            .expect("spawn");
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
     }
 
     fn shells() -> Vec<&'static str> {
@@ -231,8 +262,15 @@ mod tests {
         for s in shells() {
             let n = format!("t-fd-{}", s.len());
             let (c, e) = run(s, &n, "[ ! -e /proc/self/fd/3 ]");
-            assert_eq!((c, e.as_str()), (Some(0), ""), "{s}: fd 3 leaked into the command");
-            assert!(!std::path::Path::new(&format!("/tmp/.ctnode-{n}.pid")).exists(), "{s}: pid file left");
+            assert_eq!(
+                (c, e.as_str()),
+                (Some(0), ""),
+                "{s}: fd 3 leaked into the command"
+            );
+            assert!(
+                !std::path::Path::new(&format!("/tmp/.ctnode-{n}.pid")).exists(),
+                "{s}: pid file left"
+            );
         }
     }
 }

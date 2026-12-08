@@ -16,7 +16,11 @@ pub struct Embedded {
 pub fn embedded() -> Option<Embedded> {
     // GVISOR_TARBALL points at the verified copy build.rs placed in OUT_DIR (no TOCTOU with the vendor file).
     static BYTES: &[u8] = include_bytes!(env!("GVISOR_TARBALL"));
-    Some(Embedded { bytes: BYTES, version: env!("GVISOR_VERSION"), sha512: env!("GVISOR_SHA512") })
+    Some(Embedded {
+        bytes: BYTES,
+        version: env!("GVISOR_VERSION"),
+        sha512: env!("GVISOR_SHA512"),
+    })
 }
 #[cfg(not(feature = "embed-gvisor"))]
 pub fn embedded() -> Option<Embedded> {
@@ -24,7 +28,10 @@ pub fn embedded() -> Option<Embedded> {
 }
 
 fn hex512(b: &[u8]) -> String {
-    Sha512::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+    Sha512::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
 }
 
 const MANIFEST: &str = "MANIFEST";
@@ -62,9 +69,16 @@ const STALE_TMP: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Remove `*.tmp-*` siblings older than `max_age` (left by a crashed install).
 fn clean_stale_tmp(root: &Path, max_age: std::time::Duration) {
-    let Ok(rd) = std::fs::read_dir(root) else { return };
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
     for e in rd.flatten() {
-        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > max_age);
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|a| a > max_age);
         if old && e.file_name().to_string_lossy().contains(".tmp-") {
             let _ = std::fs::remove_dir_all(e.path());
         }
@@ -85,7 +99,8 @@ fn install_tmp(tmp: &Path, dest: &Path, sha512: &str) -> Result<()> {
 }
 
 fn extract(tarball: &[u8], dir: &Path, sha512: &str) -> Result<()> {
-    let dec = ruzstd::decoding::StreamingDecoder::new(tarball).map_err(|e| anyhow!("zstd: {e:?}"))?;
+    let dec =
+        ruzstd::decoding::StreamingDecoder::new(tarball).map_err(|e| anyhow!("zstd: {e:?}"))?;
     let mut ar = tar::Archive::new(dec.take(MAX_UNPACKED));
     let mut manifest = format!("tarball {sha512}\n");
     for ent in ar.entries()? {
@@ -138,17 +153,25 @@ fn extract(tarball: &[u8], dir: &Path, sha512: &str) -> Result<()> {
 
 /// Every manifest file exists with its hash and mode 0555, and the manifest matches the pin.
 fn verify_dir(dir: &Path, sha512: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) else { return false };
+    let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) else {
+        return false;
+    };
     let mut lines = text.lines();
     if lines.next() != Some(&format!("tarball {sha512}")) {
         return false;
     }
     let mut n = 0;
     for l in lines {
-        let Some((h, rel)) = l.split_once(' ') else { return false };
+        let Some((h, rel)) = l.split_once(' ') else {
+            return false;
+        };
         let p = dir.join(rel);
-        let Ok(b) = std::fs::read(&p) else { return false };
-        let Ok(md) = std::fs::metadata(&p) else { return false };
+        let Ok(b) = std::fs::read(&p) else {
+            return false;
+        };
+        let Ok(md) = std::fs::metadata(&p) else {
+            return false;
+        };
         if !hex512(&b).eq_ignore_ascii_case(h) || md.permissions().mode() & 0o777 != 0o555 {
             return false;
         }
@@ -178,7 +201,11 @@ mod tests {
             h.as_old_mut().name[..n.len()].copy_from_slice(n);
             h.set_entry_type(tar::EntryType::new(*kind));
             h.set_mode(0o755);
-            let body: &[u8] = if *kind == b'0' { content.as_bytes() } else { &[] };
+            let body: &[u8] = if *kind == b'0' {
+                content.as_bytes()
+            } else {
+                &[]
+            };
             if *kind == b'2' {
                 let c = content.as_bytes();
                 h.as_old_mut().linkname[..c.len()].copy_from_slice(c);
@@ -187,7 +214,10 @@ mod tests {
             h.set_cksum();
             b.append(&h, body).unwrap();
         }
-        let z = ruzstd::encoding::compress_to_vec(b.into_inner().unwrap().as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
+        let z = ruzstd::encoding::compress_to_vec(
+            b.into_inner().unwrap().as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
         let sha = hex512(&z);
         (z, sha)
     }
@@ -197,7 +227,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let d = ensure_extracted(t.path(), FIX, "v1", &fix_sha()).unwrap();
         assert_eq!(d, t.path().join("gvisor/v1"));
-        assert_eq!(std::fs::metadata(d.join("runsc")).unwrap().permissions().mode() & 0o777, 0o555);
+        assert_eq!(
+            std::fs::metadata(d.join("runsc"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
         assert!(d.join("gvisor-bin/x").is_file());
     }
 
@@ -205,10 +242,19 @@ mod tests {
     fn second_call_does_not_reextract() {
         let t = tempfile::tempdir().unwrap();
         let d = ensure_extracted(t.path(), FIX, "v1", &fix_sha()).unwrap();
-        let m1 = std::fs::metadata(d.join("runsc")).unwrap().modified().unwrap();
+        let m1 = std::fs::metadata(d.join("runsc"))
+            .unwrap()
+            .modified()
+            .unwrap();
         std::thread::sleep(Duration::from_millis(20));
         ensure_extracted(t.path(), FIX, "v1", &fix_sha()).unwrap();
-        assert_eq!(std::fs::metadata(d.join("runsc")).unwrap().modified().unwrap(), m1);
+        assert_eq!(
+            std::fs::metadata(d.join("runsc"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            m1
+        );
     }
 
     #[test]
@@ -234,7 +280,10 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let state = t.path().join("state");
         let (z, sha) = tarball(entries);
-        assert!(ensure_extracted(&state, &z, "v1", &sha).is_err(), "{entries:?} accepted");
+        assert!(
+            ensure_extracted(&state, &z, "v1", &sha).is_err(),
+            "{entries:?} accepted"
+        );
         // nothing left in <state>/gvisor (no tmp dir, no version dir) and nothing outside state
         assert_eq!(std::fs::read_dir(state.join("gvisor")).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 1);
@@ -258,7 +307,12 @@ mod tests {
 
     #[test]
     fn rejects_dir_symlink_before_pwn_entry() {
-        rejects(&[("runsc", b'0', "x"), ("d", b'5', ""), ("link", b'2', "d/.."), ("link/pwn", b'0', "x")]);
+        rejects(&[
+            ("runsc", b'0', "x"),
+            ("d", b'5', ""),
+            ("link", b'2', "d/.."),
+            ("link/pwn", b'0', "x"),
+        ]);
     }
 
     #[test]
@@ -290,7 +344,8 @@ mod tests {
         std::fs::create_dir_all(root.join("v1.tmp-old")).unwrap();
         std::fs::create_dir_all(root.join("v1.tmp-new")).unwrap();
         let old = std::fs::File::open(root.join("v1.tmp-old")).unwrap();
-        old.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        old.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
         ensure_extracted(t.path(), FIX, "v1", &fix_sha()).unwrap();
         assert!(!root.join("v1.tmp-old").exists());
         assert!(root.join("v1.tmp-new").exists());

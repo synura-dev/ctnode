@@ -1,7 +1,9 @@
 //! Node PTY sessions (spec 5.1/5.3): sid -> task. Each session owns its PTY stream; the table only routes ops.
 //! Backend is a trait so the logic is testable without podman. No lock is held across `.await`.
 use crate::podman::Podman;
-use ctcommon::proto::{NodeMsg, PtyEv, PtyOp, PTY_CHUNK, PTY_COLS_MAX, PTY_INPUT_MAX, PTY_ROWS_MAX, PTY_WINDOW};
+use ctcommon::proto::{
+    NodeMsg, PtyEv, PtyOp, PTY_CHUNK, PTY_COLS_MAX, PTY_INPUT_MAX, PTY_ROWS_MAX, PTY_WINDOW,
+};
 use ctcommon::RtError;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -68,9 +70,23 @@ impl PtyTable {
         Self::with_limits(backend, out, MAX_SESSIONS, GRACE)
     }
 
-    pub fn with_limits(backend: Arc<dyn PtyBackend>, out: mpsc::Sender<NodeMsg>, cap: usize, grace: Duration) -> Self {
+    pub fn with_limits(
+        backend: Arc<dyn PtyBackend>,
+        out: mpsc::Sender<NodeMsg>,
+        cap: usize,
+        grace: Duration,
+    ) -> Self {
         let (down, _) = watch::channel(false);
-        Self { inner: Arc::new(Inner { sessions: Mutex::new(HashMap::new()), down }), backend, out, cap, grace }
+        Self {
+            inner: Arc::new(Inner {
+                sessions: Mutex::new(HashMap::new()),
+                down,
+            }),
+            backend,
+            out,
+            cap,
+            grace,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -89,13 +105,29 @@ impl PtyTable {
     /// Routes one server op. Unknown sid (other than `open`) is ignored; an invalid op ends that session with an error.
     pub async fn handle(&self, sid: u64, op: PtyOp) {
         match op {
-            PtyOp::Open { id, cols, rows, max_secs } => self.open(sid, id, cols, rows, max_secs).await,
+            PtyOp::Open {
+                id,
+                cols,
+                rows,
+                max_secs,
+            } => self.open(sid, id, cols, rows, max_secs).await,
             op => {
-                let Some((tx, cancel)) = self.inner.sessions.lock().unwrap().get(&sid).map(|e| (e.tx.clone(), e.cancel.clone())) else { return };
+                let Some((tx, cancel)) = self
+                    .inner
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&sid)
+                    .map(|e| (e.tx.clone(), e.cancel.clone()))
+                else {
+                    return;
+                };
                 let cmd = match op {
                     PtyOp::Input { data } if data.len() <= PTY_INPUT_MAX => Cmd::Input(data),
                     PtyOp::Input { .. } => return self.reject(sid, &cancel, "internal"),
-                    PtyOp::Resize { cols, rows } => Cmd::Resize(cols.clamp(1, PTY_COLS_MAX), rows.clamp(1, PTY_ROWS_MAX)),
+                    PtyOp::Resize { cols, rows } => {
+                        Cmd::Resize(cols.clamp(1, PTY_COLS_MAX), rows.clamp(1, PTY_ROWS_MAX))
+                    }
                     PtyOp::Ack { bytes } => Cmd::Ack(bytes),
                     PtyOp::Close {} => return cancel.notify_one(),
                     PtyOp::Open { .. } => unreachable!(),
@@ -110,7 +142,12 @@ impl PtyTable {
 
     fn reject(&self, sid: u64, cancel: &Notify, code: &str) {
         cancel.notify_one();
-        self.ev(sid, PtyEv::Error { e: RtError::Rejected(code.into()) });
+        self.ev(
+            sid,
+            PtyEv::Error {
+                e: RtError::Rejected(code.into()),
+            },
+        );
     }
 
     /// Never blocks the caller (the loop that drains `out`) and never loses the event: on a full queue a task delivers it.
@@ -136,12 +173,23 @@ impl PtyTable {
             } else if s.len() >= self.cap || *self.inner.down.borrow() {
                 Some("limit_session")
             } else {
-                s.insert(sid, Ent { tx, cancel: cancel.clone() });
+                s.insert(
+                    sid,
+                    Ent {
+                        tx,
+                        cancel: cancel.clone(),
+                    },
+                );
                 None
             }
         };
         if let Some(code) = err {
-            return self.ev(sid, PtyEv::Error { e: RtError::Rejected(code.into()) });
+            return self.ev(
+                sid,
+                PtyEv::Error {
+                    e: RtError::Rejected(code.into()),
+                },
+            );
         }
         let task = Session {
             sid,
@@ -183,7 +231,10 @@ enum End {
 
 impl Session {
     async fn send(&self, ev: PtyEv) -> bool {
-        self.out.send(NodeMsg::Pty { sid: self.sid, ev }).await.is_ok()
+        self.out
+            .send(NodeMsg::Pty { sid: self.sid, ev })
+            .await
+            .is_ok()
     }
 
     async fn run(self, mut rx: mpsc::Receiver<Cmd>) {
@@ -203,7 +254,11 @@ impl Session {
                 return self.forget();
             }
         };
-        let PtyConn { mut reader, mut writer, ctl } = conn;
+        let PtyConn {
+            mut reader,
+            mut writer,
+            ctl,
+        } = conn;
         let mut end = End::Silent;
         let live = !*down.borrow() && !deadline.is_elapsed();
         if live && self.send(PtyEv::Opened {}).await {
@@ -265,7 +320,10 @@ impl Session {
 
 /// Podman failure -> allowlisted code (never the raw message): 404 container missing, 409 not running.
 fn map_open_err(e: &anyhow::Error) -> RtError {
-    match e.downcast_ref::<crate::podman::PodmanError>().map(|p| p.status) {
+    match e
+        .downcast_ref::<crate::podman::PodmanError>()
+        .map(|p| p.status)
+    {
         Some(404) => RtError::NotFound,
         Some(409) => RtError::Rejected("sandbox_stopped".into()),
         _ => RtError::Other("internal".into()),
@@ -299,13 +357,27 @@ impl PtyBackend for PodmanBackend {
     async fn open(&self, id: &str, cols: u16, rows: u16) -> Result<PtyConn, RtError> {
         let (id, _) = self.0.managed(id).await?; // foreign/canary/other-owner -> NotFound
         let id = id.as_str();
-        let h = self.0.podman().exec_pty(id, cols, rows, &[]).await.map_err(|e| {
-            tracing::warn!("exec_pty: {e:#}");
-            map_open_err(&e)
-        })?;
+        let h = self
+            .0
+            .podman()
+            .exec_pty(id, cols, rows, &[])
+            .await
+            .map_err(|e| {
+                tracing::warn!("exec_pty: {e:#}");
+                map_open_err(&e)
+            })?;
         let (reader, writer, eid, nonce) = h.into_parts();
-        let ctl = Arc::new(PodmanCtl { p: self.0.podman().clone(), id: id.to_string(), eid, nonce });
-        Ok(PtyConn { reader: Box::new(reader), writer: Box::new(writer), ctl })
+        let ctl = Arc::new(PodmanCtl {
+            p: self.0.podman().clone(),
+            id: id.to_string(),
+            eid,
+            nonce,
+        });
+        Ok(PtyConn {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            ctl,
+        })
     }
 }
 
@@ -351,23 +423,41 @@ mod tests {
             let (a, b) = duplex(self.pipe.unwrap_or(1 << 20));
             let (rd, wr) = tokio::io::split(a);
             self.peers.lock().unwrap().push(Peer { io: b });
-            Ok(PtyConn { reader: Box::new(rd), writer: Box::new(wr), ctl: Arc::new(FCtl(self.kills.clone(), self.resizes.clone())) })
+            Ok(PtyConn {
+                reader: Box::new(rd),
+                writer: Box::new(wr),
+                ctl: Arc::new(FCtl(self.kills.clone(), self.resizes.clone())),
+            })
         }
     }
 
-    fn setup(fake: Fake, cap: usize, grace: Duration) -> (PtyTable, Arc<Fake>, mpsc::Receiver<NodeMsg>) {
+    fn setup(
+        fake: Fake,
+        cap: usize,
+        grace: Duration,
+    ) -> (PtyTable, Arc<Fake>, mpsc::Receiver<NodeMsg>) {
         let f = Arc::new(fake);
         let (tx, rx) = mpsc::channel(1024);
         (PtyTable::with_limits(f.clone(), tx, cap, grace), f, rx)
     }
 
     fn open(id: &str, secs: u64) -> PtyOp {
-        PtyOp::Open { id: id.into(), cols: 80, rows: 24, max_secs: secs }
+        PtyOp::Open {
+            id: id.into(),
+            cols: 80,
+            rows: 24,
+            max_secs: secs,
+        }
     }
 
     async fn next(rx: &mut mpsc::Receiver<NodeMsg>) -> (u64, PtyEv) {
-        let m = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("event timeout").expect("closed");
-        let NodeMsg::Pty { sid, ev } = m else { panic!("not pty: {m:?}") };
+        let m = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("closed");
+        let NodeMsg::Pty { sid, ev } = m else {
+            panic!("not pty: {m:?}")
+        };
         (sid, ev)
     }
 
@@ -391,14 +481,24 @@ mod tests {
         t.handle(1, open("c1", 60)).await;
         assert_eq!(next(&mut rx).await, (1, PtyEv::Opened {}));
         let mut p = take_peer(&f);
-        t.handle(1, PtyOp::Input { data: b"ls\n".to_vec() }).await;
+        t.handle(
+            1,
+            PtyOp::Input {
+                data: b"ls\n".to_vec(),
+            },
+        )
+        .await;
         let mut got = [0u8; 3];
-        tokio::io::AsyncReadExt::read_exact(&mut p.io, &mut got).await.unwrap();
+        tokio::io::AsyncReadExt::read_exact(&mut p.io, &mut got)
+            .await
+            .unwrap();
         assert_eq!(&got, b"ls\n");
         p.io.write_all(&vec![7u8; PTY_CHUNK * 2 + 5]).await.unwrap();
         let mut total = 0;
         while total < PTY_CHUNK * 2 + 5 {
-            let (_, PtyEv::Output { data }) = next(&mut rx).await else { panic!() };
+            let (_, PtyEv::Output { data }) = next(&mut rx).await else {
+                panic!()
+            };
             assert!(data.len() <= PTY_CHUNK);
             total += data.len();
         }
@@ -410,18 +510,33 @@ mod tests {
         t.handle(1, open("c1", 60)).await;
         next(&mut rx).await;
         let mut p = take_peer(&f);
-        p.io.write_all(&vec![1u8; PTY_WINDOW + PTY_CHUNK * 4]).await.unwrap();
+        p.io.write_all(&vec![1u8; PTY_WINDOW + PTY_CHUNK * 4])
+            .await
+            .unwrap();
         let mut total = 0;
         while total < PTY_WINDOW {
-            let (_, PtyEv::Output { data }) = next(&mut rx).await else { panic!() };
+            let (_, PtyEv::Output { data }) = next(&mut rx).await else {
+                panic!()
+            };
             total += data.len();
         }
         assert_eq!(total, PTY_WINDOW);
         // window full: nothing more is read/sent
         tokio::time::sleep(Duration::from_millis(150)).await;
-        assert!(rx.try_recv().is_err(), "output beyond the window without ack");
-        t.handle(1, PtyOp::Ack { bytes: PTY_CHUNK as u32 }).await;
-        let (_, PtyEv::Output { data }) = next(&mut rx).await else { panic!() };
+        assert!(
+            rx.try_recv().is_err(),
+            "output beyond the window without ack"
+        );
+        t.handle(
+            1,
+            PtyOp::Ack {
+                bytes: PTY_CHUNK as u32,
+            },
+        )
+        .await;
+        let (_, PtyEv::Output { data }) = next(&mut rx).await else {
+            panic!()
+        };
         assert!(!data.is_empty());
     }
 
@@ -433,9 +548,25 @@ mod tests {
         next(&mut rx).await;
         next(&mut rx).await;
         t.handle(3, open("c", 60)).await;
-        assert_eq!(next(&mut rx).await, (3, PtyEv::Error { e: RtError::Rejected("limit_session".into()) }));
+        assert_eq!(
+            next(&mut rx).await,
+            (
+                3,
+                PtyEv::Error {
+                    e: RtError::Rejected("limit_session".into())
+                }
+            )
+        );
         t.handle(1, open("c", 60)).await;
-        assert_eq!(next(&mut rx).await, (1, PtyEv::Error { e: RtError::Rejected("internal".into()) }));
+        assert_eq!(
+            next(&mut rx).await,
+            (
+                1,
+                PtyEv::Error {
+                    e: RtError::Rejected("internal".into())
+                }
+            )
+        );
         assert_eq!(t.len(), 2);
     }
 
@@ -460,7 +591,15 @@ mod tests {
         t.close_all();
         wait_until(|| f.kills.load(Ordering::SeqCst) == 3 && t.is_empty()).await;
         t.handle(9, open("c", 60)).await;
-        assert_eq!(next(&mut rx).await, (9, PtyEv::Error { e: RtError::Rejected("limit_session".into()) }));
+        assert_eq!(
+            next(&mut rx).await,
+            (
+                9,
+                PtyEv::Error {
+                    e: RtError::Rejected("limit_session".into())
+                }
+            )
+        );
     }
 
     #[tokio::test]
@@ -478,7 +617,15 @@ mod tests {
         t.handle(1, open("c", 1)).await;
         next(&mut rx).await;
         let t0 = std::time::Instant::now();
-        assert_eq!(next(&mut rx).await, (1, PtyEv::Error { e: RtError::Rejected("max_duration".into()) }));
+        assert_eq!(
+            next(&mut rx).await,
+            (
+                1,
+                PtyEv::Error {
+                    e: RtError::Rejected("max_duration".into())
+                }
+            )
+        );
         assert!(t0.elapsed() >= Duration::from_millis(900));
         assert_eq!(f.kills.load(Ordering::SeqCst), 1);
         wait_until(|| t.is_empty()).await;
@@ -502,16 +649,48 @@ mod tests {
     #[tokio::test]
     async fn invalid_ops_are_rejected_defensively() {
         let (t, f, mut rx) = setup(Fake::default(), 32, GRACE);
-        for (cols, rows, secs, id) in [(80, 24, 0, "c"), (80, 24, u64::MAX, "c"), (80, 24, 60, "")] {
-            t.handle(5, PtyOp::Open { id: id.into(), cols, rows, max_secs: secs }).await;
-            assert_eq!(next(&mut rx).await, (5, PtyEv::Error { e: RtError::Rejected("internal".into()) }));
+        for (cols, rows, secs, id) in [(80, 24, 0, "c"), (80, 24, u64::MAX, "c"), (80, 24, 60, "")]
+        {
+            t.handle(
+                5,
+                PtyOp::Open {
+                    id: id.into(),
+                    cols,
+                    rows,
+                    max_secs: secs,
+                },
+            )
+            .await;
+            assert_eq!(
+                next(&mut rx).await,
+                (
+                    5,
+                    PtyEv::Error {
+                        e: RtError::Rejected("internal".into())
+                    }
+                )
+            );
         }
         assert!(t.is_empty());
         // oversized input ends that session
         t.handle(1, open("c", 60)).await;
         next(&mut rx).await;
-        t.handle(1, PtyOp::Input { data: vec![0; PTY_INPUT_MAX + 1] }).await;
-        assert_eq!(next(&mut rx).await, (1, PtyEv::Error { e: RtError::Rejected("internal".into()) }));
+        t.handle(
+            1,
+            PtyOp::Input {
+                data: vec![0; PTY_INPUT_MAX + 1],
+            },
+        )
+        .await;
+        assert_eq!(
+            next(&mut rx).await,
+            (
+                1,
+                PtyEv::Error {
+                    e: RtError::Rejected("internal".into())
+                }
+            )
+        );
         wait_until(|| f.kills.load(Ordering::SeqCst) == 1 && t.is_empty()).await;
         // ops for an unknown sid are ignored (no event, no panic)
         t.handle(77, PtyOp::Input { data: vec![1] }).await;
@@ -524,14 +703,28 @@ mod tests {
         let (t, f, mut rx) = setup(Fake::default(), 32, GRACE);
         t.handle(1, open("c", 60)).await;
         next(&mut rx).await;
-        t.handle(1, PtyOp::Resize { cols: 9999, rows: 0 }).await;
+        t.handle(
+            1,
+            PtyOp::Resize {
+                cols: 9999,
+                rows: 0,
+            },
+        )
+        .await;
         wait_until(|| !f.resizes.lock().unwrap().is_empty()).await;
         assert_eq!(f.resizes.lock().unwrap()[0], (500, 1));
     }
 
     #[tokio::test]
     async fn slow_open_then_drop_still_kills() {
-        let (t, f, _rx) = setup(Fake { delay: Duration::from_millis(300), ..Default::default() }, 32, GRACE);
+        let (t, f, _rx) = setup(
+            Fake {
+                delay: Duration::from_millis(300),
+                ..Default::default()
+            },
+            32,
+            GRACE,
+        );
         t.handle(1, open("c", 60)).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(t); // while backend.open is still in flight
@@ -547,44 +740,102 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         t.handle(1, open("c", 60)).await; // duplicate -> Error, queue full
         assert_eq!(next(&mut rx).await, (1, PtyEv::Opened {}));
-        assert_eq!(next(&mut rx).await, (1, PtyEv::Error { e: RtError::Rejected("internal".into()) }));
+        assert_eq!(
+            next(&mut rx).await,
+            (
+                1,
+                PtyEv::Error {
+                    e: RtError::Rejected("internal".into())
+                }
+            )
+        );
     }
 
     #[tokio::test]
     async fn full_cmd_queue_still_cancels_session() {
         // pty never drains: the writer blocks, so inputs pile up in the bounded cmd queue
-        let (t, f, mut rx) = setup(Fake { pipe: Some(1), ..Default::default() }, 32, GRACE);
+        let (t, f, mut rx) = setup(
+            Fake {
+                pipe: Some(1),
+                ..Default::default()
+            },
+            32,
+            GRACE,
+        );
         t.handle(1, open("c", 60)).await;
         next(&mut rx).await;
         for _ in 0..CMD_QUEUE + 10 {
             t.handle(1, PtyOp::Input { data: vec![1; 100] }).await;
         }
-        assert_eq!(next(&mut rx).await, (1, PtyEv::Error { e: RtError::Rejected("internal".into()) }));
+        assert_eq!(
+            next(&mut rx).await,
+            (
+                1,
+                PtyEv::Error {
+                    e: RtError::Rejected("internal".into())
+                }
+            )
+        );
         wait_until(|| f.kills.load(Ordering::SeqCst) == 1 && t.is_empty()).await;
     }
 
     #[test]
     fn open_errors_map_to_allowlisted_codes() {
         use crate::podman::PodmanError;
-        let pe = |status| anyhow::Error::new(PodmanError { status, message: "secret".into() });
+        let pe = |status| {
+            anyhow::Error::new(PodmanError {
+                status,
+                message: "secret".into(),
+            })
+        };
         assert_eq!(map_open_err(&pe(404)), RtError::NotFound);
-        assert_eq!(map_open_err(&pe(409)), RtError::Rejected("sandbox_stopped".into()));
+        assert_eq!(
+            map_open_err(&pe(409)),
+            RtError::Rejected("sandbox_stopped".into())
+        );
         assert_eq!(map_open_err(&pe(500)), RtError::Other("internal".into()));
-        assert_eq!(map_open_err(&anyhow::anyhow!("x")), RtError::Other("internal".into()));
+        assert_eq!(
+            map_open_err(&anyhow::anyhow!("x")),
+            RtError::Other("internal".into())
+        );
     }
 
     #[tokio::test]
     async fn open_dims_are_clamped_not_rejected() {
         let (t, _f, mut rx) = setup(Fake::default(), 32, GRACE);
-        t.handle(1, PtyOp::Open { id: "c".into(), cols: 9999, rows: 0, max_secs: 60 }).await;
+        t.handle(
+            1,
+            PtyOp::Open {
+                id: "c".into(),
+                cols: 9999,
+                rows: 0,
+                max_secs: 60,
+            },
+        )
+        .await;
         assert_eq!(next(&mut rx).await, (1, PtyEv::Opened {}));
     }
 
     #[tokio::test]
     async fn backend_failure_hides_detail_and_frees_slot() {
-        let (t, _f, mut rx) = setup(Fake { fail: true, ..Default::default() }, 32, GRACE);
+        let (t, _f, mut rx) = setup(
+            Fake {
+                fail: true,
+                ..Default::default()
+            },
+            32,
+            GRACE,
+        );
         t.handle(1, open("c", 60)).await;
-        assert_eq!(next(&mut rx).await, (1, PtyEv::Error { e: RtError::Other("internal".into()) }));
+        assert_eq!(
+            next(&mut rx).await,
+            (
+                1,
+                PtyEv::Error {
+                    e: RtError::Other("internal".into())
+                }
+            )
+        );
         wait_until(|| t.is_empty()).await;
     }
 }

@@ -11,7 +11,8 @@ pub const C_GVISOR: &str = "probe_gvisor_evidence";
 pub const C_USERNS: &str = "probe_userns_evidence";
 
 /// One script, KEY=value lines: guest facts used by every level's check.
-pub const EVIDENCE_SCRIPT: &str = "echo MEMTOTAL_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo); \
+pub const EVIDENCE_SCRIPT: &str =
+    "echo MEMTOTAL_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo); \
 echo NPROC=$(nproc 2>/dev/null); echo CPUINFO=$(grep -c '^processor' /proc/cpuinfo); \
 echo DMI=$(cat /sys/class/dmi/id/product_name 2>/dev/null); \
 echo SENTRY=$(dmesg 2>/dev/null | grep -ci gvisor); \
@@ -34,20 +35,42 @@ pub struct HostFacts {
 
 impl HostFacts {
     pub fn read() -> Self {
-        let rd = |p: &str| std::fs::read_to_string(p).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
-        let ln = |p: &str| std::fs::read_link(p).map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-        Self { uid_map: rd("/proc/self/uid_map"), ns_pid: ln("/proc/self/ns/pid"), ns_user: ln("/proc/self/ns/user") }
+        let rd = |p: &str| {
+            std::fs::read_to_string(p)
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let ln = |p: &str| {
+            std::fs::read_link(p)
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        Self {
+            uid_map: rd("/proc/self/uid_map"),
+            ns_pid: ln("/proc/self/ns/pid"),
+            ns_user: ln("/proc/self/ns/user"),
+        }
     }
 }
 
 fn kv<'a>(out: &'a str, key: &str) -> Option<&'a str> {
-    out.lines().rev().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('=')).map(str::trim)
+    out.lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+        .map(str::trim)
 }
 
 /// gVisor: sentry marker in guest dmesg AND no mem/cpu leak. DMI is NOT part of the level (info leak a wrapper masks, a bare runsc shows the host model).
 pub fn gvisor_ok(out: &str) -> bool {
-    let sentry = kv(out, "SENTRY").and_then(|s| s.parse::<u32>().ok()).is_some_and(|n| n > 0);
-    sentry && parse_leaks(out, criteria::MEM_LIMIT, criteria::CANARY_CPUS).iter().all(|c| *c == "leak-dmi")
+    let sentry = kv(out, "SENTRY")
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_some_and(|n| n > 0);
+    sentry
+        && parse_leaks(out, criteria::MEM_LIMIT, criteria::CANARY_CPUS)
+            .iter()
+            .all(|c| *c == "leak-dmi")
 }
 
 /// userns-container: guest uid map, pid ns and user ns all differ from the host's (non-empty = measurable).
@@ -80,11 +103,17 @@ impl<C: LevelCanary> IsolationProbe for LevelProbe<C> {
         };
         let (g, u) = (gvisor_ok(&out), userns_ok(&out, &self.host));
         match decl.isolation {
-            IsolationLevel::Gvisor if g => ProbeVerdict { codes: vec![], ..mk(Some(IsolationLevel::Gvisor), "") },
+            IsolationLevel::Gvisor if g => ProbeVerdict {
+                codes: vec![],
+                ..mk(Some(IsolationLevel::Gvisor), "")
+            },
             // declared gvisor, only userns evidence: report the lower level (registry rejects it)
             IsolationLevel::Gvisor if u => mk(Some(IsolationLevel::UsernsContainer), C_GVISOR),
             IsolationLevel::Gvisor => mk(None, C_GVISOR),
-            IsolationLevel::UsernsContainer if u || g => ProbeVerdict { codes: vec![], ..mk(Some(IsolationLevel::UsernsContainer), "") },
+            IsolationLevel::UsernsContainer if u || g => ProbeVerdict {
+                codes: vec![],
+                ..mk(Some(IsolationLevel::UsernsContainer), "")
+            },
             _ => mk(None, C_USERNS),
         }
     }
@@ -110,7 +139,10 @@ impl Exec for RealExec {
             .await
             .map_err(|_| "timeout".to_string())?
             .map_err(|e| e.to_string())?;
-        Ok((o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned()))
+        Ok((
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+        ))
     }
 }
 
@@ -127,41 +159,80 @@ pub struct PodmanCanary<E: Exec = RealExec> {
 
 impl PodmanCanary<RealExec> {
     pub fn new(prefix: Vec<String>, image: String) -> Self {
-        Self { prefix, image, exec: RealExec }
+        Self {
+            prefix,
+            image,
+            exec: RealExec,
+        }
     }
 }
 
 impl<E: Exec> PodmanCanary<E> {
     fn argv(&self, tail: &[&str]) -> Vec<String> {
-        self.prefix.iter().cloned().chain(tail.iter().map(|s| s.to_string())).collect()
+        self.prefix
+            .iter()
+            .cloned()
+            .chain(tail.iter().map(|s| s.to_string()))
+            .collect()
     }
 
     /// Args of the canary `run` (testable without podman).
     pub fn run_args(&self, name: &str, bin: &Path, script: &str) -> Vec<String> {
         let mem = criteria::MEM_LIMIT.to_string();
         let mut a = self.argv(&[
-            "run", "--rm", "--pull=never", "--name", name, "--network", "none",
-            "--cap-drop=all", "--read-only", "--security-opt", "no-new-privileges", "--pids-limit", "64",
-            "--memory", &mem, "--cpus", "1", "--runtime",
+            "run",
+            "--rm",
+            "--pull=never",
+            "--name",
+            name,
+            "--network",
+            "none",
+            "--cap-drop=all",
+            "--read-only",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            "64",
+            "--memory",
+            &mem,
+            "--cpus",
+            "1",
+            "--runtime",
         ]);
         a.push(bin.to_string_lossy().into_owned());
         a.extend([self.image.clone(), "sh".into(), "-c".into(), script.into()]);
         a
     }
 
-    pub async fn run_named(&self, name: &str, secs: u64, bin: &Path, script: &str) -> Result<String, String> {
+    pub async fn run_named(
+        &self,
+        name: &str,
+        secs: u64,
+        bin: &Path,
+        script: &str,
+    ) -> Result<String, String> {
         if self.prefix.is_empty() {
             return Err("empty podman prefix".into());
         }
-        match self.exec.exec(&self.argv(&["image", "exists", &self.image]), 30).await {
+        match self
+            .exec
+            .exec(&self.argv(&["image", "exists", &self.image]), 30)
+            .await
+        {
             Ok((Some(0), _)) => {}
             Ok((Some(1), _)) => {
-                return Err(format!("{C_IMAGE_MISSING}: run `podman pull {}` (ctnode doctor/install pulls it)", self.image));
+                return Err(format!(
+                    "{C_IMAGE_MISSING}: run `podman pull {}` (ctnode doctor/install pulls it)",
+                    self.image
+                ));
             }
             Ok((c, _)) => return Err(format!("image check exit {c:?}")),
             Err(e) => return Err(e),
         }
-        let res = self.exec.exec(&self.run_args(name, bin, script), secs).await;
+        let res = self
+            .exec
+            .exec(&self.run_args(name, bin, script), secs)
+            .await;
         let out = match res {
             Ok((Some(0), o)) => return Ok(o),
             Ok((c, _)) => Err(format!("exit {c:?}")),
@@ -176,7 +247,8 @@ impl<E: Exec> PodmanCanary<E> {
 impl<E: Exec> LevelCanary for PodmanCanary<E> {
     async fn run(&self, bin: &Path, script: &str) -> Result<String, String> {
         let name = format!("ctnode-probe-{:016x}", rand::random::<u64>());
-        self.run_named(&name, criteria::FORK_SECS, bin, script).await
+        self.run_named(&name, criteria::FORK_SECS, bin, script)
+            .await
     }
 }
 
@@ -197,14 +269,31 @@ mod tests {
     const GV: &str = "MEMTOTAL_KB=65536\nNPROC=2\nCPUINFO=2\nDMI=\nSENTRY=3\nUIDMAP=0 0 4294967295\nNSPID=pid:[4026532801]\nNSUSER=user:[4026532802]\n";
 
     fn host() -> HostFacts {
-        HostFacts { uid_map: "0 0 4294967295".into(), ns_pid: "pid:[4026531836]".into(), ns_user: "user:[4026531837]".into() }
+        HostFacts {
+            uid_map: "0 0 4294967295".into(),
+            ns_pid: "pid:[4026531836]".into(),
+            ns_user: "user:[4026531837]".into(),
+        }
     }
     fn decl(l: IsolationLevel) -> RuntimeDecl {
-        RuntimeDecl { kind: RuntimeKind::Oci, name: "r".into(), binary: "b".into(), sig: "s".into(), sha256: "x".into(),
-            args: vec![], isolation: l, caps: RuntimeCaps::default() }
+        RuntimeDecl {
+            kind: RuntimeKind::Oci,
+            name: "r".into(),
+            binary: "b".into(),
+            sig: "s".into(),
+            sha256: "x".into(),
+            args: vec![],
+            isolation: l,
+            caps: RuntimeCaps::default(),
+        }
     }
     async fn run(out: Result<String, String>, l: IsolationLevel) -> ProbeVerdict {
-        LevelProbe { canary: Fake(out), host: host() }.probe(&decl(l), Path::new("/x"), &[]).await
+        LevelProbe {
+            canary: Fake(out),
+            host: host(),
+        }
+        .probe(&decl(l), Path::new("/x"), &[])
+        .await
     }
 
     #[tokio::test]
@@ -225,8 +314,16 @@ mod tests {
     async fn no_evidence_at_all_is_none() {
         // host-identical guest: same maps/ns, host memory, no sentry
         let out = "MEMTOTAL_KB=65000000\nNPROC=16\nCPUINFO=16\nDMI=x\nSENTRY=0\nUIDMAP=0 0 4294967295\nNSPID=pid:[4026531836]\nNSUSER=user:[4026531837]\n";
-        assert_eq!(run(Ok(out.into()), IsolationLevel::Gvisor).await.verified, None);
-        assert_eq!(run(Ok(out.into()), IsolationLevel::UsernsContainer).await.verified, None);
+        assert_eq!(
+            run(Ok(out.into()), IsolationLevel::Gvisor).await.verified,
+            None
+        );
+        assert_eq!(
+            run(Ok(out.into()), IsolationLevel::UsernsContainer)
+                .await
+                .verified,
+            None
+        );
     }
 
     #[tokio::test]
@@ -239,24 +336,38 @@ mod tests {
     #[tokio::test]
     async fn bare_runsc_showing_host_dmi_is_still_gvisor() {
         let out = GV.replace("DMI=\n", "DMI=TUF Gaming\n");
-        assert_eq!(run(Ok(out), IsolationLevel::Gvisor).await.verified, Some(IsolationLevel::Gvisor));
+        assert_eq!(
+            run(Ok(out), IsolationLevel::Gvisor).await.verified,
+            Some(IsolationLevel::Gvisor)
+        );
     }
 
     #[tokio::test]
     async fn clean_resources_without_sentry_marker_is_not_gvisor() {
         let out = GV.replace("SENTRY=3", "SENTRY=0");
-        assert_ne!(run(Ok(out), IsolationLevel::Gvisor).await.verified, Some(IsolationLevel::Gvisor));
+        assert_ne!(
+            run(Ok(out), IsolationLevel::Gvisor).await.verified,
+            Some(IsolationLevel::Gvisor)
+        );
     }
 
     #[tokio::test]
     async fn userns_declared_passes_with_userns_evidence() {
-        assert_eq!(run(Ok(CRUN.into()), IsolationLevel::UsernsContainer).await.verified, Some(IsolationLevel::UsernsContainer));
+        assert_eq!(
+            run(Ok(CRUN.into()), IsolationLevel::UsernsContainer)
+                .await
+                .verified,
+            Some(IsolationLevel::UsernsContainer)
+        );
     }
 
     #[tokio::test]
     async fn microvm_unsupported_and_run_failure() {
         let v = run(Ok(GV.into()), IsolationLevel::Microvm).await;
-        assert_eq!((v.verified, v.codes), (None, vec![C_UNSUPPORTED.to_string()]));
+        assert_eq!(
+            (v.verified, v.codes),
+            (None, vec![C_UNSUPPORTED.to_string()])
+        );
         let v = run(Err("boom".into()), IsolationLevel::Gvisor).await;
         assert_eq!((v.verified, v.codes), (None, vec![C_RUN.to_string()]));
     }
@@ -284,54 +395,103 @@ mod tests {
         PodmanCanary {
             prefix: vec!["podman".into()],
             image: criteria::DEFAULT_IMAGE.into(),
-            exec: Rec { calls: Default::default(), exists, run_res },
+            exec: Rec {
+                calls: Default::default(),
+                exists,
+                run_res,
+            },
         }
     }
 
     #[test]
     fn image_is_pinned_by_digest_and_never_pulled() {
-        assert!(criteria::DEFAULT_IMAGE.contains("@sha256:") && !criteria::DEFAULT_IMAGE.contains(":1.36"));
+        assert!(
+            criteria::DEFAULT_IMAGE.contains("@sha256:")
+                && !criteria::DEFAULT_IMAGE.contains(":1.36")
+        );
         let c = canary(0, Ok((Some(0), String::new())));
         let a = c.run_args("ctnode-probe-x", Path::new("/rt"), "true");
-        for want in ["--pull=never", "--cap-drop=all", "--read-only", "no-new-privileges", "--network", "none", "--pids-limit"] {
+        for want in [
+            "--pull=never",
+            "--cap-drop=all",
+            "--read-only",
+            "no-new-privileges",
+            "--network",
+            "none",
+            "--pids-limit",
+        ] {
             assert!(a.iter().any(|x| x == want), "missing {want}: {a:?}");
         }
-        assert!(a.windows(2).any(|w| w[0] == "--name" && w[1] == "ctnode-probe-x"));
+        assert!(a
+            .windows(2)
+            .any(|w| w[0] == "--name" && w[1] == "ctnode-probe-x"));
         assert!(a.iter().any(|x| x.contains("@sha256:")));
     }
 
     #[tokio::test]
     async fn missing_image_is_clear_error_without_run() {
         let c = canary(1, Ok((Some(0), String::new())));
-        let e = c.run_named("ctnode-probe-x", 5, Path::new("/rt"), "true").await.unwrap_err();
-        assert!(e.starts_with(C_IMAGE_MISSING) && e.contains("podman pull") && e.contains("@sha256:"), "{e}");
-        assert!(!c.exec.calls.lock().unwrap().iter().any(|a| a.iter().any(|x| x == "run")));
+        let e = c
+            .run_named("ctnode-probe-x", 5, Path::new("/rt"), "true")
+            .await
+            .unwrap_err();
+        assert!(
+            e.starts_with(C_IMAGE_MISSING) && e.contains("podman pull") && e.contains("@sha256:"),
+            "{e}"
+        );
+        assert!(!c
+            .exec
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.iter().any(|x| x == "run")));
     }
 
     #[tokio::test]
     async fn timeout_or_failure_removes_named_container() {
         for r in [Err("timeout".to_string()), Ok((Some(125), String::new()))] {
             let c = canary(0, r);
-            assert!(c.run_named("ctnode-probe-x", 1, Path::new("/rt"), "true").await.is_err());
+            assert!(c
+                .run_named("ctnode-probe-x", 1, Path::new("/rt"), "true")
+                .await
+                .is_err());
             let calls = c.exec.calls.lock().unwrap();
             let last = calls.last().unwrap();
             assert_eq!(&last[last.len() - 3..], ["rm", "-f", "ctnode-probe-x"]);
         }
         // success: no rm
         let c = canary(0, Ok((Some(0), "OUT".into())));
-        assert_eq!(c.run_named("ctnode-probe-x", 1, Path::new("/rt"), "true").await.unwrap(), "OUT");
-        assert!(!c.exec.calls.lock().unwrap().iter().any(|a| a.iter().any(|x| x == "rm")));
+        assert_eq!(
+            c.run_named("ctnode-probe-x", 1, Path::new("/rt"), "true")
+                .await
+                .unwrap(),
+            "OUT"
+        );
+        assert!(!c
+            .exec
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.iter().any(|x| x == "rm")));
     }
 
     /// Real timeout (same env as `it_real_probe`): after a 1s deadline on `sleep 60` the named container must be gone.
     #[tokio::test]
     #[ignore]
     async fn it_timeout_leaves_no_container() {
-        let (Ok(pre), Ok(bin), Ok(img)) = (std::env::var("CTNODE_IT_PODMAN_PREFIX"), std::env::var("CTNODE_IT_BIN"), std::env::var("CTNODE_IT_IMAGE")) else {
+        let (Ok(pre), Ok(bin), Ok(img)) = (
+            std::env::var("CTNODE_IT_PODMAN_PREFIX"),
+            std::env::var("CTNODE_IT_BIN"),
+            std::env::var("CTNODE_IT_IMAGE"),
+        ) else {
             return;
         };
         let c = PodmanCanary::new(pre.split_whitespace().map(str::to_string).collect(), img);
-        let r = c.run_named("ctnode-probe-ittimeout", 1, Path::new(&bin), "sleep 60").await;
+        let r = c
+            .run_named("ctnode-probe-ittimeout", 1, Path::new(&bin), "sleep 60")
+            .await;
         assert_eq!(r, Err("timeout".to_string()));
     }
 
@@ -339,10 +499,18 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn it_real_probe() {
-        let (Ok(pre), Ok(bin), Ok(exp)) = (std::env::var("CTNODE_IT_PODMAN_PREFIX"), std::env::var("CTNODE_IT_BIN"), std::env::var("CTNODE_IT_EXPECT")) else {
+        let (Ok(pre), Ok(bin), Ok(exp)) = (
+            std::env::var("CTNODE_IT_PODMAN_PREFIX"),
+            std::env::var("CTNODE_IT_BIN"),
+            std::env::var("CTNODE_IT_EXPECT"),
+        ) else {
             return;
         };
-        let level: IsolationLevel = serde_json::from_str(&format!("\"{}\"", std::env::var("CTNODE_IT_DECL").unwrap_or("gvisor".into()))).unwrap();
+        let level: IsolationLevel = serde_json::from_str(&format!(
+            "\"{}\"",
+            std::env::var("CTNODE_IT_DECL").unwrap_or("gvisor".into())
+        ))
+        .unwrap();
         // host facts = the namespace podman itself runs in; in the shared IT container that is inside it (CTNODE_IT_HOST_EXEC)
         let host = match std::env::var("CTNODE_IT_HOST_EXEC") {
             Err(_) => HostFacts::read(),
@@ -352,14 +520,29 @@ mod tests {
                     "echo UIDMAP=$(tr -s ' \\t\\n' ' ' </proc/self/uid_map); echo NSPID=$(readlink /proc/self/ns/pid); echo NSUSER=$(readlink /proc/self/ns/user)"]).output().unwrap();
                 let t = String::from_utf8_lossy(&o.stdout).into_owned();
                 let g = |k| kv(&t, k).unwrap_or("").to_string();
-                HostFacts { uid_map: g("UIDMAP"), ns_pid: g("NSPID"), ns_user: g("NSUSER") }
+                HostFacts {
+                    uid_map: g("UIDMAP"),
+                    ns_pid: g("NSPID"),
+                    ns_user: g("NSUSER"),
+                }
             }
         };
         let image = std::env::var("CTNODE_IT_IMAGE").unwrap_or(criteria::DEFAULT_IMAGE.into());
-        let p = LevelProbe { canary: PodmanCanary::new(pre.split_whitespace().map(str::to_string).collect(), image), host };
+        let p = LevelProbe {
+            canary: PodmanCanary::new(pre.split_whitespace().map(str::to_string).collect(), image),
+            host,
+        };
         let v = p.probe(&decl(level), Path::new(&bin), &[]).await;
         eprintln!("IT verdict: {v:?}");
-        let got = v.verified.map(|l| serde_json::to_string(&l).unwrap().trim_matches('"').to_string()).unwrap_or("none".into());
+        let got = v
+            .verified
+            .map(|l| {
+                serde_json::to_string(&l)
+                    .unwrap()
+                    .trim_matches('"')
+                    .to_string()
+            })
+            .unwrap_or("none".into());
         assert_eq!(got, exp);
     }
 }

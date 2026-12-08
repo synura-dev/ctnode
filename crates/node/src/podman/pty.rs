@@ -30,7 +30,8 @@ impl PtyHandle {
 }
 
 /// Records the shell pid for `kill_script`, then prefers bash (spec 5.4).
-const SHELL: &str = "echo $$ >/tmp/.ctnode-$0.pid; command -v bash >/dev/null && exec bash -l || exec sh -l";
+const SHELL: &str =
+    "echo $$ >/tmp/.ctnode-$0.pid; command -v bash >/dev/null && exec bash -l || exec sh -l";
 
 fn pidf_of(nonce: &str) -> String {
     format!("/tmp/.ctnode-{nonce}.pid")
@@ -42,7 +43,11 @@ pub(crate) fn pty_spec(nonce: &str, env: &[(String, String)]) -> Result<Value> {
         return Err(anyhow!("invalid env key {k:?}"));
     }
     let mut e: Vec<String> = vec!["TERM=xterm-256color".into(), format!("CTNODE_EXEC={nonce}")];
-    e.extend(env.iter().filter(|(k, _)| k != "CTNODE_EXEC").map(|(k, v)| format!("{k}={v}")));
+    e.extend(
+        env.iter()
+            .filter(|(k, _)| k != "CTNODE_EXEC")
+            .map(|(k, v)| format!("{k}={v}")),
+    );
     Ok(json!({
         "Cmd": ["/bin/sh", "-c", SHELL, nonce],
         "Tty": true, "AttachStdin": true, "AttachStdout": true, "AttachStderr": true,
@@ -60,15 +65,33 @@ pub(crate) fn resize_path(eid: &str, cols: u16, rows: u16) -> Result<String> {
 }
 
 impl Podman {
-    pub async fn exec_pty(&self, id: &str, cols: u16, rows: u16, env: &[(String, String)]) -> Result<PtyHandle> {
+    pub async fn exec_pty(
+        &self,
+        id: &str,
+        cols: u16,
+        rows: u16,
+        env: &[(String, String)],
+    ) -> Result<PtyHandle> {
         let nonce = super::exec::nonce();
         let spec = pty_spec(&nonce, env)?;
-        let v = self.json(Method::POST, &format!("/containers/{}/exec", idp(id)?), Some(&spec)).await?;
-        let eid = v["Id"].as_str().map(str::to_string).ok_or_else(|| anyhow!("exec create: no Id"))?;
+        let v = self
+            .json(
+                Method::POST,
+                &format!("/containers/{}/exec", idp(id)?),
+                Some(&spec),
+            )
+            .await?;
+        let eid = v["Id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("exec create: no Id"))?;
         let started = async {
             within(
                 DEADLINE,
-                self.send_upgrade(&format!("/exec/{}/start", idp(&eid)?), serde_json::to_vec(&pty_start_body())?),
+                self.send_upgrade(
+                    &format!("/exec/{}/start", idp(&eid)?),
+                    serde_json::to_vec(&pty_start_body())?,
+                ),
             )
             .await
         }
@@ -82,7 +105,12 @@ impl Podman {
             }
         };
         let (reader, writer) = tokio::io::split(TokioIo::new(up));
-        let h = PtyHandle { reader, writer, eid, nonce };
+        let h = PtyHandle {
+            reader,
+            writer,
+            eid,
+            nonce,
+        };
         // initial size: the session may not be registered as running yet, so retry briefly
         for _ in 0..3 {
             if self.pty_resize(&h.eid, cols, rows).await.is_ok() {
@@ -94,7 +122,15 @@ impl Podman {
     }
 
     pub async fn pty_resize(&self, eid: &str, cols: u16, rows: u16) -> Result<()> {
-        let r = self.send(Method::POST, &resize_path(eid, cols, rows)?, None, vec![], &[]).await?;
+        let r = self
+            .send(
+                Method::POST,
+                &resize_path(eid, cols, rows)?,
+                None,
+                vec![],
+                &[],
+            )
+            .await?;
         within(DEADLINE, super::collect(r.into_body(), 4096)).await?;
         Ok(())
     }
@@ -125,7 +161,9 @@ mod tests {
         assert_eq!(s["User"], "0");
         assert_eq!(s["Tty"], true);
         assert_eq!(s["AttachStdin"], true);
-        assert!(s.get("Privileged").is_none() && s.get("CapAdd").is_none() && s.get("Mounts").is_none());
+        assert!(
+            s.get("Privileged").is_none() && s.get("CapAdd").is_none() && s.get("Mounts").is_none()
+        );
         let env = s["Env"].as_array().unwrap();
         assert!(env.contains(&json!("CTNODE_EXEC=abc")) && env.contains(&json!("LANG=C.UTF-8")));
         assert_eq!(s["Cmd"][3], "abc");
@@ -134,7 +172,10 @@ mod tests {
     #[test]
     fn caller_cannot_override_marker() {
         let s = pty_spec("abc", &[("CTNODE_EXEC".into(), "evil".into())]).unwrap();
-        assert!(!s["Env"].as_array().unwrap().contains(&json!("CTNODE_EXEC=evil")));
+        assert!(!s["Env"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("CTNODE_EXEC=evil")));
     }
 
     #[test]
@@ -153,7 +194,10 @@ mod tests {
     #[test]
     fn start_and_resize() {
         assert_eq!(pty_start_body(), json!({"Detach": false, "Tty": true}));
-        assert_eq!(resize_path("e1", 80, 24).unwrap(), "/exec/e1/resize?h=24&w=80");
+        assert_eq!(
+            resize_path("e1", 80, 24).unwrap(),
+            "/exec/e1/resize?h=24&w=80"
+        );
         assert!(resize_path("..", 1, 1).is_err());
     }
 }

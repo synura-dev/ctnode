@@ -22,7 +22,11 @@ fn default_overlay2() -> String {
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { platform: "auto".into(), overlay2: default_overlay2(), extra: vec![] }
+        Cfg {
+            platform: "auto".into(),
+            overlay2: default_overlay2(),
+            extra: vec![],
+        }
     }
 }
 
@@ -30,8 +34,20 @@ impl Default for Cfg {
 fn forbidden(flag: &str) -> bool {
     let f = flag.trim_start_matches('-');
     let (name, _) = f.split_once('=').unwrap_or((f, ""));
-    matches!(name, "net-raw" | "ignore-cgroups" | "allow-flag-override" | "debug" | "strace" | "network" | "platform" | "overlay2" | "directfs")
-        || ["host-uds", "host-fifo", "nvproxy", "tpuproxy", "TESTONLY"].iter().any(|p| name.starts_with(p))
+    matches!(
+        name,
+        "net-raw"
+            | "ignore-cgroups"
+            | "allow-flag-override"
+            | "debug"
+            | "strace"
+            | "network"
+            | "platform"
+            | "overlay2"
+            | "directfs"
+    ) || ["host-uds", "host-fifo", "nvproxy", "tpuproxy", "TESTONLY"]
+        .iter()
+        .any(|p| name.starts_with(p))
 }
 
 /// Native cgroups: runsc release-20261109.0 sets up the cgroup itself rootless (G0c); 20261123.2 cannot
@@ -50,7 +66,12 @@ pub fn runsc_argv(cfg: &Cfg, podman_args: &[String]) -> Result<Vec<String>> {
             bail!("forbidden runsc flag {e:?}");
         }
     }
-    let mut v = vec![format!("--platform={platform}"), "--network=sandbox".into(), format!("--overlay2={}", cfg.overlay2), "--directfs=false".into()];
+    let mut v = vec![
+        format!("--platform={platform}"),
+        "--network=sandbox".into(),
+        format!("--overlay2={}", cfg.overlay2),
+        "--directfs=false".into(),
+    ];
     v.extend(cfg.extra.iter().cloned());
     v.extend(podman_args.iter().cloned());
     Ok(v)
@@ -73,9 +94,32 @@ const GLOBAL_VAL: &[&str] = &["root", "log", "log-format", "debug-log", "panic-l
 /// `kill ID SIG`, `delete --force ID`; `state ID`); `--console-socket` is added for tty sandboxes.
 #[allow(clippy::type_complexity)]
 const SUBS: &[(&str, &[&str], &[&str], usize, usize)] = &[
-    ("create", &[], &["bundle", "b", "pid-file", "console-socket"], 1, 1),
+    (
+        "create",
+        &[],
+        &["bundle", "b", "pid-file", "console-socket"],
+        1,
+        1,
+    ),
     ("start", &[], &[], 1, 1),
-    ("exec", &["detach", "d", "tty", "t"], &["pid-file", "process", "p", "console-socket", "cwd", "env", "e", "user", "u", "preserve-fds"], 1, usize::MAX),
+    (
+        "exec",
+        &["detach", "d", "tty", "t"],
+        &[
+            "pid-file",
+            "process",
+            "p",
+            "console-socket",
+            "cwd",
+            "env",
+            "e",
+            "user",
+            "u",
+            "preserve-fds",
+        ],
+        1,
+        usize::MAX,
+    ),
     ("kill", &["all", "a"], &[], 1, 2),
     ("delete", &["force", "f"], &[], 1, 1),
     ("state", &[], &[], 1, 1),
@@ -95,17 +139,23 @@ pub fn check_podman_args(args: &[String]) -> Result<Cmd> {
             bail!("forbidden runsc flag from podman: {a:?}");
         }
         let name = a.trim_start_matches('-');
-        let (n, v) = name.split_once('=').map_or((name, None), |(n, v)| (n, Some(v)));
+        let (n, v) = name
+            .split_once('=')
+            .map_or((name, None), |(n, v)| (n, Some(v)));
         if GLOBAL_BOOL.contains(&n) && v.is_none() {
         } else if GLOBAL_VAL.contains(&n) {
             if v.is_none() {
-                it.next().ok_or_else(|| anyhow!("flag {a:?} needs a value"))?;
+                it.next()
+                    .ok_or_else(|| anyhow!("flag {a:?} needs a value"))?;
             }
         } else {
             bail!("runsc flag not allowed: {a:?}");
         }
     };
-    let &(_, bools, vals, min, max) = SUBS.iter().find(|s| s.0 == sub).ok_or_else(|| anyhow!("runtime subcommand not allowed: {sub:?}"))?;
+    let &(_, bools, vals, min, max) = SUBS
+        .iter()
+        .find(|s| s.0 == sub)
+        .ok_or_else(|| anyhow!("runtime subcommand not allowed: {sub:?}"))?;
     let (mut bundle, mut pos): (Option<String>, Vec<String>) = (None, vec![]);
     while let Some(a) = it.next() {
         if pos.is_empty() && a.starts_with('-') {
@@ -113,12 +163,17 @@ pub fn check_podman_args(args: &[String]) -> Result<Cmd> {
                 bail!("forbidden runsc flag from podman: {a:?}");
             }
             let name = a.trim_start_matches('-');
-            let (n, v) = name.split_once('=').map_or((name, None), |(n, v)| (n, Some(v)));
+            let (n, v) = name
+                .split_once('=')
+                .map_or((name, None), |(n, v)| (n, Some(v)));
             if bools.contains(&n) && v.is_none() {
             } else if vals.contains(&n) {
                 let val = match v {
                     Some(v) => v.to_string(),
-                    None => it.next().ok_or_else(|| anyhow!("flag {a:?} needs a value"))?.clone(),
+                    None => it
+                        .next()
+                        .ok_or_else(|| anyhow!("flag {a:?} needs a value"))?
+                        .clone(),
                 };
                 if n == "bundle" || n == "b" {
                     bundle = Some(val);
@@ -139,23 +194,32 @@ pub fn check_podman_args(args: &[String]) -> Result<Cmd> {
         bail!("{sub}: missing container id");
     }
     Ok(match sub {
-        "create" => Cmd::Create { bundle: PathBuf::from(bundle.ok_or_else(|| anyhow!("create: no --bundle"))?) },
+        "create" => Cmd::Create {
+            bundle: PathBuf::from(bundle.ok_or_else(|| anyhow!("create: no --bundle"))?),
+        },
         _ => Cmd::Other,
     })
 }
 
 pub fn drop_in_toml(path: &Path) -> Result<String> {
-    let s = path.to_str().ok_or_else(|| anyhow!("runtime path is not UTF-8"))?;
+    let s = path
+        .to_str()
+        .ok_or_else(|| anyhow!("runtime path is not UTF-8"))?;
     if s.chars().any(char::is_control) {
         bail!("runtime path contains control characters");
     }
     let p = s.replace('\\', "\\\\").replace('"', "\\\"");
-    Ok(format!("[engine.runtimes]\n{} = [\"{p}\"]\n", super::RUNTIME_NAME))
+    Ok(format!(
+        "[engine.runtimes]\n{} = [\"{p}\"]\n",
+        super::RUNTIME_NAME
+    ))
 }
 
 /// True when this process was started as `runsc-ct` (multicall by argv0).
 pub fn is_wrapper(argv0: &str) -> bool {
-    Path::new(argv0).file_name().is_some_and(|n| n == "runsc-ct")
+    Path::new(argv0)
+        .file_name()
+        .is_some_and(|n| n == "runsc-ct")
 }
 
 const DMI_PRODUCT: &str = "/sys/devices/virtual/dmi/id/product_name";
@@ -172,7 +236,11 @@ pub fn rewrite_sys_mount(config: &[u8]) -> Result<Option<Vec<u8>>> {
 
 /// Destination as path components once (drops a trailing `/`, `.`, `//`) so "/sys/" is still "/sys".
 fn norm(d: &str) -> String {
-    Path::new(d).components().collect::<PathBuf>().to_string_lossy().into_owned()
+    Path::new(d)
+        .components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// `host_dmi` = where the DMI file lives on this machine (injectable for tests).
@@ -180,13 +248,23 @@ fn rewrite_mounts(config: &[u8], host_dmi: &Path) -> Result<Option<Vec<u8>>> {
     use serde_json::json;
     let mut v: serde_json::Value = serde_json::from_slice(config).context("config.json")?;
     let mut changed = false;
-    let obj = v.as_object_mut().ok_or_else(|| anyhow!("config.json is not an object"))?;
-    let ms = obj.entry("mounts").or_insert_with(|| json!([])).as_array_mut().ok_or_else(|| anyhow!("mounts is not an array"))?;
+    let obj = v
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("config.json is not an object"))?;
+    let ms = obj
+        .entry("mounts")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("mounts is not an array"))?;
     for m in ms.iter_mut() {
         let dest = norm(m["destination"].as_str().unwrap_or(""));
         let new = match (Some(dest.as_str()), m["type"].as_str()) {
-            (Some("/sys"), t) if t != Some("sysfs") => json!({"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["ro", "nosuid", "noexec", "nodev"]}),
-            (Some("/sys/fs/cgroup"), t) if t != Some("cgroup") => json!({"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["ro", "nosuid", "noexec", "nodev"]}),
+            (Some("/sys"), t) if t != Some("sysfs") => {
+                json!({"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["ro", "nosuid", "noexec", "nodev"]})
+            }
+            (Some("/sys/fs/cgroup"), t) if t != Some("cgroup") => {
+                json!({"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["ro", "nosuid", "noexec", "nodev"]})
+            }
             _ => continue,
         };
         *m = new;
@@ -200,9 +278,16 @@ fn rewrite_mounts(config: &[u8], host_dmi: &Path) -> Result<Option<Vec<u8>>> {
             .iter()
             .find(|m| norm(m["destination"].as_str().unwrap_or("")) == "/etc/hostname")
             .and_then(|m| m["source"].as_str())
-            .and_then(|p| Path::new(p).parent().map(|d| d.join(crate::spec::DMI_EMPTY)))
+            .and_then(|p| {
+                Path::new(p)
+                    .parent()
+                    .map(|d| d.join(crate::spec::DMI_EMPTY))
+            })
             .filter(|p| p.is_file())
-            .map_or_else(|| "/dev/null".to_string(), |p| p.to_string_lossy().into_owned());
+            .map_or_else(
+                || "/dev/null".to_string(),
+                |p| p.to_string_lossy().into_owned(),
+            );
         let dmi = json!({"destination": DMI_PRODUCT, "type": "bind", "source": src, "options": ["bind", "ro"]});
         let orig = ms.clone();
         // drop mounts on the DMI path or on a parent of it (except /sys itself), then ours goes LAST (later mount wins)
@@ -213,7 +298,11 @@ fn rewrite_mounts(config: &[u8], host_dmi: &Path) -> Result<Option<Vec<u8>>> {
         ms.push(dmi);
         changed |= *ms != orig;
     }
-    Ok(if changed { Some(serde_json::to_vec(&v)?) } else { None })
+    Ok(if changed {
+        Some(serde_json::to_vec(&v)?)
+    } else {
+        None
+    })
 }
 
 /// exec `<dir of argv0>/runsc` with flags from `<dir>/flags.json`. runsc (release-20261109.0) manages
@@ -227,7 +316,8 @@ pub fn exec_wrapper() -> anyhow::Error {
             .parent()
             .filter(|p| p.is_absolute())
             .ok_or_else(|| anyhow!("runsc-ct must be run by absolute path"))?;
-        let cfg: Cfg = serde_json::from_slice(&std::fs::read(dir.join("flags.json")).context("flags.json")?)?;
+        let cfg: Cfg =
+            serde_json::from_slice(&std::fs::read(dir.join("flags.json")).context("flags.json")?)?;
         let pargs: Vec<String> = args.collect();
         let cmd = check_podman_args(&pargs)?;
         let argv = runsc_argv(&cfg, &pargs)?;
@@ -238,7 +328,12 @@ pub fn exec_wrapper() -> anyhow::Error {
                 super::write_atomic(&cfg_path, &new, 0o600).context("rewrite config.json")?;
             }
         }
-        Err(anyhow!("exec runsc: {}", std::process::Command::new(dir.join("runsc")).args(argv).exec()))
+        Err(anyhow!(
+            "exec runsc: {}",
+            std::process::Command::new(dir.join("runsc"))
+                .args(argv)
+                .exec()
+        ))
     }
     go().unwrap_err()
 }
@@ -259,10 +354,19 @@ mod tests {
     #[test]
     fn dmi_mask_skipped_when_host_has_no_dmi() {
         let cfg = br#"{"mounts":[{"destination":"/proc","type":"proc"}]}"#;
-        assert!(rewrite_mounts(cfg, Path::new("/nonexistent/dmi/product_name")).unwrap().is_none());
+        assert!(
+            rewrite_mounts(cfg, Path::new("/nonexistent/dmi/product_name"))
+                .unwrap()
+                .is_none()
+        );
         // /sys fix still applies without DMI
         let sysbind = br#"{"mounts":[{"destination":"/sys","type":"bind","source":"/sys"}]}"#;
-        let v: serde_json::Value = serde_json::from_slice(&rewrite_mounts(sysbind, Path::new("/nonexistent")).unwrap().unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(
+            &rewrite_mounts(sysbind, Path::new("/nonexistent"))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(v["mounts"].as_array().unwrap().len(), 1);
     }
 
@@ -270,26 +374,47 @@ mod tests {
     fn dmi_mask_goes_last_and_drops_parent_mounts() {
         let cfg = br#"{"mounts":[{"destination":"/sys/devices/virtual/dmi","type":"tmpfs"},{"destination":"/sys/devices","type":"bind","source":"/x"},{"destination":"/sys","type":"sysfs","source":"sysfs"},{"destination":"/x","type":"tmpfs"}]}"#;
         let v: serde_json::Value = serde_json::from_slice(&rw(cfg).unwrap().unwrap()).unwrap();
-        let dests: Vec<&str> = v["mounts"].as_array().unwrap().iter().map(|m| m["destination"].as_str().unwrap()).collect();
-        assert_eq!(dests, ["/sys", "/x", "/sys/devices/virtual/dmi/id/product_name"]);
+        let dests: Vec<&str> = v["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["destination"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            dests,
+            ["/sys", "/x", "/sys/devices/virtual/dmi/id/product_name"]
+        );
         // not-last mask (a later user mount) is moved to the end
         let cfg2 = br#"{"mounts":[{"destination":"/sys/devices/virtual/dmi/id/product_name","type":"bind","source":"/dev/null","options":["bind","ro"]},{"destination":"/x","type":"tmpfs"}]}"#;
         let v: serde_json::Value = serde_json::from_slice(&rw(cfg2).unwrap().unwrap()).unwrap();
-        assert_eq!(v["mounts"][1]["destination"], "/sys/devices/virtual/dmi/id/product_name");
+        assert_eq!(
+            v["mounts"][1]["destination"],
+            "/sys/devices/virtual/dmi/id/product_name"
+        );
     }
 
     #[test]
     fn dmi_mask_uses_per_sandbox_empty_file() {
         let d = std::env::temp_dir().join(format!("ct-dmi-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let cfg = format!(r#"{{"mounts":[{{"destination":"/etc/hostname","type":"bind","source":"{}/hostname"}}]}}"#, d.display());
+        let cfg = format!(
+            r#"{{"mounts":[{{"destination":"/etc/hostname","type":"bind","source":"{}/hostname"}}]}}"#,
+            d.display()
+        );
         let src = |c: &str| -> String {
-            let v: serde_json::Value = serde_json::from_slice(&rw(c.as_bytes()).unwrap().unwrap()).unwrap();
-            v["mounts"].as_array().unwrap().last().unwrap()["source"].as_str().unwrap().to_string()
+            let v: serde_json::Value =
+                serde_json::from_slice(&rw(c.as_bytes()).unwrap().unwrap()).unwrap();
+            v["mounts"].as_array().unwrap().last().unwrap()["source"]
+                .as_str()
+                .unwrap()
+                .to_string()
         };
         assert_eq!(src(&cfg), "/dev/null", "no empty file written: fallback");
         std::fs::write(d.join(crate::spec::DMI_EMPTY), "").unwrap();
-        assert_eq!(src(&cfg), format!("{}/{}", d.display(), crate::spec::DMI_EMPTY));
+        assert_eq!(
+            src(&cfg),
+            format!("{}/{}", d.display(), crate::spec::DMI_EMPTY)
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -300,32 +425,89 @@ mod tests {
         let m = v["mounts"].as_array().unwrap();
         assert_eq!(m[0]["type"], "sysfs");
         assert_eq!(m.len(), 2);
-        assert_eq!(m[1]["destination"], "/sys/devices/virtual/dmi/id/product_name");
+        assert_eq!(
+            m[1]["destination"],
+            "/sys/devices/virtual/dmi/id/product_name"
+        );
     }
 
     #[test]
     fn argv_fixed_flags_then_podman_args() {
         let a = runsc_argv(&Cfg::default(), &s(&["--root=/r", "create"])).unwrap();
-        assert_eq!(a, s(&["--platform=systrap", "--network=sandbox", "--overlay2=none", "--directfs=false", "--root=/r", "create"]));
-        let k = Cfg { platform: "kvm".into(), ..Cfg::default() };
+        assert_eq!(
+            a,
+            s(&[
+                "--platform=systrap",
+                "--network=sandbox",
+                "--overlay2=none",
+                "--directfs=false",
+                "--root=/r",
+                "create"
+            ])
+        );
+        let k = Cfg {
+            platform: "kvm".into(),
+            ..Cfg::default()
+        };
         assert_eq!(runsc_argv(&k, &[]).unwrap()[0], "--platform=kvm");
     }
 
     #[test]
     fn forbidden_flags_rejected() {
-        for bad in ["--directfs=true", "--directfs", "--network=host", "--net-raw", "--ignore-cgroups", "--allow-flag-override", "--host-uds=all", "--host-fifo=open", "--nvproxy=true", "--tpuproxy", "--TESTONLY-unsafe-nonroot", "--debug", "--strace"] {
-            let c = Cfg { extra: s(&[bad]), ..Cfg::default() };
+        for bad in [
+            "--directfs=true",
+            "--directfs",
+            "--network=host",
+            "--net-raw",
+            "--ignore-cgroups",
+            "--allow-flag-override",
+            "--host-uds=all",
+            "--host-fifo=open",
+            "--nvproxy=true",
+            "--tpuproxy",
+            "--TESTONLY-unsafe-nonroot",
+            "--debug",
+            "--strace",
+        ] {
+            let c = Cfg {
+                extra: s(&[bad]),
+                ..Cfg::default()
+            };
             assert!(runsc_argv(&c, &[]).is_err(), "{bad} accepted");
         }
-        assert!(runsc_argv(&Cfg { platform: "foo".into(), ..Cfg::default() }, &[]).is_err());
-        assert!(runsc_argv(&Cfg { overlay2: "--net-raw".into(), ..Cfg::default() }, &[]).is_err());
+        assert!(runsc_argv(
+            &Cfg {
+                platform: "foo".into(),
+                ..Cfg::default()
+            },
+            &[]
+        )
+        .is_err());
+        assert!(runsc_argv(
+            &Cfg {
+                overlay2: "--net-raw".into(),
+                ..Cfg::default()
+            },
+            &[]
+        )
+        .is_err());
         // --debug-log is not --debug
-        assert!(runsc_argv(&Cfg { extra: s(&["--debug-log=/x"]), ..Cfg::default() }, &[]).is_ok());
+        assert!(runsc_argv(
+            &Cfg {
+                extra: s(&["--debug-log=/x"]),
+                ..Cfg::default()
+            },
+            &[]
+        )
+        .is_ok());
     }
 
     #[test]
     fn drop_in_toml_shape() {
-        assert_eq!(drop_in_toml(Path::new("/s/gvisor/1/runsc-ct")).unwrap(), "[engine.runtimes]\nct-runsc = [\"/s/gvisor/1/runsc-ct\"]\n");
+        assert_eq!(
+            drop_in_toml(Path::new("/s/gvisor/1/runsc-ct")).unwrap(),
+            "[engine.runtimes]\nct-runsc = [\"/s/gvisor/1/runsc-ct\"]\n"
+        );
     }
 
     #[test]
@@ -356,8 +538,29 @@ mod tests {
 
     #[test]
     fn podman_args_benign_globals_pass() {
-        assert!(check_podman_args(&s(&["--root=/r", "--log=/l", "--log-format=json", "--systemd-cgroup", "create", "--bundle", "/b", "id"])).is_ok());
-        assert!(check_podman_args(&s(&["--root", "/r", "--log", "/l", "--log-format", "json", "--debug-log=/x/", "start", "id"])).is_ok());
+        assert!(check_podman_args(&s(&[
+            "--root=/r",
+            "--log=/l",
+            "--log-format=json",
+            "--systemd-cgroup",
+            "create",
+            "--bundle",
+            "/b",
+            "id"
+        ]))
+        .is_ok());
+        assert!(check_podman_args(&s(&[
+            "--root",
+            "/r",
+            "--log",
+            "/l",
+            "--log-format",
+            "json",
+            "--debug-log=/x/",
+            "start",
+            "id"
+        ]))
+        .is_ok());
         // allow-list (G2b): subcommand flags outside the list are rejected too
         assert!(check_podman_args(&s(&["create", "--net-raw"])).is_err());
     }
@@ -366,7 +569,10 @@ mod tests {
     fn sys_bind_replaced_by_sysfs() {
         let cfg = br#"{"mounts":[{"destination":"/proc","type":"proc","source":"proc"},{"destination":"/sys","type":"bind","source":"/sys","options":["rbind","ro"]}],"process":{"args":["sh"]}}"#;
         let out: serde_json::Value = serde_json::from_slice(&rw(cfg).unwrap().unwrap()).unwrap();
-        assert_eq!(out["mounts"][1], serde_json::json!({"destination":"/sys","type":"sysfs","source":"sysfs","options":["ro","nosuid","noexec","nodev"]}));
+        assert_eq!(
+            out["mounts"][1],
+            serde_json::json!({"destination":"/sys","type":"sysfs","source":"sysfs","options":["ro","nosuid","noexec","nodev"]})
+        );
         assert_eq!(out["mounts"][0]["type"], "proc");
         assert_eq!(out["process"]["args"][0], "sh");
         // already sysfs or no /sys mount: untouched
@@ -382,22 +588,32 @@ mod tests {
             let once = rw(cfg).unwrap().unwrap();
             let v: serde_json::Value = serde_json::from_slice(&once).unwrap();
             assert_eq!(v["mounts"], serde_json::json!([dmi]));
-            assert!(rw(&once).unwrap().is_none(), "second pass must change nothing");
+            assert!(
+                rw(&once).unwrap().is_none(),
+                "second pass must change nothing"
+            );
         }
         // a user-supplied mount on the same path is replaced by ours (last)
         let evil = br#"{"mounts":[{"destination":"/sys/devices/virtual/dmi/id/product_name","type":"bind","source":"/etc/passwd"},{"destination":"/x","type":"tmpfs"}]}"#;
         let v: serde_json::Value = serde_json::from_slice(&rw(evil).unwrap().unwrap()).unwrap();
-        assert_eq!(v["mounts"], serde_json::json!([{"destination":"/x","type":"tmpfs"}, dmi]));
+        assert_eq!(
+            v["mounts"],
+            serde_json::json!([{"destination":"/x","type":"tmpfs"}, dmi])
+        );
     }
 
     #[test]
     fn host_cgroup_bind_replaced_by_cgroup_mount() {
         let cfg = br#"{"mounts":[{"destination":"/sys/fs/cgroup","type":"bind","source":"/sys/fs/cgroup","options":["rbind"]},{"destination":"/sys","type":"sysfs","source":"sysfs"}]}"#;
         let out: serde_json::Value = serde_json::from_slice(&rw(cfg).unwrap().unwrap()).unwrap();
-        assert_eq!(out["mounts"][0], serde_json::json!({"destination":"/sys/fs/cgroup","type":"cgroup","source":"cgroup","options":["ro","nosuid","noexec","nodev"]}));
+        assert_eq!(
+            out["mounts"][0],
+            serde_json::json!({"destination":"/sys/fs/cgroup","type":"cgroup","source":"cgroup","options":["ro","nosuid","noexec","nodev"]})
+        );
         assert_eq!(out["mounts"][1]["type"], "sysfs");
         // a proper cgroup mount is left alone
-        let ok = br#"{"mounts":[{"destination":"/sys/fs/cgroup","type":"cgroup","source":"cgroup"}]}"#;
+        let ok =
+            br#"{"mounts":[{"destination":"/sys/fs/cgroup","type":"cgroup","source":"cgroup"}]}"#;
         let v: serde_json::Value = serde_json::from_slice(&rw(ok).unwrap().unwrap()).unwrap();
         assert_eq!(v["mounts"][0]["type"], "cgroup");
         assert_eq!(v["mounts"].as_array().unwrap().len(), 2); // + the DMI mask only
@@ -406,26 +622,60 @@ mod tests {
     #[test]
     fn cmd_extracts_create_and_delete() {
         assert_eq!(
-            check_podman_args(&s(&["create", "--bundle", "/b", "--pid-file", "/p", "id1"])).unwrap(),
-            Cmd::Create { bundle: PathBuf::from("/b") }
+            check_podman_args(&s(&["create", "--bundle", "/b", "--pid-file", "/p", "id1"]))
+                .unwrap(),
+            Cmd::Create {
+                bundle: PathBuf::from("/b")
+            }
         );
-        assert_eq!(check_podman_args(&s(&["delete", "--force", "id1"])).unwrap(), Cmd::Other);
-        assert_eq!(check_podman_args(&s(&["start", "id1"])).unwrap(), Cmd::Other);
+        assert_eq!(
+            check_podman_args(&s(&["delete", "--force", "id1"])).unwrap(),
+            Cmd::Other
+        );
+        assert_eq!(
+            check_podman_args(&s(&["start", "id1"])).unwrap(),
+            Cmd::Other
+        );
     }
 
     #[test]
     fn no_ignore_cgroups_ever_added() {
-        assert!(!runsc_argv(&Cfg::default(), &s(&["create", "x"])).unwrap().iter().any(|f| f.contains("cgroup")));
-        assert!(runsc_argv(&Cfg { extra: s(&["--ignore-cgroups"]), ..Cfg::default() }, &[]).is_err());
+        assert!(!runsc_argv(&Cfg::default(), &s(&["create", "x"]))
+            .unwrap()
+            .iter()
+            .any(|f| f.contains("cgroup")));
+        assert!(runsc_argv(
+            &Cfg {
+                extra: s(&["--ignore-cgroups"]),
+                ..Cfg::default()
+            },
+            &[]
+        )
+        .is_err());
     }
 
     #[test]
     fn allow_list_accepts_exact_podman_calls() {
         for ok in [
             &["create", "--bundle", "/b", "--pid-file", "/p", "id1"][..],
-            &["create", "--bundle=/b", "--pid-file=/p", "--console-socket", "/s", "id1"],
+            &[
+                "create",
+                "--bundle=/b",
+                "--pid-file=/p",
+                "--console-socket",
+                "/s",
+                "id1",
+            ],
             &["start", "id1"],
-            &["exec", "--pid-file", "/p", "--process", "/q", "--detach", "id1"],
+            &[
+                "exec",
+                "--pid-file",
+                "/p",
+                "--process",
+                "/q",
+                "--detach",
+                "id1",
+            ],
             &["exec", "--pid-file", "/p", "id1", "ls", "-la", "--net-raw"],
             &["kill", "id1", "15"],
             &["delete", "--force", "id1"],
@@ -443,7 +693,15 @@ mod tests {
             &["create", "--net-raw", "--bundle", "/b", "id1"],
             &["create", "--bundle", "/b", "--root", "/x", "id1"],
             &["create", "--bundle", "/b"],
-            &["create", "--bundle", "/b", "--pid-file", "/p", "id1", "extra"],
+            &[
+                "create",
+                "--bundle",
+                "/b",
+                "--pid-file",
+                "/p",
+                "id1",
+                "extra",
+            ],
             &["start", "--foo", "id1"],
             &["start"],
             &["delete", "--ignore-cgroups", "id1"],

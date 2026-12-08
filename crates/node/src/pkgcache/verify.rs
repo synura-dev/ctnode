@@ -58,14 +58,25 @@ pub fn sri_matches(sri: &str, data: &[u8]) -> Sri {
 /// Như `sri_matches` với digest sha512 đã tính sẵn (khi stream).
 pub fn sri_matches_digest(sri: &str, sha512: &[u8]) -> Sri {
     let mut any = false;
-    for b64 in sri.split_whitespace().filter_map(|t| t.strip_prefix("sha512-")) {
+    for b64 in sri
+        .split_whitespace()
+        .filter_map(|t| t.strip_prefix("sha512-"))
+    {
         any = true;
         let b64 = b64.split('?').next().unwrap_or("");
-        if base64::engine::general_purpose::STANDARD.decode(b64).map(|d| d == sha512).unwrap_or(false) {
+        if base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map(|d| d == sha512)
+            .unwrap_or(false)
+        {
             return Sri::Match;
         }
     }
-    if any { Sri::Mismatch } else { Sri::NoSha512 }
+    if any {
+        Sri::Mismatch
+    } else {
+        Sri::NoSha512
+    }
 }
 
 /// So sha256 hex (không phân biệt hoa thường).
@@ -90,7 +101,9 @@ pub fn parse_sums(text: &str) -> HashMap<String, String> {
     let mut m = HashMap::new();
     for l in text.lines() {
         let mut it = l.trim().splitn(2, char::is_whitespace);
-        let (Some(h), Some(f)) = (it.next(), it.next()) else { continue };
+        let (Some(h), Some(f)) = (it.next(), it.next()) else {
+            continue;
+        };
         let f = f.trim().trim_start_matches('*');
         if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) && !f.is_empty() {
             m.insert(f.to_string(), h.to_ascii_lowercase());
@@ -106,7 +119,10 @@ mod tests {
     fn sri512(d: &[u8]) -> String {
         let mut h = Sha512::new();
         h.update(d);
-        format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(h.finalize()))
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(h.finalize())
+        )
     }
 
     #[test]
@@ -169,6 +185,9 @@ mod tests {
         let mut h = Hasher::sha512();
         h.update(b"he");
         h.update(b"llo");
-        assert_eq!(sri_matches_digest(&sri512(b"hello"), &h.finish()), Sri::Match);
+        assert_eq!(
+            sri_matches_digest(&sri512(b"hello"), &h.finish()),
+            Sri::Match
+        );
     }
 }

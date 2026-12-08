@@ -36,17 +36,60 @@ fn profile(
 pub fn builtin() -> Vec<Profile> {
     use IsolationLevel::{Gvisor, Microvm};
     vec![
-        profile(ProfileName::Web, res(0.5, "256MiB", "1GiB"), res(2.0, "2GiB", "10GiB"), true, Egress::Allowlist, &["ct-runsc"], Gvisor),
-        profile(ProfileName::Db, res(1.0, "512MiB", "5GiB"), res(4.0, "8GiB", "50GiB"), false, Egress::None, &["ct-runsc"], Gvisor),
-        profile(ProfileName::Dev, res(1.0, "1GiB", "5GiB"), res(4.0, "8GiB", "50GiB"), true, Egress::Allowlist, &["ct-runsc"], Gvisor),
-        profile(ProfileName::Job, res(1.0, "512MiB", "2GiB"), res(4.0, "8GiB", "20GiB"), false, Egress::Allowlist, &["runsc-direct", "ct-runsc"], Gvisor),
+        profile(
+            ProfileName::Web,
+            res(0.5, "256MiB", "1GiB"),
+            res(2.0, "2GiB", "10GiB"),
+            true,
+            Egress::Allowlist,
+            &["ct-runsc"],
+            Gvisor,
+        ),
+        profile(
+            ProfileName::Db,
+            res(1.0, "512MiB", "5GiB"),
+            res(4.0, "8GiB", "50GiB"),
+            false,
+            Egress::None,
+            &["ct-runsc"],
+            Gvisor,
+        ),
+        profile(
+            ProfileName::Dev,
+            res(1.0, "1GiB", "5GiB"),
+            res(4.0, "8GiB", "50GiB"),
+            true,
+            Egress::Allowlist,
+            &["ct-runsc"],
+            Gvisor,
+        ),
+        profile(
+            ProfileName::Job,
+            res(1.0, "512MiB", "2GiB"),
+            res(4.0, "8GiB", "20GiB"),
+            false,
+            Egress::Allowlist,
+            &["runsc-direct", "ct-runsc"],
+            Gvisor,
+        ),
         // vm: D13, never runs in v0.1; values only keep the invariants (non-zero, not direct).
-        profile(ProfileName::Vm, res(1.0, "1GiB", "5GiB"), res(4.0, "8GiB", "50GiB"), false, Egress::None, &["firecracker"], Microvm),
+        profile(
+            ProfileName::Vm,
+            res(1.0, "1GiB", "5GiB"),
+            res(4.0, "8GiB", "50GiB"),
+            false,
+            Egress::None,
+            &["firecracker"],
+            Microvm,
+        ),
     ]
 }
 
 pub fn get(name: ProfileName) -> Profile {
-    builtin().into_iter().find(|p| p.name == name).expect("builtin profile")
+    builtin()
+        .into_iter()
+        .find(|p| p.name == name)
+        .expect("builtin profile")
 }
 
 /// Whether this node can serve the profile; `Err` carries a stable reason code.
@@ -100,7 +143,11 @@ mod tests {
     #[test]
     fn default_min_isolation_gvisor_except_vm() {
         for p in builtin() {
-            let want = if p.name == ProfileName::Vm { IsolationLevel::Microvm } else { IsolationLevel::Gvisor };
+            let want = if p.name == ProfileName::Vm {
+                IsolationLevel::Microvm
+            } else {
+                IsolationLevel::Gvisor
+            };
             assert_eq!(p.min_isolation, want, "{:?}", p.name);
         }
     }
@@ -109,7 +156,11 @@ mod tests {
     fn runtime_prefs_use_real_runtime_names() {
         for p in builtin().iter().filter(|p| p.name != ProfileName::Vm) {
             for n in &p.runtime_prefs {
-                assert!(["ct-runsc", "runsc-direct"].contains(&n.as_str()), "{:?} {n}", p.name);
+                assert!(
+                    ["ct-runsc", "runsc-direct"].contains(&n.as_str()),
+                    "{:?} {n}",
+                    p.name
+                );
             }
         }
     }
@@ -118,7 +169,10 @@ mod tests {
     fn vm_always_unavailable() {
         let vm = get(ProfileName::Vm);
         for kvm in [false, true] {
-            let caps = NodeCaps { kvm, ..Default::default() };
+            let caps = NodeCaps {
+                kvm,
+                ..Default::default()
+            };
             assert!(available(&vm, &caps).is_err());
         }
     }
@@ -127,7 +181,10 @@ mod tests {
     fn available_follows_kvm_for_microvm_floor() {
         let mut p = get(ProfileName::Web);
         let no = NodeCaps::default();
-        let yes = NodeCaps { kvm: true, ..Default::default() };
+        let yes = NodeCaps {
+            kvm: true,
+            ..Default::default()
+        };
         assert!(available(&p, &no).is_ok());
         p.min_isolation = IsolationLevel::Microvm;
         assert_eq!(available(&p, &no), Err("kvm_required"));

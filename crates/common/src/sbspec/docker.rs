@@ -1,9 +1,13 @@
 //! Docker run / compose parser (Task T3, SH design 5.2). Pure: `docker run ...` -> `SpecV1`,
 //! compose YAML -> `Vec<SpecV1>`. Forbidden or unsupported flags are `layer=spec` errors; nothing is
 //! dropped silently (compose: unknown harmless keys are returned as warnings).
+// reason: LayerError is the public structured-error type (spec-v1 contract); boxing it would change every public signature.
+#![allow(clippy::result_large_err)]
 use super::{Layer, LayerError, Port, Publish, Resources, SpecV1, Version, VolumeRef};
 use serde_yaml_ng::Value;
 use std::collections::BTreeMap;
+
+type ReadFile<'a> = Option<&'a dyn Fn(&str) -> Result<String, String>>;
 
 fn err(field: &str, asked: &str, reason: &str, hint: &str) -> LayerError {
     LayerError {
@@ -44,7 +48,9 @@ pub fn split_args(s: &str) -> Result<Vec<String>, LayerError> {
                     match it.next() {
                         Some('\'') => break,
                         Some(ch) => cur.push(ch),
-                        None => return Err(err("cmd", s, "spec.parse", "unterminated single quote")),
+                        None => {
+                            return Err(err("cmd", s, "spec.parse", "unterminated single quote"))
+                        }
                     }
                 }
             }
@@ -63,10 +69,19 @@ pub fn split_args(s: &str) -> Result<Vec<String>, LayerError> {
                                 cur.push('\\');
                                 cur.push(n)
                             }
-                            None => return Err(err("cmd", s, "spec.parse", "unterminated double quote")),
+                            None => {
+                                return Err(err(
+                                    "cmd",
+                                    s,
+                                    "spec.parse",
+                                    "unterminated double quote",
+                                ))
+                            }
                         },
                         Some(ch) => cur.push(ch),
-                        None => return Err(err("cmd", s, "spec.parse", "unterminated double quote")),
+                        None => {
+                            return Err(err("cmd", s, "spec.parse", "unterminated double quote"))
+                        }
                     }
                 }
             }
@@ -105,21 +120,38 @@ fn parse_port(field: &str, s: &str) -> Result<Port, LayerError> {
         None => (s, "tcp"),
     };
     if proto != "tcp" {
-        return Err(unsupported(field, s, "only tcp ports are supported (spec Port has no protocol)"));
+        return Err(unsupported(
+            field,
+            s,
+            "only tcp ports are supported (spec Port has no protocol)",
+        ));
     }
     let cont = body.rsplit(':').next().unwrap_or("");
     cont.parse::<u16>()
         .ok()
         .filter(|p| *p != 0)
-        .map(|container| Port { container, publish: Publish::Local })
-        .ok_or_else(|| unsupported(field, s, "expected [host:]container[/tcp] with a single numeric port (no ranges)"))
+        .map(|container| Port {
+            container,
+            publish: Publish::Local,
+        })
+        .ok_or_else(|| {
+            unsupported(
+                field,
+                s,
+                "expected [host:]container[/tcp] with a single numeric port (no ranges)",
+            )
+        })
 }
 
 fn parse_volume(field: &str, s: &str) -> Result<VolumeRef, LayerError> {
     let parts: Vec<&str> = s.split(':').collect();
     let src = parts[0];
     if src == "/" || src.starts_with('/') || src.starts_with('.') || src.starts_with('~') {
-        let why = if src == "/" { "mounting the host root" } else { "bind mounts need policy" };
+        let why = if src == "/" {
+            "mounting the host root"
+        } else {
+            "bind mounts need policy"
+        };
         return Err(err(
             field,
             s,
@@ -127,23 +159,46 @@ fn parse_volume(field: &str, s: &str) -> Result<VolumeRef, LayerError> {
             &format!("{why}; use a named volume `name:/path`"),
         ));
     }
-    let name_ok = src.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && src.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+    let name_ok = src
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && src.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
         && !src.contains("..");
     if !name_ok {
-        return Err(err(field, s, "forbidden", "volume name must match [a-z0-9][a-z0-9_.-]* (no `/`, `..`, `$`, `~`)"));
+        return Err(err(
+            field,
+            s,
+            "forbidden",
+            "volume name must match [a-z0-9][a-z0-9_.-]* (no `/`, `..`, `$`, `~`)",
+        ));
     }
     match parts.as_slice() {
         [name, mount] | [name, mount, "rw"] if mount.starts_with('/') && !name.is_empty() => {
-            Ok(VolumeRef { name: (*name).into(), mount: (*mount).into() })
+            Ok(VolumeRef {
+                name: (*name).into(),
+                mount: (*mount).into(),
+            })
         }
-        [_, _, opt] => Err(unsupported(field, s, &format!("volume option `{opt}` not supported (spec volumes have no mode)"))),
+        [_, _, opt] => Err(unsupported(
+            field,
+            s,
+            &format!("volume option `{opt}` not supported (spec volumes have no mode)"),
+        )),
         _ => Err(unsupported(field, s, "expected `name:/absolute/path`")),
     }
 }
 
 fn parse_memory(field: &str, s: &str) -> Result<String, LayerError> {
-    let bad = || unsupported(field, s, "expected a number with optional b|k|m|g suffix, e.g. 512m");
+    let bad = || {
+        unsupported(
+            field,
+            s,
+            "expected a number with optional b|k|m|g suffix, e.g. 512m",
+        )
+    };
     let l = s.to_ascii_lowercase();
     let l = l.strip_suffix('b').filter(|x| !x.is_empty()).unwrap_or(&l);
     let (num, unit) = match l.chars().last() {
@@ -166,23 +221,44 @@ fn parse_cpus(field: &str, s: &str) -> Result<f64, LayerError> {
 }
 
 fn valid_name(field: &str, n: &str) -> Result<(), LayerError> {
-    if (1..=40).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+    if (1..=40).contains(&n.len())
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
         Ok(())
     } else {
-        Err(err(field, n, "spec.name", "name must match [a-z0-9-]{1,40}"))
+        Err(err(
+            field,
+            n,
+            "spec.name",
+            "name must match [a-z0-9-]{1,40}",
+        ))
     }
 }
 
 fn parse_env_kv(field: &str, kv: &str) -> Result<(String, String), LayerError> {
     match kv.split_once('=') {
         Some((k, v)) if !k.is_empty() => Ok((k.into(), v.into())),
-        _ => Err(unsupported(field, kv, "use K=V; bare `-e K` would leak a host variable")),
+        _ => Err(unsupported(
+            field,
+            kv,
+            "use K=V; bare `-e K` would leak a host variable",
+        )),
     }
 }
 
-fn parse_env_file(field: &str, content: &str, env: &mut BTreeMap<String, String>) -> Result<(), LayerError> {
+fn parse_env_file(
+    field: &str,
+    content: &str,
+    env: &mut BTreeMap<String, String>,
+) -> Result<(), LayerError> {
     if content.len() > ENV_FILE_MAX {
-        return Err(err(field, "env file", "spec.parse", "env file larger than 64 KiB"));
+        return Err(err(
+            field,
+            "env file",
+            "spec.parse",
+            "env file larger than 64 KiB",
+        ));
     }
     for (i, line) in content.lines().enumerate() {
         let line = line.trim();
@@ -192,7 +268,13 @@ fn parse_env_file(field: &str, content: &str, env: &mut BTreeMap<String, String>
         // asked carries only the line number: file content may be secret
         let (k, v) = match line.split_once('=') {
             Some((k, v)) if !k.is_empty() => (k, v),
-            _ => return Err(unsupported(field, &format!("line {}", i + 1), "use K=V; bare keys would leak a host variable")),
+            _ => {
+                return Err(unsupported(
+                    field,
+                    &format!("line {}", i + 1),
+                    "use K=V; bare keys would leak a host variable",
+                ))
+            }
         };
         env.insert(k.into(), v.into());
     }
@@ -202,12 +284,36 @@ fn parse_env_file(field: &str, content: &str, env: &mut BTreeMap<String, String>
 const ENV_FILE_MAX: usize = 64 * 1024;
 
 const FORBIDDEN: &[&str] = &[
-    "privileged", "cap-add", "device", "security-opt", "userns", "ipc", "uts", "cgroupns", "cgroup-parent",
-    "volumes-from", "sysctl", "add-host", "mount", "pid", "network", "net", "runtime", "device-cgroup-rule",
+    "privileged",
+    "cap-add",
+    "device",
+    "security-opt",
+    "userns",
+    "ipc",
+    "uts",
+    "cgroupns",
+    "cgroup-parent",
+    "volumes-from",
+    "sysctl",
+    "add-host",
+    "mount",
+    "pid",
+    "network",
+    "net",
+    "runtime",
+    "device-cgroup-rule",
 ];
 const BOOL_LONG: &[&str] = &["detach", "rm", "interactive", "tty", "init"];
 const VAL_LONG: &[&str] = &[
-    "name", "env", "env-file", "publish", "volume", "cpus", "memory", "workdir", "entrypoint",
+    "name",
+    "env",
+    "env-file",
+    "publish",
+    "volume",
+    "cpus",
+    "memory",
+    "workdir",
+    "entrypoint",
 ];
 
 /// `docker run ...` -> `SpecV1`. Pure: no disk access, so `--env-file` is unsupported here.
@@ -223,10 +329,7 @@ pub fn parse_run_with(
     run_inner(cmd, Some(read_file))
 }
 
-fn run_inner(
-    cmd: &str,
-    read_file: Option<&dyn Fn(&str) -> Result<String, String>>,
-) -> Result<SpecV1, LayerError> {
+fn run_inner(cmd: &str, read_file: ReadFile<'_>) -> Result<SpecV1, LayerError> {
     let mut args = split_args(cmd)?.into_iter();
     let mut first = args.next();
     if first.as_deref() == Some("docker") {
@@ -274,23 +377,40 @@ fn run_inner(
                     'v' => "volume",
                     'm' => "memory",
                     'w' => "workdir",
-                    other => return Err(unsupported(&format!("-{other}"), &a, "flag not in the supported docker subset")),
+                    other => {
+                        return Err(unsupported(
+                            &format!("-{other}"),
+                            &a,
+                            "flag not in the supported docker subset",
+                        ))
+                    }
                 };
                 if BOOL_LONG.contains(&long) {
                     items.push((format!("-{c}"), long.into(), None));
                 } else {
                     let tail: String = chars[i + 1..].iter().collect();
-                    items.push((format!("-{c}"), long.into(), (!tail.is_empty()).then_some(tail)));
+                    items.push((
+                        format!("-{c}"),
+                        long.into(),
+                        (!tail.is_empty()).then_some(tail),
+                    ));
                     break;
                 }
             }
         }
         for (shown, long, inline) in items {
             if FORBIDDEN.contains(&long.as_str()) {
-                let val = inline.clone().or_else(|| args.peek().cloned()).unwrap_or_default();
+                let val = inline
+                    .clone()
+                    .or_else(|| args.peek().cloned())
+                    .unwrap_or_default();
                 match long.as_str() {
                     "network" | "net" | "pid" if val != "host" && !shown.is_empty() => {
-                        return Err(unsupported(&shown, &val, "only the default isolated network/pid namespace is supported"))
+                        return Err(unsupported(
+                            &shown,
+                            &val,
+                            "only the default isolated network/pid namespace is supported",
+                        ))
                     }
                     _ => return Err(forbidden(&shown, &val)),
                 }
@@ -302,7 +422,11 @@ fn run_inner(
                 continue;
             }
             if !VAL_LONG.contains(&long.as_str()) {
-                return Err(unsupported(&shown, &a, "flag not in the supported docker subset"));
+                return Err(unsupported(
+                    &shown,
+                    &a,
+                    "flag not in the supported docker subset",
+                ));
             }
             let v = match inline {
                 Some(v) => v,
@@ -321,7 +445,11 @@ fn run_inner(
                 }
                 "env-file" => {
                     let rf = read_file.ok_or_else(|| {
-                        unsupported(&shown, &v, "--env-file needs local CLI reader; pass -e K=V instead")
+                        unsupported(
+                            &shown,
+                            &v,
+                            "--env-file needs local CLI reader; pass -e K=V instead",
+                        )
                     })?;
                     let c = rf(&v).map_err(|e| err(&shown, &v, "spec.parse", &e))?;
                     parse_env_file(&shown, &c, &mut env)?;
@@ -332,10 +460,14 @@ fn run_inner(
                 "memory" => res.memory = Some(parse_memory(&shown, &v)?),
                 "workdir" => {
                     // shortcut: rejected on purpose; SpecV1.dir means the host project dir, not the container cwd.
-                    return Err(unsupported(&shown, &v, "spec v1 has no workdir; set it in the image or wrap cmd in `sh -c 'cd ..'`"))
+                    return Err(unsupported(&shown, &v, "spec v1 has no workdir; set it in the image or wrap cmd in `sh -c 'cd ..'`"));
                 }
                 "entrypoint" if v.is_empty() => {
-                    return Err(unsupported(&shown, &v, "clearing the image entrypoint is not supported"))
+                    return Err(unsupported(
+                        &shown,
+                        &v,
+                        "clearing the image entrypoint is not supported",
+                    ))
                 }
                 "entrypoint" => entrypoint = Some(v),
                 _ => unreachable!(),
@@ -371,11 +503,41 @@ pub fn parse_compose(yaml: &str) -> Result<Vec<SpecV1>, LayerError> {
 }
 
 const C_FORBIDDEN: &[&str] = &[
-    "privileged", "cap_add", "devices", "security_opt", "pid", "network_mode", "ipc", "userns_mode", "uts",
-    "cgroup_parent", "volumes_from", "sysctls", "runtime", "extra_hosts", "device_cgroup_rules", "cgroup",
+    "privileged",
+    "cap_add",
+    "devices",
+    "security_opt",
+    "pid",
+    "network_mode",
+    "ipc",
+    "userns_mode",
+    "uts",
+    "cgroup_parent",
+    "volumes_from",
+    "sysctls",
+    "runtime",
+    "extra_hosts",
+    "device_cgroup_rules",
+    "cgroup",
 ];
-const C_UNSUPPORTED: &[&str] = &["build", "depends_on", "networks", "working_dir", "user", "env_file", "entrypoint"];
-const C_HANDLED: &[&str] = &["image", "command", "environment", "ports", "volumes", "deploy", "container_name"];
+const C_UNSUPPORTED: &[&str] = &[
+    "build",
+    "depends_on",
+    "networks",
+    "working_dir",
+    "user",
+    "env_file",
+    "entrypoint",
+];
+const C_HANDLED: &[&str] = &[
+    "image",
+    "command",
+    "environment",
+    "ports",
+    "volumes",
+    "deploy",
+    "container_name",
+];
 
 fn scalar(v: &Value) -> Option<String> {
     match v {
@@ -387,17 +549,26 @@ fn scalar(v: &Value) -> Option<String> {
 }
 
 fn seq<'a>(field: &str, v: &'a Value) -> Result<&'a Vec<Value>, LayerError> {
-    v.as_sequence().ok_or_else(|| err(field, "", "spec.parse", "expected a list"))
+    v.as_sequence()
+        .ok_or_else(|| err(field, "", "spec.parse", "expected a list"))
 }
 
 /// Compose -> specs plus warnings for harmless keys that were ignored.
 pub fn parse_compose_warn(yaml: &str) -> Result<(Vec<SpecV1>, Vec<String>), LayerError> {
-    let doc: Value = serde_yaml_ng::from_str(yaml).map_err(|e| err("", "", "spec.parse", &e.to_string()))?;
+    let doc: Value =
+        serde_yaml_ng::from_str(yaml).map_err(|e| err("", "", "spec.parse", &e.to_string()))?;
     let services = doc
         .get("services")
         .and_then(Value::as_mapping)
         .filter(|m| !m.is_empty())
-        .ok_or_else(|| err("services", "", "spec.parse", "compose needs a non-empty `services` map"))?;
+        .ok_or_else(|| {
+            err(
+                "services",
+                "",
+                "spec.parse",
+                "compose needs a non-empty `services` map",
+            )
+        })?;
     let mut warns = vec![];
     if let Some(m) = doc.as_mapping() {
         for k in m.keys().filter_map(Value::as_str) {
@@ -409,7 +580,10 @@ pub fn parse_compose_warn(yaml: &str) -> Result<(Vec<SpecV1>, Vec<String>), Laye
     if let Some(vm) = doc.get("volumes").and_then(Value::as_mapping) {
         for (vk, vv) in vm {
             if vv.get("driver_opts").is_some() {
-                return Err(forbidden(&format!("volumes.{}.driver_opts", scalar(vk).unwrap_or_default()), "driver_opts"));
+                return Err(forbidden(
+                    &format!("volumes.{}.driver_opts", scalar(vk).unwrap_or_default()),
+                    "driver_opts",
+                ));
             }
         }
     }
@@ -418,9 +592,14 @@ pub fn parse_compose_warn(yaml: &str) -> Result<(Vec<SpecV1>, Vec<String>), Laye
         let sname = scalar(sk).unwrap_or_default();
         let f = |k: &str| format!("services.{sname}.{k}");
         valid_name(&format!("services.{sname}"), &sname)?;
-        let m = sv
-            .as_mapping()
-            .ok_or_else(|| err(&format!("services.{sname}"), "", "spec.parse", "service must be a map"))?;
+        let m = sv.as_mapping().ok_or_else(|| {
+            err(
+                &format!("services.{sname}"),
+                "",
+                "spec.parse",
+                "service must be a map",
+            )
+        })?;
         for (k, v) in m {
             let k = k.as_str().unwrap_or("");
             let danger = match k {
@@ -433,7 +612,11 @@ pub fn parse_compose_warn(yaml: &str) -> Result<(Vec<SpecV1>, Vec<String>), Laye
                 return Err(forbidden(&f(k), &scalar(v).unwrap_or_default()));
             }
             if C_UNSUPPORTED.contains(&k) {
-                return Err(unsupported(&f(k), "", "not part of the supported compose subset (SH 5.2)"));
+                return Err(unsupported(
+                    &f(k),
+                    "",
+                    "not part of the supported compose subset (SH 5.2)",
+                ));
             }
             // harmless-but-ignored (e.g. `privileged: false`, empty `pid`) still surfaces as a warning
             if !C_HANDLED.contains(&k) {
@@ -457,7 +640,16 @@ pub fn parse_compose_warn(yaml: &str) -> Result<(Vec<SpecV1>, Vec<String>), Laye
             Some(v) => Some(
                 seq(&f("command"), v)?
                     .iter()
-                    .map(|x| scalar(x).ok_or_else(|| err(&f("command"), "", "spec.parse", "command items must be scalars")))
+                    .map(|x| {
+                        scalar(x).ok_or_else(|| {
+                            err(
+                                &f("command"),
+                                "",
+                                "spec.parse",
+                                "command items must be scalars",
+                            )
+                        })
+                    })
                     .collect::<Result<_, _>>()?,
             ),
         };
@@ -467,8 +659,13 @@ pub fn parse_compose_warn(yaml: &str) -> Result<(Vec<SpecV1>, Vec<String>), Laye
             Some(Value::Mapping(em)) => {
                 for (k, v) in em {
                     let k = scalar(k).unwrap_or_default();
-                    let v = scalar(v)
-                        .ok_or_else(|| unsupported(&f("environment"), &k, "use K: value; empty values would leak host variables"))?;
+                    let v = scalar(v).ok_or_else(|| {
+                        unsupported(
+                            &f("environment"),
+                            &k,
+                            "use K: value; empty values would leak host variables",
+                        )
+                    })?;
                     env.insert(k, v);
                 }
             }
@@ -484,7 +681,10 @@ pub fn parse_compose_warn(yaml: &str) -> Result<(Vec<SpecV1>, Vec<String>), Laye
             for p in seq(&f("ports"), v)? {
                 ports.push(match p {
                     Value::Mapping(_) => {
-                        let proto = p.get("protocol").and_then(scalar).unwrap_or_else(|| "tcp".into());
+                        let proto = p
+                            .get("protocol")
+                            .and_then(scalar)
+                            .unwrap_or_else(|| "tcp".into());
                         let t = p.get("target").and_then(scalar).unwrap_or_default();
                         parse_port(&f("ports"), &format!("{t}/{proto}"))?
                     }
@@ -497,14 +697,23 @@ pub fn parse_compose_warn(yaml: &str) -> Result<(Vec<SpecV1>, Vec<String>), Laye
             for p in seq(&f("volumes"), v)? {
                 volumes.push(match p {
                     Value::Mapping(_) => {
-                        let ty = p.get("type").and_then(scalar).unwrap_or_else(|| "volume".into());
+                        let ty = p
+                            .get("type")
+                            .and_then(scalar)
+                            .unwrap_or_else(|| "volume".into());
                         let src = p.get("source").and_then(scalar).unwrap_or_default();
                         let tgt = p.get("target").and_then(scalar).unwrap_or_default();
                         if ty != "volume" {
                             return Err(forbidden(&f("volumes"), &format!("type={ty}")));
                         }
-                        if p.get("read_only").is_some_and(|r| scalar(r).as_deref() != Some("false")) {
-                            return Err(unsupported(&f("volumes"), "read_only", "spec volumes have no mode"));
+                        if p.get("read_only")
+                            .is_some_and(|r| scalar(r).as_deref() != Some("false"))
+                        {
+                            return Err(unsupported(
+                                &f("volumes"),
+                                "read_only",
+                                "spec volumes have no mode",
+                            ));
                         }
                         parse_volume(&f("volumes"), &format!("{src}:{tgt}"))?
                     }
@@ -512,7 +721,10 @@ pub fn parse_compose_warn(yaml: &str) -> Result<(Vec<SpecV1>, Vec<String>), Laye
                 });
             }
         }
-        let lim = sv.get("deploy").and_then(|d| d.get("resources")).and_then(|r| r.get("limits"));
+        let lim = sv
+            .get("deploy")
+            .and_then(|d| d.get("resources"))
+            .and_then(|r| r.get("limits"));
         let mut res = Resources::default();
         if let Some(l) = lim {
             if let Some(c) = l.get("cpus").and_then(scalar) {
@@ -562,7 +774,10 @@ mod tests {
     #[test]
     fn docker_without_docker_prefix_and_container_form() {
         assert_eq!(run("run alpine").image.as_deref(), Some("alpine"));
-        assert_eq!(run("docker container run alpine").image.as_deref(), Some("alpine"));
+        assert_eq!(
+            run("docker container run alpine").image.as_deref(),
+            Some("alpine")
+        );
     }
 
     #[test]
@@ -639,14 +854,26 @@ mod tests {
     #[test]
     fn docker_named_volume_ok() {
         let s = run("docker run -v data:/var/lib/x nginx");
-        assert_eq!(s.volumes, vec![VolumeRef { name: "data".into(), mount: "/var/lib/x".into() }]);
+        assert_eq!(
+            s.volumes,
+            vec![VolumeRef {
+                name: "data".into(),
+                mount: "/var/lib/x".into()
+            }]
+        );
     }
 
     #[test]
     fn docker_volume_root_bind_forbidden() {
         let e = bad("docker run -v /:/host nginx");
-        assert_eq!((e.field.as_str(), e.reason.as_str(), e.layer), ("-v", "forbidden", Layer::Spec));
-        assert_eq!(bad("docker run --volume=/etc:/e:ro nginx").reason, "forbidden");
+        assert_eq!(
+            (e.field.as_str(), e.reason.as_str(), e.layer),
+            ("-v", "forbidden", Layer::Spec)
+        );
+        assert_eq!(
+            bad("docker run --volume=/etc:/e:ro nginx").reason,
+            "forbidden"
+        );
         assert_eq!(bad("docker run -v ./d:/d nginx").reason, "forbidden");
     }
 
@@ -675,7 +902,10 @@ mod tests {
             ("docker run --network=host nginx", "--network"),
             ("docker run --net host nginx", "--net"),
             ("docker run --device /dev/kvm nginx", "--device"),
-            ("docker run --security-opt seccomp=unconfined nginx", "--security-opt"),
+            (
+                "docker run --security-opt seccomp=unconfined nginx",
+                "--security-opt",
+            ),
             ("docker run --userns=host nginx", "--userns"),
         ] {
             let e = bad(cmd);
@@ -690,7 +920,10 @@ mod tests {
     #[test]
     fn docker_network_non_host_is_unsupported_not_forbidden() {
         let e = bad("docker run --network=mynet nginx");
-        assert_eq!((e.field.as_str(), e.reason.as_str()), ("--network", "unsupported"));
+        assert_eq!(
+            (e.field.as_str(), e.reason.as_str()),
+            ("--network", "unsupported")
+        );
     }
 
     #[test]
@@ -708,8 +941,12 @@ mod tests {
 
     #[test]
     fn docker_cmd_quoting_and_line_continuation() {
-        let s = run("docker run -d \\\n  -p 80:80 \\\n  alpine sh -c 'echo \"hi there\" && sleep 1'");
-        assert_eq!(s.cmd.unwrap(), vec!["sh", "-c", "echo \"hi there\" && sleep 1"]);
+        let s =
+            run("docker run -d \\\n  -p 80:80 \\\n  alpine sh -c 'echo \"hi there\" && sleep 1'");
+        assert_eq!(
+            s.cmd.unwrap(),
+            vec!["sh", "-c", "echo \"hi there\" && sleep 1"]
+        );
     }
 
     #[test]
@@ -769,8 +1006,14 @@ services:
         let w = &v[0];
         assert_eq!(w.name.as_deref(), Some("web"));
         assert_eq!(w.env.get("B").unwrap(), "2");
-        assert_eq!(w.ports.iter().map(|p| p.container).collect::<Vec<_>>(), vec![80, 9000]);
-        assert_eq!(w.resources.as_ref().unwrap().memory.as_deref(), Some("256MiB"));
+        assert_eq!(
+            w.ports.iter().map(|p| p.container).collect::<Vec<_>>(),
+            vec![80, 9000]
+        );
+        assert_eq!(
+            w.resources.as_ref().unwrap().memory.as_deref(),
+            Some("256MiB")
+        );
         assert_eq!(w.resources.as_ref().unwrap().cpus, Some(0.5));
         assert_eq!(w.volumes.len(), 1);
         let k = &v[1];
@@ -801,8 +1044,12 @@ services:
 
     #[test]
     fn docker_compose_bind_volume_forbidden() {
-        let e = parse_compose("services:\n  a:\n    image: x\n    volumes: ['/:/host']\n").unwrap_err();
-        assert_eq!((e.field.as_str(), e.reason.as_str()), ("services.a.volumes", "forbidden"));
+        let e =
+            parse_compose("services:\n  a:\n    image: x\n    volumes: ['/:/host']\n").unwrap_err();
+        assert_eq!(
+            (e.field.as_str(), e.reason.as_str()),
+            ("services.a.volumes", "forbidden")
+        );
         let e = parse_compose("services:\n  a:\n    image: x\n    volumes:\n      - {type: bind, source: /etc, target: /e}\n").unwrap_err();
         assert_eq!(e.reason, "forbidden");
     }
@@ -811,29 +1058,66 @@ services:
     fn docker_compose_unsupported_and_warnings() {
         let e = parse_compose("services:\n  a:\n    image: x\n    depends_on: [b]\n").unwrap_err();
         assert_eq!(e.field, "services.a.depends_on");
-        assert_eq!(parse_compose("services:\n  a:\n    build: .\n").unwrap_err().field, "services.a.build");
-        let (_, w) = parse_compose_warn("services:\n  a:\n    image: x\n    restart: always\n    labels: {a: b}\n").unwrap();
+        assert_eq!(
+            parse_compose("services:\n  a:\n    build: .\n")
+                .unwrap_err()
+                .field,
+            "services.a.build"
+        );
+        let (_, w) = parse_compose_warn(
+            "services:\n  a:\n    image: x\n    restart: always\n    labels: {a: b}\n",
+        )
+        .unwrap();
         assert_eq!(w.len(), 2);
     }
 
     #[test]
     fn docker_compose_structural_errors() {
-        assert_eq!(parse_compose("version: '3'\n").unwrap_err().field, "services");
-        assert_eq!(parse_compose("services:\n  a:\n    command: x\n").unwrap_err().field, "services.a.image");
-        assert_eq!(parse_compose("services:\n  A_b:\n    image: x\n").unwrap_err().reason, "spec.name");
-        assert_eq!(parse_compose("services:\n  a:\n    image: x\n    environment:\n      K:\n").unwrap_err().reason, "unsupported");
+        assert_eq!(
+            parse_compose("version: '3'\n").unwrap_err().field,
+            "services"
+        );
+        assert_eq!(
+            parse_compose("services:\n  a:\n    command: x\n")
+                .unwrap_err()
+                .field,
+            "services.a.image"
+        );
+        assert_eq!(
+            parse_compose("services:\n  A_b:\n    image: x\n")
+                .unwrap_err()
+                .reason,
+            "spec.name"
+        );
+        assert_eq!(
+            parse_compose("services:\n  a:\n    image: x\n    environment:\n      K:\n")
+                .unwrap_err()
+                .reason,
+            "unsupported"
+        );
     }
 
     #[test]
     fn docker_review_round_fixes() {
         // compose pid: any non-empty value is forbidden
         for v in ["host", "service:x", "container:x"] {
-            let e = parse_compose(&format!("services:\n  a:\n    image: x\n    pid: {v}\n")).unwrap_err();
-            assert_eq!((e.field.as_str(), e.reason.as_str()), ("services.a.pid", "forbidden"), "{v}");
+            let e = parse_compose(&format!("services:\n  a:\n    image: x\n    pid: {v}\n"))
+                .unwrap_err();
+            assert_eq!(
+                (e.field.as_str(), e.reason.as_str()),
+                ("services.a.pid", "forbidden"),
+                "{v}"
+            );
         }
         // compose runtime / extra_hosts / device_cgroup_rules / cgroup: error
-        for line in ["runtime: runc", "extra_hosts: ['a:1.1.1.1']", "device_cgroup_rules: ['c 1:3 mr']", "cgroup: host"] {
-            let e = parse_compose(&format!("services:\n  a:\n    image: x\n    {line}\n")).unwrap_err();
+        for line in [
+            "runtime: runc",
+            "extra_hosts: ['a:1.1.1.1']",
+            "device_cgroup_rules: ['c 1:3 mr']",
+            "cgroup: host",
+        ] {
+            let e =
+                parse_compose(&format!("services:\n  a:\n    image: x\n    {line}\n")).unwrap_err();
             assert_eq!(e.reason, "forbidden", "{line}");
         }
         // parse_run never reads disk
@@ -841,16 +1125,31 @@ services:
         assert_eq!(e.reason, "unsupported");
         assert!(e.hint.contains("needs local CLI reader"));
         // env-file errors never echo file content; size is capped
-        let e = parse_run_with("docker run --env-file x nginx", &|_| Ok("SECRETVALUE\n".into())).unwrap_err();
-        assert!(!e.asked.contains("SECRETVALUE") && e.asked.contains("line 1"), "{}", e.asked);
+        let e = parse_run_with("docker run --env-file x nginx", &|_| {
+            Ok("SECRETVALUE\n".into())
+        })
+        .unwrap_err();
+        assert!(
+            !e.asked.contains("SECRETVALUE") && e.asked.contains("line 1"),
+            "{}",
+            e.asked
+        );
         let big = "A=1\n".repeat(20_000);
         assert!(parse_run_with("docker run --env-file x nginx", &|_| Ok(big.clone())).is_err());
         // volume names
-        for v in ["a/b:/d", "..:/d", "$HOME:/d", "~x:/d", "A:/d", "-x:/d", ":/d"] {
-            assert!(parse_run_with(&format!("docker run -v {v} nginx"), &|_| Err(String::new())).is_err(), "{v}");
+        for v in [
+            "a/b:/d", "..:/d", "$HOME:/d", "~x:/d", "A:/d", "-x:/d", ":/d",
+        ] {
+            assert!(
+                parse_run_with(&format!("docker run -v {v} nginx"), &|_| Err(String::new()))
+                    .is_err(),
+                "{v}"
+            );
         }
         assert!(parse_compose("services:\n  a:\n    image: x\n    volumes: ['a/b:/d']\n").is_err());
-        assert!(parse_run_with("docker run -v my_vol.1-x:/d nginx", &|_| Err(String::new())).is_ok());
+        assert!(
+            parse_run_with("docker run -v my_vol.1-x:/d nginx", &|_| Err(String::new())).is_ok()
+        );
         // memory zero
         assert!(parse_run("docker run -m 0 nginx").is_err());
         assert!(parse_run("docker run -m 0B nginx").is_err());
@@ -862,7 +1161,13 @@ services:
         let y = "services:\n  a:\n    image: x\n    volumes:\n      - {type: volume, source: v, target: /d, read_only: true}\n";
         assert!(parse_compose(y).is_err());
         // entrypoint: one element as in Docker; empty unsupported
-        assert_eq!(run("docker run --entrypoint 'a b' alpine x").cmd.unwrap(), vec!["a b", "x"]);
-        assert_eq!(bad("docker run --entrypoint '' alpine").reason, "unsupported");
+        assert_eq!(
+            run("docker run --entrypoint 'a b' alpine x").cmd.unwrap(),
+            vec!["a b", "x"]
+        );
+        assert_eq!(
+            bad("docker run --entrypoint '' alpine").reason,
+            "unsupported"
+        );
     }
 }

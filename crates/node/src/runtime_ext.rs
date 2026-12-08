@@ -1,7 +1,9 @@
 //! RuntimeRegistry (Task R1): load `[runtime]` of an extension manifest, verify, copy, probe, register.
 //! Fail closed: bad sig/sha/args or a failed probe means the runtime is NOT registered (never downgraded).
 use crate::ext_host::verify_bytes_signature;
-use ctcommon::isolation::{IsolationLevel, IsolationProbe, RuntimeDecl, RuntimeKind, RUNTIME_KIND_UNSUPPORTED};
+use ctcommon::isolation::{
+    IsolationLevel, IsolationProbe, RuntimeDecl, RuntimeKind, RUNTIME_KIND_UNSUPPORTED,
+};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -21,10 +23,12 @@ pub const ALLOWED_PLATFORMS: &[&str] = &["systrap", "kvm", "ptrace"];
 
 /// Returns the first arg outside the whitelist, if any.
 pub fn forbidden_arg(args: &[String]) -> Option<&str> {
-    args.iter().map(String::as_str).find(|a| match a.strip_prefix("--platform=") {
-        Some(v) => !ALLOWED_PLATFORMS.contains(&v),
-        None => true,
-    })
+    args.iter()
+        .map(String::as_str)
+        .find(|a| match a.strip_prefix("--platform=") {
+            Some(v) => !ALLOWED_PLATFORMS.contains(&v),
+            None => true,
+        })
 }
 
 /// A runtime that passed load + probe.
@@ -54,7 +58,10 @@ impl RuntimeRegistry {
     }
     /// Highest verified level (runtime name, level), if any.
     pub fn best(&self) -> Option<(String, IsolationLevel)> {
-        self.runtimes.iter().max_by_key(|r| r.verified).map(|r| (r.name.clone(), r.verified))
+        self.runtimes
+            .iter()
+            .max_by_key(|r| r.verified)
+            .map(|r| (r.name.clone(), r.verified))
     }
 
     /// Load one runtime declared by an extension living in `ext_dir`.
@@ -69,7 +76,8 @@ impl RuntimeRegistry {
         state_dir: &Path,
         probe: &dyn IsolationProbe,
     ) -> Result<(), String> {
-        self.load_from("", decl, ext_dir, trusted_keys, state_dir, probe).await
+        self.load_from("", decl, ext_dir, trusted_keys, state_dir, probe)
+            .await
     }
 
     /// `load` with the name of the extension that declared the runtime (scopes rejected-entry clearing).
@@ -83,11 +91,18 @@ impl RuntimeRegistry {
         probe: &dyn IsolationProbe,
     ) -> Result<(), String> {
         let drop_rej = |s: &mut Self, keep: &dyn Fn(&str, &str, &str) -> bool| {
-            let (rej, src): (Vec<_>, Vec<_>) = std::mem::take(&mut s.rejected).into_iter().zip(std::mem::take(&mut s.rejected_src)).filter(|((n, c), z)| keep(n, c, z)).unzip();
+            let (rej, src): (Vec<_>, Vec<_>) = std::mem::take(&mut s.rejected)
+                .into_iter()
+                .zip(std::mem::take(&mut s.rejected_src))
+                .filter(|((n, c), z)| keep(n, c, z))
+                .unzip();
             s.rejected = rej;
             s.rejected_src = src;
         };
-        match self.try_load(decl, ext_dir, trusted_keys, state_dir, probe).await {
+        match self
+            .try_load(decl, ext_dir, trusted_keys, state_dir, probe)
+            .await
+        {
             Ok(r) => {
                 // latest declaration of a name wins (path embeds the sha, so a new sha must replace the old record too)
                 self.runtimes.retain(|x| x.name != r.name);
@@ -98,7 +113,9 @@ impl RuntimeRegistry {
             Err(code) => {
                 // fail closed: a name whose latest declaration does not verify keeps no registered record
                 self.runtimes.retain(|x| x.name != decl.name);
-                drop_rej(self, &|n, c, z| !(n == decl.name && c == code && z == source));
+                drop_rej(self, &|n, c, z| {
+                    !(n == decl.name && c == code && z == source)
+                });
                 self.rejected.push((decl.name.clone(), code.clone()));
                 self.rejected_src.push(source.to_string());
                 Err(code)
@@ -118,19 +135,27 @@ impl RuntimeRegistry {
             return Err(E_KIND.into());
         }
         decl.validate().map_err(|_| E_DECL.to_string())?;
-        if !name_ok(&decl.name) || decl.name == crate::gvisor::RUNTIME_NAME || decl.binary.contains('/') || decl.sig.contains('/') {
+        if !name_ok(&decl.name)
+            || decl.name == crate::gvisor::RUNTIME_NAME
+            || decl.binary.contains('/')
+            || decl.sig.contains('/')
+        {
             return Err(E_DECL.into());
         }
         if forbidden_arg(&decl.args).is_some() {
             return Err(E_ARGS.into());
         }
-        let (_f, bytes) = crate::ext_host::open_and_read_binary(&ext_dir.join(&decl.binary)).map_err(|_| E_IO.to_string())?;
+        let (_f, bytes) = crate::ext_host::open_and_read_binary(&ext_dir.join(&decl.binary))
+            .map_err(|_| E_IO.to_string())?;
         let sha = hex(&Sha256::digest(&bytes));
         if !sha.eq_ignore_ascii_case(decl.sha256.trim()) {
             return Err(E_SHA.into());
         }
         let sig = ext_dir.join(&decl.sig);
-        if !trusted_keys.iter().any(|k| verify_bytes_signature(&bytes, &sig, k).is_ok()) {
+        if !trusted_keys
+            .iter()
+            .any(|k| verify_bytes_signature(&bytes, &sig, k).is_ok())
+        {
             return Err(E_SIG.into());
         }
         // Copy from the verified in-memory bytes (no TOCTOU against the extension dir).
@@ -138,9 +163,11 @@ impl RuntimeRegistry {
         std::fs::create_dir_all(&dir).map_err(|_| E_IO.to_string())?;
         let path = dir.join(&decl.binary);
         // idempotent reload: an existing copy with the right sha is kept (dir is 0500, rewriting would EACCES)
-        let same = crate::ext_host::open_and_read_binary(&path).is_ok_and(|(_, b)| hex(&Sha256::digest(&b)) == sha);
+        let same = crate::ext_host::open_and_read_binary(&path)
+            .is_ok_and(|(_, b)| hex(&Sha256::digest(&b)) == sha);
         if !same {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|_| E_IO.to_string())?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| E_IO.to_string())?;
             let w = crate::gvisor::write_atomic(&path, &bytes, 0o500);
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500));
             w.map_err(|_| E_IO.to_string())?;
@@ -148,9 +175,12 @@ impl RuntimeRegistry {
         let v = probe.probe(decl, &path, &decl.args).await;
         match v.verified {
             // never accept a level above the declaration, never downgrade: anything short of declared is a rejection
-            Some(l) if l == decl.isolation => {
-                Ok(RegisteredRuntime { name: decl.name.clone(), path, args: decl.args.clone(), verified: l })
-            }
+            Some(l) if l == decl.isolation => Ok(RegisteredRuntime {
+                name: decl.name.clone(),
+                path,
+                args: decl.args.clone(),
+                verified: l,
+            }),
             _ => {
                 let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
                 let _ = std::fs::remove_dir_all(&dir);
@@ -170,8 +200,14 @@ pub async fn load_extension_runtimes(
     probe: &dyn IsolationProbe,
 ) -> RuntimeRegistry {
     let mut reg = RuntimeRegistry::default();
-    for (e, d) in exts.iter().filter_map(|e| e.runtime.as_ref().map(|d| (e, d))) {
-        if let Err(code) = reg.load_from(&e.name, d, ext_dir, trusted_keys, state_dir, probe).await {
+    for (e, d) in exts
+        .iter()
+        .filter_map(|e| e.runtime.as_ref().map(|d| (e, d)))
+    {
+        if let Err(code) = reg
+            .load_from(&e.name, d, ext_dir, trusted_keys, state_dir, probe)
+            .await
+        {
             tracing::warn!("runtime {}: {code}; not registered", d.name);
         }
     }
@@ -182,11 +218,26 @@ impl RuntimeRegistry {
     /// Doctor lines: verified runtimes (name, declared, verified, short sha) then rejected ones (name, code).
     /// A runtime is registered only when verified == declared, so the two levels agree by construction.
     pub fn report(&self) -> String {
-        let lvl = |l: IsolationLevel| serde_json::to_string(&l).unwrap_or_default().trim_matches('"').to_string();
+        let lvl = |l: IsolationLevel| {
+            serde_json::to_string(&l)
+                .unwrap_or_default()
+                .trim_matches('"')
+                .to_string()
+        };
         let mut out = String::new();
         for r in &self.runtimes {
-            let sha = r.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().chars().take(12).collect::<String>()).unwrap_or_default();
-            out += &format!("runtime ok: {} declared={} verified={} sha={sha}\n", r.name, lvl(r.verified), lvl(r.verified));
+            let sha = r
+                .path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().chars().take(12).collect::<String>())
+                .unwrap_or_default();
+            out += &format!(
+                "runtime ok: {} declared={} verified={} sha={sha}\n",
+                r.name,
+                lvl(r.verified),
+                lvl(r.verified)
+            );
         }
         for (n, c) in &self.rejected {
             out += &format!("warning: runtime rejected: {n} ({c})\n");
@@ -200,7 +251,10 @@ pub fn check_state_base(base: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let md = std::fs::metadata(base)?;
     if md.uid() != unsafe { libc::geteuid() } || md.mode() & 0o022 != 0 {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "state dir not owned by us or group/other-writable"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "state dir not owned by us or group/other-writable",
+        ));
     }
     Ok(())
 }
@@ -219,12 +273,21 @@ pub fn make_doctor_dir(base: &Path, name: &str) -> std::io::Result<PathBuf> {
 /// Refuses (Err, nothing touched) when `base` fails `check_state_base`.
 pub fn clean_stale_doctor_dirs(base: &Path) -> std::io::Result<()> {
     check_state_base(base)?;
-    let Ok(rd) = std::fs::read_dir(base) else { return Ok(()) };
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return Ok(());
+    };
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
-        let Some(pid) = n.strip_prefix(".doctor-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<i32>().ok()) else { continue };
+        let Some(pid) = n
+            .strip_prefix(".doctor-")
+            .and_then(|r| r.split('-').next())
+            .and_then(|p| p.parse::<i32>().ok())
+        else {
+            continue;
+        };
         // kill(pid, 0): ESRCH = dead; EPERM = alive (other user)
-        let dead = unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        let dead = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         if dead {
             remove_state_tree(&e.path());
         }
@@ -234,20 +297,29 @@ pub fn clean_stale_doctor_dirs(base: &Path) -> std::io::Result<()> {
 
 /// `.doctor-<pid>-<random>` (random part from the rand crate).
 pub fn doctor_dir_name() -> String {
-    format!(".doctor-{}-{:016x}", std::process::id(), rand::random::<u64>())
+    format!(
+        ".doctor-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    )
 }
 
 /// Remove a runtimes state tree (copies are 0500, so make them writable first). Used for the doctor's throwaway state dir.
 /// Never follows symlinks: a symlink root is left alone, symlinks inside are neither chmodded nor followed.
 pub fn remove_state_tree(root: &Path) {
     fn open_up(p: &Path) {
-        let Ok(md) = std::fs::symlink_metadata(p) else { return };
+        let Ok(md) = std::fs::symlink_metadata(p) else {
+            return;
+        };
         if !md.is_dir() {
             return;
         }
         // fchmodat(NOFOLLOW): a path swapped for a symlink after the check above is not followed
         if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) {
-            if unsafe { libc::fchmodat(libc::AT_FDCWD, c.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            if unsafe {
+                libc::fchmodat(libc::AT_FDCWD, c.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW)
+            } != 0
+            {
                 let e = std::io::Error::last_os_error();
                 // EOPNOTSUPP on a symlink is expected (never followed); everything else is worth a line
                 if !(e.raw_os_error() == Some(libc::EOPNOTSUPP) && md.file_type().is_symlink()) {
@@ -272,31 +344,60 @@ pub fn remove_state_tree(root: &Path) {
 
 /// Make sure the pinned canary image exists locally (pull by digest, bounded). Returns a doctor line.
 /// Probe time never pulls (`--pull=never`), so doctor is where the image arrives.
-pub async fn ensure_canary_image(exec: &dyn crate::gvisor::level_probe::Exec, prefix: &[String], image: &str, pull_secs: u64) -> String {
-    let argv = |tail: &[&str]| prefix.iter().cloned().chain(tail.iter().map(|s| s.to_string())).collect::<Vec<_>>();
+pub async fn ensure_canary_image(
+    exec: &dyn crate::gvisor::level_probe::Exec,
+    prefix: &[String],
+    image: &str,
+    pull_secs: u64,
+) -> String {
+    let argv = |tail: &[&str]| {
+        prefix
+            .iter()
+            .cloned()
+            .chain(tail.iter().map(|s| s.to_string()))
+            .collect::<Vec<_>>()
+    };
     match exec.exec(&argv(&["image", "exists", image]), 30).await {
         Ok((Some(0), _)) => return format!("canary image ok: {image}\n"),
         Ok((Some(1), _)) => {}
-        Ok((c, _)) => return format!("warning: canary image check failed (exit {c:?}); run `podman pull {image}`\n"),
-        Err(e) => return format!("warning: canary image check failed ({e}); run `podman pull {image}`\n"),
+        Ok((c, _)) => {
+            return format!(
+                "warning: canary image check failed (exit {c:?}); run `podman pull {image}`\n"
+            )
+        }
+        Err(e) => {
+            return format!("warning: canary image check failed ({e}); run `podman pull {image}`\n")
+        }
     }
-    match exec.exec(&argv(&["pull", "--quiet", image]), pull_secs).await {
+    match exec
+        .exec(&argv(&["pull", "--quiet", image]), pull_secs)
+        .await
+    {
         Ok((Some(0), _)) => format!("canary image pulled: {image}\n"),
-        Ok((c, _)) => format!("warning: canary image pull failed (exit {c:?}); run `podman pull {image}`\n"),
+        Ok((c, _)) => {
+            format!("warning: canary image pull failed (exit {c:?}); run `podman pull {image}`\n")
+        }
         Err(e) => format!("warning: canary image pull failed ({e}); run `podman pull {image}`\n"),
     }
 }
 
 /// The real probe: canary container via local podman with the digest-pinned image (`--pull=never`).
-pub fn real_probe() -> crate::gvisor::level_probe::LevelProbe<crate::gvisor::level_probe::PodmanCanary> {
+pub fn real_probe(
+) -> crate::gvisor::level_probe::LevelProbe<crate::gvisor::level_probe::PodmanCanary> {
     crate::gvisor::level_probe::LevelProbe {
-        canary: crate::gvisor::level_probe::PodmanCanary::new(vec!["podman".into()], crate::gvisor::probe::criteria::DEFAULT_IMAGE.into()),
+        canary: crate::gvisor::level_probe::PodmanCanary::new(
+            vec!["podman".into()],
+            crate::gvisor::probe::criteria::DEFAULT_IMAGE.into(),
+        ),
         host: crate::gvisor::level_probe::HostFacts::read(),
     }
 }
 
 fn name_ok(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 63 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    !n.is_empty()
+        && n.len() <= 63
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 fn hex(b: &[u8]) -> String {
@@ -313,7 +414,12 @@ pub(crate) mod tests {
     #[async_trait::async_trait]
     impl IsolationProbe for P {
         async fn probe(&self, d: &RuntimeDecl, _bin: &Path, _args: &[String]) -> ProbeVerdict {
-            ProbeVerdict { runtime: d.name.clone(), declared: d.isolation, verified: self.0, codes: vec![self.1.into()] }
+            ProbeVerdict {
+                runtime: d.name.clone(),
+                declared: d.isolation,
+                verified: self.0,
+                codes: vec![self.1.into()],
+            }
         }
     }
 
@@ -337,9 +443,25 @@ pub(crate) mod tests {
     #[test]
     fn args_are_whitelisted_only_platform_eq_form() {
         for bad in [
-            "--network=host", "-network=host", "--log", "--log=/x", "-log=/x", "--debug-log=/tmp/x", "--file-access", "--file-access=shared",
-            "--TESTONLY-unsafe-nonroot", "-TESTONLY-unsafe-nonroot", "--overlay2=root:self", "--platform", "-platform=kvm", "--platform=host",
-            "--platform=", "--platform=systrap ", "--Platform=kvm", "x", "",
+            "--network=host",
+            "-network=host",
+            "--log",
+            "--log=/x",
+            "-log=/x",
+            "--debug-log=/tmp/x",
+            "--file-access",
+            "--file-access=shared",
+            "--TESTONLY-unsafe-nonroot",
+            "-TESTONLY-unsafe-nonroot",
+            "--overlay2=root:self",
+            "--platform",
+            "-platform=kvm",
+            "--platform=host",
+            "--platform=",
+            "--platform=systrap ",
+            "--Platform=kvm",
+            "x",
+            "",
         ] {
             assert!(forbidden_arg(&[bad.into()]).is_some(), "{bad}");
         }
@@ -356,10 +478,27 @@ pub(crate) mod tests {
         let (d, decl0) = signed_dir();
         let st = tempfile::tempdir().unwrap();
         let mut reg = RuntimeRegistry::default();
-        for args in [&["-network=host"][..], &["--log", "/x"], &["--file-access", "shared"], &["-TESTONLY-unsafe-nonroot"]] {
+        for args in [
+            &["-network=host"][..],
+            &["--log", "/x"],
+            &["--file-access", "shared"],
+            &["-TESTONLY-unsafe-nonroot"],
+        ] {
             let mut dd = decl0.clone();
             dd.args = args.iter().map(|s| s.to_string()).collect();
-            assert_eq!(reg.load(&dd, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap_err(), E_ARGS, "{args:?}");
+            assert_eq!(
+                reg.load(
+                    &dd,
+                    d.path(),
+                    &tk(PK),
+                    st.path(),
+                    &P(Some(IsolationLevel::Gvisor), "")
+                )
+                .await
+                .unwrap_err(),
+                E_ARGS,
+                "{args:?}"
+            );
         }
         assert!(reg.runtimes().is_empty());
     }
@@ -371,22 +510,50 @@ pub(crate) mod tests {
         let mut reg = RuntimeRegistry::default();
         let ok = P(Some(IsolationLevel::Gvisor), "");
         // PK signed the payload (valid) but is not in the owner's trusted list
-        assert_eq!(reg.load(&decl, d.path(), &tk(WRONG_PK), st.path(), &ok).await.unwrap_err(), E_SIG);
+        assert_eq!(
+            reg.load(&decl, d.path(), &tk(WRONG_PK), st.path(), &ok)
+                .await
+                .unwrap_err(),
+            E_SIG
+        );
         // no configured source -> empty list -> fail closed
-        assert_eq!(reg.load(&decl, d.path(), &[], st.path(), &ok).await.unwrap_err(), E_SIG);
+        assert_eq!(
+            reg.load(&decl, d.path(), &[], st.path(), &ok)
+                .await
+                .unwrap_err(),
+            E_SIG
+        );
         assert!(reg.runtimes().is_empty() && !st.path().join("runtimes").exists());
         // trusted among several keys works
-        reg.load(&decl, d.path(), &[WRONG_PK.to_string(), PK.to_string()], st.path(), &ok).await.unwrap();
+        reg.load(
+            &decl,
+            d.path(),
+            &[WRONG_PK.to_string(), PK.to_string()],
+            st.path(),
+            &ok,
+        )
+        .await
+        .unwrap();
     }
 
     /// Probe sees the verified copy (path + filtered args); tampering the ext dir afterwards changes nothing it sees.
-    struct Spy(std::sync::Mutex<Option<(PathBuf, Vec<u8>, Vec<String>)>>, PathBuf);
+    type Seen = Option<(PathBuf, Vec<u8>, Vec<String>)>;
+    struct Spy(std::sync::Mutex<Seen>, PathBuf);
     #[async_trait::async_trait]
     impl IsolationProbe for Spy {
         async fn probe(&self, d: &RuntimeDecl, bin: &Path, args: &[String]) -> ProbeVerdict {
             std::fs::write(&self.1, b"swapped after verify").unwrap();
-            *self.0.lock().unwrap() = Some((bin.to_path_buf(), std::fs::read(bin).unwrap(), args.to_vec()));
-            ProbeVerdict { runtime: d.name.clone(), declared: d.isolation, verified: Some(d.isolation), codes: vec![] }
+            *self.0.lock().unwrap() = Some((
+                bin.to_path_buf(),
+                std::fs::read(bin).unwrap(),
+                args.to_vec(),
+            ));
+            ProbeVerdict {
+                runtime: d.name.clone(),
+                declared: d.isolation,
+                verified: Some(d.isolation),
+                codes: vec![],
+            }
         }
     }
 
@@ -396,7 +563,9 @@ pub(crate) mod tests {
         let st = tempfile::tempdir().unwrap();
         let spy = Spy(Default::default(), d.path().join("rt"));
         let mut reg = RuntimeRegistry::default();
-        reg.load(&decl, d.path(), &tk(PK), st.path(), &spy).await.unwrap();
+        reg.load(&decl, d.path(), &tk(PK), st.path(), &spy)
+            .await
+            .unwrap();
         let (bin, content, args) = spy.0.lock().unwrap().clone().unwrap();
         assert!(bin.starts_with(st.path()) && !bin.starts_with(d.path()));
         assert_eq!(content, PAYLOAD);
@@ -410,17 +579,27 @@ pub(crate) mod tests {
         let st = tempfile::tempdir().unwrap();
         let ok = P(Some(IsolationLevel::Gvisor), "");
         let mut reg = RuntimeRegistry::default();
-        reg.load(&decl, d.path(), &tk(PK), st.path(), &ok).await.unwrap();
-        reg.load(&decl, d.path(), &tk(PK), st.path(), &ok).await.unwrap();
+        reg.load(&decl, d.path(), &tk(PK), st.path(), &ok)
+            .await
+            .unwrap();
+        reg.load(&decl, d.path(), &tk(PK), st.path(), &ok)
+            .await
+            .unwrap();
         let dir = reg.runtimes()[0].path.parent().unwrap().to_path_buf();
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o500);
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
         assert_eq!(reg.runtimes().len(), 1, "reload must replace, not append");
         assert_eq!(std::fs::read(&reg.runtimes()[0].path).unwrap(), PAYLOAD);
         // restore perms so tempdir cleanup works
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    struct FakeExec(std::sync::Mutex<Vec<String>>, Vec<Result<(Option<i32>, String), String>>);
+    struct FakeExec(
+        std::sync::Mutex<Vec<String>>,
+        Vec<Result<(Option<i32>, String), String>>,
+    );
     #[async_trait::async_trait]
     impl crate::gvisor::level_probe::Exec for FakeExec {
         async fn exec(&self, argv: &[String], _secs: u64) -> Result<(Option<i32>, String), String> {
@@ -433,26 +612,63 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn doctor_pulls_missing_canary_image_and_reports_runtimes() {
         let pre = vec!["podman".to_string()];
-        let fx = FakeExec(Default::default(), vec![Ok((Some(1), String::new())), Ok((Some(0), String::new()))]);
+        let fx = FakeExec(
+            Default::default(),
+            vec![Ok((Some(1), String::new())), Ok((Some(0), String::new()))],
+        );
         let l = ensure_canary_image(&fx, &pre, "img@sha256:ab", 5).await;
         assert!(l.contains("pulled"), "{l}");
-        assert_eq!(*fx.0.lock().unwrap(), vec!["podman image exists img@sha256:ab", "podman pull --quiet img@sha256:ab"]);
-        let fx = FakeExec(Default::default(), vec![Ok((Some(1), String::new())), Err("timeout".into())]);
+        assert_eq!(
+            *fx.0.lock().unwrap(),
+            vec![
+                "podman image exists img@sha256:ab",
+                "podman pull --quiet img@sha256:ab"
+            ]
+        );
+        let fx = FakeExec(
+            Default::default(),
+            vec![Ok((Some(1), String::new())), Err("timeout".into())],
+        );
         let l = ensure_canary_image(&fx, &pre, "img@sha256:ab", 5).await;
-        assert!(l.contains("pull failed") && l.contains("podman pull img@sha256:ab"), "{l}");
+        assert!(
+            l.contains("pull failed") && l.contains("podman pull img@sha256:ab"),
+            "{l}"
+        );
 
         let (d, decl) = signed_dir();
         let st = tempfile::tempdir().unwrap();
         let mut reg = RuntimeRegistry::default();
-        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap();
+        reg.load(
+            &decl,
+            d.path(),
+            &tk(PK),
+            st.path(),
+            &P(Some(IsolationLevel::Gvisor), ""),
+        )
+        .await
+        .unwrap();
         let mut bad = decl.clone();
         bad.name = "ct-bad".into();
-        reg.load(&bad, d.path(), &tk(WRONG_PK), st.path(), &P(None, "")).await.unwrap_err();
+        reg.load(&bad, d.path(), &tk(WRONG_PK), st.path(), &P(None, ""))
+            .await
+            .unwrap_err();
         let r = reg.report();
-        assert!(r.contains(&format!("runtime ok: ct-fake declared=gvisor verified=gvisor sha={}", &decl.sha256[..12])), "{r}");
-        assert!(r.contains("runtime rejected: ct-bad (runtime_sig_invalid)"), "{r}");
+        assert!(
+            r.contains(&format!(
+                "runtime ok: ct-fake declared=gvisor verified=gvisor sha={}",
+                &decl.sha256[..12]
+            )),
+            "{r}"
+        );
+        assert!(
+            r.contains("runtime rejected: ct-bad (runtime_sig_invalid)"),
+            "{r}"
+        );
         for r in reg.runtimes() {
-            let _ = std::fs::set_permissions(r.path.parent().unwrap(), std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(
+                r.path.parent().unwrap(),
+                std::fs::Permissions::from_mode(0o700),
+            );
         }
     }
 
@@ -461,13 +677,35 @@ pub(crate) mod tests {
         let (d, decl) = signed_dir();
         let st = tempfile::tempdir().unwrap();
         let mut reg = RuntimeRegistry::default();
-        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(None, "probe_x")).await.unwrap_err();
+        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(None, "probe_x"))
+            .await
+            .unwrap_err();
         let rt = st.path().join("runtimes/ct-fake");
-        assert!(std::fs::read_dir(&rt).map(|mut i| i.next().is_none()).unwrap_or(true), "copy left behind");
+        assert!(
+            std::fs::read_dir(&rt)
+                .map(|mut i| i.next().is_none())
+                .unwrap_or(true),
+            "copy left behind"
+        );
         let mut dd = decl.clone();
         dd.name = crate::gvisor::RUNTIME_NAME.into();
-        assert_eq!(reg.load(&dd, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap_err(), E_DECL);
-        assert!(!st.path().join("runtimes").join(crate::gvisor::RUNTIME_NAME).exists());
+        assert_eq!(
+            reg.load(
+                &dd,
+                d.path(),
+                &tk(PK),
+                st.path(),
+                &P(Some(IsolationLevel::Gvisor), "")
+            )
+            .await
+            .unwrap_err(),
+            E_DECL
+        );
+        assert!(!st
+            .path()
+            .join("runtimes")
+            .join(crate::gvisor::RUNTIME_NAME)
+            .exists());
     }
 
     #[tokio::test]
@@ -476,11 +714,30 @@ pub(crate) mod tests {
         let st = tempfile::tempdir().unwrap();
         let mut reg = RuntimeRegistry::default();
         // an older record of the same name from a previous sha
-        reg.runtimes.push(RegisteredRuntime { name: "ct-fake".into(), path: st.path().join("runtimes/ct-fake/oldsha/rt"), args: vec![], verified: IsolationLevel::Gvisor });
-        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap();
+        reg.runtimes.push(RegisteredRuntime {
+            name: "ct-fake".into(),
+            path: st.path().join("runtimes/ct-fake/oldsha/rt"),
+            args: vec![],
+            verified: IsolationLevel::Gvisor,
+        });
+        reg.load(
+            &decl,
+            d.path(),
+            &tk(PK),
+            st.path(),
+            &P(Some(IsolationLevel::Gvisor), ""),
+        )
+        .await
+        .unwrap();
         assert_eq!(reg.runtimes().len(), 1, "{:?}", reg.runtimes());
-        assert!(reg.runtimes()[0].path.to_string_lossy().contains(&decl.sha256));
-        let _ = std::fs::set_permissions(reg.runtimes()[0].path.parent().unwrap(), std::fs::Permissions::from_mode(0o700));
+        assert!(reg.runtimes()[0]
+            .path
+            .to_string_lossy()
+            .contains(&decl.sha256));
+        let _ = std::fs::set_permissions(
+            reg.runtimes()[0].path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        );
     }
 
     #[tokio::test]
@@ -488,12 +745,29 @@ pub(crate) mod tests {
         let (d, decl) = signed_dir();
         let st = tempfile::tempdir().unwrap();
         let mut reg = RuntimeRegistry::default();
-        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap();
+        reg.load(
+            &decl,
+            d.path(),
+            &tk(PK),
+            st.path(),
+            &P(Some(IsolationLevel::Gvisor), ""),
+        )
+        .await
+        .unwrap();
         let dir = reg.runtimes()[0].path.parent().unwrap().to_path_buf();
-        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(None, "probe_x")).await.unwrap_err();
-        assert!(reg.runtimes().is_empty(), "stale record kept: {:?}", reg.runtimes());
+        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(None, "probe_x"))
+            .await
+            .unwrap_err();
+        assert!(
+            reg.runtimes().is_empty(),
+            "stale record kept: {:?}",
+            reg.runtimes()
+        );
         assert!(!dir.exists(), "copy still on disk");
-        assert_eq!(reg.rejected(), &[("ct-fake".to_string(), "probe_x".to_string())]);
+        assert_eq!(
+            reg.rejected(),
+            &[("ct-fake".to_string(), "probe_x".to_string())]
+        );
     }
 
     #[tokio::test]
@@ -501,10 +775,35 @@ pub(crate) mod tests {
         let (d, decl) = signed_dir();
         let st = tempfile::tempdir().unwrap();
         let mut reg = RuntimeRegistry::default();
-        reg.load_from("other-ext", &decl, d.path(), &[], st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap_err();
-        reg.load_from("mine", &decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap();
-        assert_eq!(reg.rejected(), &[("ct-fake".to_string(), E_SIG.to_string())], "other extension's rejection must stay");
-        let _ = std::fs::set_permissions(reg.runtimes()[0].path.parent().unwrap(), std::fs::Permissions::from_mode(0o700));
+        reg.load_from(
+            "other-ext",
+            &decl,
+            d.path(),
+            &[],
+            st.path(),
+            &P(Some(IsolationLevel::Gvisor), ""),
+        )
+        .await
+        .unwrap_err();
+        reg.load_from(
+            "mine",
+            &decl,
+            d.path(),
+            &tk(PK),
+            st.path(),
+            &P(Some(IsolationLevel::Gvisor), ""),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reg.rejected(),
+            &[("ct-fake".to_string(), E_SIG.to_string())],
+            "other extension's rejection must stay"
+        );
+        let _ = std::fs::set_permissions(
+            reg.runtimes()[0].path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        );
     }
 
     pub(crate) const PK: &str = "RWQBAgMEBQYHCHm1Vi6P5lT5QHixEuipi6eQH4U65pW+1+DjkQutBJZk";
@@ -526,10 +825,24 @@ pub(crate) mod tests {
         let (d, decl) = signed_dir();
         let st = tempfile::tempdir().unwrap();
         let mut reg = RuntimeRegistry::default();
-        reg.load(&decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::Gvisor), "")).await.unwrap();
+        reg.load(
+            &decl,
+            d.path(),
+            &tk(PK),
+            st.path(),
+            &P(Some(IsolationLevel::Gvisor), ""),
+        )
+        .await
+        .unwrap();
         let r = &reg.runtimes()[0];
-        assert!(r.path.starts_with(st.path().join("runtimes/ct-fake")) && r.path.to_string_lossy().contains(&decl.sha256));
-        assert_eq!(std::fs::metadata(&r.path).unwrap().permissions().mode() & 0o777, 0o500);
+        assert!(
+            r.path.starts_with(st.path().join("runtimes/ct-fake"))
+                && r.path.to_string_lossy().contains(&decl.sha256)
+        );
+        assert_eq!(
+            std::fs::metadata(&r.path).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
         assert_eq!(reg.best(), Some(("ct-fake".into(), IsolationLevel::Gvisor)));
     }
 
@@ -539,12 +852,25 @@ pub(crate) mod tests {
         let st = tempfile::tempdir().unwrap();
         let mut reg = RuntimeRegistry::default();
         let ok = P(Some(IsolationLevel::Gvisor), "");
-        assert_eq!(reg.load(&decl, d.path(), &tk(WRONG_PK), st.path(), &ok).await.unwrap_err(), E_SIG);
+        assert_eq!(
+            reg.load(&decl, d.path(), &tk(WRONG_PK), st.path(), &ok)
+                .await
+                .unwrap_err(),
+            E_SIG
+        );
         let mut bad = decl.clone();
         bad.sha256 = "00".repeat(32);
-        assert_eq!(reg.load(&bad, d.path(), &tk(PK), st.path(), &ok).await.unwrap_err(), E_SHA);
+        assert_eq!(
+            reg.load(&bad, d.path(), &tk(PK), st.path(), &ok)
+                .await
+                .unwrap_err(),
+            E_SHA
+        );
         std::fs::write(d.path().join("rt"), b"tampered").unwrap();
-        assert!(reg.load(&decl, d.path(), &tk(PK), st.path(), &ok).await.is_err());
+        assert!(reg
+            .load(&decl, d.path(), &tk(PK), st.path(), &ok)
+            .await
+            .is_err());
         assert!(reg.runtimes().is_empty() && !st.path().join("runtimes").exists());
     }
 
@@ -554,17 +880,40 @@ pub(crate) mod tests {
         let (d, decl) = signed_dir();
         let st = tempfile::tempdir().unwrap();
         let mut reg = RuntimeRegistry::default();
-        let e = reg.load(&decl, d.path(), &tk(PK), st.path(), &P(None, "probe_leak_meminfo")).await.unwrap_err();
+        let e = reg
+            .load(
+                &decl,
+                d.path(),
+                &tk(PK),
+                st.path(),
+                &P(None, "probe_leak_meminfo"),
+            )
+            .await
+            .unwrap_err();
         assert_eq!(e, "probe_leak_meminfo");
         assert_eq!(reg.rejected()[0], ("ct-fake".to_string(), e));
         // a lower verified level is not a silent downgrade either
-        assert!(reg.load(&decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::UsernsContainer), "")).await.is_err());
+        assert!(reg
+            .load(
+                &decl,
+                d.path(),
+                &tk(PK),
+                st.path(),
+                &P(Some(IsolationLevel::UsernsContainer), "")
+            )
+            .await
+            .is_err());
         assert!(reg.runtimes().is_empty());
-        let mut r = crate::recipe::NodeRecipe::default();
-        r.ext_runtimes = reg.runtimes().to_vec();
-        r.runtime_prefs = vec!["ct-fake".into()];
+        let r = crate::recipe::NodeRecipe {
+            ext_runtimes: reg.runtimes().to_vec(),
+            runtime_prefs: vec!["ct-fake".into()],
+            ..Default::default()
+        };
         let s: ctcommon::SandboxSpec = serde_json::from_value(serde_json::json!({"key":"u1-a","image":"alpine","cpus":0.5,"cpu_weight":50,"memory_bytes":536870912u64,"swap_bytes":1073741824u64,"pids":512,"nofile":4096,"disk_bytes":2147483648u64,"egress":"proxy_allowlist","labels":{}})).unwrap();
-        assert_eq!(crate::spec::check_create(&s, &r).unwrap_err(), "isolation_below_floor");
+        assert_eq!(
+            crate::spec::check_create(&s, &r).unwrap_err(),
+            "isolation_below_floor"
+        );
     }
 
     #[test]
@@ -605,7 +954,9 @@ pub(crate) mod tests {
     fn clean_stale_doctor_dirs_removes_only_dead_pids() {
         let base = tempfile::tempdir().unwrap();
         let dead = base.path().join(".doctor-999999999-aa");
-        let live = base.path().join(format!(".doctor-{}-bb", std::process::id()));
+        let live = base
+            .path()
+            .join(format!(".doctor-{}-bb", std::process::id()));
         let other = base.path().join("keep");
         for d in [&dead, &live, &other] {
             std::fs::create_dir_all(d.join("sub")).unwrap();
@@ -629,7 +980,10 @@ pub(crate) mod tests {
     fn make_doctor_dir_is_exclusive() {
         let base = tempfile::tempdir().unwrap();
         let p = make_doctor_dir(base.path(), "d1").unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         assert!(make_doctor_dir(base.path(), "d1").is_err());
         let out = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(out.path(), base.path().join("d2")).unwrap();
@@ -643,12 +997,45 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let mut reg = RuntimeRegistry::default();
         let d = decl(&["--network=host"], IsolationLevel::Gvisor);
-        assert_eq!(reg.load(&d, &tmp, &tk("k"), &tmp, &P(Some(IsolationLevel::Gvisor), "")).await.unwrap_err(), E_ARGS);
+        assert_eq!(
+            reg.load(
+                &d,
+                &tmp,
+                &tk("k"),
+                &tmp,
+                &P(Some(IsolationLevel::Gvisor), "")
+            )
+            .await
+            .unwrap_err(),
+            E_ARGS
+        );
         let mut d = decl(&[], IsolationLevel::Gvisor);
         d.kind = RuntimeKind::Driver;
-        assert_eq!(reg.load(&d, &tmp, &tk("k"), &tmp, &P(Some(IsolationLevel::Gvisor), "")).await.unwrap_err(), E_KIND);
+        assert_eq!(
+            reg.load(
+                &d,
+                &tmp,
+                &tk("k"),
+                &tmp,
+                &P(Some(IsolationLevel::Gvisor), "")
+            )
+            .await
+            .unwrap_err(),
+            E_KIND
+        );
         let d = decl(&[], IsolationLevel::None);
-        assert_eq!(reg.load(&d, &tmp, &tk("k"), &tmp, &P(Some(IsolationLevel::Gvisor), "")).await.unwrap_err(), E_DECL);
+        assert_eq!(
+            reg.load(
+                &d,
+                &tmp,
+                &tk("k"),
+                &tmp,
+                &P(Some(IsolationLevel::Gvisor), "")
+            )
+            .await
+            .unwrap_err(),
+            E_DECL
+        );
         assert!(reg.runtimes().is_empty() && reg.best().is_none() && reg.rejected().len() == 3);
         let _ = std::fs::remove_dir_all(&tmp);
     }

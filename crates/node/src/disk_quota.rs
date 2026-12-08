@@ -26,7 +26,10 @@ pub struct DiskQuotaCfg {
 
 impl Default for DiskQuotaCfg {
     fn default() -> Self {
-        Self { socket: None, root_in_node: PathBuf::from("/var/lib/containers") }
+        Self {
+            socket: None,
+            root_in_node: PathBuf::from("/var/lib/containers"),
+        }
     }
 }
 
@@ -64,22 +67,39 @@ impl Default for QuotaState {
 
 impl QuotaState {
     pub fn memory() -> Self {
-        Self { path: None, inner: Mutex::new(StateInner::default()), ready: AtomicBool::new(false) }
+        Self {
+            path: None,
+            inner: Mutex::new(StateInner::default()),
+            ready: AtomicBool::new(false),
+        }
     }
 
     pub fn open(path: PathBuf) -> Self {
         let confirmed = match std::fs::read_to_string(&path) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-                tracing::warn!("disk quota state {} unreadable ({e}); sandboxes are re-applied at start", path.display());
+                tracing::warn!(
+                    "disk quota state {} unreadable ({e}); sandboxes are re-applied at start",
+                    path.display()
+                );
                 Default::default()
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => {
-                tracing::warn!("disk quota state {}: {e}; sandboxes are re-applied at start", path.display());
+                tracing::warn!(
+                    "disk quota state {}: {e}; sandboxes are re-applied at start",
+                    path.display()
+                );
                 Default::default()
             }
         };
-        Self { path: Some(path), inner: Mutex::new(StateInner { confirmed, pending: Default::default() }), ready: AtomicBool::new(false) }
+        Self {
+            path: Some(path),
+            inner: Mutex::new(StateInner {
+                confirmed,
+                pending: Default::default(),
+            }),
+            ready: AtomicBool::new(false),
+        }
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, StateInner> {
@@ -127,7 +147,11 @@ impl QuotaState {
         }
         let mut id = project_id(key);
         for _ in 0..100_000 {
-            let held = s.confirmed.iter().chain(s.pending.iter()).any(|(k, p)| *p == id && k != key);
+            let held = s
+                .confirmed
+                .iter()
+                .chain(s.pending.iter())
+                .any(|(k, p)| *p == id && k != key);
             if !held {
                 break;
             }
@@ -139,7 +163,10 @@ impl QuotaState {
 
     /// Keys whose hard cap is in force: empty unless the feature is ready (a stale record must not exempt a sandbox from
     /// the soft monitor when the feature is off or prjquota was lost).
-    pub fn capped<'a>(&self, keys: impl Iterator<Item = &'a String>) -> std::collections::HashSet<String> {
+    pub fn capped<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a String>,
+    ) -> std::collections::HashSet<String> {
         if !self.is_ready() {
             return Default::default();
         }
@@ -163,8 +190,17 @@ impl QuotaState {
     /// Project to clear for a removed key: None when another key holds the same id.
     pub fn clear_target(&self, key: &str) -> Option<u32> {
         let s = self.st();
-        let id = s.confirmed.get(key).or_else(|| s.pending.get(key)).copied().unwrap_or_else(|| project_id(key));
-        let held = s.confirmed.iter().chain(s.pending.iter()).any(|(k, p)| *p == id && k != key);
+        let id = s
+            .confirmed
+            .get(key)
+            .or_else(|| s.pending.get(key))
+            .copied()
+            .unwrap_or_else(|| project_id(key));
+        let held = s
+            .confirmed
+            .iter()
+            .chain(s.pending.iter())
+            .any(|(k, p)| *p == id && k != key);
         (!held).then_some(id)
     }
 
@@ -180,11 +216,15 @@ impl QuotaState {
 
 /// `path` relative to `root` (the helper root); outside it, empty or containing `..` -> error.
 pub fn rel_path(root: &Path, path: &Path) -> Result<String, String> {
-    let rel = path.strip_prefix(root).map_err(|_| format!("{} is outside {}", path.display(), root.display()))?;
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| format!("{} is outside {}", path.display(), root.display()))?;
     if rel.as_os_str().is_empty() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(format!("bad path {}", path.display()));
     }
-    rel.to_str().map(str::to_string).ok_or_else(|| "non-utf8 path".to_string())
+    rel.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| "non-utf8 path".to_string())
 }
 
 /// Share of the quota filesystem kept back from placement (XFS metadata, shared image layers, the helper's own files).
@@ -210,26 +250,42 @@ pub struct DiskQuota {
 impl DiskQuota {
     /// None when the feature is off.
     pub fn from_cfg(c: &DiskQuotaCfg) -> Option<Self> {
-        c.socket.as_ref().map(|s| Self { socket: s.clone(), root: c.root_in_node.clone() })
+        c.socket.as_ref().map(|s| Self {
+            socket: s.clone(),
+            root: c.root_in_node.clone(),
+        })
     }
 
     async fn call(&self, req: serde_json::Value) -> Result<serde_json::Value, String> {
         self.call_within(req, CALL_TIMEOUT).await
     }
 
-    async fn call_within(&self, req: serde_json::Value, limit: Duration) -> Result<serde_json::Value, String> {
+    async fn call_within(
+        &self,
+        req: serde_json::Value,
+        limit: Duration,
+    ) -> Result<serde_json::Value, String> {
         let io = async {
-            let s = tokio::net::UnixStream::connect(&self.socket).await.map_err(|e| format!("connect: {e}"))?;
+            let s = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|e| format!("connect: {e}"))?;
             let (r, mut w) = s.into_split();
-            w.write_all(format!("{req}\n").as_bytes()).await.map_err(|e| format!("write: {e}"))?;
+            w.write_all(format!("{req}\n").as_bytes())
+                .await
+                .map_err(|e| format!("write: {e}"))?;
             let mut line = String::new();
-            let n = BufReader::new(r.take(65536)).read_line(&mut line).await.map_err(|e| format!("read: {e}"))?;
+            let n = BufReader::new(r.take(65536))
+                .read_line(&mut line)
+                .await
+                .map_err(|e| format!("read: {e}"))?;
             if n == 0 {
                 return Err("helper closed without reply".to_string());
             }
             serde_json::from_str::<serde_json::Value>(&line).map_err(|e| format!("bad reply: {e}"))
         };
-        let v = tokio::time::timeout(limit, io).await.map_err(|_| "helper timeout".to_string())??;
+        let v = tokio::time::timeout(limit, io)
+            .await
+            .map_err(|_| "helper timeout".to_string())??;
         if v["ok"].as_bool() == Some(true) {
             Ok(v)
         } else {
@@ -239,17 +295,28 @@ impl DiskQuota {
 
     pub async fn ping(&self) -> Result<(), String> {
         let v = self.call(serde_json::json!({"op": "ping"})).await?;
-        if v["prjquota"].as_bool() == Some(true) { Ok(()) } else { Err("helper: prjquota not enabled".into()) }
+        if v["prjquota"].as_bool() == Some(true) {
+            Ok(())
+        } else {
+            Err("helper: prjquota not enabled".into())
+        }
     }
 
     /// Caps the tree at `path` (node-side path) under `project` to `bytes`.
     pub async fn set(&self, path: &Path, project: u32, bytes: u64) -> Result<(), String> {
         let rel = rel_path(&self.root, path)?;
-        self.call_within(serde_json::json!({"op": "set", "rel": rel, "project": project, "bytes": bytes}), SET_TIMEOUT).await.map(|_| ())
+        self.call_within(
+            serde_json::json!({"op": "set", "rel": rel, "project": project, "bytes": bytes}),
+            SET_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn clear(&self, project: u32) -> Result<(), String> {
-        self.call(serde_json::json!({"op": "clear", "project": project})).await.map(|_| ())
+        self.call(serde_json::json!({"op": "clear", "project": project}))
+            .await
+            .map(|_| ())
     }
 }
 
@@ -259,7 +326,9 @@ pub mod tests {
     use std::sync::{Arc, Mutex};
 
     /// Fake helper: answers every request line with `reply(line)`; None = never answers. Returns requests seen.
-    pub fn fake_helper(reply: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> (tempfile::TempDir, PathBuf, Arc<Mutex<Vec<String>>>) {
+    pub fn fake_helper(
+        reply: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> (tempfile::TempDir, PathBuf, Arc<Mutex<Vec<String>>>) {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("h.sock");
         let l = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -289,31 +358,57 @@ pub mod tests {
     }
 
     fn dq(sock: PathBuf) -> DiskQuota {
-        DiskQuota { socket: sock, root: PathBuf::from("/var/lib/containers") }
+        DiskQuota {
+            socket: sock,
+            root: PathBuf::from("/var/lib/containers"),
+        }
     }
 
     #[tokio::test]
     async fn set_clear_ping_ok_and_request_shape() {
-        let (_d, sock, seen) = fake_helper(|l| Some(if l.contains("ping") { r#"{"ok":true,"fs":"xfs","prjquota":true}"#.into() } else { r#"{"ok":true}"#.into() }));
+        let (_d, sock, seen) = fake_helper(|l| {
+            Some(if l.contains("ping") {
+                r#"{"ok":true,"fs":"xfs","prjquota":true}"#.into()
+            } else {
+                r#"{"ok":true}"#.into()
+            })
+        });
         let c = dq(sock);
         c.ping().await.unwrap();
-        c.set(Path::new("/var/lib/containers/storage/volumes/v/_data"), 7, 1000).await.unwrap();
+        c.set(
+            Path::new("/var/lib/containers/storage/volumes/v/_data"),
+            7,
+            1000,
+        )
+        .await
+        .unwrap();
         c.clear(7).await.unwrap();
         let s = seen.lock().unwrap().clone();
         let v: serde_json::Value = serde_json::from_str(&s[1]).unwrap();
-        assert_eq!(v, serde_json::json!({"op": "set", "rel": "storage/volumes/v/_data", "project": 7, "bytes": 1000}));
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&s[2]).unwrap(), serde_json::json!({"op": "clear", "project": 7}));
+        assert_eq!(
+            v,
+            serde_json::json!({"op": "set", "rel": "storage/volumes/v/_data", "project": 7, "bytes": 1000})
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&s[2]).unwrap(),
+            serde_json::json!({"op": "clear", "project": 7})
+        );
     }
 
     #[tokio::test]
     async fn helper_error_and_no_prjquota_and_bad_reply() {
         let (_d, sock, _s) = fake_helper(|_| Some(r#"{"ok":false,"err":"no quota"}"#.into()));
         assert_eq!(dq(sock).clear(1).await.unwrap_err(), "no quota");
-        let (_d, sock, _s) = fake_helper(|_| Some(r#"{"ok":true,"fs":"ext4","prjquota":false}"#.into()));
+        let (_d, sock, _s) =
+            fake_helper(|_| Some(r#"{"ok":true,"fs":"ext4","prjquota":false}"#.into()));
         assert!(dq(sock).ping().await.is_err());
         let (_d, sock, _s) = fake_helper(|_| Some("garbage".into()));
         assert!(dq(sock).clear(1).await.unwrap_err().contains("bad reply"));
-        assert!(dq(PathBuf::from("/nonexistent/h.sock")).clear(1).await.unwrap_err().contains("connect"));
+        assert!(dq(PathBuf::from("/nonexistent/h.sock"))
+            .clear(1)
+            .await
+            .unwrap_err()
+            .contains("connect"));
     }
 
     /// Real 5 s wait (tokio test-util is not enabled).
@@ -326,7 +421,14 @@ pub mod tests {
     #[test]
     fn path_mapping_and_rejects() {
         let root = Path::new("/var/lib/containers");
-        assert_eq!(rel_path(root, Path::new("/var/lib/containers/storage/overlay/x/diff")).unwrap(), "storage/overlay/x/diff");
+        assert_eq!(
+            rel_path(
+                root,
+                Path::new("/var/lib/containers/storage/overlay/x/diff")
+            )
+            .unwrap(),
+            "storage/overlay/x/diff"
+        );
         assert!(rel_path(root, Path::new("/etc/passwd")).is_err());
         assert!(rel_path(root, Path::new("/var/lib/containers")).is_err());
         assert!(rel_path(root, Path::new("/var/lib/containers/../etc")).is_err());
@@ -358,7 +460,10 @@ pub mod tests {
         }
         let b = s.alloc("b");
         assert_eq!(b, project_id("b") % crate::quota_helper::MAX_PROJECT + 1);
-        assert!(s.is_confirmed("a") && !s.is_confirmed("b"), "pending is not confirmed");
+        assert!(
+            s.is_confirmed("a") && !s.is_confirmed("b"),
+            "pending is not confirmed"
+        );
         s.confirm("b");
         let r = QuotaState::open(p);
         assert!(r.is_confirmed("a") && r.is_confirmed("b"));
@@ -377,7 +482,11 @@ pub mod tests {
         assert!(!s.is_confirmed("x"));
         s.alloc("z");
         s.abort("z");
-        assert_eq!(s.clear_target("z"), Some(project_id("z")), "no record: hashed id");
+        assert_eq!(
+            s.clear_target("z"),
+            Some(project_id("z")),
+            "no record: hashed id"
+        );
     }
 
     #[test]
@@ -391,16 +500,25 @@ pub mod tests {
         q.alloc("a");
         q.confirm("a");
         let keys = ["a".to_string(), "b".to_string()];
-        assert!(q.capped(keys.iter()).is_empty(), "stale record + not ready = soft monitor stays");
+        assert!(
+            q.capped(keys.iter()).is_empty(),
+            "stale record + not ready = soft monitor stays"
+        );
         q.set_ready(true);
-        assert_eq!(q.capped(keys.iter()), ["a".to_string()].into_iter().collect());
+        assert_eq!(
+            q.capped(keys.iter()),
+            ["a".to_string()].into_iter().collect()
+        );
     }
 
     #[test]
     fn advertised_disk_ready_is_total_minus_reserve() {
         assert_eq!(advertised_disk(true, 1000, 900, Some(0)), 950);
         assert_eq!(advertised_disk(true, 0, 0, Some(0)), 0);
-        assert_eq!(advertised_disk(true, u64::MAX, 0, Some(0)), u64::MAX - u64::MAX / 100 * 5);
+        assert_eq!(
+            advertised_disk(true, u64::MAX, 0, Some(0)),
+            u64::MAX - u64::MAX / 100 * 5
+        );
     }
 
     #[test]
@@ -413,15 +531,23 @@ pub mod tests {
     fn advertised_disk_subtracts_images_and_fails_safe() {
         assert_eq!(advertised_disk(true, 1000, 900, Some(100)), 850);
         assert_eq!(advertised_disk(true, 1000, 900, Some(u64::MAX)), 0);
-        assert_eq!(advertised_disk(true, 1000, 900, None), 100, "unknown image size: free-space number");
+        assert_eq!(
+            advertised_disk(true, 1000, 900, None),
+            100,
+            "unknown image size: free-space number"
+        );
     }
 
     #[test]
     fn cfg_defaults_off_and_parses() {
         let r: crate::recipe::NodeRecipe = toml::from_str("proxy_port = 3128").unwrap();
         assert!(DiskQuota::from_cfg(&r.disk_quota).is_none());
-        assert_eq!(r.disk_quota.root_in_node, PathBuf::from("/var/lib/containers"));
-        let r: crate::recipe::NodeRecipe = toml::from_str("[disk_quota]\nsocket = \"/run/dq.sock\"").unwrap();
+        assert_eq!(
+            r.disk_quota.root_in_node,
+            PathBuf::from("/var/lib/containers")
+        );
+        let r: crate::recipe::NodeRecipe =
+            toml::from_str("[disk_quota]\nsocket = \"/run/dq.sock\"").unwrap();
         assert!(DiskQuota::from_cfg(&r.disk_quota).is_some());
         assert!(toml::from_str::<crate::recipe::NodeRecipe>("[disk_quota]\nbogus = 1").is_err());
     }
