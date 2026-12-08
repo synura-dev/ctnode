@@ -286,11 +286,27 @@ impl LoadedExtension {
 #[derive(Clone, Debug, Default)]
 pub struct ExtensionRegistry {
     extensions: Vec<LoadedExtension>,
+    /// (extension name, error code) for extensions skipped at load (for doctor).
+    rejected: Vec<(String, &'static str)>,
+}
+
+pub const E_UNTRUSTED_KEY: &str = "untrusted_key";
+
+/// Decode a base64 minisign pubkey to raw bytes (None if it is not a valid minisign key); compared by bytes, not text.
+fn decode_key(k: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let k = k.trim();
+    PublicKey::from_base64(k).ok()?;
+    base64::engine::general_purpose::STANDARD.decode(k).ok()
 }
 
 impl ExtensionRegistry {
     pub fn is_empty(&self) -> bool {
         self.extensions.is_empty()
+    }
+
+    pub fn rejected(&self) -> &[(String, &'static str)] {
+        &self.rejected
     }
 
     pub fn extensions(&self) -> &[LoadedExtension] {
@@ -299,7 +315,24 @@ impl ExtensionRegistry {
 
     /// Scan `dir` for `*.toml` extension manifests, validate names/mounts, and verify minisign signatures
     /// (fail-closed) for any extension declaring a binary.
-    pub fn load_dir(dir: &Path) -> Result<Self, AppError> {
+    ///
+    /// `trusted_keys`: minisign pubkeys (base64) configured by the node owner. A manifest's own `pubkey` is only
+    /// accepted when it decodes to one of them (a signature proves integrity, not origin). A signed extension with
+    /// an untrusted key is skipped (code `untrusted_key`, see `rejected`) without failing the others; an empty list
+    /// loads no signed extension (fail closed, one warning). Extensions without a binary need no key.
+    pub fn load_dir(dir: &Path, trusted_keys: &[String]) -> Result<Self, AppError> {
+        let trusted: Vec<Vec<u8>> = trusted_keys
+            .iter()
+            .filter_map(|k| match decode_key(k) {
+                Some(b) => Some(b),
+                None => {
+                    tracing::warn!("ignoring invalid trusted extension key");
+                    None
+                }
+            })
+            .collect();
+        let mut rejected = Vec::new();
+        let mut warned_empty = false;
         let rd = std::fs::read_dir(dir)
             .map_err(|e| AppError::Io(format!("read ext-dir {}: {e}", dir.display())))?;
         let mut paths: Vec<PathBuf> = rd
@@ -390,6 +423,18 @@ impl ExtensionRegistry {
             let (binary_path, sig_path, pubkey) = match (m.binary, m.sig, m.pubkey) {
                 (None, None, None) => (None, None, None),
                 (Some(b), Some(s), Some(pk)) => {
+                    let is_trusted = decode_key(&pk)
+                        .map(|k| trusted.contains(&k))
+                        .unwrap_or(false);
+                    if !is_trusted {
+                        if trusted.is_empty() && !warned_empty {
+                            warned_empty = true;
+                            tracing::warn!("no trusted extension keys configured (--ext-trusted-key): signed extensions will not load");
+                        }
+                        tracing::warn!("extension {}: {E_UNTRUSTED_KEY}: manifest pubkey is not in the node's trusted keys; skipped", m.name);
+                        rejected.push((m.name.clone(), E_UNTRUSTED_KEY));
+                        continue;
+                    }
                     let b = resolve(b);
                     let s = resolve(s);
                     verify_extension_signature(&b, &s, &pk)?;
@@ -418,7 +463,7 @@ impl ExtensionRegistry {
                 startup_timeout_ms: m.startup_timeout_ms.unwrap_or(DEFAULT_STARTUP_TIMEOUT_MS),
             });
         }
-        Ok(Self { extensions })
+        Ok(Self { extensions, rejected })
     }
 
     /// Capability/role tags to advertise in `Hello.features`: `ext:<name>` plus each extension's declared `features`.
@@ -1006,7 +1051,7 @@ METRICS_ENABLED = "1"
         );
         std::fs::write(dir.path().join("01-metrics.toml"), manifest).unwrap();
 
-        let reg = ExtensionRegistry::load_dir(dir.path()).unwrap();
+        let reg = ExtensionRegistry::load_dir(dir.path(), &[TEST_PK.to_string()]).unwrap();
         assert_eq!(reg.extensions().len(), 1);
         assert_eq!(reg.feature_tags(), vec!["ext:metrics-1", "ext:metrics-v1"]);
         assert_eq!(
@@ -1028,7 +1073,7 @@ pubkey = "{WRONG_PK}"
 "#
         );
         std::fs::write(dir.path().join("02-bad.toml"), bad_manifest).unwrap();
-        let err = ExtensionRegistry::load_dir(dir.path()).unwrap_err();
+        let err = ExtensionRegistry::load_dir(dir.path(), &[TEST_PK.to_string(), WRONG_PK.to_string()]).unwrap_err();
         assert!(matches!(err, AppError::SignatureInvalid(_)));
     }
 
@@ -1041,7 +1086,7 @@ pubkey = "{WRONG_PK}"
             "name = \"a\"\n[[ro_mounts]]\nsource = \"../etc\"\ndestination = \"/opt/a\"\n",
         )
         .unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        assert!(matches!(ExtensionRegistry::load_dir(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
 
         // 2. ParentDir in mount destination
         let d = tempfile::tempdir().unwrap();
@@ -1050,13 +1095,13 @@ pubkey = "{WRONG_PK}"
             "name = \"a\"\n[[ro_mounts]]\nsource = \"share\"\ndestination = \"/opt/../etc\"\n",
         )
         .unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        assert!(matches!(ExtensionRegistry::load_dir(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
 
         // 3. Duplicate extension name
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"dup\"\n").unwrap();
         std::fs::write(d.path().join("02.toml"), "name = \"dup\"\n").unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        assert!(matches!(ExtensionRegistry::load_dir(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
 
         // 4. Duplicate mount destination
         let d = tempfile::tempdir().unwrap();
@@ -1070,12 +1115,12 @@ pubkey = "{WRONG_PK}"
             "name = \"e2\"\n[[ro_mounts]]\nsource = \"b\"\ndestination = \"/opt/shared\"\n",
         )
         .unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        assert!(matches!(ExtensionRegistry::load_dir(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
 
         // 5. Non-ext: feature tag rejected
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"e1\"\nfeatures = [\"gvisor\"]\n").unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        assert!(matches!(ExtensionRegistry::load_dir(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
     }
 
     #[test]
@@ -1089,6 +1134,39 @@ pubkey = "{WRONG_PK}"
         assert_eq!(new.runtime.unwrap().kind, ctcommon::isolation::RuntimeKind::Driver);
     }
 
+    fn signed_fixture(pk: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("ext.bin"), TEST_PAYLOAD).unwrap();
+        std::fs::write(d.path().join("ext.bin.minisig"), TEST_SIG).unwrap();
+        let m = format!("name = \"s1\"\nbinary = \"ext.bin\"\nsig = \"ext.bin.minisig\"\npubkey = \"{pk}\"\n");
+        std::fs::write(d.path().join("01.toml"), m).unwrap();
+        std::fs::write(d.path().join("02-plain.toml"), "name = \"plain\"\n").unwrap();
+        d
+    }
+
+    #[test]
+    fn valid_signature_with_untrusted_key_is_skipped_not_fatal() {
+        let d = signed_fixture(TEST_PK);
+        // Owner trusts a different key: s1 is skipped (untrusted_key), unsigned `plain` still loads.
+        let reg = ExtensionRegistry::load_dir(d.path(), &[WRONG_PK.to_string()]).unwrap();
+        assert_eq!(reg.extensions().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["plain"]);
+        assert_eq!(reg.rejected(), &[("s1".to_string(), E_UNTRUSTED_KEY)]);
+    }
+
+    #[test]
+    fn trusted_key_loads_and_empty_list_loads_no_signed_extension() {
+        let d = signed_fixture(TEST_PK);
+        // key given with surrounding whitespace still matches by decoded bytes
+        let reg = ExtensionRegistry::load_dir(d.path(), &[format!(" {TEST_PK}\n")]).unwrap();
+        assert_eq!(reg.extensions().len(), 2);
+        assert!(reg.rejected().is_empty());
+        // Empty list: fail closed for signed extensions; unsigned ones (no process) are unaffected.
+        let reg = ExtensionRegistry::load_dir(d.path(), &[]).unwrap();
+        assert_eq!(reg.extensions().len(), 1);
+        assert_eq!(reg.extensions()[0].name, "plain");
+        assert_eq!(reg.rejected().len(), 1);
+    }
+
     #[test]
     fn manifest_runtime_unsupported_kind_and_none_isolation_rejected() {
         let rt = |kind: &str, iso: &str| {
@@ -1097,7 +1175,7 @@ pubkey = "{WRONG_PK}"
         for (k, i, want) in [("driver", "microvm", "runtime_kind_unsupported"), ("oci", "none", "isolation `none`")] {
             let d = tempfile::tempdir().unwrap();
             std::fs::write(d.path().join("01.toml"), rt(k, i)).unwrap();
-            match ExtensionRegistry::load_dir(d.path()) {
+            match ExtensionRegistry::load_dir(d.path(), &[TEST_PK.to_string()]) {
                 Err(AppError::Protocol(m)) => assert!(m.contains(want), "{m}"),
                 other => panic!("expected Protocol error, got ok={}", other.is_ok()),
             }
@@ -1108,6 +1186,6 @@ pubkey = "{WRONG_PK}"
     fn manifest_api_other_than_1_rejected() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"e1\"\napi = 2\n").unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        assert!(matches!(ExtensionRegistry::load_dir(d.path(), &[TEST_PK.to_string()]), Err(AppError::Protocol(_))));
     }
 }

@@ -42,6 +42,9 @@ struct RunOpts {
     /// Optional directory containing extension manifests (*.toml)
     #[arg(long = "ext-dir", env = "CTNODE_EXT_DIR")]
     ext_dir: Option<PathBuf>,
+    /// Trusted minisign pubkey (base64) for extension binaries; repeatable. Empty = no signed extension loads.
+    #[arg(long = "ext-trusted-key", env = "CTNODE_EXT_TRUSTED_KEYS", value_delimiter = ',')]
+    ext_trusted_keys: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -301,7 +304,7 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
             m.measure_fails_stop = n.max(1);
         }
         m
-    }, state_dir: o.state, roles: o.roles, tier: o.tier, driver: o.driver, topology: o.topology, host_state_dir: o.host_state_dir, ext_dir: o.ext_dir };
+    }, state_dir: o.state, roles: o.roles, tier: o.tier, driver: o.driver, topology: o.topology, host_state_dir: o.host_state_dir, ext_dir: o.ext_dir, ext_trusted_keys: o.ext_trusted_keys };
     let stop = tokio_util::sync::CancellationToken::new();
     let s2 = stop.clone();
     tokio::spawn(async move {
@@ -483,7 +486,7 @@ async fn amain() -> Result<()> {
             };
             recipe.gateway_guard = true; // one-shot `sb` is always self-host
             // shortcut: creds are never read by a one-shot (placeholder, as in `daemon` without link); --dial is ignored
-            let cfg = ctnode::agent::AgentCfg { creds: placeholder_creds(), recipe, sock: run.sock, dial: None, monitor: MonitorCfg::default(), state_dir: run.state, roles: run.roles, tier: run.tier, driver: run.driver, topology: run.topology, host_state_dir: run.host_state_dir, ext_dir: run.ext_dir };
+            let cfg = ctnode::agent::AgentCfg { creds: placeholder_creds(), recipe, sock: run.sock, dial: None, monitor: MonitorCfg::default(), state_dir: run.state, roles: run.roles, tier: run.tier, driver: run.driver, topology: run.topology, host_state_dir: run.host_state_dir, ext_dir: run.ext_dir, ext_trusted_keys: run.ext_trusted_keys };
             let code = ctnode::oneshot::run(cfg, cmd).await.unwrap_or_else(|e| {
                 eprintln!("error: {e:#}");
                 ctnode::oneshot::TOOL_ERR
