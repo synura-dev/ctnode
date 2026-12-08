@@ -44,6 +44,8 @@ pub struct AgentCfg {
     pub host_state_dir: Option<PathBuf>,
     /// Optional directory containing extension manifests (`*.toml`)
     pub ext_dir: Option<PathBuf>,
+    /// Minisign pubkeys (base64) the node owner trusts for extension binaries; never read from manifests
+    pub ext_trusted_keys: Vec<String>,
 }
 
 pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {

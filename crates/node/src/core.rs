@@ -182,7 +182,7 @@ impl NodeCore {
         };
         // Load extensions from --ext-dir when configured (fail-closed on invalid manifest or signature).
         let ext_reg = match &cfg.ext_dir {
-            Some(dir) => crate::ext_host::ExtensionRegistry::load_dir(dir)
+            Some(dir) => crate::ext_host::ExtensionRegistry::load_dir(dir, &cfg.ext_trusted_keys)
                 .map_err(|e| anyhow::anyhow!("load extensions from {}: {e}", dir.display()))?,
             None => crate::ext_host::ExtensionRegistry::default(),
         };
@@ -574,6 +574,7 @@ mod tests {
             topology: crate::recipe::Topology::Nested,
             host_state_dir: None,
             ext_dir: None,
+            ext_trusted_keys: vec![],
         };
         let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
         let limits = Arc::new(LimitStore::open(d.path().join("l.json")));
@@ -707,6 +708,7 @@ mod tests {
             topology: crate::recipe::Topology::Nested,
             host_state_dir: None,
             ext_dir: None,
+            ext_trusted_keys: vec![],
         };
         let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
         let limits = Arc::new(LimitStore::open(d.path().join("l.json")));
@@ -737,6 +739,7 @@ mod tests {
             topology: crate::recipe::Topology::Nested,
             host_state_dir: None,
             ext_dir: None,
+            ext_trusted_keys: vec![],
         };
         let boot_direct = RealBoot::new(&make_cfg(crate::driver::DriverKind::RunscDirect));
         let net = boot_direct.net().await.expect("runsc-direct net() must not require podman.sock");
@@ -753,7 +756,7 @@ mod tests {
     async fn node_core_start_wires_ext_dir_and_sibling_topology() {
         let d = tempfile::tempdir().unwrap();
         let ext_dir = d.path().join("ext.d");
-        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(ext_dir.join("assets")).unwrap();
         std::fs::write(
             ext_dir.join("helper.toml"),
             r#"
@@ -769,6 +772,7 @@ HELPER_ON = "1"
 "#,
         )
         .unwrap();
+        crate::ext_host::test_sign::sign_file(crate::ext_host::test_sign::MK_SEED, &ext_dir.join("helper.toml"));
 
         let cfg = AgentCfg {
             creds: crate::join::NodeCreds { server: "https://s.example/node".parse().unwrap(), node_id: "n".into(), node_token: "t".into(), server_secret: "s".into() },
@@ -783,6 +787,7 @@ HELPER_ON = "1"
             topology: crate::recipe::Topology::Sibling,
             host_state_dir: Some(std::path::PathBuf::from("/host/ctnode")),
             ext_dir: Some(ext_dir),
+            ext_trusted_keys: vec![crate::ext_host::test_sign::mk_pub()],
         };
         let core = NodeCore::start(cfg).await.unwrap();
         assert_eq!(core.cfg.recipe.topology, crate::recipe::Topology::Sibling);
@@ -808,6 +813,7 @@ HELPER_ON = "1"
             topology: crate::recipe::Topology::Sibling,
             host_state_dir: None,
             ext_dir: None,
+            ext_trusted_keys: vec![],
         };
         let err = NodeCore::start(cfg).await.err().expect("sibling without host_state_dir must fail closed");
         assert!(err.to_string().contains("host-state-dir"), "{err}");
@@ -831,6 +837,7 @@ HELPER_ON = "1"
             topology: crate::recipe::Topology::Nested,
             host_state_dir: None,
             ext_dir: None,
+            ext_trusted_keys: vec![],
         };
         let boot = RealBoot::new(&cfg);
         let scoped = boot.lp.scoped(crate::front::Owner::Local);
