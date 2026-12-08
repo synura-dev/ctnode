@@ -459,6 +459,9 @@ async fn amain() -> Result<()> {
             let res = ctnode::gvisor::probe::probe(view, &canary, &recipe.gvisor).await;
             let (text, code) = ctnode::gvisor::probe::doctor_report(&res);
             print!("{text}");
+            // hard cap = the quota helper (`install --disk-quota`) is present; the soft monitor always runs in the daemon
+            let hard = std::path::Path::new(ctnode::quota_helper::DEFAULT_SOCKET).exists();
+            print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard, true));
             std::process::exit(code);
         }
         Cmd::Sb { cmd, run } => {

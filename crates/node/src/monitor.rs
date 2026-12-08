@@ -377,6 +377,53 @@ mod tests {
         assert_eq!(m.work("k1").await, Ok(150));
     }
 
+    /// Fake runtime: one running local sandbox `l-a` using `used` bytes; records stops.
+    struct FakeRt {
+        used: u64,
+        stopped: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl Runtime for FakeRt {
+        async fn create(&self, _: &ctcommon::SandboxSpec) -> ctcommon::RtResult<String> { unimplemented!() }
+        async fn start(&self, _: &str) -> ctcommon::RtResult<()> { unimplemented!() }
+        async fn stop(&self, id: &str, _: u64) -> ctcommon::RtResult<()> {
+            self.stopped.lock().unwrap().push(id.into());
+            Ok(())
+        }
+        async fn restart(&self, _: &str) -> ctcommon::RtResult<()> { unimplemented!() }
+        async fn remove(&self, _: &str, _: bool) -> ctcommon::RtResult<()> { unimplemented!() }
+        async fn find(&self, _: &str) -> ctcommon::RtResult<Option<String>> { unimplemented!() }
+        async fn list(&self) -> ctcommon::RtResult<Vec<ctcommon::runtime::SandboxState>> {
+            Ok(vec![ctcommon::runtime::SandboxState { key: "l-a".into(), id: "id1".into(), state: "running".into() }])
+        }
+        async fn inspect(&self, _: &str) -> ctcommon::RtResult<ctcommon::runtime::SandboxInfo> { unimplemented!() }
+        async fn logs(&self, _: &str, _: u32) -> ctcommon::RtResult<Vec<u8>> { unimplemented!() }
+        async fn stats(&self, _: &str) -> ctcommon::RtResult<serde_json::Value> { unimplemented!() }
+        async fn disk_used(&self, _: &str) -> ctcommon::RtResult<Option<u64>> { Ok(Some(self.used)) }
+        async fn exec(&self, _: &str, _: ctcommon::runtime::ExecReq) -> ctcommon::RtResult<ctcommon::runtime::ExecOut> { unimplemented!() }
+        async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> ctcommon::RtResult<()> { unimplemented!() }
+        async fn capacity(&self) -> ctcommon::RtResult<ctcommon::runtime::NodeCapacity> { unimplemented!() }
+    }
+
+    #[tokio::test]
+    async fn local_sandbox_over_disk_cap_is_stopped_by_soft_monitor() {
+        let cfg = MonitorCfg::default();
+        let limits: HashMap<String, (u64, bool)> = [("l-a".to_string(), (1000u64, true))].into();
+        let mut fails = HashMap::new();
+        // within the cap: nothing
+        let rt = FakeRt { used: 900, stopped: Default::default() };
+        assert!(tick(&rt, &limits, &mut fails, &cfg).await.is_empty());
+        // far over (> 125%): stopped on the first tick with DiskOver + Stopped
+        let rt = FakeRt { used: 2000, stopped: Default::default() };
+        let ev = tick(&rt, &limits, &mut fails, &cfg).await;
+        assert_eq!(*rt.stopped.lock().unwrap(), vec!["id1".to_string()]);
+        assert!(ev.iter().any(|e| matches!(e, NodeEvent::DiskOver { .. })) && ev.iter().any(|e| matches!(e, NodeEvent::Stopped { .. })));
+        // slightly over: stopped after disk_fails_stop consecutive ticks
+        let rt = FakeRt { used: 1100, stopped: Default::default() };
+        assert!(tick(&rt, &limits, &mut fails, &cfg).await.is_empty());
+        assert!(!tick(&rt, &limits, &mut fails, &cfg).await.is_empty());
+    }
+
     #[test]
     fn inflight_cleared_even_if_measure_is_cancelled() {
         let m = WorkMeter::with("/nonexistent".into(), Duration::ZERO, T);
