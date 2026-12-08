@@ -100,7 +100,7 @@ fn validate_rlimits(limits: &AppLimits) -> Result<(libc::rlim_t, libc::rlim_t), 
 
 /// Open `binary_path` without following symlinks, check it is a regular file within size cap,
 /// and read its bytes from the same open descriptor.
-fn open_and_read_binary(binary_path: &Path) -> Result<(File, Vec<u8>), AppError> {
+pub(crate) fn open_and_read_binary(binary_path: &Path) -> Result<(File, Vec<u8>), AppError> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)

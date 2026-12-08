@@ -375,6 +375,17 @@ pub fn resources(s: &SandboxSpec) -> Value {
     })
 }
 
+/// Isolation floor (OSS 3.3): a runtime verified >= `min_isolation` must exist. Hosted gVisor (`gvisor_ready`) counts as `Gvisor`.
+/// Only `allow_crun_for_tests` / owner `allow_unsafe=["crun"]` skip it; a `none` floor alone does not.
+fn isolation_ok(r: &NodeRecipe) -> bool {
+    use ctcommon::isolation::IsolationLevel as L;
+    if r.allow_crun_for_tests || r.allow_unsafe_crun {
+        return true;
+    }
+    let best = r.isolation_verified.as_ref().map(|(_, l)| *l).max(r.gvisor_ready.then_some(L::Gvisor));
+    best.is_some_and(|l| l >= r.min_isolation)
+}
+
 /// Everything `create` verifies before touching podman (fail-closed).
 pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
     validate_labels(&s.labels)?;
@@ -384,8 +395,8 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
     if s.egress == EgressPolicy::Direct && !r.direct_egress_ready {
         return Err("direct egress not enabled on this node".into());
     }
-    if !r.gvisor_ready && !r.allow_crun_for_tests {
-        return Err("gvisor_unavailable".into());
+    if !isolation_ok(r) {
+        return Err("isolation_below_floor".into());
     }
     if r.userns.is_empty() && !r.allow_shared_userns_for_tests {
         return Err("node userns not configured".into());
@@ -784,10 +795,28 @@ mod tests {
     fn create_fail_closed_without_gvisor() {
         let s = sp(EgressPolicy::ProxyAllowlist);
         let mut r = NodeRecipe::default();
-        assert!(check_create(&s, &r).unwrap_err().contains("gvisor_unavailable"));
+        assert_eq!(check_create(&s, &r).unwrap_err(), "isolation_below_floor");
         r.allow_crun_for_tests = true;
         assert!(check_create(&s, &r).is_ok());
         let r = NodeRecipe { gvisor_ready: true, ..NodeRecipe::default() };
+        assert!(check_create(&s, &r).is_ok());
+    }
+
+    #[test]
+    fn isolation_floor_levels() {
+        use ctcommon::isolation::IsolationLevel as L;
+        let s = sp(EgressPolicy::ProxyAllowlist);
+        let v = |l| NodeRecipe { isolation_verified: Some(("x".into(), l)), ..NodeRecipe::default() };
+        assert_eq!(check_create(&s, &v(L::UsernsContainer)).unwrap_err(), "isolation_below_floor");
+        assert!(check_create(&s, &v(L::Gvisor)).is_ok());
+        assert!(check_create(&s, &v(L::Microvm)).is_ok());
+        let mut r = v(L::UsernsContainer);
+        r.min_isolation = L::UsernsContainer;
+        assert!(check_create(&s, &r).is_ok());
+        // `none` floor alone does not open the door; only allow_unsafe does
+        let mut r = NodeRecipe { min_isolation: L::None, ..NodeRecipe::default() };
+        assert_eq!(check_create(&s, &r).unwrap_err(), "isolation_below_floor");
+        r.allow_unsafe_crun = true;
         assert!(check_create(&s, &r).is_ok());
     }
 

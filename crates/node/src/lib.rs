@@ -22,6 +22,7 @@ pub mod pkgcache;
 pub mod pty_table;
 pub mod quota_helper;
 pub mod runsc_direct;
+pub mod runtime_ext;
 pub mod serve;
 pub mod recipe;
 pub mod spec;
