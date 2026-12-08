@@ -32,10 +32,20 @@ impl PartialEq for Secret {
     }
 }
 
+/// Refuse a terminal stdin (the value would be echoed); otherwise like `read_value`.
+pub fn read_value_checked(r: impl Read, is_tty: bool) -> anyhow::Result<Vec<u8>> {
+    if is_tty {
+        anyhow::bail!(
+            "refusing to read secret from a terminal; pipe it: printf %s \"$VAL\" | ctnode secret set NAME"
+        );
+    }
+    read_value(r)
+}
+
 /// Read a value from stdin-like input: over 64KiB (checked after trimming one trailing newline) is refused.
 pub fn read_value(r: impl Read) -> anyhow::Result<Vec<u8>> {
     let mut v = Vec::new();
-    r.take(MAX_VALUE + 2).read_to_end(&mut v)?;
+    r.take(MAX_VALUE + 3).read_to_end(&mut v)?;
     if v.ends_with(b"\r\n") {
         v.truncate(v.len() - 2);
     } else if v.ends_with(b"\n") {
@@ -93,7 +103,6 @@ pub fn doctor_warning(dir: &Path) -> Option<String> {
     if let Err(e) = check_mode(dir, true) {
         return Some(format!("secrets: {e}"));
     }
-    clean_stale_tmp(dir);
     for (n, p) in entries(dir) {
         if let Err(e) = check_mode(&p, false) {
             return Some(format!("secrets: {n}: {e}"));
@@ -187,6 +196,9 @@ pub fn list(dir: &Path) -> anyhow::Result<Vec<String>> {
 pub fn rm(dir: &Path, name: &str) -> anyhow::Result<bool> {
     if !valid_name(name) {
         return Err(bad_name(name));
+    }
+    if dir.exists() {
+        check_mode(dir, true)?;
     }
     match std::fs::remove_file(dir.join(name)) {
         Ok(()) => {
@@ -476,5 +488,55 @@ mod tests {
         assert!(read_value(&over[..]).is_err());
         let t = tempfile::tempdir().unwrap();
         assert!(set(&store_dir(t.path()), "A", &[0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn tty_stdin_refused() {
+        assert!(read_value_checked(&b"v"[..], true).is_err());
+        assert_eq!(read_value_checked(&b"v\n"[..], false).unwrap(), b"v");
+    }
+
+    #[test]
+    fn read_value_boundaries() {
+        let m = MAX_VALUE as usize;
+        let with = |tail: &[u8]| {
+            let mut v = vec![b'a'; m];
+            v.extend_from_slice(tail);
+            v
+        };
+        for tail in [&b""[..], b"\n", b"\r\n"] {
+            assert_eq!(read_value(&with(tail)[..]).unwrap().len(), m);
+        }
+        assert!(read_value(&with(b"\r\nEXTRA")[..]).is_err());
+        assert!(read_value(&with(b"a")[..]).is_err());
+    }
+
+    #[test]
+    fn doctor_does_not_remove_tmp() {
+        let t = tempfile::tempdir().unwrap();
+        let d = store_dir(t.path());
+        set(&d, "A", b"x").unwrap();
+        let old = d.join(".tmp.1.2");
+        std::fs::write(&old, b"x").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        assert!(doctor_warning(&d).is_none());
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn rm_refuses_symlinked_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        set(&real, "A", b"x").unwrap();
+        let d = t.path().join("link");
+        std::os::unix::fs::symlink(&real, &d).unwrap();
+        assert!(rm(&d, "A").is_err());
+        assert!(real.join("A").exists());
     }
 }

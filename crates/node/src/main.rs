@@ -662,7 +662,9 @@ async fn amain() -> Result<()> {
             let dir = s::store_dir(&ctnode::paths::Paths::current().data);
             match cmd {
                 SecretCmd::Set { name } => {
-                    let v = s::read_value(std::io::stdin())?;
+                    use std::io::IsTerminal;
+                    let v =
+                        s::read_value_checked(std::io::stdin(), std::io::stdin().is_terminal())?;
                     s::set(&dir, &name, &v)?;
                 }
                 SecretCmd::List => {
