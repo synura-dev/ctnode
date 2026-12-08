@@ -1,11 +1,8 @@
 {
-  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "SpecV1",
-  "description": "Spec v1 (SH design 5.1), <= 10 fields. Minimal: `{version: v1, image: nginx}` or `{version: v1, dir: ., cmd: [...]}`.",
+  "description": "Spec v1 (SH design 5.1), <= 10 fields. Minimal: `{version: v1, image: nginx}`\nor `{version: v1, dir: ., cmd: [...]}`.",
   "type": "object",
-  "required": [
-    "version"
-  ],
   "properties": {
     "cmd": {
       "type": [
@@ -27,7 +24,7 @@
       "description": "`direct` needs policy.",
       "anyOf": [
         {
-          "$ref": "#/definitions/Egress"
+          "$ref": "#/$defs/Egress"
         },
         {
           "type": "null"
@@ -35,11 +32,11 @@
       ]
     },
     "env": {
-      "default": {},
       "type": "object",
       "additionalProperties": {
         "type": "string"
-      }
+      },
+      "default": {}
     },
     "image": {
       "description": "Either `image` or `dir`+`cmd`.",
@@ -56,17 +53,17 @@
       ]
     },
     "ports": {
-      "default": [],
       "type": "array",
+      "default": [],
       "items": {
-        "$ref": "#/definitions/Port"
+        "$ref": "#/$defs/Port"
       }
     },
     "profile": {
       "description": "Omitted = `dev`.",
       "anyOf": [
         {
-          "$ref": "#/definitions/ProfileName"
+          "$ref": "#/$defs/ProfileName"
         },
         {
           "type": "null"
@@ -76,7 +73,7 @@
     "resources": {
       "anyOf": [
         {
-          "$ref": "#/definitions/Resources"
+          "$ref": "#/$defs/Resources"
         },
         {
           "type": "null"
@@ -85,25 +82,28 @@
     },
     "secrets": {
       "description": "Names only; values live in the secret store.",
-      "default": [],
       "type": "array",
+      "default": [],
       "items": {
         "type": "string"
       }
     },
     "version": {
-      "$ref": "#/definitions/Version"
+      "$ref": "#/$defs/Version"
     },
     "volumes": {
-      "default": [],
       "type": "array",
+      "default": [],
       "items": {
-        "$ref": "#/definitions/VolumeRef"
+        "$ref": "#/$defs/VolumeRef"
       }
     }
   },
   "additionalProperties": false,
-  "definitions": {
+  "required": [
+    "version"
+  ],
+  "$defs": {
     "Egress": {
       "type": "string",
       "enum": [
@@ -114,21 +114,22 @@
     },
     "Port": {
       "type": "object",
-      "required": [
-        "container",
-        "publish"
-      ],
       "properties": {
         "container": {
           "type": "integer",
           "format": "uint16",
-          "minimum": 0.0
+          "maximum": 65535,
+          "minimum": 0
         },
         "publish": {
-          "$ref": "#/definitions/Publish"
+          "$ref": "#/$defs/Publish"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "container",
+        "publish"
+      ]
     },
     "ProfileName": {
       "type": "string",
@@ -183,10 +184,6 @@
     },
     "VolumeRef": {
       "type": "object",
-      "required": [
-        "mount",
-        "name"
-      ],
       "properties": {
         "mount": {
           "type": "string"
@@ -195,7 +192,11 @@
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "mount"
+      ]
     }
   }
 }

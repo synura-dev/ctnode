@@ -13,14 +13,15 @@ pub enum IsolationLevel {
 }
 
 /// Runtime kind. `oci` wraps Kata, crun-krun and runsc through an OCI runtime under podman.
-/// `firecracker` is reserved for a dedicated driver (v0.2): it deserializes, but the node
+/// `driver` is reserved for a dedicated driver (v0.2): it deserializes, but the node
 /// rejects it with [`RUNTIME_KIND_UNSUPPORTED`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeKind {
     #[default]
     Oci,
-    Firecracker,
+    /// Dedicated driver (Runtime over a socket), reserved for v0.2.
+    Driver,
 }
 
 /// Error code the node returns for a declared-but-unsupported runtime kind.
@@ -59,6 +60,16 @@ pub struct RuntimeDecl {
     pub caps: RuntimeCaps,
 }
 
+impl RuntimeDecl {
+    /// Load-time check: a runtime may not declare isolation `none`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.isolation == IsolationLevel::None {
+            return Err(format!("runtime {}: isolation `none` is not allowed", self.name));
+        }
+        Ok(())
+    }
+}
+
 /// Result of probing one runtime; `verified: None` means the runtime is rejected.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeVerdict {
@@ -70,7 +81,7 @@ pub struct ProbeVerdict {
 
 /// Core-owned probe; implemented in Task R1.
 #[async_trait::async_trait]
-pub trait IsolationProbe {
+pub trait IsolationProbe: Send + Sync {
     async fn probe(&self, decl: &RuntimeDecl) -> ProbeVerdict;
 }
 
@@ -89,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_decl_defaults_and_firecracker() {
+    fn runtime_decl_defaults_and_driver() {
         let d: RuntimeDecl = serde_json::from_str(
             r#"{"name":"ct-runsc","binary":"runsc","sig":"runsc.minisig","sha256":"ab","isolation":"gvisor"}"#,
         )
@@ -98,11 +109,15 @@ mod tests {
         assert!(d.args.is_empty());
         assert_eq!(d.caps, RuntimeCaps::default());
         let f: RuntimeDecl = serde_json::from_str(
-            r#"{"kind":"firecracker","name":"fc","binary":"fc","sig":"s","sha256":"ab","isolation":"microvm","caps":{"needs_kvm":true}}"#,
+            r#"{"kind":"driver","name":"fc","binary":"fc","sig":"s","sha256":"ab","isolation":"microvm","caps":{"needs_kvm":true}}"#,
         )
         .unwrap();
-        assert_eq!(f.kind, RuntimeKind::Firecracker);
+        assert_eq!(f.kind, RuntimeKind::Driver);
         assert!(f.caps.needs_kvm);
+        assert!(f.validate().is_ok());
+        let mut n = f.clone();
+        n.isolation = IsolationLevel::None;
+        assert!(n.validate().is_err());
         assert_eq!(RUNTIME_KIND_UNSUPPORTED, "runtime_kind_unsupported");
     }
 }

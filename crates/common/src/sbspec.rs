@@ -1,5 +1,5 @@
 //! Sandbox spec v1 contract (4 layers: spec, profile, policy, node). Types only; `resolve` is Task T2.
-use crate::isolation::{IsolationLevel, RuntimeKind};
+use crate::isolation::{IsolationLevel, RuntimeCaps, RuntimeKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -94,6 +94,7 @@ pub struct SpecV1 {
 
 /// Platform-defined defaults and soft ceilings (built-ins in T4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Profile {
     pub name: ProfileName,
     pub default_resources: Resources,
@@ -104,6 +105,8 @@ pub struct Profile {
     /// satisfies `min_isolation` and the machine caps (`NodeCaps`, `RuntimeCaps`).
     // shortcut: selection logic is T2; only the field exists here.
     pub runtime_prefs: Vec<String>,
+    /// Lowest isolation level this profile accepts (T4).
+    pub min_isolation: IsolationLevel,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -116,7 +119,8 @@ pub enum Trust {
 }
 
 /// Hard ceilings and allowances (self-host: `policy.toml`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Policy {
     pub max_resources: Resources,
     pub image_allowlist: Vec<String>,
@@ -125,17 +129,41 @@ pub struct Policy {
     pub allow_unsafe: Vec<String>,
     pub extension_keys: Vec<String>,
     pub trust: Trust,
-    /// Floor for tenant code; proposed default `gvisor`.
-    pub min_isolation: Option<IsolationLevel>,
+    /// Floor for tenant code.
+    // shortcut: default `gvisor` is provisional (open question Q-C).
+    pub min_isolation: IsolationLevel,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            max_resources: Resources::default(),
+            image_allowlist: vec![],
+            egress_allow: vec![],
+            allow_unsafe: vec![],
+            extension_keys: vec![],
+            trust: Trust::default(),
+            min_isolation: IsolationLevel::Gvisor,
+        }
+    }
 }
 
 /// What this machine has (`node.toml`, written by `init`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeCaps {
     pub kvm: bool,
-    /// Runtimes that passed the probe, with their verified level.
-    pub runtimes: Vec<(String, IsolationLevel)>,
+    /// Runtimes that passed the probe, with verified level and capabilities.
+    pub runtimes: Vec<NodeRuntime>,
+    /// Enabled extensions (names).
+    pub extensions: Vec<String>,
     pub free_resources: Resources,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRuntime {
+    pub name: String,
+    pub isolation: IsolationLevel,
+    pub caps: RuntimeCaps,
 }
 
 /// The resolved result: `clamp(spec + profile_defaults, policy ∩ node)`.
@@ -144,9 +172,17 @@ pub struct Effective {
     pub name: String,
     pub profile: ProfileName,
     pub image: Option<String>,
+    pub cmd: Option<Vec<String>>,
+    pub dir: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub secrets: Vec<String>,
+    pub ports: Vec<Port>,
+    pub volumes: Vec<VolumeRef>,
     pub resources: Resources,
     pub egress: Egress,
     pub runtime: String,
+    /// Verified level of `runtime`; `None` until the probe has run.
+    pub isolation: Option<IsolationLevel>,
     pub unsafe_labels: Vec<String>,
 }
 
@@ -198,8 +234,12 @@ pub fn parse_spec(src: &str) -> Result<SpecV1, LayerError> {
         reason: reason.into(),
         hint: hint.into(),
     };
-    let v: serde_yaml::Value = serde_yaml::from_str(src)
+    let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(src)
         .map_err(|e| spec_err("", String::new(), "spec.parse", &e.to_string()))?;
+    let parse_err = |e: serde_yaml_ng::Error| {
+        let m = e.to_string();
+        spec_err(&field_of(&m), String::new(), "spec.parse", &m)
+    };
     match v.get("version").and_then(|x| x.as_str()) {
         Some("v1") => {}
         other => {
@@ -211,7 +251,17 @@ pub fn parse_spec(src: &str) -> Result<SpecV1, LayerError> {
             ))
         }
     }
-    serde_yaml::from_value(v).map_err(|e| spec_err("", String::new(), "spec.parse", &e.to_string()))
+    serde_yaml_ng::from_value(v).map_err(parse_err)
+}
+
+/// Field name from a serde message ("unknown field `x`", "missing field `x`"); empty if none.
+pub fn field_of(msg: &str) -> String {
+    ["unknown field `", "missing field `", "duplicate field `"]
+        .iter()
+        .find_map(|p| msg.split_once(p))
+        .and_then(|(_, r)| r.split_once('`'))
+        .map(|(f, _)| f.to_string())
+        .unwrap_or_default()
 }
 
 /// Four-layer resolver.
@@ -225,9 +275,9 @@ pub fn resolve(
     Err(vec![])
 }
 
-/// Runtime kind the node cannot run yet, if any (v0.2: firecracker).
+/// Runtime kind the node cannot run yet, if any (v0.2: driver).
 pub fn unsupported_kind(k: RuntimeKind) -> bool {
-    matches!(k, RuntimeKind::Firecracker)
+    matches!(k, RuntimeKind::Driver)
 }
 
 #[cfg(test)]
@@ -254,7 +304,7 @@ mod tests {
     fn round_trip_yaml_and_json() {
         let y = "version: v1\nname: blog\nprofile: web\nimage: ghcr.io/x/blog:1.2\ncmd: [node, server.js]\nenv: {NODE_ENV: production}\nsecrets: [DB_PASSWORD]\nports: [{container: 8080, publish: tunnel}]\nresources: {cpus: 1, memory: 512MiB, disk: 2GiB}\nvolumes: [{name: data, mount: /data}]\negress: allowlist\n";
         let s = parse_spec(y).unwrap();
-        let again: SpecV1 = serde_yaml::from_str(&serde_yaml::to_string(&s).unwrap()).unwrap();
+        let again: SpecV1 = serde_yaml_ng::from_str(&serde_yaml_ng::to_string(&s).unwrap()).unwrap();
         assert_eq!(s, again);
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(s, parse_spec(&j).unwrap());
@@ -271,15 +321,31 @@ mod tests {
             allow_ports: true,
             egress: Egress::Allowlist,
             runtime_prefs: vec!["ct-runsc".into()],
+            min_isolation: IsolationLevel::Gvisor,
         };
         assert_eq!(resolve(&s, &p, &Policy::default(), &NodeCaps::default()), Err(vec![]));
+    }
+
+    #[test]
+    fn policy_typo_rejected_and_default_gvisor() {
+        let e = serde_yaml_ng::from_str::<Policy>("max_resorces: {}").unwrap_err().to_string();
+        assert!(e.contains("unknown field"), "{e}");
+        let p: Policy = serde_yaml_ng::from_str("{}").unwrap();
+        assert_eq!(p.min_isolation, IsolationLevel::Gvisor);
+        assert_eq!(p, Policy::default());
+    }
+
+    #[test]
+    fn unknown_spec_field_goes_to_layer_error_field() {
+        let e = parse_spec("version: v1\nimage: x\nimg: y").unwrap_err();
+        assert_eq!(e.field, "img");
     }
 
     #[test]
     fn compat_entry_serde() {
         let c = CompatEntry { runtime: "ct-runsc".into(), feature: "checkpoint".into(), status: CompatStatus::Unknown };
         assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"runtime":"ct-runsc","feature":"checkpoint","status":"unknown"}"#);
-        assert!(unsupported_kind(RuntimeKind::Firecracker) && !unsupported_kind(RuntimeKind::Oci));
+        assert!(unsupported_kind(RuntimeKind::Driver) && !unsupported_kind(RuntimeKind::Oci));
     }
 
     #[test]
