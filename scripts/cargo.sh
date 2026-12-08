@@ -16,7 +16,7 @@ WT="$(git rev-parse --show-toplevel)"
 COMMON="$(git rev-parse --path-format=absolute --git-common-dir)"
 ROOT="$WT"
 [ "${COMMON##*/}" = ".git" ] && ROOT="${COMMON%/.git}"
-BASE="${CTNODE_TARGET_ROOT:-$HOME/.cache/ctnode-target}"
+BASE="${CTNODE_TARGET_ROOT:-${CTNODE_IT_TARGET_ROOT:-$HOME/.cache/ctnode-target}}"
 if [ "$WT" = "$ROOT" ]; then KEY=main; else KEY="$(basename "$WT")"; fi
 KEY="$(printf '%s' "$KEY" | tr -c 'A-Za-z0-9._-' '_')"
 SEED=0
@@ -39,7 +39,17 @@ done < <(compgen -e | grep '^CTNODE_IT_' || true)
 run_cargo() {
   if [ -z "${CTNODE_CARGO_IMG:-}" ]; then
     # host mode (no image set): same env and limits, no podman socket mount
-    CARGO_HOME="$CACHE" CARGO_TARGET_DIR="$TD" CARGO_BUILD_JOBS="$CT_JOBS" RUST_TEST_THREADS="$CT_TEST_THREADS" ct_capped cargo "$@"
+    # PATH cargo may be an env-dropping wrapper; when CTNODE_IT_* is set that would skip it_* tests yet report ok,
+    # so use the real toolchain cargo (rustup which) or fail loudly.
+    local cargo=cargo
+    if [ -n "$(compgen -e | grep '^CTNODE_IT_' || true)" ]; then
+      cargo="$(rustup which cargo 2>/dev/null || true)"
+      if [ -z "$cargo" ] || [ ! -x "$cargo" ]; then
+        echo "cargo.sh: CTNODE_IT_* is set but no real cargo found (rustup which cargo failed); install rustup or set CTNODE_CARGO_IMG=<image>" >&2
+        return 1
+      fi
+    fi
+    CARGO_HOME="$CACHE" CARGO_TARGET_DIR="$TD" CARGO_BUILD_JOBS="$CT_JOBS" RUST_TEST_THREADS="$CT_TEST_THREADS" ct_capped "$cargo" "$@"
     return
   fi
   ct_capped podman run --rm --userns=keep-id -i </dev/null "${CT_PODMAN_LIMITS[@]}" \
@@ -57,6 +67,7 @@ seed_target() {
   flock 9
   if [ "$KEY" = main ] && [ -d "$BASE/shared" ] && [ ! -e "$BASE/main" ]; then
     mv "$BASE/shared" "$BASE/main"
+    : > "$BASE/main/.ctnode-target"
     echo "cargo.sh: migrated shared -> main"
   fi
   if [ ! -e "$TD" ]; then
@@ -70,12 +81,14 @@ seed_target() {
         rm -rf "$tmp/debug/incremental" "$tmp/release/incremental"
       fi
       mv "$tmp" "$TD"
+      : > "$TD/.ctnode-target"
       if [ "${CT_SEED_ONLY:-}" != 1 ]; then run_cargo clean -p ctcommon -p ctnode; fi
       echo "cargo.sh: seeded $TD from main ($((SECONDS - t0))s)"
       # prune stale orphans: no matching <repo>/.worktrees/<key>, untouched 2+ days, never main
       while IFS= read -r d; do
         k="$(basename "$d")"
-        if [ "$k" = main ] || [ "$k" = "$KEY" ] || [ -d "$ROOT/.worktrees/$k" ]; then continue; fi
+        # only dirs marked by cargo.sh (BASE is configurable: never rm -rf foreign dirs)
+        if [ ! -e "$d/.ctnode-target" ] || [ "$k" = main ] || [ "$k" = "$KEY" ] || [ -d "$ROOT/.worktrees/$k" ]; then continue; fi
         rm -rf "$d"
         echo "cargo.sh: pruned stale $d"
       done < <(find "$BASE" -mindepth 1 -maxdepth 1 -type d -mtime +2 2>/dev/null)
@@ -88,5 +101,6 @@ seed_target() {
 }
 if [ "$SEED" = 1 ]; then seed_target; fi
 mkdir -p "$TD"
+[ "$SEED" != 1 ] || : > "$TD/.ctnode-target"
 if [ "${CT_SEED_ONLY:-}" = 1 ]; then exit 0; fi
 run_cargo "$@"

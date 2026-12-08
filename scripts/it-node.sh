@@ -25,7 +25,7 @@ TEST_IMAGES=(docker.io/library/alpine:3.22.8)
 DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ctnode-it"
 SOCK="$DIR/podman.sock"
 # tests bind-mount work dirs under CARGO_TARGET_DIR (default ~/.cache/ctnode-target/<worktree-name>, main for primary): the node must see the same host path
-TGT="${CTNODE_IT_TARGET_ROOT:-$HOME/.cache/ctnode-target}"
+TGT="${CTNODE_TARGET_ROOT:-${CTNODE_IT_TARGET_ROOT:-$HOME/.cache/ctnode-target}}" # same var as cargo.sh; IT_ one is fallback
 P() { timeout "${PT:-120}" podman "$@"; }
 
 running() { [ "$(P inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || true)" = true ]; }
