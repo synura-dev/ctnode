@@ -1,3 +1,5 @@
+> SUPERSEDED 2026-12-08 bởi `docs/superpowers/plans/2026-12-08-ctnode-oss-v01.md` (spec `docs/superpowers/specs/2026-12-08-ctnode-oss-v01-design.md`). Giữ làm tham chiếu "SH Task x".
+
 # Self-host single binary (ctnode) Implementation Plan
 
 > For agentic workers: REQUIRED SUB-SKILL: superpowers:subagent-driven-development. Mỗi Task một `builder` trong worktree riêng tạo TRONG repo (`git -C "<repo>" worktree add "<repo>/.worktrees/<task>" -b <branch>`), commit local, không push, không co-author. Sau mỗi Task một `reviewer`.
