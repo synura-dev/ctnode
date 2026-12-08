@@ -247,6 +247,10 @@ pub struct ExtensionManifest {
     pub pubkey: Option<String>,
     pub limits: Option<AppLimits>,
     pub startup_timeout_ms: Option<u64>,
+    /// Extension protocol version; missing = 1, anything else is rejected at load.
+    pub api: Option<u32>,
+    /// Optional OCI/firecracker runtime declaration (loaded by Task R1).
+    pub runtime: Option<ctcommon::isolation::RuntimeDecl>,
 }
 
 /// Validated extension metadata loaded from `--ext-dir`.
@@ -313,6 +317,12 @@ impl ExtensionRegistry {
             let m: ExtensionManifest = toml::from_str(&raw)
                 .map_err(|e| AppError::Protocol(format!("parse manifest {}: {e}", path.display())))?;
             validate_extension_name(&m.name)?;
+            if m.api.unwrap_or(1) != 1 {
+                return Err(AppError::Protocol(format!(
+                    "extension {}: unsupported api {:?} (only 1)",
+                    m.name, m.api
+                )));
+            }
             if !seen_names.insert(m.name.clone()) {
                 return Err(AppError::Protocol(format!(
                     "duplicate extension name: {}",
@@ -1053,6 +1063,24 @@ pubkey = "{WRONG_PK}"
         // 5. Non-ext: feature tag rejected
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"e1\"\nfeatures = [\"gvisor\"]\n").unwrap();
+        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+    }
+
+    #[test]
+    fn manifest_old_parses_and_runtime_api_new() {
+        let old: ExtensionManifest = toml::from_str("name = \"e1\"\n").unwrap();
+        assert!(old.api.is_none() && old.runtime.is_none());
+        let new: ExtensionManifest = toml::from_str(
+            "name = \"rt\"\napi = 1\n[runtime]\nkind = \"firecracker\"\nname = \"fc\"\nbinary = \"fc\"\nsig = \"fc.minisig\"\nsha256 = \"ab\"\nisolation = \"microvm\"\n[runtime.caps]\nneeds_kvm = true\n",
+        )
+        .unwrap();
+        assert_eq!(new.runtime.unwrap().kind, ctcommon::isolation::RuntimeKind::Firecracker);
+    }
+
+    #[test]
+    fn manifest_api_other_than_1_rejected() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("01.toml"), "name = \"e1\"\napi = 2\n").unwrap();
         assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
     }
 }
