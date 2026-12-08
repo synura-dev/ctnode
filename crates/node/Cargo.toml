@@ -57,5 +57,6 @@ toml.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+ring = "0.17"
 axum.workspace = true
 tracing-subscriber.workspace = true
