@@ -399,6 +399,7 @@ impl ExtensionRegistry {
         let mut extensions = Vec::with_capacity(paths.len());
         let mut seen_names = HashSet::new();
         let mut seen_dests = HashSet::new();
+        let mut seen_runtime_names = HashSet::new();
         for path in paths {
             let raw_bytes = std::fs::read(&path)
                 .map_err(|e| AppError::Io(format!("read manifest {}: {e}", path.display())))?;
@@ -437,6 +438,14 @@ impl ExtensionRegistry {
                 }
                 rt.validate()
                     .map_err(|e| AppError::Protocol(format!("extension {}: {e}", m.name)))?;
+            }
+            if let Some(rt) = &m.runtime {
+                if seen_runtime_names.contains(&rt.name) {
+                    return Err(AppError::Protocol(format!(
+                        "extension {}: duplicate runtime name: {}",
+                        m.name, rt.name
+                    )));
+                }
             }
             if seen_names.contains(&m.name) {
                 return Err(AppError::Protocol(format!(
@@ -556,6 +565,9 @@ impl ExtensionRegistry {
                 Ok(Some(e)) => {
                     // names/dests are reserved only by an extension that really loads (a broken one holds no slot)
                     seen_names.insert(e.name.clone());
+                    if let Some(rt) = &e.runtime {
+                        seen_runtime_names.insert(rt.name.clone());
+                    }
                     seen_dests.extend(e.ro_mounts.iter().map(|m| m.destination.clone()));
                     extensions.push(e)
                 }
@@ -932,6 +944,21 @@ mod tests {
         assert!(reg.rejected().iter().any(|(_, c)| *c == E_MANIFEST_INVALID), "{:?}", reg.rejected());
         let why = reg.invalid_reason(stem).unwrap_or_else(|| panic!("no reason for {stem}: {:?}", reg.rejected()));
         assert!(why.contains(want), "reason {why:?} lacks {want:?}");
+    }
+
+    #[test]
+    fn duplicate_runtime_name_is_skipped_and_broken_one_holds_no_slot() {
+        let rt = |ext: &str, extra: &str, n: &str| format!("name = \"{ext}\"\n{extra}[runtime]\nkind = \"oci\"\nname = \"{n}\"\nbinary = \"x\"\nsig = \"s\"\nsha256 = \"{}\"\nisolation = \"gvisor\"\n", "ab".repeat(32));
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("01.toml"), rt("e1", "", "same")).unwrap();
+        std::fs::write(d.path().join("02.toml"), rt("e2", "", "same")).unwrap();
+        assert_skipped_invalid(d.path(), "02", "duplicate runtime name");
+        // a broken first manifest (bad api) does not reserve the runtime name
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("01.toml"), rt("e1", "api = 2\n", "same")).unwrap();
+        std::fs::write(d.path().join("02.toml"), rt("e2", "", "same")).unwrap();
+        let reg = load_signed(d.path(), &[TEST_PK.to_string()]).unwrap();
+        assert_eq!(names(&reg), vec!["e2"]);
     }
 
     fn names(reg: &ExtensionRegistry) -> Vec<&str> {

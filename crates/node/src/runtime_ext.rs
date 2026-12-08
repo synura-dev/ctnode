@@ -195,17 +195,37 @@ impl RuntimeRegistry {
     }
 }
 
+/// Create the doctor's throwaway dir under `base` (0700, exclusive: an existing path, symlink included, is an error).
+/// The name is unpredictable, so another local user cannot pre-create it.
+pub fn make_doctor_dir(base: &Path, name: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let p = base.join(name);
+    std::fs::DirBuilder::new().mode(0o700).create(&p)?;
+    Ok(p)
+}
+
+/// `.doctor-<pid>-<random>` (random part from the rand crate).
+pub fn doctor_dir_name() -> String {
+    format!(".doctor-{}-{:016x}", std::process::id(), rand::random::<u64>())
+}
+
 /// Remove a runtimes state tree (copies are 0500, so make them writable first). Used for the doctor's throwaway state dir.
+/// Never follows symlinks: a symlink root is left alone, symlinks inside are neither chmodded nor followed.
 pub fn remove_state_tree(root: &Path) {
     fn open_up(p: &Path) {
+        let Ok(md) = std::fs::symlink_metadata(p) else { return };
+        if !md.is_dir() {
+            return;
+        }
         let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
         if let Ok(rd) = std::fs::read_dir(p) {
             for e in rd.flatten() {
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    open_up(&e.path());
-                }
+                open_up(&e.path());
             }
         }
+    }
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return;
     }
     open_up(root);
     let _ = std::fs::remove_dir_all(root);
@@ -505,6 +525,43 @@ pub(crate) mod tests {
         r.isolation_verified = reg.best();
         let s: ctcommon::SandboxSpec = serde_json::from_value(serde_json::json!({"key":"u1-a","image":"alpine","cpus":0.5,"cpu_weight":50,"memory_bytes":536870912u64,"swap_bytes":1073741824u64,"pids":512,"nofile":4096,"disk_bytes":2147483648u64,"egress":"proxy_allowlist","labels":{}})).unwrap();
         assert_eq!(crate::spec::check_create(&s, &r).unwrap_err(), "isolation_below_floor");
+    }
+
+    #[test]
+    fn remove_state_tree_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let out = tempfile::tempdir().unwrap();
+        std::fs::write(out.path().join("keep"), "x").unwrap();
+        std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o550)).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // (1) root is a symlink to an outside dir
+        let base = tempfile::tempdir().unwrap();
+        let link = base.path().join("root");
+        symlink(out.path(), &link).unwrap();
+        remove_state_tree(&link);
+        assert_eq!(mode(out.path()), 0o550);
+        assert!(out.path().join("keep").exists());
+        // (2) a symlink inside the tree
+        let root = base.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        symlink(out.path(), root.join("l")).unwrap();
+        remove_state_tree(&root);
+        assert!(!root.exists());
+        assert_eq!(mode(out.path()), 0o550);
+        assert!(out.path().join("keep").exists());
+        std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn make_doctor_dir_is_exclusive() {
+        let base = tempfile::tempdir().unwrap();
+        let p = make_doctor_dir(base.path(), "d1").unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(make_doctor_dir(base.path(), "d1").is_err());
+        let out = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(out.path(), base.path().join("d2")).unwrap();
+        assert!(make_doctor_dir(base.path(), "d2").is_err());
+        assert_ne!(doctor_dir_name(), doctor_dir_name());
     }
 
     #[tokio::test]
