@@ -689,7 +689,8 @@ impl Runtime for RunscDirectDriver {
         Err(RtError::Rejected("runsc-direct: unsupported data_snapshot".into()))
     }
     async fn data_restore(&self, _vol: &str, _url: &str, _unpacked_max: u64) -> RtResult<(u64, String)> {
-        Err(RtError::Rejected("runsc-direct: unsupported data_restore".into()))
+        // restore blocked for any owner: userspace RNG state repeats across restores of one image (spike results 2026-12-08)
+        Err(RtError::Rejected("restore-disabled: rng".into()))
     }
     async fn data_purge(&self, _vol: &str) -> RtResult<()> {
         Err(RtError::Rejected("runsc-direct: unsupported data_purge".into()))
@@ -721,6 +722,12 @@ mod tests {
             labels: BTreeMap::new(),
             data: None,
         }
+    }
+
+    #[tokio::test]
+    async fn restore_rejected_rng() {
+        let d = RunscDirectDriver::new(RunscDirectCfg::new("/nonexistent/s".into(), "/nonexistent/r".into()));
+        assert!(matches!(d.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "restore-disabled: rng"));
     }
 
     #[test]

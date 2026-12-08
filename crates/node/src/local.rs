@@ -532,6 +532,13 @@ impl Runtime for LocalPodman {
     fn supports(&self, feature: &str) -> bool {
         feature == "xfer1"
     }
+    async fn data_restore(&self, _vol: &str, _url: &str, _unpacked_max: u64) -> RtResult<(u64, String)> {
+        // fail closed: only the hosted Server owner keeps the old answer; Local/None -> blocked until reseed is proven (D13)
+        if self.owner == Some(crate::front::Owner::Server) {
+            return Err(RtError::Rejected("data_unsupported".into()));
+        }
+        Err(RtError::Rejected("restore-disabled: rng".into()))
+    }
     async fn create(&self, s: &SandboxSpec) -> RtResult<String> {
         crate::net::valid_key(&s.key).map_err(RtError::Rejected)?;
         // key namespaces never overlap: local keys are `l-*`, server keys (u<id>-..) never are; unscoped handles are unchecked
@@ -1422,6 +1429,26 @@ mod runtime_tests {
         let loc = LocalPodman::new(sock, recipe()).scoped(crate::front::Owner::Local);
         assert!(matches!(loc.create(&spec_for("l-x")).await, Err(RtError::Rejected(m)) if m == "sandbox already exists"));
         assert!(!has(&log, "/volumes/create") && !has(&log, "DELETE"), "{:?}", log.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn restore_local_owner_rejected_rng() {
+        let (_d, sock, log) = fake_podman(|_, _, _| (200, "{}".into()));
+        let lp = LocalPodman::new(sock, recipe());
+        let loc = lp.scoped(crate::front::Owner::Local);
+        assert!(matches!(loc.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "restore-disabled: rng"));
+        // server owner keeps the old answer (hosted path untouched)
+        let srv = lp.scoped(crate::front::Owner::Server);
+        assert!(matches!(srv.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "data_unsupported"));
+        assert!(log.lock().unwrap().is_empty(), "no podman call on restore");
+    }
+
+    #[tokio::test]
+    async fn restore_unscoped_owner_rejected_rng() {
+        let (_d, sock, log) = fake_podman(|_, _, _| (200, "{}".into()));
+        let lp = LocalPodman::new(sock, recipe());
+        assert!(matches!(lp.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "restore-disabled: rng"));
+        assert!(log.lock().unwrap().is_empty(), "no podman call on restore");
     }
 
     #[tokio::test]
