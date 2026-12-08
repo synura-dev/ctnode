@@ -1,3 +1,5 @@
+> Ghi chú lịch sử (tiếng Việt, nội bộ): có thể đã lỗi thời, xem `docs/README.md`.
+
 # Plan: Node Scale v2 (1 Binary Đa Vai Trò, Tối Ưu Máy Yếu, Hybrid Cloud/Local)
 
 > **Ngày chốt:** 2026-12-07
