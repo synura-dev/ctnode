@@ -43,10 +43,8 @@ fn test_recipe() -> NodeRecipe {
     // host rootless IT: no userns=auto; Direct allowed (egress enforcement is T5/T8)
     // these ITs are not about the pkg cache: with it on, create fails closed until the agent has written its cfg (spec::write_cfgs)
     let mut r = NodeRecipe { userns: String::new(), allow_shared_userns_for_tests: true, allow_crun_for_tests: true, direct_egress_ready: true, ..NodeRecipe::default() };
-    // native kernel => crun explicitly (no memory.high: it would throttle the memory hog instead of OOM-killing it); gVisor keeps the service default (runsc)
-    if std::env::var("CTMGR_IT_GVISOR").as_deref() != Ok("1") {
-        r.oci_runtime = Some("crun".into());
-    }
+    // native kernel => crun explicitly (no memory.high: it would throttle the memory hog instead of OOM-killing it); gVisor => explicit runsc runtime (memory.high only then)
+    r.oci_runtime = Some(if std::env::var("CTMGR_IT_GVISOR").as_deref() == Ok("1") { ctnode::recipe::GVISOR_RUNTIME } else { "crun" }.into());
     r.pkg_cache.enabled = false;
     r.pkg_cache.dir = common::it_cache_dir();
     r

@@ -48,7 +48,7 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
         "netns": {"nsmode": "bridge"},
         "networks": {net: {}},
         "volumes": volumes,
-        "resource_limits": resources(s),
+        "resource_limits": resources(s, tenant_runtime(r)),
         "r_limits": [{"type": "nofile", "hard": s.nofile, "soft": s.nofile}],
         "restart_policy": "no", // idle/TTL is server-driven
     });
@@ -69,10 +69,6 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
     // tenants always get ct-runsc; a recipe may only pick another runtime for host tests
     if let Some(rt) = tenant_runtime(r) {
         out["oci_runtime"] = json!(rt);
-        // memory.high exists for gVisor's sentry; on a native test runtime it throttles an anon hog (no swap) instead of OOM-killing it
-        if r.allow_crun_for_tests {
-            out["resource_limits"].as_object_mut().map(|m| m.remove("unified"));
-        }
     }
     // private IPC ns: host ipcns shares the node's /dev/shm across tenants
     out["ipcns"] = json!({"nsmode": "private"});
@@ -375,14 +371,15 @@ fn swap_allowed(s: &SandboxSpec) -> u64 {
 }
 
 /// libpod LinuxResources. libpod swap is memory+swap total.
-pub fn resources(s: &SandboxSpec) -> Value {
+/// memory.high (`unified`) only when the runtime is gVisor (its sentry needs it); None/native gets none (it would throttle an anon hog instead of OOM-killing it).
+pub fn resources(s: &SandboxSpec, rt: Option<&str>) -> Value {
     let mut v = json!({
         "cpu": {"quota": (s.cpus * 100_000.0).round() as i64, "period": 100_000, "shares": shares(s.cpu_weight)},
         "memory": {"limit": s.memory_bytes, "swap": s.memory_bytes + swap_allowed(s)},
         "pids": {"limit": effective_pids(s.pids)},
     });
     // needs the cgroup v2 memory controller (already required for memory.max); runsc applies res.Unified
-    if let Some(h) = mem_high(s.memory_bytes) {
+    if let (Some(h), Some(GVISOR_RUNTIME)) = (mem_high(s.memory_bytes), rt) {
         v["unified"] = json!({"memory.high": h.to_string()});
     }
     v
@@ -592,6 +589,19 @@ mod tests {
         let mut t = sp(EgressPolicy::Direct);
         t.memory_bytes = 64 << 20;
         assert!(create_spec(&t, &NodeRecipe::default(), "n", "v")["resource_limits"].get("unified").is_none());
+    }
+
+    #[test]
+    fn memory_high_only_for_gvisor_runtime() {
+        let s = sp(EgressPolicy::Direct);
+        assert!(resources(&s, None).get("unified").is_none());
+        assert!(resources(&s, Some("crun")).get("unified").is_none());
+        assert!(resources(&s, Some(GVISOR_RUNTIME))["unified"]["memory.high"].is_string());
+        // create_spec: crun-allowed recipe with no oci_runtime -> none; explicit runsc -> set
+        let mut r = NodeRecipe { allow_crun_for_tests: true, ..NodeRecipe::default() };
+        assert!(create_spec(&s, &r, "n", "v")["resource_limits"].get("unified").is_none());
+        r.oci_runtime = Some(GVISOR_RUNTIME.into());
+        assert!(create_spec(&s, &r, "n", "v")["resource_limits"]["unified"]["memory.high"].is_string());
     }
 
     #[test]
