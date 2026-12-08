@@ -20,6 +20,7 @@ pub mod oneshot;
 pub mod paths;
 pub mod pkgcache;
 pub mod podman;
+pub mod policy_file;
 pub mod pty_table;
 pub mod quota_helper;
 pub mod recipe;

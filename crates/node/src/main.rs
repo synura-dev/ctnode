@@ -17,6 +17,9 @@ struct RunOpts {
     state: PathBuf,
     #[arg(long, default_value_os_t = ctnode::paths::Paths::current().config.join("recipe.toml"))]
     recipe: PathBuf,
+    /// owner policy file (default <config>/policy.toml; missing default = safe defaults, bad file = refuse to start)
+    #[arg(long)]
+    policy: Option<PathBuf>,
     /// podman API socket (inside the node container)
     #[arg(long, default_value_os_t = ctnode::paths::Paths::current().podman_sock)]
     sock: PathBuf,
@@ -296,6 +299,13 @@ enum TokenCmd {
     },
 }
 
+fn load_policy(o: &RunOpts) -> Result<ctnode::policy_file::Loaded> {
+    let path = o.policy.clone().unwrap_or_else(|| {
+        ctnode::policy_file::default_path(&ctnode::paths::Paths::current().config)
+    });
+    Ok(ctnode::policy_file::load(&path, o.policy.is_some())?)
+}
+
 async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
     let mut recipe: NodeRecipe = match std::fs::read_to_string(&o.recipe) {
         Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", o.recipe.display()))?,
@@ -306,6 +316,15 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
     recipe
         .validate()
         .map_err(|e| anyhow::anyhow!("recipe {}: {e}", o.recipe.display()))?;
+    let pol = load_policy(&o)?; // fail closed: a bad policy.toml stops the node
+    ctnode::policy_file::apply(&pol.policy, &mut recipe);
+    tracing::info!("{}", ctnode::policy_file::summary(&pol).trim_end());
+    if !pol.policy.allow_unsafe.is_empty() {
+        tracing::warn!(
+            "policy allow_unsafe={:?}: sandboxes may run below gVisor",
+            pol.policy.allow_unsafe
+        );
+    }
     // self-host (local cli/mcp fronts): sandbox networks need the INPUT guard (ctmgr-0026); hosted link keeps its behavior.
     // Intentional: `serve --mode link,cli` (or link,mcp) also turns the guard on for hosted sandboxes (safer, see spec D14)
     recipe.gateway_guard = plan
@@ -657,6 +676,16 @@ async fn amain() -> Result<()> {
                 std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
             });
             ctnode::paths::Paths::current().fill(&mut recipe);
+            match load_policy(&run) {
+                Ok(l) => {
+                    ctnode::policy_file::apply(&l.policy, &mut recipe);
+                    print!("{}", ctnode::policy_file::summary(&l));
+                }
+                Err(e) => {
+                    eprintln!("doctor: {e:#}");
+                    std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
+                }
+            }
             let view = std::sync::Arc::new(ctnode::gvisor::probe::HostView::new(
                 run.state.clone(),
                 recipe.gvisor.clone(),
@@ -740,6 +769,7 @@ async fn amain() -> Result<()> {
                 Err(e) => return Err(e.into()),
             };
             ctnode::paths::Paths::current().fill(&mut recipe);
+            ctnode::policy_file::apply(&load_policy(&run)?.policy, &mut recipe);
             recipe.gateway_guard = true; // one-shot `sb` is always self-host
                                          // shortcut: creds are never read by a one-shot (placeholder, as in `daemon` without link); --dial is ignored
             let cfg = ctnode::agent::AgentCfg {
