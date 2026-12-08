@@ -16,6 +16,7 @@ fn sock() -> Option<PathBuf> {
     match std::env::var("CTMGR_IT_SOCKET") {
         Ok(s) if !s.is_empty() => Some(PathBuf::from(s)),
         _ => {
+            assert!(std::env::var("CTMGR_IT_REQUIRE").as_deref() != Ok("1"), "CTMGR_IT_REQUIRE=1 but CTMGR_IT_SOCKET not set");
             println!("skip: CTMGR_IT_SOCKET not set");
             None
         }
@@ -45,6 +46,7 @@ struct Probe {
     log: Mutex<Vec<String>>,
     fail_add: bool,
     fail_ready: Mutex<bool>,
+    fail_verify: bool,
 }
 impl Probe {
     async fn running(&self) -> bool {
@@ -60,6 +62,14 @@ impl Gate for Probe {
             return Err("applier down".into());
         }
         Ok(())
+    }
+    async fn verify(&self, _: &str) -> Result<(), String> {
+        if self.fail_verify {
+            let r = self.running().await;
+            self.log.lock().unwrap().push(format!("verify container_running={r}"));
+            return Err("verify failed".into());
+        }
+        Ok(()) // other tests: no log line, their exact ordering asserts stay valid
     }
     async fn ready(&self, _: &str) -> Result<(), String> {
         let r = self.running().await;
@@ -83,7 +93,7 @@ fn setup(s: PathBuf, key: &str, fail_add: bool) -> (LocalPodman, Arc<Probe>) {
     r.pkg_cache.enabled = false; // not a pkg-cache IT (see it_local::test_recipe)
     r.pkg_cache.dir = common::it_cache_dir();
     r.extra_labels.insert("ct.test.run".into(), tag());
-    let probe = Arc::new(Probe { podman: Podman::new(s.clone()), key: key.into(), log: Default::default(), fail_add, fail_ready: Mutex::new(false) });
+    let probe = Arc::new(Probe { podman: Podman::new(s.clone()), key: key.into(), log: Default::default(), fail_add, fail_ready: Mutex::new(false), fail_verify: false });
     (LocalPodman::new(s, r).with_gate(probe.clone()), probe)
 }
 
@@ -138,15 +148,16 @@ async fn rollback_keeps_rules_until_container_gone() {
     r.pkg_cache.enabled = false; // not a pkg-cache IT (see it_local::test_recipe)
     r.pkg_cache.dir = common::it_cache_dir();
     r.extra_labels.insert("ct.test.run".into(), tag());
-    // container is created, start fails on every runtime: the ro toolchain bind source is missing
-    // (gVisor ignores an rlimit above the hard cap, so nofile cannot force the failure there)
-    r.toolchain_dir = Some(PathBuf::from("/nonexistent-t8-toolchain"));
-    let probe = Arc::new(Probe { podman: Podman::new(s.clone()), key: key.clone(), log: Default::default(), fail_add: false, fail_ready: Mutex::new(false) });
+    // container is created AND started, then the gate's verify fails: rollback must remove the container before the rules
+    let probe = Arc::new(Probe { podman: Podman::new(s.clone()), key: key.clone(), log: Default::default(), fail_add: false, fail_ready: Mutex::new(false), fail_verify: true });
     let rt = LocalPodman::new(s.clone(), r).with_gate(probe.clone());
     let sp = spec(&key);
     assert!(rt.create(&sp).await.is_err());
     assert!(Podman::new(s.clone()).list(&[("ct.key", key.as_str())], true).await.unwrap().is_empty(), "rolled back");
     let log = probe.log.lock().unwrap().clone();
-    assert!(log.contains(&"remove container_exists=false".to_string()), "gate removed only after the container: {log:?}");
+    assert_eq!(log, vec!["add running=false", "verify container_running=true", "remove container_exists=false"], "rules removed only after the container is gone");
+    for l in &log {
+        println!("rollback-log: {l}");
+    }
     cleanup(s, &key).await;
 }
