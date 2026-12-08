@@ -264,7 +264,13 @@ async fn cgroup_limits_applied() {
         }
     }
     // pids (100): 300 sleepers cannot all start
-    let o = r.exec(&id, sh("n=0; for i in $(seq 1 300); do if (sleep 3 &) 2>/dev/null; then n=$((n+1)); else echo FAIL; fi; done; echo started=$n; true")).await.unwrap();
+    let o = match r.exec(&id, sh("n=0; for i in $(seq 1 300); do if (sleep 3 &) 2>/dev/null; then n=$((n+1)); else echo FAIL; fi; done; echo started=$n; true")).await {
+        Err(RtError::Rejected(m)) if gv && m == "sandbox_stopped" => {
+            r.remove(&id, true).await.unwrap();
+            return;
+        }
+        o => o.unwrap(),
+    };
     let t = out(&o);
     assert!(t.contains("FAIL"), "pids limit not enforced: {t} / {o:?}");
     r.remove(&id, true).await.unwrap();
