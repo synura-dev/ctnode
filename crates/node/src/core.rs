@@ -129,6 +129,7 @@ impl NodeCore {
     /// Builds a `DriverRegistry` for `owner`.
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
+    #[cfg(test)] // shortcut: only tests call this; clippy dead_code
     pub(crate) fn driver_registry(
         &self,
         owner: crate::front::Owner,
@@ -136,6 +137,7 @@ impl NodeCore {
         Self::build_driver_registry(&self.cfg, &self.lp, owner)
     }
 
+    #[cfg(test)] // shortcut: only tests call this; clippy dead_code
     pub(crate) fn active_driver(&self) -> Arc<dyn crate::driver::SandboxDriver> {
         self.active_driver.clone()
     }
@@ -159,6 +161,7 @@ impl NodeCore {
     }
 
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
+    #[cfg(test)] // shortcut: only tests call this; clippy dead_code
     pub(crate) fn assemble_with_driver(
         cfg: AgentCfg,
         lp: Arc<LocalPodman>,
@@ -190,6 +193,7 @@ impl NodeCore {
     }
 
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
+    #[cfg(test)] // shortcut: only tests call this; clippy dead_code
     pub(crate) fn assemble(
         cfg: AgentCfg,
         lp: Arc<LocalPodman>,
@@ -670,6 +674,37 @@ impl Boot for RealBoot {
     }
 }
 
+fn resolve_runsc_bin(
+    state_dir: &std::path::Path,
+    env_override: Option<std::ffi::OsString>,
+) -> std::path::PathBuf {
+    if let Some(v) = env_override.filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(v);
+    }
+    let gvisor_root = state_dir.join("gvisor");
+    if let Ok(rd) = std::fs::read_dir(&gvisor_root) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut versions: Vec<(String, std::path::PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let bin = e.path().join("runsc");
+                let meta = std::fs::metadata(&bin).ok()?;
+                if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                    Some((name, bin))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        versions.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, bin)) = versions.into_iter().next() {
+            return bin;
+        }
+    }
+    std::path::PathBuf::from("runsc")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,6 +1140,7 @@ HELPER_ON = "1"
         assert!(err.to_string().contains("host-state-dir"), "{err}");
     }
 
+    #[allow(clippy::field_reassign_with_default)]
     #[tokio::test]
     async fn lazy_applier_enables_direct_egress_ready() {
         let d = tempfile::tempdir().unwrap();
@@ -1181,35 +1217,4 @@ HELPER_ON = "1"
             std::path::PathBuf::from("runsc")
         );
     }
-}
-
-fn resolve_runsc_bin(
-    state_dir: &std::path::Path,
-    env_override: Option<std::ffi::OsString>,
-) -> std::path::PathBuf {
-    if let Some(v) = env_override.filter(|v| !v.is_empty()) {
-        return std::path::PathBuf::from(v);
-    }
-    let gvisor_root = state_dir.join("gvisor");
-    if let Ok(rd) = std::fs::read_dir(&gvisor_root) {
-        use std::os::unix::fs::PermissionsExt;
-        let mut versions: Vec<(String, std::path::PathBuf)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                let bin = e.path().join("runsc");
-                let meta = std::fs::metadata(&bin).ok()?;
-                if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
-                    Some((name, bin))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        versions.sort_by(|a, b| b.0.cmp(&a.0));
-        if let Some((_, bin)) = versions.into_iter().next() {
-            return bin;
-        }
-    }
-    std::path::PathBuf::from("runsc")
 }

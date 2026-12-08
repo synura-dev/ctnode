@@ -52,6 +52,9 @@ fn write_marker(p: &std::path::Path, m: &crate::workshift::Mark) -> std::io::Res
     Ok(())
 }
 
+/// (ready, probe_unsupported) gvisor gate.
+type GvGate = (bool, Vec<String>);
+
 /// Podman-backed `Runtime`. Every id argument must belong to a managed container (label),
 /// otherwise the answer is `NotFound` (no oracle for foreign containers).
 pub struct LocalPodman {
@@ -62,7 +65,7 @@ pub struct LocalPodman {
     work: Arc<crate::monitor::WorkMeter>,
     busy: BusySet,
     /// Late gvisor gate (ready, probe_unsupported) set by `set_gvisor`; None = the base recipe's.
-    gv: Arc<std::sync::RwLock<Option<(bool, Vec<String>)>>>,
+    gv: Arc<std::sync::RwLock<Option<GvGate>>>,
     /// Late direct-egress readiness set by `set_direct_egress` (e.g. after lazy nft auto-probe); None = the base recipe's.
     direct_egress: Arc<std::sync::RwLock<Option<bool>>>,
     /// None = sees every managed container (node internals); Some = only that owner's (`core.runtime(owner)`).

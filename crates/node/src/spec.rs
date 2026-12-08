@@ -1012,7 +1012,6 @@ mod tests {
         assert!(s.get("env").is_none() && s["mounts"].as_array().unwrap().len() == 2);
         std::fs::create_dir_all(&cfg).unwrap();
         std::fs::write(cfg.join("apt.conf"), aptroot_cfg_files().1).unwrap();
-        let src = json!(cfg.to_string_lossy());
         for e in [EgressPolicy::Direct, EgressPolicy::ProxyAllowlist] {
             let s = create_spec(&sp(e), &r, "n", "v");
             assert_eq!(s["env"]["APT_CONFIG"], json!("/etc/ctaptroot/apt.conf"));
@@ -1541,6 +1540,7 @@ mod tests {
         assert!(check_create(&bad, &r).unwrap_err().contains("vol_id"));
     }
 
+    #[allow(clippy::field_reassign_with_default)]
     #[test]
     fn translate_bind_path_nested_vs_sibling() {
         let mut r = NodeRecipe::default();

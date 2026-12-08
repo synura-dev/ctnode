@@ -130,11 +130,13 @@ pub fn revoke(state: &Path, id: &str) -> Result<bool> {
     })
 }
 
+type FileId = (i64, i64, u64, u64);
+
 /// Reading cache: reloads when the file's identity (mtime/size/inode) changes, so a revoke by
 /// another process applies on the next `verify`.
 pub struct TokenStore {
     path: PathBuf,
-    cache: Mutex<(Option<(i64, i64, u64, u64)>, Vec<Entry>)>,
+    cache: Mutex<(Option<FileId>, Vec<Entry>)>,
 }
 
 impl TokenStore {

@@ -83,6 +83,8 @@ fn validate_rlimits(limits: &AppLimits) -> Result<(libc::rlim_t, libc::rlim_t), 
         .ok_or_else(|| AppError::ResourceLimit("mem_mb overflow".into()))?;
     let mem_rlim = libc::rlim_t::try_from(mem_bytes)
         .map_err(|_| AppError::ResourceLimit("mem_mb exceeds rlim_t".into()))?;
+    #[allow(clippy::absurd_extreme_comparisons)]
+    // shortcut: rlim_t==u64 on 64-bit, kept for 32-bit targets
     if mem_rlim >= libc::RLIM_INFINITY {
         return Err(AppError::ResourceLimit(
             "mem_mb must be < RLIM_INFINITY".into(),
@@ -90,6 +92,7 @@ fn validate_rlimits(limits: &AppLimits) -> Result<(libc::rlim_t, libc::rlim_t), 
     }
     let cpu_rlim = libc::rlim_t::try_from(limits.cpu_secs)
         .map_err(|_| AppError::ResourceLimit("cpu_secs exceeds rlim_t".into()))?;
+    #[allow(clippy::absurd_extreme_comparisons)] // shortcut: same
     if cpu_rlim >= libc::RLIM_INFINITY {
         return Err(AppError::ResourceLimit(
             "cpu_secs must be < RLIM_INFINITY".into(),

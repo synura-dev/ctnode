@@ -1,16 +1,17 @@
 //! Node agent: WS client (two-way auth), RPC dispatch onto a `Runtime`, monitor + egress wiring.
-use crate::egress::proxy::{self, ProxyCfg};
 use crate::egress::proxy::{SystemResolver, TcpConnector};
 use crate::join::NodeCreds;
 use crate::local::LocalPodman;
-use crate::monitor::{self, LimitStore, MonitorCfg, WorkMeter};
+use crate::monitor::{LimitStore, MonitorCfg};
 use crate::pkgcache::{
     metrics::Metrics, serve_bound, server::ServerCfg, store::Store, upstream::UpstreamCfg,
 };
 use crate::pty_table::{PtyBackend, PtyTable};
 use crate::recipe::NodeRecipe;
 use crate::spec::{aptroot_cfg_dir, aptroot_cfg_files, pkgcache_cfg_dir, pkgcache_cfg_files};
-use crate::wire::{self, Applier, CmdApplier, Egress, SandboxTable};
+#[cfg(test)]
+use crate::wire::Applier;
+use crate::wire::{self, Egress, SandboxTable};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ctcommon::proto::{

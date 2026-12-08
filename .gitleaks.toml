@@ -1,0 +1,4 @@
+title = "ctnode gitleaks"
+
+[extend]
+useDefault = true
