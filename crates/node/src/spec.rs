@@ -360,11 +360,21 @@ pub fn mem_high(mem: u64) -> Option<u64> {
     (high > 64 << 20).then_some(high)
 }
 
+/// Swap a sandbox may use. Local (self-host, key `l-*`) sandboxes never get swap, even if a path skipped
+/// `check_caps` (defence in depth, ctmgr-0011); hosted sandboxes keep their plan's swap.
+fn swap_allowed(s: &SandboxSpec) -> u64 {
+    if s.key.starts_with("l-") {
+        0
+    } else {
+        s.swap_bytes
+    }
+}
+
 /// libpod LinuxResources. libpod swap is memory+swap total.
 pub fn resources(s: &SandboxSpec) -> Value {
     let mut v = json!({
         "cpu": {"quota": (s.cpus * 100_000.0).round() as i64, "period": 100_000, "shares": shares(s.cpu_weight)},
-        "memory": {"limit": s.memory_bytes, "swap": s.memory_bytes + s.swap_bytes},
+        "memory": {"limit": s.memory_bytes, "swap": s.memory_bytes + swap_allowed(s)},
         "pids": {"limit": effective_pids(s.pids)},
     });
     // needs the cgroup v2 memory controller (already required for memory.max); runsc applies res.Unified
@@ -569,6 +579,15 @@ mod tests {
         let mut t = sp(EgressPolicy::Direct);
         t.memory_bytes = 64 << 20;
         assert!(create_spec(&t, &NodeRecipe::default(), "n", "v")["resource_limits"].get("unified").is_none());
+    }
+
+    #[test]
+    fn local_key_swap_forced_zero_in_resources() {
+        let mut l = sp(EgressPolicy::Direct);
+        l.key = "l-a".into();
+        l.swap_bytes = 1 << 30;
+        let v = create_spec(&l, &NodeRecipe::default(), "n", "v");
+        assert_eq!(v["resource_limits"]["memory"]["swap"], v["resource_limits"]["memory"]["limit"], "swap == memory means no swap");
     }
 
     #[test]

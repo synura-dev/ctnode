@@ -1,4 +1,4 @@
-use ctcommon::proto::{MAX_BLOB, MAX_PAYLOAD};
+use ctcommon::proto::{NodeEvent, MAX_BLOB, MAX_PAYLOAD};
 use ctcommon::*;
 use ctnode::local::LocalPodman;
 use ctnode::net::names;
@@ -316,4 +316,102 @@ async fn proxy_sandbox_network_has_gateway_and_proxy_env() {
     let o = r.exec(&id, sh("echo $HTTPS_PROXY $HTTP_PROXY")).await.unwrap();
     let want = format!("http://{net}.1:3128");
     assert_eq!(out(&o), format!("{want} {want}"), "proxy env must point at the gateway: {o:?}");
+}
+
+/// Real gVisor: needs CTMGR_IT_GVISOR=1 and CTMGR_IT_SOCKET pointing at a podman service inside the IT node started with
+/// `--runtime <runsc wrapper adding --overlay2=none --network=sandbox --directfs=false>` (default runtime = runsc; the
+/// test asserts it via uname). A sandbox (server-style key `t4-..`, not the Owner::Local path) writing past its disk cap is stopped by the soft monitor tick, one within
+/// the cap keeps running. Measures the writable layer (podman size_rw); /work is seeded as empty because the node's
+/// volume dir is not visible to the test process.
+#[tokio::test]
+async fn gvisor_keyed_sandbox_over_disk_cap_is_stopped_by_monitor() {
+    let Some(s) = sock() else { return };
+    if std::env::var("CTMGR_IT_GVISOR").as_deref() != Ok("1") {
+        println!("skip: CTMGR_IT_GVISOR not set");
+        return;
+    }
+    // node-side bind sources (sandbox-etc) must be visible to the node: the target dir is mounted at the same path
+    let base = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "/tmp".into());
+    let vols = tempfile::tempdir_in(base).unwrap();
+    let mut recipe = test_recipe();
+    recipe.volumes_dir = vols.path().join("volumes");
+    recipe.pkg_cache.enabled = false;
+    recipe.pkg_cache.dir = vols.path().join("pkgcache").to_string_lossy().into_owned();
+    recipe.extra_labels.insert("ct.test.run".into(), tag());
+    let r = LocalPodman::new(s.clone(), recipe);
+    let cap = 64u64 << 20;
+    let mk = |t: &str| {
+        let k = key(t);
+        std::fs::create_dir_all(vols.path().join("volumes").join(names(&k).1).join("_data")).unwrap();
+        let mut sp = spec(&k, "proxy_allowlist");
+        sp.disk_bytes = cap;
+        (k, sp)
+    };
+    let ((k1, s1), (k2, s2)) = (mk("dskok"), mk("dskov"));
+    let (_g1, _g2) = (Guard { sock: s.clone(), key: k1.clone() }, Guard { sock: s.clone(), key: k2.clone() });
+    let (id1, id2) = (r.create(&s1).await.expect("create ok"), r.create(&s2).await.expect("create over"));
+    let o = r.exec(&id1, sh("uname -r")).await.unwrap();
+    println!("runtime check: {}", out(&o));
+    assert!(out(&o).contains("gvisor"), "must be gVisor: {o:?}");
+    r.exec(&id1, sh("dd if=/dev/zero of=/root/fill bs=1M count=16 && sync")).await.unwrap();
+    r.exec(&id2, sh("dd if=/dev/zero of=/root/fill bs=1M count=160 && sync")).await.unwrap();
+    println!("used ok={:?} over={:?}", r.disk_used(&id1).await, r.disk_used(&id2).await);
+    let limits: std::collections::HashMap<String, (u64, bool)> = [(k1.clone(), (cap, true)), (k2.clone(), (cap, true))].into();
+    let (mut fails, cfg) = (std::collections::HashMap::new(), ctnode::monitor::MonitorCfg::default());
+    let ev = ctnode::monitor::tick(&r, &limits, &mut fails, &cfg).await;
+    println!("events: {ev:?}");
+    let state = |k: &str| {
+        let k = k.to_string();
+        let r = &r;
+        async move { r.list().await.unwrap().into_iter().find(|x| x.key == k).map(|x| x.state) }
+    };
+    assert_eq!(state(&k2).await.as_deref(), Some("exited"), "over-cap sandbox must be stopped: {ev:?}");
+    assert_eq!(state(&k1).await.as_deref(), Some("running"), "in-cap sandbox must keep running");
+    assert!(ev.iter().any(|e| matches!(e, NodeEvent::DiskOver { key } if *key == k2)));
+    assert!(!ev.iter().any(|e| matches!(e, NodeEvent::DiskOver { key } if *key == k1)));
+    r.remove(&id1, true).await.unwrap();
+    r.remove(&id2, true).await.unwrap();
+}
+
+/// Real gVisor, Owner::Local path (key `l-..`): even when the spec asks for swap, the container's cgroup memory.swap.max
+/// must be 0 (ctmgr-0011). Same IT-node setup as the disk-cap test above; the cgroup file is read while the sandbox runs,
+/// through `podman exec` into the IT node (CTMGR_IT_NODE_CT, default ctmgr-it-node; rootful cgroupfs layout).
+#[tokio::test]
+async fn gvisor_local_key_sandbox_has_swap_max_zero() {
+    let Some(s) = sock() else { return };
+    if std::env::var("CTMGR_IT_GVISOR").as_deref() != Ok("1") {
+        println!("skip: CTMGR_IT_GVISOR not set");
+        return;
+    }
+    let base = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "/tmp".into());
+    let vols = tempfile::tempdir_in(base).unwrap();
+    let mut recipe = test_recipe();
+    recipe.volumes_dir = vols.path().join("volumes");
+    recipe.pkg_cache.enabled = false;
+    recipe.pkg_cache.dir = vols.path().join("pkgcache").to_string_lossy().into_owned();
+    recipe.extra_labels.insert("ct.test.run".into(), tag());
+    let r = LocalPodman::new(s.clone(), recipe);
+    let k = format!("l-swp-{}", rnd());
+    std::fs::create_dir_all(vols.path().join("volumes").join(names(&k).1).join("_data")).unwrap();
+    let mut sp = spec(&k, "proxy_allowlist");
+    sp.swap_bytes = 256 << 20;
+    let _g = Guard { sock: s.clone(), key: k.clone() };
+    let id = r.create(&sp).await.expect("create local-key sandbox");
+    let o = r.exec(&id, sh("uname -r")).await.unwrap();
+    assert!(out(&o).contains("gvisor"), "must be gVisor: {o:?}");
+    let node = std::env::var("CTMGR_IT_NODE_CT").unwrap_or_else(|_| "ctmgr-it-node".into());
+    let path = format!("/sys/fs/cgroup/libpod_parent/libpod-{id}/memory.swap.max");
+    // always: libpod memory_swap (= memory + swap) equals memory, i.e. no swap requested from the kernel
+    let info = r.inspect(&id).await.unwrap();
+    assert_eq!(info.limits["memory_swap"], info.limits["memory"], "no swap in libpod limits: {:?}", info.limits);
+    match std::process::Command::new("podman").args(["exec", &node, "cat", &path]).output() {
+        Ok(c) => {
+            let v = String::from_utf8_lossy(&c.stdout).trim().to_string();
+            println!("memory.swap.max={v} ({path}) status={:?} err={}", c.status, String::from_utf8_lossy(&c.stderr));
+            assert_eq!(v, "0", "local sandbox must have no swap");
+        }
+        // inside the devbox (scripts/cargo.sh) there is no podman CLI: only the libpod check above applies
+        Err(e) => println!("skip cgroup read: podman CLI unavailable: {e}"),
+    }
+    r.remove(&id, true).await.unwrap();
 }

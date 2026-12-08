@@ -459,6 +459,8 @@ async fn amain() -> Result<()> {
             let res = ctnode::gvisor::probe::probe(view, &canary, &recipe.gvisor).await;
             let (text, code) = ctnode::gvisor::probe::doctor_report(&res);
             print!("{text}");
+            let hard = doctor_hard_cap(&recipe.disk_quota).await;
+            print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
             std::process::exit(code);
         }
         Cmd::Sb { cmd, run } => {
@@ -483,6 +485,15 @@ async fn amain() -> Result<()> {
     }
 }
 
+/// Hard disk cap is real only when the recipe configures `[disk_quota].socket` AND the helper answers prjquota=true
+/// (same check the daemon uses); a stale socket file, a dead helper or no config = soft monitor only.
+async fn doctor_hard_cap(cfg: &ctnode::disk_quota::DiskQuotaCfg) -> bool {
+    match ctnode::disk_quota::DiskQuota::from_cfg(cfg) {
+        Some(dq) => dq.ping().await.is_ok(),
+        None => false,
+    }
+}
+
 /// Take the state-dir lock BEFORE `join` writes creds.
 async fn join_locked(server: &url::Url, token: &str, name: &str, state: &std::path::Path) -> Result<(ctnode::lock::StateLock, join::NodeCreds)> {
     let lock = ctnode::lock::StateLock::acquire(state)?;
@@ -494,6 +505,32 @@ async fn join_locked(server: &url::Url, token: &str, name: &str, state: &std::pa
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[tokio::test]
+    async fn doctor_hard_cap_needs_configured_live_helper() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("q.sock");
+        // stale socket file, but not configured -> soft
+        std::fs::write(&sock, b"").unwrap();
+        assert!(!doctor_hard_cap(&ctnode::disk_quota::DiskQuotaCfg::default()).await);
+        // configured but nobody listens (stale file) -> soft
+        let cfg = ctnode::disk_quota::DiskQuotaCfg { socket: Some(sock.clone()), ..Default::default() };
+        assert!(!doctor_hard_cap(&cfg).await);
+        // live helper answering prjquota=true -> hard; prjquota=false -> soft
+        std::fs::remove_file(&sock).unwrap();
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            for prj in [true, false] {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut b = [0u8; 64];
+                let _ = c.read(&mut b).await;
+                c.write_all(format!("{{\"ok\":true,\"fs\":\"xfs\",\"prjquota\":{prj}}}\n").as_bytes()).await.unwrap();
+            }
+        });
+        assert!(doctor_hard_cap(&cfg).await);
+        assert!(!doctor_hard_cap(&cfg).await);
+    }
 
     #[tokio::test]
     async fn join_fails_on_held_lock_before_writing_creds() {

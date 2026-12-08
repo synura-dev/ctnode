@@ -230,6 +230,19 @@ pub fn code_hint(code: &str) -> Option<&'static str> {
 /// Exit code of `ctnode doctor` when the doctor itself could not run (bad recipe etc.).
 pub const DOCTOR_FAILED_EXIT: i32 = 2;
 
+/// Disk cap level reported by `doctor`: hard = kernel project quota, soft = the daemon's monitor stops the sandbox
+/// (default, OSS D4; the monitor always runs).
+pub fn disk_cap_level(hard_quota: bool) -> &'static str {
+    if hard_quota { "hard" } else { "soft" }
+}
+
+/// `swap-enforced` / `disk-cap` lines appended to the doctor output. Swap is enforced unless the probe refused
+/// with code `swap` (memory.swap.max missing).
+pub fn enforcement_lines(res: &Result<Ready, Vec<Refusal>>, hard_quota: bool) -> String {
+    let swap = !matches!(res, Err(e) if e.iter().any(|x| x.code == "swap"));
+    format!("swap-enforced: {}\ndisk-cap: {}\n", if swap { "yes" } else { "no" }, disk_cap_level(hard_quota))
+}
+
 /// Text printed by `ctnode doctor` and the exit code to use (0 ok, 1 not ready).
 pub fn doctor_report(res: &Result<Ready, Vec<Refusal>>) -> (String, i32) {
     match res {
@@ -624,6 +637,15 @@ mod tests {
         assert!(!r.gvisor_ready && r.oci_runtime.is_none());
         assert_eq!(r.probe_unsupported, vec!["cpuset"]);
         assert_eq!(features_for(&err), vec!["gvisor-err:cgroup-cpuset"]);
+    }
+
+    #[test]
+    fn doctor_enforcement_lines() {
+        let ok: Result<Ready, Vec<Refusal>> = Ok(Ready { platform: "systrap".into(), warnings: vec![] });
+        assert_eq!(enforcement_lines(&ok, false), "swap-enforced: yes\ndisk-cap: soft\n");
+        assert!(enforcement_lines(&ok, true).contains("disk-cap: hard"));
+        let bad = Err(vec![Refusal { code: "swap", detail: "x".into() }]);
+        assert!(enforcement_lines(&bad, false).contains("swap-enforced: no"));
     }
 
     #[test]
