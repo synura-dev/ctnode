@@ -138,10 +138,12 @@ async fn rollback_keeps_rules_until_container_gone() {
     r.pkg_cache.enabled = false; // not a pkg-cache IT (see it_local::test_recipe)
     r.pkg_cache.dir = common::it_cache_dir();
     r.extra_labels.insert("ct.test.run".into(), tag());
+    // container is created, start fails on every runtime: the ro toolchain bind source is missing
+    // (gVisor ignores an rlimit above the hard cap, so nofile cannot force the failure there)
+    r.toolchain_dir = Some(PathBuf::from("/nonexistent-t8-toolchain"));
     let probe = Arc::new(Probe { podman: Podman::new(s.clone()), key: key.clone(), log: Default::default(), fail_add: false, fail_ready: Mutex::new(false) });
     let rt = LocalPodman::new(s.clone(), r).with_gate(probe.clone());
-    let mut sp = spec(&key);
-    sp.nofile = 4_000_000_000; // above the hard limit: container is created, start fails
+    let sp = spec(&key);
     assert!(rt.create(&sp).await.is_err());
     assert!(Podman::new(s.clone()).list(&[("ct.key", key.as_str())], true).await.unwrap().is_empty(), "rolled back");
     let log = probe.log.lock().unwrap().clone();
