@@ -187,10 +187,8 @@ fn creatable(p: &Path) -> bool {
     let mut d = Some(p);
     while let Some(x) = d {
         if x.exists() {
-            return std::ffi::CString::new(x.as_os_str().as_encoded_bytes()).map_or(
-                false,
-                |c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0,
-            );
+            return std::ffi::CString::new(x.as_os_str().as_encoded_bytes())
+                .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0);
         }
         d = x.parent();
     }

@@ -537,10 +537,8 @@ pub(crate) mod tests {
     }
 
     /// Probe sees the verified copy (path + filtered args); tampering the ext dir afterwards changes nothing it sees.
-    struct Spy(
-        std::sync::Mutex<Option<(PathBuf, Vec<u8>, Vec<String>)>>,
-        PathBuf,
-    );
+    type Seen = Option<(PathBuf, Vec<u8>, Vec<String>)>;
+    struct Spy(std::sync::Mutex<Seen>, PathBuf);
     #[async_trait::async_trait]
     impl IsolationProbe for Spy {
         async fn probe(&self, d: &RuntimeDecl, bin: &Path, args: &[String]) -> ProbeVerdict {
@@ -906,9 +904,11 @@ pub(crate) mod tests {
             .await
             .is_err());
         assert!(reg.runtimes().is_empty());
-        let mut r = crate::recipe::NodeRecipe::default();
-        r.ext_runtimes = reg.runtimes().to_vec();
-        r.runtime_prefs = vec!["ct-fake".into()];
+        let r = crate::recipe::NodeRecipe {
+            ext_runtimes: reg.runtimes().to_vec(),
+            runtime_prefs: vec!["ct-fake".into()],
+            ..Default::default()
+        };
         let s: ctcommon::SandboxSpec = serde_json::from_value(serde_json::json!({"key":"u1-a","image":"alpine","cpus":0.5,"cpu_weight":50,"memory_bytes":536870912u64,"swap_bytes":1073741824u64,"pids":512,"nofile":4096,"disk_bytes":2147483648u64,"egress":"proxy_allowlist","labels":{}})).unwrap();
         assert_eq!(
             crate::spec::check_create(&s, &r).unwrap_err(),

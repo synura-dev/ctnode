@@ -225,6 +225,8 @@ pub enum CompatStatus {
 }
 
 /// Parse YAML or JSON (JSON is a YAML subset). Unknown `version` -> `layer=spec` error.
+// reason: LayerError is the public spec-v1 error type; boxing would change the public API.
+#[allow(clippy::result_large_err)]
 pub fn parse_spec(src: &str) -> Result<SpecV1, LayerError> {
     let spec_err = |field: &str, asked: String, reason: &str, hint: &str| LayerError {
         error: "rejected".into(),
@@ -329,7 +331,7 @@ fn lim_bad(r: &Resources) -> [Option<String>; 3] {
 fn fmt_bytes(v: f64) -> String {
     let n = v as u64;
     for (u, s) in [(1u64 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")] {
-        if n >= u && n % u == 0 {
+        if n >= u && n.is_multiple_of(u) {
             return format!("{}{s}", n / u);
         }
     }

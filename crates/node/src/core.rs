@@ -47,6 +47,8 @@ pub(crate) struct NodeCore {
     pub(crate) outbox: Outbox,
     pub pty: Arc<dyn PtyBackend>,
     pub(crate) ext_features: Vec<String>,
+    // reason: r1b-wire lands the reader; field is populated now, consumed in a later task.
+    #[allow(dead_code)]
     pub(crate) runtimes: crate::runtime_ext::RuntimeRegistry,
     boot: Arc<dyn Boot>,
     net: OnceCell<NetState>,
@@ -130,6 +132,8 @@ impl NodeCore {
     /// Builds a `DriverRegistry` for `owner`.
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
+    // reason: wired by the r1b runtime-ext task; unused in non-test builds until then.
+    #[allow(dead_code)]
     pub(crate) fn driver_registry(
         &self,
         owner: crate::front::Owner,
@@ -137,6 +141,8 @@ impl NodeCore {
         Self::build_driver_registry(&self.cfg, &self.lp, owner)
     }
 
+    // reason: wired by the r1b runtime-ext task; unused in non-test builds until then.
+    #[allow(dead_code)]
     pub(crate) fn active_driver(&self) -> Arc<dyn crate::driver::SandboxDriver> {
         self.active_driver.clone()
     }
@@ -160,6 +166,8 @@ impl NodeCore {
     }
 
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
+    // reason: wired by the r1b runtime-ext task; unused in non-test builds until then.
+    #[allow(dead_code)]
     pub(crate) fn assemble_with_driver(
         cfg: AgentCfg,
         lp: Arc<LocalPodman>,
@@ -192,6 +200,8 @@ impl NodeCore {
     }
 
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
+    // reason: wired by the r1b runtime-ext task; unused in non-test builds until then.
+    #[allow(dead_code)]
     pub(crate) fn assemble(
         cfg: AgentCfg,
         lp: Arc<LocalPodman>,
@@ -699,6 +709,8 @@ impl Boot for RealBoot {
     }
 }
 
+// reason: helpers below are shared with sibling modules and intentionally follow the tests.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1295,8 +1307,10 @@ HELPER_ON = "1"
     #[tokio::test]
     async fn lazy_applier_enables_direct_egress_ready() {
         let d = tempfile::tempdir().unwrap();
-        let mut recipe = crate::recipe::NodeRecipe::default();
-        recipe.allow_crun_for_tests = true;
+        let recipe = crate::recipe::NodeRecipe {
+            allow_crun_for_tests: true,
+            ..Default::default()
+        };
         let cfg = AgentCfg {
             creds: crate::join::NodeCreds {
                 server: "https://s.example/node".parse().unwrap(),

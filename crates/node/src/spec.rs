@@ -1125,7 +1125,7 @@ mod tests {
         assert!(s.get("env").is_none() && s["mounts"].as_array().unwrap().len() == 2);
         std::fs::create_dir_all(&cfg).unwrap();
         std::fs::write(cfg.join("apt.conf"), aptroot_cfg_files().1).unwrap();
-        let src = json!(cfg.to_string_lossy());
+        let _src = json!(cfg.to_string_lossy());
         for e in [EgressPolicy::Direct, EgressPolicy::ProxyAllowlist] {
             let s = create_spec(&sp(e), &r, "n", "v");
             assert_eq!(s["env"]["APT_CONFIG"], json!("/etc/ctaptroot/apt.conf"));
@@ -1824,9 +1824,11 @@ mod tests {
 
     #[test]
     fn translate_bind_path_nested_vs_sibling() {
-        let mut r = NodeRecipe::default();
-        r.state_dir = Some(std::path::PathBuf::from("/var/lib/containers/ctnode"));
-        r.host_state_dir = Some(std::path::PathBuf::from("/home/u/.local/share/ctnode/n1"));
+        let mut r = NodeRecipe {
+            state_dir: Some(std::path::PathBuf::from("/var/lib/containers/ctnode")),
+            host_state_dir: Some(std::path::PathBuf::from("/home/u/.local/share/ctnode/n1")),
+            ..Default::default()
+        };
 
         // Nested: unchanged
         r.topology = Topology::Nested;

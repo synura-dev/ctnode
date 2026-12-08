@@ -1,9 +1,13 @@
 //! Docker run / compose parser (Task T3, SH design 5.2). Pure: `docker run ...` -> `SpecV1`,
 //! compose YAML -> `Vec<SpecV1>`. Forbidden or unsupported flags are `layer=spec` errors; nothing is
 //! dropped silently (compose: unknown harmless keys are returned as warnings).
+// reason: LayerError is the public structured-error type (spec-v1 contract); boxing it would change every public signature.
+#![allow(clippy::result_large_err)]
 use super::{Layer, LayerError, Port, Publish, Resources, SpecV1, Version, VolumeRef};
 use serde_yaml_ng::Value;
 use std::collections::BTreeMap;
+
+type ReadFile<'a> = Option<&'a dyn Fn(&str) -> Result<String, String>>;
 
 fn err(field: &str, asked: &str, reason: &str, hint: &str) -> LayerError {
     LayerError {
@@ -325,10 +329,7 @@ pub fn parse_run_with(
     run_inner(cmd, Some(read_file))
 }
 
-fn run_inner(
-    cmd: &str,
-    read_file: Option<&dyn Fn(&str) -> Result<String, String>>,
-) -> Result<SpecV1, LayerError> {
+fn run_inner(cmd: &str, read_file: ReadFile<'_>) -> Result<SpecV1, LayerError> {
     let mut args = split_args(cmd)?.into_iter();
     let mut first = args.next();
     if first.as_deref() == Some("docker") {
