@@ -42,6 +42,10 @@ fn test_recipe() -> NodeRecipe {
     // host rootless IT: no userns=auto; Direct allowed (egress enforcement is T5/T8)
     // these ITs are not about the pkg cache: with it on, create fails closed until the agent has written its cfg (spec::write_cfgs)
     let mut r = NodeRecipe { userns: String::new(), allow_shared_userns_for_tests: true, allow_crun_for_tests: true, direct_egress_ready: true, ..NodeRecipe::default() };
+    // native kernel => crun explicitly (no memory.high: it would throttle the memory hog instead of OOM-killing it); gVisor keeps the service default (runsc)
+    if std::env::var("CTMGR_IT_GVISOR").as_deref() != Ok("1") {
+        r.oci_runtime = Some("crun".into());
+    }
     r.pkg_cache.enabled = false;
     r.pkg_cache.dir = common::it_cache_dir();
     r
@@ -244,10 +248,20 @@ async fn cgroup_limits_applied() {
     assert_eq!(hc["HostConfig"]["CpuQuota"], json!(50000), "{hc}");
     assert_eq!(hc["HostConfig"]["CpuPeriod"], json!(100000));
     // memory (256m, no swap): the hog is killed
-    let o = r.exec(&id, sh("tail /dev/zero; echo rc=$?")).await.unwrap();
-    let t = out(&o);
-    assert!(!t.contains("rc=0"), "memory hog survived: {o:?}");
-    assert!(o.exit_code != Some(0) || t.contains("rc=137") || t.contains("rc=9"), "memory hog not killed: {o:?}");
+    // gVisor: the sentry may kill the whole sandbox (sandbox_stopped), a valid enforcement outcome
+    let gv = std::env::var("CTMGR_IT_GVISOR").as_deref() == Ok("1");
+    match r.exec(&id, sh("tail /dev/zero; echo rc=$?")).await {
+        Err(RtError::Rejected(m)) if gv && m == "sandbox_stopped" => {
+            r.remove(&id, true).await.unwrap();
+            return;
+        }
+        o => {
+            let o = o.unwrap();
+            let t = out(&o);
+            assert!(!t.contains("rc=0"), "memory hog survived: {o:?}");
+            assert!(o.exit_code != Some(0) || t.contains("rc=137") || t.contains("rc=9"), "memory hog not killed: {o:?}");
+        }
+    }
     // pids (100): 300 sleepers cannot all start
     let o = r.exec(&id, sh("n=0; for i in $(seq 1 300); do if (sleep 3 &) 2>/dev/null; then n=$((n+1)); else echo FAIL; fi; done; echo started=$n; true")).await.unwrap();
     let t = out(&o);

@@ -69,6 +69,10 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
     // tenants always get ct-runsc; a recipe may only pick another runtime for host tests
     if let Some(rt) = tenant_runtime(r) {
         out["oci_runtime"] = json!(rt);
+        // memory.high exists for gVisor's sentry; on a native test runtime it throttles an anon hog (no swap) instead of OOM-killing it
+        if r.allow_crun_for_tests {
+            out["resource_limits"].as_object_mut().map(|m| m.remove("unified"));
+        }
     }
     // private IPC ns: host ipcns shares the node's /dev/shm across tenants
     out["ipcns"] = json!({"nsmode": "private"});
@@ -569,6 +573,15 @@ mod tests {
         assert_eq!(mem_high(1024 * m), Some(896 * m));
         assert_eq!(mem_high(64 * m), None);
         assert_eq!(mem_high(0), None);
+    }
+
+    #[test]
+    fn native_test_runtime_gets_no_memory_high() {
+        // on a native kernel (crun) memory.high throttles an anon hog forever (no swap) instead of OOM-killing it at max
+        let crun = NodeRecipe { allow_crun_for_tests: true, oci_runtime: Some("crun".into()), ..NodeRecipe::default() };
+        let s = create_spec(&sp(EgressPolicy::Direct), &crun, "n", "v");
+        assert!(s["resource_limits"].get("unified").is_none(), "{s}");
+        assert_eq!(s["resource_limits"]["memory"]["limit"], json!(512u64 << 20));
     }
 
     #[test]
