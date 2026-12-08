@@ -487,6 +487,8 @@ async fn amain() -> Result<()> {
                             let (pre, img) = (vec!["podman".to_string()], ctnode::gvisor::probe::criteria::DEFAULT_IMAGE);
                             print!("{}", ctnode::runtime_ext::ensure_canary_image(&RealExec, &pre, img, 300).await);
                             // Throwaway state dir under run.state (not a shared /tmp, which may be noexec): unpredictable name, exclusive create.
+                            let _ = std::fs::create_dir_all(&run.state);
+                            ctnode::runtime_ext::clean_stale_doctor_dirs(&run.state);
                             match ctnode::runtime_ext::make_doctor_dir(&run.state, &ctnode::runtime_ext::doctor_dir_name()) {
                                 Ok(tmp) => {
                                     let rr = ctnode::runtime_ext::load_extension_runtimes(reg.extensions(), dir, &run.ext_trusted_keys, &tmp, &ctnode::runtime_ext::real_probe()).await;

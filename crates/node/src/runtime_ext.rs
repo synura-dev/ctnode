@@ -198,10 +198,29 @@ impl RuntimeRegistry {
 /// Create the doctor's throwaway dir under `base` (0700, exclusive: an existing path, symlink included, is an error).
 /// The name is unpredictable, so another local user cannot pre-create it.
 pub fn make_doctor_dir(base: &Path, name: &str) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    // base must be ours and closed to group/other: otherwise another user could swap or pre-create entries under it
+    let md = std::fs::metadata(base)?;
+    if md.uid() != unsafe { libc::geteuid() } || md.mode() & 0o022 != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "state dir not owned by us or group/other-writable"));
+    }
     let p = base.join(name);
     std::fs::DirBuilder::new().mode(0o700).create(&p)?;
     Ok(p)
+}
+
+/// Remove `.doctor-<pid>-*` dirs under `base` whose pid is dead (a killed doctor left them). Symlinks are never followed.
+pub fn clean_stale_doctor_dirs(base: &Path) {
+    let Ok(rd) = std::fs::read_dir(base) else { return };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = n.strip_prefix(".doctor-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<i32>().ok()) else { continue };
+        // kill(pid, 0): ESRCH = dead; EPERM = alive (other user)
+        let dead = unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if dead {
+            remove_state_tree(&e.path());
+        }
+    }
 }
 
 /// `.doctor-<pid>-<random>` (random part from the rand crate).
@@ -522,7 +541,8 @@ pub(crate) mod tests {
         assert!(reg.load(&decl, d.path(), &tk(PK), st.path(), &P(Some(IsolationLevel::UsernsContainer), "")).await.is_err());
         assert!(reg.runtimes().is_empty());
         let mut r = crate::recipe::NodeRecipe::default();
-        r.isolation_verified = reg.best();
+        r.ext_runtimes = reg.runtimes().to_vec();
+        r.runtime_prefs = vec!["ct-fake".into()];
         let s: ctcommon::SandboxSpec = serde_json::from_value(serde_json::json!({"key":"u1-a","image":"alpine","cpus":0.5,"cpu_weight":50,"memory_bytes":536870912u64,"swap_bytes":1073741824u64,"pids":512,"nofile":4096,"disk_bytes":2147483648u64,"egress":"proxy_allowlist","labels":{}})).unwrap();
         assert_eq!(crate::spec::check_create(&s, &r).unwrap_err(), "isolation_below_floor");
     }
@@ -550,6 +570,29 @@ pub(crate) mod tests {
         assert_eq!(mode(out.path()), 0o550);
         assert!(out.path().join("keep").exists());
         std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn make_doctor_dir_refuses_group_other_writable_base() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(make_doctor_dir(base.path(), "d").is_err());
+        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(make_doctor_dir(base.path(), "d").is_ok());
+    }
+
+    #[test]
+    fn clean_stale_doctor_dirs_removes_only_dead_pids() {
+        let base = tempfile::tempdir().unwrap();
+        let dead = base.path().join(".doctor-999999999-aa");
+        let live = base.path().join(format!(".doctor-{}-bb", std::process::id()));
+        let other = base.path().join("keep");
+        for d in [&dead, &live, &other] {
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+        }
+        std::fs::set_permissions(dead.join("sub"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        clean_stale_doctor_dirs(base.path());
+        assert!(!dead.exists() && live.exists() && other.exists());
     }
 
     #[test]

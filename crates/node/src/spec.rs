@@ -67,7 +67,9 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
         }
     }
     // tenants always get ct-runsc; a recipe may only pick another runtime for host tests
-    if let Some(rt) = tenant_runtime(r) {
+    // check_create already refused a recipe with no runtime; the fallback only keeps create_spec total
+    let sel = select_runtime(r).ok().map(|x| x.oci).unwrap_or_else(|| Some(GVISOR_RUNTIME.into()));
+    if let Some(rt) = sel {
         out["oci_runtime"] = json!(rt);
     }
     // private IPC ns: host ipcns shares the node's /dev/shm across tenants
@@ -174,8 +176,57 @@ fn sandbox_hostname(key: &str) -> String {
     if s.is_empty() { "sandbox".into() } else { s.into() }
 }
 
-pub fn tenant_runtime(r: &NodeRecipe) -> Option<&str> {
-    if r.allow_crun_for_tests { r.oci_runtime.as_deref() } else { Some(GVISOR_RUNTIME) }
+/// Result of runtime selection: the runtime and the level verified for exactly that runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedRuntime {
+    pub name: String,
+    /// Value for libpod `oci_runtime`: an ext runtime's verified 0500 copy path (never the ext-dir original); `None` = podman default (host tests).
+    pub oci: Option<String>,
+    pub level: ctcommon::isolation::IsolationLevel,
+}
+
+impl SelectedRuntime {
+    /// Below gVisor: the container gets `ct.unsafe=<name>` and an audit line.
+    pub fn is_unsafe(&self) -> bool {
+        self.level < ctcommon::isolation::IsolationLevel::Gvisor
+    }
+}
+
+/// Runtime for a create: first of `runtime_prefs` that is (a) a registry runtime verified >= `min_isolation`, or (b) `ct-runsc` while
+/// `gvisor_ready`. Host tests (`allow_crun_for_tests`) use the recipe's `oci_runtime`; owner `allow_unsafe=["crun"]` is the last resort.
+/// Nothing fits -> `isolation_below_floor` (fail closed).
+pub fn select_runtime(r: &NodeRecipe) -> Result<SelectedRuntime, String> {
+    use ctcommon::isolation::IsolationLevel as L;
+    let crun = |r: &NodeRecipe| SelectedRuntime { name: r.oci_runtime.clone().unwrap_or_else(|| "crun".into()), oci: r.oci_runtime.clone(), level: L::None };
+    if r.allow_crun_for_tests {
+        return Ok(crun(r));
+    }
+    for p in &r.runtime_prefs {
+        // shortcut: a runtime with args cannot be passed by path alone (podman takes no args for an absolute --runtime), so it is never picked
+        if let Some(x) = r.ext_runtimes.iter().find(|x| &x.name == p && x.args.is_empty() && x.verified >= r.min_isolation) {
+            return Ok(SelectedRuntime { name: x.name.clone(), oci: Some(x.path.to_string_lossy().into_owned()), level: x.verified });
+        }
+        if p == GVISOR_RUNTIME && r.gvisor_ready && L::Gvisor >= r.min_isolation {
+            return Ok(SelectedRuntime { name: GVISOR_RUNTIME.into(), oci: Some(GVISOR_RUNTIME.into()), level: L::Gvisor });
+        }
+    }
+    if r.allow_unsafe_crun {
+        return Ok(crun(r));
+    }
+    Err("isolation_below_floor".into())
+}
+
+/// Label `ct.unsafe=<runtime>` on a spec whose runtime isolates below gVisor. Returns true when the label was set.
+pub fn mark_unsafe(cs: &mut Value, sel: &SelectedRuntime) -> bool {
+    if sel.is_unsafe() {
+        cs["labels"]["ct.unsafe"] = json!(sel.name);
+    }
+    sel.is_unsafe()
+}
+
+/// Podman runtime value of the selected runtime (None when nothing is selected or the host default applies).
+pub fn tenant_runtime(r: &NodeRecipe) -> Option<String> {
+    select_runtime(r).ok().and_then(|s| s.oci)
 }
 
 fn ro_bind(dest: &str, src: &str) -> Value {
@@ -375,17 +426,6 @@ pub fn resources(s: &SandboxSpec) -> Value {
     })
 }
 
-/// Isolation floor (OSS 3.3): a runtime verified >= `min_isolation` must exist. Hosted gVisor (`gvisor_ready`) counts as `Gvisor`.
-/// Only `allow_crun_for_tests` / owner `allow_unsafe=["crun"]` skip it; a `none` floor alone does not.
-fn isolation_ok(r: &NodeRecipe) -> bool {
-    use ctcommon::isolation::IsolationLevel as L;
-    if r.allow_crun_for_tests || r.allow_unsafe_crun {
-        return true;
-    }
-    let best = r.isolation_verified.as_ref().map(|(_, l)| *l).max(r.gvisor_ready.then_some(L::Gvisor));
-    best.is_some_and(|l| l >= r.min_isolation)
-}
-
 /// Everything `create` verifies before touching podman (fail-closed).
 pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
     validate_labels(&s.labels)?;
@@ -395,9 +435,7 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
     if s.egress == EgressPolicy::Direct && !r.direct_egress_ready {
         return Err("direct egress not enabled on this node".into());
     }
-    if !isolation_ok(r) {
-        return Err("isolation_below_floor".into());
-    }
+    select_runtime(r)?;
     if r.userns.is_empty() && !r.allow_shared_userns_for_tests {
         return Err("node userns not configured".into());
     }
@@ -413,7 +451,7 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
 pub fn check_cgroups(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
     // memory.swap.max always needed: resources() always sets swap (swap == memory is the hard RAM cap)
     let _ = s;
-    if tenant_runtime(r) == Some(GVISOR_RUNTIME) && r.probe_unsupported.iter().any(|u| u == "cpuset") {
+    if tenant_runtime(r).as_deref() == Some(GVISOR_RUNTIME) && r.probe_unsupported.iter().any(|u| u == "cpuset") {
         return Err("node cannot enforce cpuset (required by gvisor)".into());
     }
     // probe findings always reject; the operator list cannot suppress them
@@ -806,7 +844,7 @@ mod tests {
     fn isolation_floor_levels() {
         use ctcommon::isolation::IsolationLevel as L;
         let s = sp(EgressPolicy::ProxyAllowlist);
-        let v = |l| NodeRecipe { isolation_verified: Some(("x".into(), l)), ..NodeRecipe::default() };
+        let v = |l| NodeRecipe { ext_runtimes: vec![xrt("x", l)], runtime_prefs: vec!["x".into()], ..NodeRecipe::default() };
         assert_eq!(check_create(&s, &v(L::UsernsContainer)).unwrap_err(), "isolation_below_floor");
         assert!(check_create(&s, &v(L::Gvisor)).is_ok());
         assert!(check_create(&s, &v(L::Microvm)).is_ok());
@@ -825,10 +863,64 @@ mod tests {
     fn isolation_ok_uses_verified_level_not_only_gvisor_ready() {
         use ctcommon::isolation::IsolationLevel as L;
         let s = sp(EgressPolicy::ProxyAllowlist);
-        let weak = NodeRecipe { gvisor_ready: false, isolation_verified: Some(("x".into(), L::UsernsContainer)), min_isolation: L::Gvisor, ..NodeRecipe::default() };
+        let weak = NodeRecipe { gvisor_ready: false, ext_runtimes: vec![xrt("x", L::UsernsContainer)], runtime_prefs: vec!["x".into()], min_isolation: L::Gvisor, ..NodeRecipe::default() };
         assert_eq!(check_create(&s, &weak).unwrap_err(), "isolation_below_floor");
-        let strong = NodeRecipe { gvisor_ready: false, isolation_verified: Some(("x".into(), L::Gvisor)), ..NodeRecipe::default() };
+        let strong = NodeRecipe { gvisor_ready: false, ext_runtimes: vec![xrt("x", L::Gvisor)], runtime_prefs: vec!["x".into()], ..NodeRecipe::default() };
         assert!(check_create(&s, &strong).is_ok());
+    }
+
+    fn xrt(name: &str, l: ctcommon::isolation::IsolationLevel) -> crate::runtime_ext::RegisteredRuntime {
+        crate::runtime_ext::RegisteredRuntime { name: name.into(), path: format!("/state/runtimes/{name}/abc123/{name}").into(), args: vec![], verified: l }
+    }
+
+    #[test]
+    fn ext_runtime_gvisor_without_gvisor_ready_is_picked_and_passes_gate() {
+        use ctcommon::isolation::IsolationLevel as L;
+        let s = sp(EgressPolicy::ProxyAllowlist);
+        let r = NodeRecipe { gvisor_ready: false, ext_runtimes: vec![xrt("ct-x", L::Gvisor)], runtime_prefs: vec!["ct-x".into(), "ct-runsc".into()], ..NodeRecipe::default() };
+        assert!(check_create(&s, &r).is_ok());
+        let sel = select_runtime(&r).unwrap();
+        assert_eq!((sel.name.as_str(), sel.level), ("ct-x", L::Gvisor));
+        // podman gets the verified copy, never the ext-dir original
+        let spec = create_spec(&s, &r, "n", "v");
+        assert_eq!(spec["oci_runtime"], json!("/state/runtimes/ct-x/abc123/ct-x"));
+    }
+
+    #[test]
+    fn missing_ext_runtime_falls_to_runsc_if_ready_else_err() {
+        let s = sp(EgressPolicy::ProxyAllowlist);
+        let prefs = vec!["ct-x".to_string(), "ct-runsc".to_string()];
+        let r = NodeRecipe { gvisor_ready: true, runtime_prefs: prefs.clone(), ..NodeRecipe::default() };
+        assert_eq!(select_runtime(&r).unwrap().name, GVISOR_RUNTIME);
+        assert_eq!(create_spec(&s, &r, "n", "v")["oci_runtime"], json!(GVISOR_RUNTIME));
+        let r = NodeRecipe { gvisor_ready: false, runtime_prefs: prefs, ..NodeRecipe::default() };
+        assert_eq!(select_runtime(&r), Err("isolation_below_floor".to_string()));
+        assert_eq!(check_create(&s, &r).unwrap_err(), "isolation_below_floor");
+    }
+
+    #[test]
+    fn runtime_below_floor_is_never_picked_and_gate_uses_picked_level() {
+        use ctcommon::isolation::IsolationLevel as L;
+        let r = NodeRecipe { gvisor_ready: false, ext_runtimes: vec![xrt("weak", L::UsernsContainer), xrt("strong", L::Microvm)], runtime_prefs: vec!["weak".into()], ..NodeRecipe::default() };
+        // strong exists but is not preferred: the gate must not borrow its level
+        assert_eq!(select_runtime(&r), Err("isolation_below_floor".to_string()));
+        let r = NodeRecipe { runtime_prefs: vec!["weak".into(), "strong".into()], ..r };
+        assert_eq!(select_runtime(&r).unwrap().name, "strong");
+    }
+
+    #[test]
+    fn unsafe_label_present_when_crun_allowed() {
+        let s = sp(EgressPolicy::ProxyAllowlist);
+        let r = NodeRecipe { allow_unsafe_crun: true, ..NodeRecipe::default() };
+        let sel = select_runtime(&r).unwrap();
+        assert!(sel.is_unsafe());
+        let mut cs = create_spec(&s, &r, "n", "v");
+        assert!(mark_unsafe(&mut cs, &sel));
+        assert_eq!(cs["labels"]["ct.unsafe"], json!("crun"));
+        let g = NodeRecipe { gvisor_ready: true, ..NodeRecipe::default() };
+        let ok = select_runtime(&g).unwrap();
+        let mut cs = create_spec(&s, &g, "n", "v");
+        assert!(!mark_unsafe(&mut cs, &ok) && cs["labels"].get("ct.unsafe").is_none());
     }
 
     #[test]

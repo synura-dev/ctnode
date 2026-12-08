@@ -2,7 +2,7 @@ use crate::net::{names, network_spec};
 use crate::podman::{is_not_found, Podman};
 use crate::recipe::NodeRecipe;
 use crate::xfer::staging::Staging;
-use crate::spec::{check_create, create_spec, etc_dir, etc_mounts_for_recipe, place_init, tenant_runtime, translate_bind_path, write_cfgs, write_etc};
+use crate::spec::{check_create, create_spec, etc_dir, etc_mounts_for_recipe, place_init, select_runtime, tenant_runtime, translate_bind_path, write_cfgs, write_etc};
 use ctcommon::proto::{MAX_BLOB, MAX_PAYLOAD};
 use ctcommon::*;
 use serde_json::{json, Value};
@@ -213,7 +213,7 @@ impl LocalPodman {
 
     /// Container (inspect JSON) runs under the tenant runtime (always true when the recipe pins none: tests only).
     fn runtime_ok(&self, v: &Value) -> bool {
-        tenant_runtime(&self.effective_recipe()).is_none_or(|rt| v["OCIRuntime"].as_str() == Some(rt))
+        tenant_runtime(&self.effective_recipe()).is_none_or(|rt| v["OCIRuntime"].as_str() == Some(rt.as_str()))
     }
 
     /// Late probe PASS: from now on creates see the gvisor gate of `r` (shared by every clone of the Arc).
@@ -672,6 +672,12 @@ impl Runtime for LocalPodman {
             // read back by Egress::rebuild_from so the iifname INPUT drop survives an agent restart
             if let Some(b) = &bridge_label {
                 cs["labels"]["ct.bridge"] = json!(b);
+            }
+            // runtime below gVisor (allow_unsafe crun/hostinet, ext runtime with a lower level): marked + audited
+            if let Ok(sel) = select_runtime(&recipe) {
+                if crate::spec::mark_unsafe(&mut cs, &sel) {
+                    tracing::warn!(target: "audit", key = %s.key, runtime = %sel.name, "sandbox_unsafe_runtime");
+                }
             }
             let id = p.create(&cs).await.map_err(map_err)?;
             // a node that silently fell back to another runtime must not run tenant code: rollback removes it
