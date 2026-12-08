@@ -480,7 +480,23 @@ async fn amain() -> Result<()> {
             // Extensions skipped at load (unsigned/untrusted/bad signature/mount outside ext-dir) must be visible to the owner.
             if let Some(dir) = &run.ext_dir {
                 match ctnode::ext_host::ExtensionRegistry::load_dir(dir, &run.ext_trusted_keys) {
-                    Ok(reg) => print!("{}", reg.rejected_report()),
+                    Ok(reg) => {
+                        print!("{}", reg.rejected_report());
+                        if reg.extensions().iter().any(|e| e.runtime.is_some()) {
+                            use ctnode::gvisor::level_probe::RealExec;
+                            let (pre, img) = (vec!["podman".to_string()], ctnode::gvisor::probe::criteria::DEFAULT_IMAGE);
+                            print!("{}", ctnode::runtime_ext::ensure_canary_image(&RealExec, &pre, img, 300).await);
+                            // Throwaway state dir under run.state (not a shared /tmp, which may be noexec): unpredictable name, exclusive create.
+                            match ctnode::runtime_ext::make_doctor_dir(&run.state, &ctnode::runtime_ext::doctor_dir_name()) {
+                                Ok(tmp) => {
+                                    let rr = ctnode::runtime_ext::load_extension_runtimes(reg.extensions(), dir, &run.ext_trusted_keys, &tmp, &ctnode::runtime_ext::real_probe()).await;
+                                    print!("{}", rr.report());
+                                    ctnode::runtime_ext::remove_state_tree(&tmp);
+                                }
+                                Err(e) => println!("warning: doctor cannot create its temp dir under {}: {e}; extension runtimes not probed", run.state.display()),
+                            }
+                        }
+                    }
                     Err(e) => println!("warning: extensions in {} fail to load: {e}", dir.display()),
                 }
             }
