@@ -13,7 +13,7 @@ no macOS or Windows support.
 
 ## What works today
 
-- `ctnode serve --mode cli,mcp,link`: one daemon, frontends chosen by `--mode`.
+- `ctnode serve --mode cli,mcp` or `ctnode serve --mode link`: one daemon, frontends chosen by `--mode`. `link` cannot be combined with `cli`/`mcp` yet (it needs live capacity updates).
 - Rootless podman driver, CPU/RAM/disk limits, soft disk quota (hard XFS quota
   is opt-in via `ctnode install --disk-quota`).
 - Egress filtering (nftables) with an allowlist, and a package cache.

@@ -13,6 +13,7 @@ Sign off every commit with the Developer Certificate of Origin
 
     cargo fmt --check
     cargo clippy -p ctnode -- -D warnings
+    cargo test -p ctcommon
     cargo test -p ctnode
 
 Keep changes small and include tests. Integration tests need podman and runsc
