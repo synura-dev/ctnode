@@ -361,6 +361,7 @@ dependencies = [
  "libc",
  "minisign-verify",
  "rand 0.10.4",
+ "ring",
  "rmcp",
  "rustls",
  "ruzstd",

@@ -472,6 +472,13 @@ async fn amain() -> Result<()> {
             print!("{text}");
             let hard = doctor_hard_cap(&recipe.disk_quota).await;
             print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
+            // Extensions skipped at load (unsigned/untrusted/bad signature/mount outside ext-dir) must be visible to the owner.
+            if let Some(dir) = &run.ext_dir {
+                match ctnode::ext_host::ExtensionRegistry::load_dir(dir, &run.ext_trusted_keys) {
+                    Ok(reg) => print!("{}", reg.rejected_report()),
+                    Err(e) => println!("warning: extensions in {} fail to load: {e}", dir.display()),
+                }
+            }
             std::process::exit(code);
         }
         Cmd::Sb { cmd, run } => {

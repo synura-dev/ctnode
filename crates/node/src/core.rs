@@ -756,7 +756,7 @@ mod tests {
     async fn node_core_start_wires_ext_dir_and_sibling_topology() {
         let d = tempfile::tempdir().unwrap();
         let ext_dir = d.path().join("ext.d");
-        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(ext_dir.join("assets")).unwrap();
         std::fs::write(
             ext_dir.join("helper.toml"),
             r#"
@@ -772,6 +772,7 @@ HELPER_ON = "1"
 "#,
         )
         .unwrap();
+        crate::ext_host::test_sign::sign_file(crate::ext_host::test_sign::MK_SEED, &ext_dir.join("helper.toml"));
 
         let cfg = AgentCfg {
             creds: crate::join::NodeCreds { server: "https://s.example/node".parse().unwrap(), node_id: "n".into(), node_token: "t".into(), server_secret: "s".into() },
@@ -786,7 +787,7 @@ HELPER_ON = "1"
             topology: crate::recipe::Topology::Sibling,
             host_state_dir: Some(std::path::PathBuf::from("/host/ctnode")),
             ext_dir: Some(ext_dir),
-            ext_trusted_keys: vec![],
+            ext_trusted_keys: vec![crate::ext_host::test_sign::mk_pub()],
         };
         let core = NodeCore::start(cfg).await.unwrap();
         assert_eq!(core.cfg.recipe.topology, crate::recipe::Topology::Sibling);
