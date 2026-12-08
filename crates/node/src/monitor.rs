@@ -1,0 +1,389 @@
+//! Node monitor: measures each running sandbox's writable layer + /work volume and stops (and
+//! reports) sandboxes that stay over `disk_bytes` for `disk_fails_stop` consecutive ticks.
+use ctcommon::proto::NodeEvent;
+use ctcommon::Runtime;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct MonitorCfg {
+    pub interval: Duration,
+    /// consecutive over-limit ticks before the sandbox is stopped; used > 1.25 x limit stops at the first tick
+    pub disk_fails_stop: u32,
+    /// consecutive failed /work measurements before the sandbox is stopped as `disk_unmeasurable` (6 x 10s ~ 1 min)
+    pub measure_fails_stop: u32,
+    /// reserved: CpuHot events are not produced in P1
+    pub cpu_hot_secs: u64,
+}
+impl Default for MonitorCfg {
+    fn default() -> Self {
+        Self { interval: Duration::from_secs(10), disk_fails_stop: 2, measure_fails_stop: 6, cpu_hot_secs: 60 }
+    }
+}
+
+/// Writable layer + /work volume: everything a sandbox can write.
+pub fn total_used(rw: u64, work: Option<u64>) -> u64 {
+    rw.saturating_add(work.unwrap_or(0))
+}
+
+/// `du -sB1 <path>` (allocated blocks, so sparse files and many small files count as on disk), niced
+/// (cpu + io idle). Any failure (spawn, timeout, exit != 0 such as permission denied, empty output)
+/// is an Err carrying status + stderr: a partial total is never returned.
+pub async fn du_bytes(p: &std::path::Path, timeout: Duration) -> Result<u64, String> {
+    let o = tokio::time::timeout(
+        timeout,
+        tokio::process::Command::new("nice").args(["-n19", "ionice", "-c3", "du", "-sB1"]).arg(p).kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| format!("du {} timed out after {timeout:?}", p.display()))?
+    .map_err(|e| format!("du {}: {e}", p.display()))?;
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        return Err(format!("du {}: {} {}", p.display(), o.status, err.lines().next().unwrap_or("")));
+    }
+    String::from_utf8_lossy(&o.stdout).split_whitespace().next().and_then(|s| s.parse().ok()).ok_or_else(|| format!("du {}: empty output", p.display()))
+}
+
+#[derive(Default)]
+struct MeterState {
+    last: HashMap<String, (u64, Instant)>,
+    /// when the last measurement (successful or not) finished
+    attempt: HashMap<String, Instant>,
+    inflight: HashSet<String>,
+    errs: HashMap<String, u32>,
+    alerted: HashSet<String>,
+}
+
+/// Clears the key's in-flight mark when a measurement ends, also when the future is cancelled.
+struct Inflight<'a>(&'a WorkMeter, String);
+impl Drop for Inflight<'_> {
+    fn drop(&mut self) {
+        self.0.st().inflight.remove(&self.1);
+    }
+}
+
+/// /work size per sandbox key: `du <volumes_dir>/ctv-<key>/_data`, cached (fresh for `ttl`), one
+/// measurement per key at a time. Owned by the node agent and shared with `LocalPodman` (no global state).
+pub struct WorkMeter {
+    volumes_dir: PathBuf,
+    ttl: Duration,
+    timeout: Duration,
+    st: Mutex<MeterState>,
+}
+impl WorkMeter {
+    /// ttl = 2 x interval; du timeout just under the interval, floor 5s, max 20s.
+    pub fn new(volumes_dir: PathBuf, interval: Duration) -> Self {
+        if interval < Duration::from_secs(6) {
+            tracing::warn!("monitor interval {interval:?} is below the 5s du timeout floor: measurement passes may overlap");
+        }
+        Self::with(volumes_dir, interval * 2, (interval * 9 / 10).clamp(Duration::from_secs(5), Duration::from_secs(20)))
+    }
+    pub fn with(volumes_dir: PathBuf, ttl: Duration, timeout: Duration) -> Self {
+        Self { volumes_dir, ttl, timeout, st: Default::default() }
+    }
+    fn st(&self) -> std::sync::MutexGuard<'_, MeterState> {
+        self.st.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// Size from the cache. A measurement is only started when none ran within `ttl` (RPC path before the
+    /// first pass); after a failed one the last known value (or Err) is returned without running du again.
+    pub async fn work(&self, key: &str) -> Result<u64, String> {
+        {
+            let s = self.st();
+            let last = s.last.get(key);
+            if let Some((v, t)) = last {
+                if t.elapsed() <= self.ttl {
+                    return Ok(*v);
+                }
+            }
+            if s.attempt.get(key).is_some_and(|t| t.elapsed() <= self.ttl) {
+                return last.map(|l| l.0).ok_or_else(|| "work size not measurable".into());
+            }
+        }
+        self.measure(key).await
+    }
+    /// Forces a measurement. On failure the last known value is used (errors are counted and logged,
+    /// never turned into 0); no last value -> Err. A measurement already running for the key is not duplicated.
+    pub async fn measure(&self, key: &str) -> Result<u64, String> {
+        crate::net::valid_key(key).map_err(|e| e.to_string())?;
+        if !self.st().inflight.insert(key.to_string()) {
+            return self.st().last.get(key).map(|l| l.0).ok_or_else(|| "measurement already running".into());
+        }
+        let _guard = Inflight(self, key.to_string()); // declared before `s`: `s` is released first on drop
+        let p = self.volumes_dir.join(crate::net::names(key).1).join("_data");
+        let r = du_bytes(&p, self.timeout).await;
+        let mut s = self.st();
+        s.attempt.insert(key.to_string(), Instant::now());
+        match r {
+            Ok(v) => {
+                s.last.insert(key.to_string(), (v, Instant::now()));
+                s.errs.remove(key);
+                s.alerted.remove(key);
+                Ok(v)
+            }
+            Err(e) => {
+                let n = s.errs.entry(key.to_string()).or_insert(0);
+                *n += 1;
+                match *n {
+                    1 => tracing::warn!("work size of {key}: {e}"),
+                    3 => tracing::error!("work size of {key} failed 3 times in a row: {e}"),
+                    _ => {}
+                }
+                s.last.get(key).map(|l| l.0).ok_or(e)
+            }
+        }
+    }
+    /// Adds bytes just written through the API to the cached size (corrected by the next measurement).
+    pub fn bump(&self, key: &str, bytes: u64) {
+        if let Some(l) = self.st().last.get_mut(key) {
+            l.0 = l.0.saturating_add(bytes);
+        }
+    }
+    /// Consecutive failed measurements of a key.
+    pub fn fail_count(&self, key: &str) -> u32 {
+        self.st().errs.get(key).copied().unwrap_or(0)
+    }
+    /// Keys whose measurement has now failed >= 3 times in a row; each key is reported once until it recovers.
+    pub fn newly_failing(&self) -> Vec<String> {
+        let mut s = self.st();
+        let bad: Vec<String> = s.errs.iter().filter(|(_, n)| **n >= 3).map(|(k, _)| k.clone()).collect();
+        bad.into_iter().filter(|k| s.alerted.insert(k.clone())).collect()
+    }
+    pub fn forget(&self, key: &str) {
+        let mut s = self.st();
+        s.last.remove(key);
+        s.attempt.remove(key);
+        s.errs.remove(key);
+        s.alerted.remove(key);
+    }
+    /// Forget sandboxes that are gone.
+    pub fn retain(&self, keys: &HashSet<String>) {
+        let mut s = self.st();
+        s.last.retain(|k, _| keys.contains(k));
+        s.attempt.retain(|k, _| keys.contains(k));
+        s.errs.retain(|k, _| keys.contains(k));
+        s.alerted.retain(|k| keys.contains(k));
+    }
+    #[cfg(test)]
+    fn seed(&self, key: &str, v: u64) {
+        self.st().last.insert(key.into(), (v, Instant::now()));
+    }
+}
+
+/// Disk-measurement pass (own task, not the egress loop): `du` of /work for every running sandbox that
+/// has a limit, at most `par` at a time. A sandbox whose size could not be measured `unmeasurable_after`
+/// times in a row is stopped (DiskUnmeasurable + Stopped): otherwise a tree too big to `du` escapes the cap.
+/// MeasureFailed is a warning event after 3 failures.
+pub async fn refresh(rt: &dyn Runtime, meter: &WorkMeter, limits: &HashMap<String, (u64, bool)>, par: usize, unmeasurable_after: u32) -> Vec<NodeEvent> {
+    refresh_except(rt, meter, limits, par, unmeasurable_after, &HashSet::new()).await
+}
+
+/// `refresh`, but keys in `hard_capped` (kernel-enforced disk cap) are measured for reporting and never stopped as unmeasurable.
+pub async fn refresh_except(rt: &dyn Runtime, meter: &WorkMeter, limits: &HashMap<String, (u64, bool)>, par: usize, unmeasurable_after: u32, hard_capped: &HashSet<String>) -> Vec<NodeEvent> {
+    use futures_util::stream::{self, StreamExt};
+    let Ok(list) = rt.list().await else { return vec![] };
+    let run: Vec<_> = list.iter().filter(|s| s.state == "running" && limits.contains_key(&s.key)).collect();
+    meter.retain(&run.iter().map(|s| s.key.clone()).collect());
+    stream::iter(run.iter().map(|s| s.key.clone())).for_each_concurrent(par.max(1), |k| async move { let _ = meter.measure(&k).await; }).await;
+    let mut ev = vec![];
+    for s in run {
+        if meter.fail_count(&s.key) >= unmeasurable_after.max(1) && !hard_capped.contains(&s.key) {
+            ev.push(NodeEvent::DiskUnmeasurable { key: s.key.clone() });
+            match rt.stop(&s.id, 5).await {
+                Ok(()) => ev.push(NodeEvent::Stopped { key: s.key.clone() }),
+                Err(e) => tracing::warn!("monitor: stop {} (disk unmeasurable): {e}", s.key),
+            }
+            meter.forget(&s.key); // a restarted sandbox starts clean
+        }
+    }
+    ev.extend(meter.newly_failing().into_iter().map(|key| NodeEvent::MeasureFailed { key }));
+    ev
+}
+
+/// key -> (disk_bytes, free plan). Persisted so limits survive an agent restart.
+pub struct LimitStore {
+    path: PathBuf,
+    map: Mutex<HashMap<String, (u64, bool)>>,
+}
+impl LimitStore {
+    pub fn open(path: PathBuf) -> Self {
+        let map = match std::fs::read_to_string(&path) {
+            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+                tracing::warn!("limits file {} unreadable ({e}); limits are rebuilt from container labels", path.display());
+                Default::default()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => {
+                tracing::warn!("limits file {}: {e}; limits are rebuilt from container labels", path.display());
+                Default::default()
+            }
+        };
+        Self { path, map: Mutex::new(map) }
+    }
+    fn flush(&self, m: &HashMap<String, (u64, bool)>) {
+        let r = (|| -> std::io::Result<()> {
+            let tmp = self.path.with_extension("tmp");
+            let mut f = std::fs::File::create(&tmp)?;
+            std::io::Write::write_all(&mut f, serde_json::to_string(m)?.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &self.path)
+        })();
+        if let Err(e) = r {
+            tracing::warn!("limits file {}: write failed: {e}", self.path.display());
+        }
+    }
+    pub fn set(&self, key: &str, disk: u64, free: bool) {
+        let mut m = self.map.lock().unwrap();
+        m.insert(key.into(), (disk, free));
+        self.flush(&m);
+    }
+    pub fn remove(&self, key: &str) {
+        let mut m = self.map.lock().unwrap();
+        if m.remove(key).is_some() {
+            self.flush(&m);
+        }
+    }
+    pub fn snapshot(&self) -> HashMap<String, (u64, bool)> {
+        self.map.lock().unwrap().clone()
+    }
+}
+
+/// One monitor pass. `fails` carries the consecutive over-limit counters between ticks.
+pub async fn tick(
+    rt: &dyn Runtime,
+    limits: &HashMap<String, (u64, bool)>,
+    fails: &mut HashMap<String, u32>,
+    cfg: &MonitorCfg,
+) -> Vec<NodeEvent> {
+    let mut ev = vec![];
+    let Ok(list) = rt.list().await else { return ev };
+    fails.retain(|k, _| list.iter().any(|s| &s.key == k));
+    for s in list.iter().filter(|s| s.state == "running") {
+        let Some(&(disk, _free)) = limits.get(&s.key) else { continue };
+        let Ok(Some(rw)) = rt.disk_used(&s.id).await else { continue };
+        let used = rw; // Runtime::disk_used = rw layer + /work (cached WorkMeter)
+        if used <= disk {
+            fails.remove(&s.key);
+            continue;
+        }
+        let n = fails.entry(s.key.clone()).or_insert(0);
+        *n += 1;
+        if *n >= cfg.disk_fails_stop.max(1) || used.saturating_mul(4) > disk.saturating_mul(5) {
+            fails.remove(&s.key);
+            ev.push(NodeEvent::DiskOver { key: s.key.clone() });
+            match rt.stop(&s.id, 5).await {
+                Ok(()) => ev.push(NodeEvent::Stopped { key: s.key.clone() }),
+                Err(e) => tracing::warn!("monitor: stop {} over disk: {e}", s.key),
+            }
+        }
+    }
+    ev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_persist_and_corrupt_file_is_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("limits.json");
+        LimitStore::open(p.clone()).set("k", 5, true);
+        assert_eq!(LimitStore::open(p.clone()).snapshot()["k"], (5, true));
+        std::fs::write(&p, "{not json").unwrap();
+        assert!(LimitStore::open(p).snapshot().is_empty());
+    }
+
+    #[test]
+    fn total_used_counts_work_volume() {
+        assert_eq!(total_used(40, Some(2_500)), 2_540);
+        assert_eq!(total_used(40, None), 40);
+        assert_eq!(total_used(u64::MAX, Some(1)), u64::MAX);
+    }
+
+    const T: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn du_bytes_measures_written_data() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("f"), vec![7u8; 100_000]).unwrap();
+        assert!(du_bytes(d.path(), T).await.unwrap() >= 100_000);
+    }
+
+    #[tokio::test]
+    async fn du_counts_allocated_blocks_not_apparent_size() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::File::create(d.path().join("sparse")).unwrap().set_len(200 << 20).unwrap();
+        assert!(du_bytes(d.path(), T).await.unwrap() < (1 << 20), "sparse 200MB file must not count as 200MB");
+    }
+
+    #[tokio::test]
+    async fn du_failure_is_an_error_not_a_total() {
+        let e = du_bytes(&PathBuf::from("/nonexistent/ctmgr-du-test"), T).await.unwrap_err();
+        assert!(e.contains("du /nonexistent"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn meter_uses_fresh_cache_without_running_du() {
+        let m = WorkMeter::with("/nonexistent".into(), Duration::from_secs(60), T);
+        m.seed("k1", 123);
+        assert_eq!(m.work("k1").await, Ok(123));
+        assert!(m.st().errs.is_empty(), "cache hit must not run du");
+    }
+
+    #[tokio::test]
+    async fn meter_failure_keeps_last_value_and_never_reports_zero() {
+        let m = WorkMeter::with("/nonexistent".into(), Duration::ZERO, T);
+        assert!(m.work("k1").await.is_err(), "no last value: error, not 0");
+        m.seed("k1", 777);
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(m.work("k1").await, Ok(777), "stale value is used when du fails");
+        assert_eq!(m.st().errs["k1"], 2);
+    }
+
+    #[tokio::test]
+    async fn meter_reports_failing_key_once_after_three_failures() {
+        let m = WorkMeter::with("/nonexistent".into(), Duration::ZERO, T);
+        for _ in 0..2 {
+            let _ = m.measure("k1").await;
+        }
+        assert!(m.newly_failing().is_empty());
+        let _ = m.measure("k1").await;
+        assert_eq!(m.newly_failing(), vec!["k1".to_string()]);
+        assert!(m.newly_failing().is_empty(), "reported once");
+    }
+
+    #[tokio::test]
+    async fn meter_rejects_bad_key() {
+        let m = WorkMeter::with("/".into(), Duration::ZERO, T);
+        assert!(m.measure("../etc").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rpc_read_after_failed_measure_does_not_measure_again() {
+        let m = WorkMeter::with("/nonexistent".into(), Duration::from_secs(60), T);
+        let _ = m.measure("k1").await;
+        assert_eq!(m.st().errs["k1"], 1);
+        let _ = m.work("k1").await; // tick / quota path: cache only while an attempt is fresh
+        assert_eq!(m.st().errs["k1"], 1, "no second du, no double-counted failure");
+    }
+
+    #[tokio::test]
+    async fn bump_adds_written_bytes_to_cache() {
+        let m = WorkMeter::with("/nonexistent".into(), Duration::from_secs(60), T);
+        m.seed("k1", 100);
+        m.bump("k1", 50);
+        assert_eq!(m.work("k1").await, Ok(150));
+    }
+
+    #[test]
+    fn inflight_cleared_even_if_measure_is_cancelled() {
+        let m = WorkMeter::with("/nonexistent".into(), Duration::ZERO, T);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::ZERO, m.measure("k1")).await; // cancelled mid-flight
+        });
+        assert!(m.st().inflight.is_empty());
+    }
+}

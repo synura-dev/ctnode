@@ -1,0 +1,899 @@
+//! NodeCore: one shared runtime + node resources; frontends (link, later cli/mcp) only borrow it.
+//! Heavy resources start lazily, once, concurrency-safe (`tokio::sync::OnceCell`): `net()` (egress + proxy + resync + pkgcache),
+//! `gvisor()` (probe + retry), `monitor()` (disk task), `xfer()` (staging sweeper). `ensure_for(op)` is the trigger point for
+//! dispatch; the `link` frontend calls `eager()` so `ctnode run/join` behaves as before.
+//! shortcut: the xfer staging dir is still created at construction (it decides the `xfer1` Hello tag); only the sweeper is lazy.
+use crate::agent::*;
+use crate::egress::proxy::{self, ProxyCfg};
+use crate::local::LocalPodman;
+use crate::monitor::{self, LimitStore, WorkMeter};
+use crate::pkgcache::metrics::Metrics;
+use crate::pty_table::{PodmanBackend, PtyBackend};
+use crate::wire::{self, Applier, CmdApplier, Egress};
+use anyhow::Result;
+use ctcommon::proto::RpcOp;
+use ctcommon::Runtime;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::OnceCell;
+
+/// Result of `net()`.
+pub(crate) struct NetState {
+    pub(crate) pk: Option<Arc<PkgCacheHandle>>,
+}
+/// Result of `gvisor()`: probe tags for the Hello (replaced by a late PASS).
+pub(crate) struct GvState {
+    pub(crate) gv: Arc<RwLock<Vec<String>>>,
+}
+
+/// What the lazy cells run. The real impl talks to podman/nft; tests count calls.
+#[async_trait::async_trait]
+pub(crate) trait Boot: Send + Sync {
+    async fn net(&self) -> Result<NetState>;
+    async fn gvisor(&self) -> GvState;
+    fn monitor(&self);
+    fn xfer(&self);
+    #[allow(dead_code)] // shortcut: used by `start_if_running`, which cli/mcp daemons will call
+    /// Any managed sandbox running now (they need the proxy/nft up at once).
+    async fn has_running(&self) -> Result<bool>;
+}
+
+pub(crate) struct NodeCore {
+    pub(crate) cfg: AgentCfg,
+    pub(crate) lp: Arc<LocalPodman>,
+    pub(crate) active_driver: Arc<dyn crate::driver::SandboxDriver>,
+    pub(crate) limits: Arc<LimitStore>,
+    pub(crate) gv_changed: Arc<tokio::sync::Notify>,
+    pub(crate) outbox: Outbox,
+    pub pty: Arc<dyn PtyBackend>,
+    pub(crate) ext_features: Vec<String>,
+    boot: Arc<dyn Boot>,
+    net: OnceCell<NetState>,
+    gv: OnceCell<GvState>,
+    mon: OnceCell<()>,
+    xfer: OnceCell<()>,
+    sa: std::sync::Mutex<Option<Arc<crate::standalone::Standalone>>>,
+}
+
+impl NodeCore {
+    /// Local-sandbox limits shared by cli and mcp: loaded from `<state>/standalone.toml` on first use (a corrupt file is
+    /// an error each time until fixed: fail closed) and then kept, with its reservation counter.
+    pub(crate) fn standalone(&self) -> Result<Arc<crate::standalone::Standalone>, String> {
+        let mut g = self.sa.lock().unwrap();
+        if let Some(s) = g.as_ref() {
+            return Ok(s.clone());
+        }
+        let s = crate::standalone::Standalone::new(crate::standalone::StandaloneCfg::load(&self.cfg.state_dir)?);
+        *g = Some(s.clone());
+        self.lp.set_local_use(s.clone());
+        Ok(s)
+    }
+
+    /// Runtime handle that only sees (and creates) containers of `owner`; frontends use this, never `lp` directly.
+    pub(crate) fn runtime(&self, owner: crate::front::Owner) -> Arc<LocalPodman> {
+        Arc::new(self.lp.scoped(owner))
+    }
+
+    /// Builds a `DriverRegistry` for `owner`.
+    /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
+    /// never silently falls back to Podman.
+    fn build_driver_registry(
+        cfg: &AgentCfg,
+        lp: &Arc<LocalPodman>,
+        owner: crate::front::Owner,
+    ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
+        let podman: Arc<dyn crate::driver::SandboxDriver> = Arc::new(crate::driver::PodmanDriver::new(Arc::new(lp.scoped(owner))));
+        let mut reg = crate::driver::DriverRegistry::new(podman);
+        if cfg.driver == crate::driver::DriverKind::RunscDirect {
+            let rootfs_dir = std::env::var_os("CTNODE_ROOTFS_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| cfg.state_dir.join("rootfs"));
+            if !rootfs_dir.is_dir() {
+                return Err(ctcommon::RtError::Rejected(format!(
+                    "runsc-direct requires rootfs directory (missing: {}; set CTNODE_ROOTFS_DIR or create it)",
+                    rootfs_dir.display()
+                )));
+            }
+            let runsc_bin = resolve_runsc_bin(&cfg.state_dir, std::env::var_os("CTNODE_RUNSC_BIN"));
+            let bin_found = if runsc_bin.components().count() > 1 {
+                runsc_bin.is_file()
+            } else {
+                std::env::var_os("PATH")
+                    .map(|p| std::env::split_paths(&p).any(|d| d.join(&runsc_bin).is_file()))
+                    .unwrap_or(false)
+            };
+            if !bin_found {
+                return Err(ctcommon::RtError::Rejected(format!(
+                    "runsc-direct requires runsc binary (not found: {}; install gVisor or set CTNODE_RUNSC_BIN)",
+                    runsc_bin.display()
+                )));
+            }
+            let mut rcfg = crate::runsc_direct::RunscDirectCfg::new(cfg.state_dir.join("runsc"), rootfs_dir);
+            rcfg.runsc_bin = runsc_bin;
+            if std::env::var("CTNODE_RUNSC_IGNORE_CGROUPS")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+                .unwrap_or(false)
+            {
+                tracing::warn!("CTNODE_RUNSC_IGNORE_CGROUPS enabled: runsc-direct will pass --ignore-cgroups (cgroup resource limits disabled)");
+                rcfg.ignore_cgroups = true;
+            }
+            reg = reg.with_fast_lane(Arc::new(crate::runsc_direct::RunscDirectDriver::new(rcfg)));
+        }
+        Ok(reg)
+    }
+
+    /// Builds a `DriverRegistry` for `owner`.
+    /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
+    /// never silently falls back to Podman.
+    pub(crate) fn driver_registry(&self, owner: crate::front::Owner) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
+        Self::build_driver_registry(&self.cfg, &self.lp, owner)
+    }
+
+    pub(crate) fn active_driver(&self) -> Arc<dyn crate::driver::SandboxDriver> {
+        self.active_driver.clone()
+    }
+
+    /// Active runtime selected at `NodeCore::start` according to `cfg.driver`.
+    pub fn active_runtime(&self) -> Arc<dyn ctcommon::runtime::Runtime + Send + Sync> {
+        self.active_driver.clone()
+    }
+
+    /// Owner-scoped runtime for frontends: preserves `Owner` isolation on Podman, uses `active_driver` on `RunscDirect`.
+    pub(crate) fn active_runtime_for(&self, owner: crate::front::Owner) -> Arc<dyn ctcommon::runtime::Runtime + Send + Sync> {
+        match self.cfg.driver {
+            crate::driver::DriverKind::Podman => Arc::new(crate::driver::PodmanDriver::new(self.runtime(owner))),
+            crate::driver::DriverKind::RunscDirect => self.active_runtime(),
+        }
+    }
+
+    /// No I/O, no task: nothing heavy runs until a cell is asked for.
+    pub(crate) fn assemble_with_driver(
+        cfg: AgentCfg,
+        lp: Arc<LocalPodman>,
+        limits: Arc<LimitStore>,
+        outbox: Outbox,
+        gv_changed: Arc<tokio::sync::Notify>,
+        boot: Arc<dyn Boot>,
+        active_driver: Arc<dyn crate::driver::SandboxDriver>,
+    ) -> Arc<NodeCore> {
+        let pty: Arc<dyn PtyBackend> = Arc::new(PodmanBackend(Arc::new(lp.scoped(crate::front::Owner::Server))));
+        Arc::new(NodeCore { cfg, lp, active_driver, limits, gv_changed, outbox, pty, ext_features: vec![], boot, net: OnceCell::new(), gv: OnceCell::new(), mon: OnceCell::new(), xfer: OnceCell::new(), sa: Default::default() })
+    }
+
+    /// No I/O, no task: nothing heavy runs until a cell is asked for.
+    pub(crate) fn assemble(cfg: AgentCfg, lp: Arc<LocalPodman>, limits: Arc<LimitStore>, outbox: Outbox, gv_changed: Arc<tokio::sync::Notify>, boot: Arc<dyn Boot>) -> Arc<NodeCore> {
+        let active_driver: Arc<dyn crate::driver::SandboxDriver> =
+            Arc::new(crate::driver::PodmanDriver::new(Arc::new(lp.scoped(crate::front::Owner::Server))));
+        Self::assemble_with_driver(cfg, lp, limits, outbox, gv_changed, boot, active_driver)
+    }
+
+    pub async fn start(mut cfg: AgentCfg) -> Result<Arc<NodeCore>> {
+        if rustls::crypto::ring::default_provider().install_default().is_err() {
+            tracing::debug!("rustls provider already installed");
+        }
+        // Wire topology + host_state_dir into recipe for bind-mount path translation.
+        cfg.recipe.topology = cfg.topology;
+        cfg.recipe.state_dir = Some(cfg.state_dir.clone());
+        cfg.recipe.host_state_dir = match (cfg.topology, &cfg.host_state_dir) {
+            (crate::recipe::Topology::Sibling, None) => {
+                anyhow::bail!("--topology sibling requires --host-state-dir (or CTNODE_HOST_STATE_DIR)");
+            }
+            (_, h) => h.clone(),
+        };
+        // Load extensions from --ext-dir when configured (fail-closed on invalid manifest or signature).
+        let ext_reg = match &cfg.ext_dir {
+            Some(dir) => crate::ext_host::ExtensionRegistry::load_dir(dir)
+                .map_err(|e| anyhow::anyhow!("load extensions from {}: {e}", dir.display()))?,
+            None => crate::ext_host::ExtensionRegistry::default(),
+        };
+        let ext_features = ext_reg.feature_tags();
+        cfg.recipe.ext_ro_mounts = ext_reg.sandbox_ro_mounts();
+        cfg.recipe.ext_env = ext_reg.sandbox_env();
+
+        let mut real = RealBoot::new(&cfg);
+        let (lp, limits, outbox, gvc) = (real.lp.clone(), real.limits.clone(), real.outbox.clone(), real.gv_changed.clone());
+        let active_driver = Self::build_driver_registry(&cfg, &lp, crate::front::Owner::Server)
+            .and_then(|reg| reg.for_kind(cfg.driver))
+            .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
+        real.active_rt = Some(active_driver.clone());
+        let pty: Arc<dyn PtyBackend> = Arc::new(PodmanBackend(Arc::new(lp.scoped(crate::front::Owner::Server))));
+        let core = Arc::new(NodeCore {
+            cfg,
+            lp,
+            active_driver,
+            limits,
+            gv_changed: gvc,
+            outbox,
+            pty,
+            ext_features,
+            boot: Arc::new(real),
+            net: OnceCell::new(),
+            gv: OnceCell::new(),
+            mon: OnceCell::new(),
+            xfer: OnceCell::new(),
+            sa: Default::default(),
+        });
+        Ok(core)
+    }
+
+    /// Egress bring_up + proxy + resync + pkgcache, once. A failed bring_up (fail closed) is retried by the next caller.
+    pub(crate) async fn net(&self) -> Result<&NetState> {
+        // detached task: a caller that is cancelled mid-init must not leave a half-started proxy for the next caller
+        self.net
+            .get_or_try_init(|| {
+                let b = self.boot.clone();
+                async move { tokio::spawn(async move { b.net().await }).await.map_err(anyhow::Error::from)? }
+            })
+            .await
+    }
+    /// gVisor probe + retry, once.
+    pub(crate) async fn gvisor(&self) -> &GvState {
+        self.gv.get_or_init(|| self.boot.gvisor()).await
+    }
+    /// Disk monitor task, once. Needs `net()` first (limits are seeded from the running sandboxes it finds).
+    pub(crate) async fn monitor(&self) -> Result<()> {
+        self.net().await?;
+        self.mon.get_or_init(|| async { self.boot.monitor() }).await;
+        Ok(())
+    }
+    /// Xfer staging sweeper, once.
+    pub(crate) async fn xfer(&self) {
+        self.xfer.get_or_init(|| async { self.boot.xfer() }).await;
+    }
+
+    #[allow(dead_code)] // shortcut: dispatch of the cli/mcp frontends will call this; link is eager
+    /// Dispatch trigger: start only what `op` needs. create = net+gvisor+monitor; start/restart = net+monitor; xfer = sweeper.
+    pub(crate) async fn ensure_for(&self, op: &RpcOp) -> Result<()> {
+        match op {
+            RpcOp::Create { .. } => {
+                self.net().await?;
+                self.gvisor().await;
+                self.monitor().await?;
+            }
+            RpcOp::Start { .. } | RpcOp::Restart { .. } => {
+                self.net().await?;
+                self.monitor().await?;
+            }
+            RpcOp::XferPutOpen { .. } | RpcOp::XferPutChunk { .. } | RpcOp::XferPutCommit { .. } | RpcOp::XferGetOpen { .. } | RpcOp::XferGetRead { .. } | RpcOp::XferClose { .. } => {
+                self.xfer().await
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // shortcut: called by the cli/mcp daemon start
+    /// Daemon start: sandboxes already running need the proxy/nft now (and never an empty ruleset over them).
+    pub(crate) async fn start_if_running(&self) -> Result<()> {
+        match self.boot.has_running().await {
+            Ok(true) => {
+                self.net().await?;
+                self.monitor().await?;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                // unknown state: fail closed (bring_up rebuilds from labels) and report the list error
+                self.net().await?;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything, as the old `agent::run` did (the `link` frontend: Hello needs the gvisor flag).
+    pub(crate) async fn eager(&self) -> Result<()> {
+        self.net().await?;
+        self.gvisor().await;
+        self.monitor().await?;
+        self.xfer().await;
+        Ok(())
+    }
+
+    /// Hooks for the WS loop; call after `eager()`.
+    pub(crate) async fn hooks(&self) -> Result<Arc<NodeHooks>> {
+        let pk = self.net().await?.pk.clone();
+        let gv = self.gvisor().await.gv.clone();
+        Ok(Arc::new(NodeHooks {
+            lp: self.lp.clone(),
+            rt: Some(self.active_runtime()),
+            limits: self.limits.clone(),
+            pk,
+            gv,
+            gv_changed: self.gv_changed.clone(),
+            roles: self.cfg.roles.clone(),
+            tier: self.cfg.tier,
+            topology: self.cfg.topology,
+            ext_features: self.ext_features.clone(),
+        }))
+    }
+}
+
+/// The real resources (podman, nft, proxy, pkgcache, monitor).
+struct RealBoot {
+    driver: crate::driver::DriverKind,
+    topology: crate::recipe::Topology,
+    active_rt: Option<Arc<dyn Runtime>>,
+    cfg_sock: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    mcfg: monitor::MonitorCfg,
+    recipe: crate::recipe::NodeRecipe,
+    host_public: Arc<RwLock<Vec<std::net::IpAddr>>>,
+    egress: Arc<Egress>,
+    work: Arc<WorkMeter>,
+    lp: Arc<LocalPodman>,
+    lp_mon: Arc<LocalPodman>,
+    limits: Arc<LimitStore>,
+    outbox: Outbox,
+    gv_changed: Arc<tokio::sync::Notify>,
+}
+
+impl RealBoot {
+    fn new(cfg: &AgentCfg) -> RealBoot {
+        let mut recipe = cfg.recipe.clone();
+        let host_public = Arc::new(RwLock::new(wire::detect_host_public()));
+        let applier = recipe.egress_apply_cmd.clone().map(|c| Arc::new(CmdApplier(c)) as Arc<dyn Applier>);
+        let egress = Arc::new(Egress::new(recipe.clone(), host_public.clone(), applier.clone()));
+        if applier.is_none() {
+            tracing::warn!("egress_apply_cmd unset: Direct egress sandboxes are refused (fail closed)");
+        }
+        gate_direct(&mut recipe, applier.is_some());
+        let work = Arc::new(WorkMeter::new(recipe.volumes_dir.clone(), cfg.monitor.interval));
+        let qs = Arc::new(crate::disk_quota::QuotaState::open(cfg.state_dir.join("disk-quota.json")));
+        let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), recipe.clone()).with_work_meter(work.clone()).with_gate(egress.clone()).with_quota_state(qs.clone()).with_staging(cfg.state_dir.join("xfer")));
+        // monitor only lists/stats/stops: its own (ungated) handle
+        let lp_mon = Arc::new(LocalPodman::new(cfg.sock.clone(), recipe.clone()).with_work_meter(work.clone()).with_quota_state(qs));
+        let limits = Arc::new(LimitStore::open(cfg.state_dir.join("limits.json")));
+        RealBoot { driver: cfg.driver, topology: cfg.topology, active_rt: None, cfg_sock: cfg.sock.clone(), state_dir: cfg.state_dir.clone(), mcfg: cfg.monitor.clone(), recipe, host_public, egress, work, lp, lp_mon, limits, outbox: Default::default(), gv_changed: Default::default() }
+    }
+
+    /// Enables `direct_egress_ready` on `lp` only after `bring_up` has succeeded with an active applier.
+    async fn confirm_direct_egress(&self) {
+        if self.egress.has_applier().await {
+            self.lp.set_direct_egress(true);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Boot for RealBoot {
+    async fn net(&self) -> Result<NetState> {
+        if self.driver == crate::driver::DriverKind::RunscDirect {
+            // runsc-direct runs sandboxes with --network=none (no Podman socket, no nft egress)
+            return Ok(NetState { pk: None });
+        }
+        // (1) gVisor drop-in BEFORE podman is used, so the first boot can run ct-runsc (nested only; host Podman owns ct-runsc in sibling);
+        // (2) egress bring_up; (3) proxy, pkgcache, resync, so running sandboxes keep egress.
+        if self.topology == crate::recipe::Topology::Nested {
+            crate::gvisor::ensure_installed(&self.state_dir, &self.recipe.gvisor);
+        }
+        // lazy nft auto-probe here (never in RealBoot::new) so read-only oneshots don't spawn nft or block Tokio
+        if self.recipe.egress_apply_cmd.is_none() {
+            let disable_autoprobe = std::env::var("CTNODE_NO_NFT_AUTOPROBE")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+                .unwrap_or(false);
+            if let Ok(Some(cmd)) = tokio::task::spawn_blocking(move || wire::resolve_egress_apply_cmd(None, disable_autoprobe)).await {
+                self.egress.set_applier(Some(Arc::new(CmdApplier(cmd)))).await;
+            }
+        }
+        // fail closed, but never apply an empty ruleset over running sandboxes: state from labels first, one apply
+        let found = bring_up(&self.egress, &self.lp).await?;
+        self.confirm_direct_egress().await;
+        for f in found {
+            if let (None, Some(d)) = (self.limits.snapshot().get(&f.key), f.disk_bytes) {
+                self.limits.set(&f.key, d, f.free);
+            }
+        }
+        let mut pc = ProxyCfg::new(std::net::SocketAddr::from(([0, 0, 0, 0], self.recipe.proxy_port)));
+        pc.host_public = self.host_public.clone();
+        proxy::serve(pc, self.egress.table.clone());
+        let pk = start_pkgcache(&self.recipe, self.egress.table.clone(), self.host_public.clone()).await.map(Arc::new);
+        if let Some(h) = pk.clone() {
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let st = h.store.clone();
+                    match tokio::task::spawn_blocking(move || st.evict_to_fit()).await {
+                        Ok(n) if n > 0 => tracing::info!("pkgcache evicted {n} objects"),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("pkgcache evict task failed: {e}"),
+                    }
+                    Metrics::set(&h.metrics.evictions, h.store.evicted());
+                }
+            });
+        }
+        let (egress, interval, host_public) = (self.egress.clone(), self.mcfg.interval, self.host_public.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                *host_public.write().unwrap() = wire::detect_host_public();
+                if let Err(e) = egress.resync().await {
+                    tracing::error!("egress resync: {e:#}");
+                }
+            }
+        });
+        Ok(NetState { pk })
+    }
+
+    async fn gvisor(&self) -> GvState {
+        if self.driver == crate::driver::DriverKind::RunscDirect {
+            // runsc binary was already verified fail-closed in NodeCore::new; do not probe podman.sock
+            return GvState { gv: Arc::new(RwLock::new(vec!["gvisor".to_string()])) };
+        }
+        if self.topology == crate::recipe::Topology::Sibling {
+            // Host Podman owns ct-runsc and cgroup delegation; container-local HostView does not reflect host cgroups/runsc.
+            let mut recipe = self.recipe.clone();
+            recipe.gvisor_ready = true;
+            self.lp.set_gvisor(&recipe);
+            return GvState { gv: Arc::new(RwLock::new(vec!["gvisor".to_string()])) };
+        }
+        crate::gvisor::ensure_installed(&self.state_dir, &self.recipe.gvisor);
+        let mut recipe = self.recipe.clone();
+        let gv = crate::gvisor::probe_node(&self.cfg_sock, &self.state_dir, &mut recipe).await;
+        self.lp.set_gvisor(&recipe); // opens (or keeps closed) the create gate for every clone of lp
+        let gv = Arc::new(RwLock::new(gv));
+        if !recipe.gvisor_ready {
+            // A failure may be transient (podman not up yet, canary clash): retry with backoff until PASS (fail closed meanwhile),
+            // then open the create gate and force a reconnect so the next Hello advertises `gvisor`.
+            let (gvs, lp, sock, state, changed) = (gv.clone(), self.lp.clone(), self.cfg_sock.clone(), self.state_dir.clone(), self.gv_changed.clone());
+            let base = self.recipe.clone();
+            tokio::spawn(async move {
+                let n = crate::gvisor::retry_until(
+                    || {
+                        let (gvs, lp, sock, state) = (gvs.clone(), lp.clone(), sock.clone(), state.clone());
+                        let mut r = base.clone();
+                        async move {
+                            let f = crate::gvisor::probe_node(&sock, &state, &mut r).await;
+                            lp.set_gvisor(&r); // gate first: never advertise before creates are accepted
+                            *gvs.write().unwrap() = f;
+                            r.gvisor_ready
+                        }
+                    },
+                    crate::gvisor::retry_delay,
+                )
+                .await;
+                tracing::info!("gvisor ready after {n} retries; re-advertising");
+                changed.notify_one();
+            });
+        }
+        GvState { gv }
+    }
+
+    fn monitor(&self) {
+        // hard disk cap bring-up lives here so every path that starts sandboxes (create, start, link) gets it
+        start_disk_quota(self.lp.clone(), self.gv_changed.clone());
+        let (lp, outbox, mcfg, limits, work) = (self.lp_mon.clone(), self.outbox.clone(), self.mcfg.clone(), self.limits.clone(), self.work.clone());
+        let skip_work_du = self.topology == crate::recipe::Topology::Sibling && !self.recipe.volumes_dir.is_dir();
+        // disk task: du of /work (<= 3 at a time) then the limit check; never blocks the egress loop
+        tokio::spawn(async move {
+            let mut fails = Default::default();
+            loop {
+                tokio::time::sleep(mcfg.interval).await;
+                // keys whose hard cap (prjquota) the helper confirmed: measured for reporting only, no soft stops.
+                // Every other key (feature off, set failed, not applied yet) stays under the soft monitor.
+                let all = limits.snapshot();
+                let capped = lp.quota_state().capped(all.keys());
+                let soft: std::collections::HashMap<_, _> = all.iter().filter(|(k, _)| !capped.contains(*k)).map(|(k, v)| (k.clone(), *v)).collect();
+                if !skip_work_du {
+                    for ev in monitor::refresh_except(&*lp, &work, &all, 3, mcfg.measure_fails_stop, &capped).await {
+                        outbox.push(ev);
+                    }
+                }
+                for ev in monitor::tick(&*lp, &soft, &mut fails, &mcfg).await {
+                    outbox.push(ev);
+                }
+            }
+        });
+    }
+
+    fn xfer(&self) {
+        // the sweeper drops abandoned staging files
+        if let Some(st) = self.lp.staging().cloned() {
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                    let st = st.clone();
+                    let _ = tokio::task::spawn_blocking(move || st.sweep_older(crate::xfer::staging::STAGING_TTL)).await;
+                }
+            });
+        }
+    }
+
+    async fn has_running(&self) -> Result<bool> {
+        if self.driver == crate::driver::DriverKind::RunscDirect {
+            if let Some(rt) = &self.active_rt {
+                let l = rt.list().await.map_err(|e| anyhow::anyhow!("startup list: {e}"))?;
+                return Ok(l.iter().any(|s| s.state == "running"));
+            }
+        }
+        // gVisor drop-in before podman is touched (nested only; host Podman owns ct-runsc in sibling)
+        if self.topology == crate::recipe::Topology::Nested {
+            crate::gvisor::ensure_installed(&self.state_dir, &self.recipe.gvisor);
+        }
+        let l = self.lp.list().await.map_err(|e| anyhow::anyhow!("startup list: {e}"))?;
+        Ok(l.iter().any(|s| s.state == "running"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[derive(Default)]
+    struct Count {
+        net: AtomicUsize,
+        gv: AtomicUsize,
+        mon: AtomicUsize,
+        xfer: AtomicUsize,
+        running: bool,
+        list_err: bool,
+        /// the first `net_fail` calls of `net()` fail
+        net_fail: usize,
+    }
+    #[async_trait::async_trait]
+    impl Boot for Count {
+        async fn net(&self) -> Result<NetState> {
+            let n = self.net.fetch_add(1, SeqCst);
+            tokio::task::yield_now().await;
+            if n < self.net_fail {
+                anyhow::bail!("bring_up boom");
+            }
+            Ok(NetState { pk: None })
+        }
+        async fn gvisor(&self) -> GvState {
+            self.gv.fetch_add(1, SeqCst);
+            tokio::task::yield_now().await;
+            GvState { gv: Arc::new(RwLock::new(vec!["gvisor".into()])) }
+        }
+        fn monitor(&self) {
+            self.mon.fetch_add(1, SeqCst);
+        }
+        fn xfer(&self) {
+            self.xfer.fetch_add(1, SeqCst);
+        }
+        async fn has_running(&self) -> Result<bool> {
+            if self.list_err {
+                anyhow::bail!("list boom");
+            }
+            Ok(self.running)
+        }
+    }
+
+    fn core(b: Arc<Count>) -> (tempfile::TempDir, Arc<NodeCore>) {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = AgentCfg {
+            creds: crate::join::NodeCreds { server: "https://s.example/node".parse().unwrap(), node_id: "n".into(), node_token: "t".into(), server_secret: "s".into() },
+            recipe: Default::default(),
+            sock: d.path().join("no.sock"),
+            monitor: monitor::MonitorCfg { interval: Duration::from_secs(3600), disk_fails_stop: 3, measure_fails_stop: 6, cpu_hot_secs: 0 },
+            state_dir: d.path().to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            driver: crate::driver::DriverKind::Podman,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: None,
+        };
+        let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
+        let limits = Arc::new(LimitStore::open(d.path().join("l.json")));
+        (d, NodeCore::assemble(cfg, lp, limits, Default::default(), Default::default(), b))
+    }
+
+    fn counts(b: &Count) -> [usize; 4] {
+        [b.net.load(SeqCst), b.gv.load(SeqCst), b.mon.load(SeqCst), b.xfer.load(SeqCst)]
+    }
+    fn create() -> RpcOp {
+        RpcOp::Create { spec: ctcommon::SandboxSpec { key: "k".into(), image: "i".into(), cpus: 1.0, cpu_weight: 1, memory_bytes: 1, swap_bytes: 1, pids: 1, nofile: 1, disk_bytes: 1, egress: ctcommon::EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None } }
+    }
+
+    #[test]
+    fn standalone_cfg_corrupt_file_errors_until_fixed_then_is_shared() {
+        let (d, c) = core(Arc::new(Count::default()));
+        std::fs::write(d.path().join("standalone.toml"), "max_sandboxes = [").unwrap();
+        assert!(c.standalone().is_err());
+        std::fs::write(d.path().join("standalone.toml"), "max_sandboxes = 2").unwrap();
+        let (a, b) = (c.standalone().unwrap(), c.standalone().unwrap());
+        assert!(Arc::ptr_eq(&a, &b), "one counter for cli and mcp");
+    }
+
+    #[tokio::test]
+    async fn nothing_starts_until_first_op() {
+        let b = Arc::new(Count::default());
+        let (_d, c) = core(b.clone());
+        assert_eq!(counts(&b), [0, 0, 0, 0]);
+        c.ensure_for(&RpcOp::List {}).await.unwrap();
+        c.ensure_for(&RpcOp::Stats { id: "a".into() }).await.unwrap();
+        c.start_if_running().await.unwrap(); // nothing running
+        assert_eq!(counts(&b), [0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn create_starts_each_once_even_concurrently() {
+        let b = Arc::new(Count::default());
+        let (_d, c) = core(b.clone());
+        let (c1, c2) = (c.clone(), c.clone());
+        let (a, z) = tokio::join!(tokio::spawn(async move { c1.ensure_for(&create()).await }), tokio::spawn(async move { c2.ensure_for(&create()).await }));
+        a.unwrap().unwrap();
+        z.unwrap().unwrap();
+        c.ensure_for(&create()).await.unwrap();
+        assert_eq!(counts(&b), [1, 1, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn start_needs_net_and_monitor_not_gvisor_and_xfer_only_sweeper() {
+        let b = Arc::new(Count::default());
+        let (_d, c) = core(b.clone());
+        c.ensure_for(&RpcOp::Start { id: "a".into() }).await.unwrap();
+        assert_eq!(counts(&b), [1, 0, 1, 0]);
+        c.ensure_for(&RpcOp::XferClose { xfer: "x".into() }).await.unwrap();
+        c.ensure_for(&RpcOp::XferClose { xfer: "x".into() }).await.unwrap();
+        assert_eq!(counts(&b), [1, 0, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn running_sandbox_at_startup_brings_net_up() {
+        let b = Arc::new(Count { running: true, ..Default::default() });
+        let (_d, c) = core(b.clone());
+        c.start_if_running().await.unwrap();
+        assert_eq!(counts(&b), [1, 0, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn list_error_at_startup_fails_closed_via_net_and_returns_err() {
+        let b = Arc::new(Count { list_err: true, ..Default::default() });
+        let (_d, c) = core(b.clone());
+        let e = c.start_if_running().await.unwrap_err().to_string();
+        assert!(e.contains("list boom"), "{e}");
+        assert_eq!(counts(&b), [1, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn failed_net_is_retried_by_the_next_caller() {
+        let b = Arc::new(Count { net_fail: 1, ..Default::default() });
+        let (_d, c) = core(b.clone());
+        assert!(c.ensure_for(&RpcOp::Start { id: "a".into() }).await.is_err());
+        c.ensure_for(&RpcOp::Start { id: "a".into() }).await.unwrap();
+        c.ensure_for(&RpcOp::Start { id: "a".into() }).await.unwrap();
+        assert_eq!(counts(&b), [2, 0, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn eager_starts_everything_once_and_hooks_follow() {
+        let b = Arc::new(Count::default());
+        let (_d, c) = core(b.clone());
+        c.eager().await.unwrap();
+        c.eager().await.unwrap();
+        let h = c.hooks().await.unwrap();
+        assert_eq!(counts(&b), [1, 1, 1, 1]);
+        assert!(h.pk.is_none() && h.gv.read().unwrap().contains(&"gvisor".to_string()));
+    }
+
+    #[test]
+    fn node_core_driver_podman_default() {
+        let (_d, c) = core(Arc::new(Count::default()));
+        assert_eq!(c.active_driver().kind(), crate::driver::DriverKind::Podman);
+        assert_eq!(c.active_driver().name(), "podman");
+        assert!(!c.active_driver().supports_fast_lane());
+        let reg = c.driver_registry(crate::front::Owner::Server).unwrap();
+        assert_eq!(reg.for_kind(crate::driver::DriverKind::Podman).unwrap().kind(), crate::driver::DriverKind::Podman);
+        assert!(reg.for_kind(crate::driver::DriverKind::RunscDirect).is_err());
+        let _rt: Arc<dyn ctcommon::runtime::Runtime + Send + Sync> = c.active_runtime();
+        let _rt_local: Arc<dyn ctcommon::runtime::Runtime + Send + Sync> = c.active_runtime_for(crate::front::Owner::Local);
+    }
+
+    #[test]
+    fn node_core_driver_runsc_direct_selected() {
+        let d = tempfile::tempdir().unwrap();
+        let rootfs = d.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        let fake_runsc = d.path().join("runsc");
+        std::fs::write(&fake_runsc, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let mut rcfg = crate::runsc_direct::RunscDirectCfg::new(d.path().join("runsc-state"), rootfs);
+        rcfg.runsc_bin = fake_runsc;
+        let drv: Arc<dyn crate::driver::SandboxDriver> = Arc::new(crate::runsc_direct::RunscDirectDriver::new(rcfg));
+
+        let cfg = AgentCfg {
+            creds: crate::join::NodeCreds { server: "https://s.example/node".parse().unwrap(), node_id: "n".into(), node_token: "t".into(), server_secret: "s".into() },
+            recipe: Default::default(),
+            sock: d.path().join("no.sock"),
+            monitor: monitor::MonitorCfg { interval: Duration::from_secs(3600), disk_fails_stop: 3, measure_fails_stop: 6, cpu_hot_secs: 0 },
+            state_dir: d.path().to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            driver: crate::driver::DriverKind::RunscDirect,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: None,
+        };
+        let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
+        let limits = Arc::new(LimitStore::open(d.path().join("l.json")));
+        let c = NodeCore::assemble_with_driver(cfg, lp, limits, Default::default(), Default::default(), Arc::new(Count::default()), drv);
+
+        assert_eq!(c.active_driver().kind(), crate::driver::DriverKind::RunscDirect);
+        assert_eq!(c.active_driver().name(), "runsc-direct");
+        assert!(c.active_driver().supports_fast_lane());
+        let rt = c.active_runtime();
+        assert!(rt.isolated_ready());
+        let rt_local = c.active_runtime_for(crate::front::Owner::Local);
+        assert!(rt_local.isolated_ready());
+    }
+
+    #[tokio::test]
+    async fn real_boot_runsc_direct_net_skips_podman_socket() {
+        let d = tempfile::tempdir().unwrap();
+        let make_cfg = |driver| AgentCfg {
+            creds: crate::join::NodeCreds { server: "https://s.example/node".parse().unwrap(), node_id: "n".into(), node_token: "t".into(), server_secret: "s".into() },
+            recipe: Default::default(),
+            sock: d.path().join("missing-podman.sock"),
+            monitor: monitor::MonitorCfg { interval: Duration::from_secs(3600), disk_fails_stop: 3, measure_fails_stop: 6, cpu_hot_secs: 0 },
+            state_dir: d.path().to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            driver,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: None,
+        };
+        let boot_direct = RealBoot::new(&make_cfg(crate::driver::DriverKind::RunscDirect));
+        let net = boot_direct.net().await.expect("runsc-direct net() must not require podman.sock");
+        assert!(net.pk.is_none());
+        let gv = boot_direct.gvisor().await;
+        assert!(gv.gv.read().unwrap().contains(&"gvisor".to_string()));
+
+        // Podman driver must remain fail-closed when podman.sock is missing
+        let boot_podman = RealBoot::new(&make_cfg(crate::driver::DriverKind::Podman));
+        assert!(boot_podman.net().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn node_core_start_wires_ext_dir_and_sibling_topology() {
+        let d = tempfile::tempdir().unwrap();
+        let ext_dir = d.path().join("ext.d");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("helper.toml"),
+            r#"
+name = "helper-1"
+features = ["ext:helper-v1"]
+
+[[ro_mounts]]
+source = "assets"
+destination = "/opt/helper"
+
+[env]
+HELPER_ON = "1"
+"#,
+        )
+        .unwrap();
+
+        let cfg = AgentCfg {
+            creds: crate::join::NodeCreds { server: "https://s.example/node".parse().unwrap(), node_id: "n".into(), node_token: "t".into(), server_secret: "s".into() },
+            recipe: Default::default(),
+            sock: d.path().join("no.sock"),
+            monitor: monitor::MonitorCfg { interval: Duration::from_secs(3600), disk_fails_stop: 3, measure_fails_stop: 6, cpu_hot_secs: 0 },
+            state_dir: d.path().to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            driver: crate::driver::DriverKind::Podman,
+            topology: crate::recipe::Topology::Sibling,
+            host_state_dir: Some(std::path::PathBuf::from("/host/ctnode")),
+            ext_dir: Some(ext_dir),
+        };
+        let core = NodeCore::start(cfg).await.unwrap();
+        assert_eq!(core.cfg.recipe.topology, crate::recipe::Topology::Sibling);
+        assert_eq!(core.cfg.recipe.host_state_dir, Some(std::path::PathBuf::from("/host/ctnode")));
+        assert_eq!(core.ext_features, vec!["ext:helper-1", "ext:helper-v1"]);
+        assert_eq!(core.cfg.recipe.ext_env, vec![("HELPER_ON".into(), "1".into())]);
+        assert_eq!(core.cfg.recipe.ext_ro_mounts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn node_core_start_sibling_without_host_state_dir_fails_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = AgentCfg {
+            creds: crate::join::NodeCreds { server: "https://s.example/node".parse().unwrap(), node_id: "n".into(), node_token: "t".into(), server_secret: "s".into() },
+            recipe: Default::default(),
+            sock: d.path().join("no.sock"),
+            monitor: monitor::MonitorCfg { interval: Duration::from_secs(3600), disk_fails_stop: 3, measure_fails_stop: 6, cpu_hot_secs: 0 },
+            state_dir: d.path().to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            driver: crate::driver::DriverKind::Podman,
+            topology: crate::recipe::Topology::Sibling,
+            host_state_dir: None,
+            ext_dir: None,
+        };
+        let err = NodeCore::start(cfg).await.err().expect("sibling without host_state_dir must fail closed");
+        assert!(err.to_string().contains("host-state-dir"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn lazy_applier_enables_direct_egress_ready() {
+        let d = tempfile::tempdir().unwrap();
+        let mut recipe = crate::recipe::NodeRecipe::default();
+        recipe.allow_crun_for_tests = true;
+        let cfg = AgentCfg {
+            creds: crate::join::NodeCreds { server: "https://s.example/node".parse().unwrap(), node_id: "n".into(), node_token: "t".into(), server_secret: "s".into() },
+            recipe,
+            sock: d.path().join("no.sock"),
+            monitor: monitor::MonitorCfg { interval: Duration::from_secs(3600), disk_fails_stop: 3, measure_fails_stop: 6, cpu_hot_secs: 0 },
+            state_dir: d.path().to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            driver: crate::driver::DriverKind::Podman,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: None,
+        };
+        let boot = RealBoot::new(&cfg);
+        let scoped = boot.lp.scoped(crate::front::Owner::Local);
+        assert!(!boot.lp.effective_recipe().direct_egress_ready);
+        assert!(!scoped.effective_recipe().direct_egress_ready);
+
+        boot.egress.set_applier(Some(Arc::new(CmdApplier(vec!["/bin/true".into()])))).await;
+        assert!(!boot.lp.effective_recipe().direct_egress_ready, "must stay false until bring_up confirms");
+        boot.confirm_direct_egress().await;
+        assert!(boot.lp.effective_recipe().direct_egress_ready);
+        assert!(scoped.effective_recipe().direct_egress_ready);
+    }
+
+    #[test]
+    fn resolve_runsc_bin_prefers_state_gvisor_install() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let old_dir = d.path().join("gvisor/20250101.0");
+        let new_dir = d.path().join("gvisor/20261109.0");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        for dir in [&old_dir, &new_dir] {
+            let bin = dir.join("runsc");
+            std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let got = resolve_runsc_bin(d.path(), None);
+        assert_eq!(got, new_dir.join("runsc"));
+
+        // Explicit env override still wins
+        let custom = std::ffi::OsString::from("/custom/runsc");
+        assert_eq!(resolve_runsc_bin(d.path(), Some(custom)), std::path::PathBuf::from("/custom/runsc"));
+
+        // Empty state falls back to "runsc"
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(resolve_runsc_bin(empty.path(), None), std::path::PathBuf::from("runsc"));
+    }
+}
+
+fn resolve_runsc_bin(state_dir: &std::path::Path, env_override: Option<std::ffi::OsString>) -> std::path::PathBuf {
+    if let Some(v) = env_override.filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(v);
+    }
+    let gvisor_root = state_dir.join("gvisor");
+    if let Ok(rd) = std::fs::read_dir(&gvisor_root) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut versions: Vec<(String, std::path::PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let bin = e.path().join("runsc");
+                let meta = std::fs::metadata(&bin).ok()?;
+                if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                    Some((name, bin))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        versions.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, bin)) = versions.into_iter().next() {
+            return bin;
+        }
+    }
+    std::path::PathBuf::from("runsc")
+}

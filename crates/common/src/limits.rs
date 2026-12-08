@@ -1,0 +1,431 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+const TIB: u64 = 1 << 40;
+
+/// Smallest sandbox a pool may hand out (a defaulted size below this is "plan pool exhausted").
+pub const MIN_CPUS: f64 = 0.1;
+pub const MIN_MEMORY: u64 = 64 * MIB;
+pub const MIN_DISK: u64 = 256 * MIB;
+
+/// A plan = one FIXED resource pool per account ("túi chung"): `cpus`/`memory`/`disk` are account totals shared by up to
+/// `max_sandboxes` sandboxes; each sandbox picks its size inside what is left. No hidden higher ceiling, no "unlimited".
+/// `swap` is per sandbox (extra over its memory; hidden from customer views). Old rows (`*_default`/`*_max`/`total_*`)
+/// still load: see `PlanLimitsIn`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "PlanLimitsIn")]
+pub struct PlanLimits {
+    pub max_sandboxes: u32,
+    #[serde(serialize_with = "crate::runtime::finite_f64::serialize")]
+    pub cpus: f64,
+    /// bytes, account total
+    pub memory: u64,
+    /// bytes, account total (each sandbox's share is enforced by the node monitor)
+    pub disk: u64,
+    /// bytes per sandbox, memory.swap.max
+    pub swap: u64,
+    pub cpu_weight: u32, // 1..=10000
+    pub pids: u32,
+    pub nofile: u32,
+    pub persistent_allowed: bool,
+    pub idle_sleep_secs: u64, // > 0 (validated)
+    pub ttl_secs: u64,        // ephemeral lifetime since last activity
+    pub egress: EgressPolicy,
+    pub terminal: bool,
+}
+
+/// Stored/JSON shape: the pool fields, plus the legacy per-sandbox keys of old rows (read only, never written).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanLimitsIn {
+    max_sandboxes: u32,
+    cpus: Option<f64>,
+    memory: Option<u64>,
+    disk: Option<u64>,
+    swap: Option<u64>,
+    cpu_weight: u32,
+    pids: u32,
+    nofile: u32,
+    persistent_allowed: bool,
+    idle_sleep_secs: u64,
+    ttl_secs: u64,
+    egress: EgressPolicy,
+    /// absent in old plan rows = false
+    #[serde(default)]
+    terminal: bool,
+    // legacy (pre-pool) keys
+    cpus_default: Option<f64>,
+    cpus_max: Option<f64>,
+    memory_default: Option<u64>,
+    memory_max: Option<u64>,
+    swap_default: Option<u64>,
+    swap_max: Option<u64>,
+    disk_default: Option<u64>,
+    disk_max: Option<u64>,
+    total_cpus_max: Option<f64>,
+    total_memory_max: Option<u64>,
+    total_disk_max: Option<u64>,
+}
+
+/// Keys of the pre-pool model: read from stored rows/patches only, refused on new writes.
+pub const LEGACY_KEYS: &[&str] =
+    &["cpus_default", "cpus_max", "memory_default", "memory_max", "swap_default", "swap_max", "disk_default", "disk_max", "total_cpus_max", "total_memory_max", "total_disk_max"];
+
+/// Old -> pool: the old real cap was min(`total_*`, `max_sandboxes x *_max`) over the caps present (`total_*` 0 = unlimited).
+pub fn legacy_pool_cpus(n: u32, total: Option<f64>, max: Option<f64>) -> Option<f64> {
+    let caps = [total.filter(|t| *t > 0.0), max.map(|m| f64::from(n) * m).filter(|x| *x > 0.0)];
+    caps.into_iter().flatten().reduce(f64::min)
+}
+
+pub fn legacy_pool_bytes(n: u32, total: Option<u64>, max: Option<u64>) -> Option<u64> {
+    let caps = [total.filter(|t| *t > 0), max.map(|m| u64::from(n).saturating_mul(m)).filter(|x| *x > 0)];
+    caps.into_iter().flatten().min()
+}
+
+impl TryFrom<PlanLimitsIn> for PlanLimits {
+    type Error = String;
+    fn try_from(i: PlanLimitsIn) -> Result<Self, String> {
+        let n = i.max_sandboxes;
+        let cpus = i.cpus.or_else(|| legacy_pool_cpus(n, i.total_cpus_max, i.cpus_max)).ok_or("missing field `cpus`")?;
+        let memory = i.memory.or_else(|| legacy_pool_bytes(n, i.total_memory_max, i.memory_max)).ok_or("missing field `memory`")?;
+        let disk = i.disk.or_else(|| legacy_pool_bytes(n, i.total_disk_max, i.disk_max)).ok_or("missing field `disk`")?;
+        // dropped: there is no per-sandbox default/ceiling any more
+        let _ = (i.cpus_default, i.memory_default, i.disk_default, i.swap_max);
+        Ok(PlanLimits {
+            max_sandboxes: n,
+            cpus,
+            memory,
+            disk,
+            swap: i.swap.or(i.swap_default).unwrap_or(0),
+            cpu_weight: i.cpu_weight,
+            pids: i.pids,
+            nofile: i.nofile,
+            persistent_allowed: i.persistent_allowed,
+            idle_sleep_secs: i.idle_sleep_secs,
+            ttl_secs: i.ttl_secs,
+            egress: i.egress,
+            terminal: i.terminal,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressPolicy {
+    ProxyAllowlist,
+    Direct,
+}
+
+/// Kernel-side ceilings: pid_max is 4194304 on 64-bit Linux; 1048576 is the usual hard nofile ceiling.
+const MAX_PIDS: u32 = 4_194_304;
+const MAX_NOFILE: u32 = 1_048_576;
+
+impl PlanLimits {
+    /// The pool fits one minimal sandbox; sane upper bounds; weight range; positive values.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_sandboxes == 0 {
+            return Err("max_sandboxes must be > 0".into());
+        }
+        if !(self.cpus.is_finite() && self.cpus >= MIN_CPUS) {
+            return Err(format!("cpus must be >= {MIN_CPUS}"));
+        }
+        if self.cpus > 4096.0 {
+            return Err("cpus must be <= 4096".into());
+        }
+        if !(1..=10000).contains(&self.cpu_weight) {
+            return Err("cpu_weight must be 1..=10000".into());
+        }
+        if self.memory < MIN_MEMORY || self.disk < MIN_DISK {
+            return Err("memory must be >= 64 MiB and disk >= 256 MiB".into());
+        }
+        if self.memory > 16 * TIB || self.swap > TIB {
+            return Err("memory must be <= 16 TiB and swap <= 1 TiB".into());
+        }
+        if self.disk > 256 * TIB {
+            return Err("disk must be <= 256 TiB".into());
+        }
+        if self.ttl_secs == 0 || self.idle_sleep_secs == 0 {
+            return Err("ttl_secs/idle_sleep_secs must be > 0".into());
+        }
+        if self.pids == 0 || self.nofile == 0 {
+            return Err("pids/nofile must be > 0".into());
+        }
+        if self.pids > MAX_PIDS || self.nofile > MAX_NOFILE {
+            return Err(format!("pids must be <= {MAX_PIDS} and nofile <= {MAX_NOFILE}"));
+        }
+        Ok(())
+    }
+}
+
+
+/// Node-side label gate: user labels may not use the `ct.` namespace (managed-container markers), except `ct.test.run`.
+pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), String> {
+    match labels.keys().find(|k| k.starts_with("ct.") && k.as_str() != "ct.test.run") {
+        Some(k) => Err(format!("label key {k:?} not allowed")),
+        None => Ok(()),
+    }
+}
+
+/// Mirrors the server `egress.allowlist` setting rule (Kind::Hosts): lowercase hostnames `[a-z0-9.-]`,
+/// >= 2 labels (each 1..=63, no edge `-`), TLD has a letter (so no IP literals), no `*`.
+pub fn validate_egress_allow(v: &[String]) -> Result<(), String> {
+    if v.len() > 256 {
+        return Err("egress_allow: max 256 entries".into());
+    }
+    for s in v {
+        let labels: Vec<&str> = s.split('.').collect();
+        let ok = s.len() <= 253
+            && labels.len() >= 2
+            && labels.iter().all(|l| {
+                !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+            && labels.last().is_some_and(|t| t.bytes().any(|b| b.is_ascii_lowercase()));
+        if !ok {
+            return Err(format!("egress_allow: invalid hostname {s:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// The shared default limits = the free tier (until payments exist). Admin edits the stored `plans.default` row.
+pub fn seed_default() -> PlanLimits {
+    PlanLimits {
+        max_sandboxes: 1,
+        cpus: 0.5,
+        memory: 512 * MIB,
+        disk: 2 * GIB,
+        swap: 0,
+        cpu_weight: 50,
+        pids: 512,
+        nofile: 4096,
+        persistent_allowed: false,
+        idle_sleep_secs: 900,
+        ttl_secs: 86400,
+        egress: EgressPolicy::ProxyAllowlist,
+        terminal: false,
+    }
+}
+
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxSpec {
+    /// Registry key == podman container name, e.g. "u12-foo" (valid_container).
+    pub key: String,
+    pub image: String,
+    #[serde(serialize_with = "crate::runtime::finite_f64::serialize")]
+    pub cpus: f64,
+    pub cpu_weight: u32,
+    pub memory_bytes: u64,
+    pub swap_bytes: u64,
+    pub pids: u32,
+    pub nofile: u32,
+    pub disk_bytes: u64,
+    pub egress: EgressPolicy,
+    /// Hostnames the proxy allows for this sandbox (server fills from settings; ignored for Direct).
+    #[serde(default)]
+    pub egress_allow: Vec<String>,
+    /// Extra labels. The node rejects keys starting `ct.` except `ct.test.run` (see `validate_labels`).
+    /// The OCI runtime is node-only (NodeRecipe); the server never chooses it.
+    pub labels: BTreeMap<String, String>,
+    /// Persistent `/data` volume (node with "data1" only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<crate::storage::DataMount>,
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test-only larger plan (the old pro tier as a pool) for bounds checks.
+    fn seed_pro() -> PlanLimits {
+        PlanLimits {
+            max_sandboxes: 2,
+            cpus: 8.0,
+            cpu_weight: 100,
+            memory: 16 * GIB,
+            swap: 8 * GIB,
+            pids: 4096,
+            nofile: 65536,
+            disk: 100 * GIB,
+            persistent_allowed: true,
+            idle_sleep_secs: 3600,
+            ttl_secs: 604800,
+            egress: EgressPolicy::Direct,
+            terminal: true,
+        }
+    }
+
+    #[test]
+    fn seed_default_matches_free_tier() {
+        let f = seed_default();
+        assert_eq!((f.max_sandboxes, f.cpus, f.memory, f.disk, f.swap), (1, 0.5, 512 << 20, 2 << 30, 0));
+        assert_eq!((f.cpu_weight, f.pids, f.nofile), (50, 512, 4096));
+        assert!(!f.persistent_allowed);
+        assert_eq!((f.idle_sleep_secs, f.ttl_secs), (900, 86400));
+        assert_eq!(f.egress, EgressPolicy::ProxyAllowlist);
+    }
+
+    #[test]
+    fn validate_bounds() {
+        let bad = |f: &dyn Fn(&mut PlanLimits)| {
+            let mut p = seed_pro();
+            f(&mut p);
+            assert!(p.validate().is_err());
+        };
+        bad(&|p| p.cpus = 4097.0);
+        bad(&|p| p.cpus = f64::INFINITY);
+        bad(&|p| p.cpus = f64::NAN);
+        bad(&|p| p.cpus = 0.05);
+        bad(&|p| p.memory = MIN_MEMORY - 1);
+        bad(&|p| p.disk = MIN_DISK - 1);
+        bad(&|p| p.memory = 16 * TIB + 1);
+        bad(&|p| p.swap = TIB + 1);
+        bad(&|p| p.disk = 256 * TIB + 1);
+        bad(&|p| p.ttl_secs = 0);
+        bad(&|p| p.idle_sleep_secs = 0);
+        bad(&|p| p.max_sandboxes = 0);
+        bad(&|p| p.cpu_weight = 0);
+        bad(&|p| p.cpu_weight = 10001);
+        bad(&|p| p.pids = 0);
+        bad(&|p| p.pids = 4_194_305);
+        bad(&|p| p.nofile = 1_048_577);
+        let mut p = seed_pro();
+        (p.cpus, p.memory, p.disk) = (MIN_CPUS, MIN_MEMORY, MIN_DISK);
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn legacy_cap_is_the_min_of_total_and_slots() {
+        assert_eq!(legacy_pool_cpus(1, Some(1.0), Some(0.5)), Some(0.5));
+        assert_eq!(legacy_pool_cpus(4, Some(1.0), Some(0.5)), Some(1.0));
+        assert_eq!(legacy_pool_cpus(2, Some(0.0), Some(0.5)), Some(1.0)); // total 0 = unlimited
+        assert_eq!(legacy_pool_bytes(2, Some(10), Some(3)), Some(6));
+        assert_eq!(legacy_pool_bytes(2, Some(4), None), Some(4));
+        let mut v = serde_json::to_value(seed_default()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("cpus");
+        o.insert("cpus_max".into(), 0.5.into());
+        o.insert("total_cpus_max".into(), 1.0.into());
+        assert_eq!(serde_json::from_value::<PlanLimits>(v).unwrap().cpus, 0.5);
+    }
+
+    #[test]
+    fn old_rows_migrate_to_pool() {
+        // total_* set (> 0) wins
+        let old = serde_json::json!({"max_sandboxes": 1, "cpus_default": 0.5, "cpus_max": 0.5, "cpu_weight": 50, "memory_default": 536870912u64,
+            "memory_max": 536870912u64, "swap_default": 0, "swap_max": 0, "pids": 512, "nofile": 4096, "disk_default": 2147483648u64,
+            "disk_max": 2147483648u64, "persistent_allowed": false, "idle_sleep_secs": 900, "ttl_secs": 86400, "egress": "proxy_allowlist",
+            "terminal": false, "total_cpus_max": 0.5, "total_memory_max": 536870912u64, "total_disk_max": 2147483648u64});
+        assert_eq!(serde_json::from_value::<PlanLimits>(old.clone()).unwrap(), seed_default());
+        // total_* = 0 (unlimited) or absent -> max_sandboxes x *_max; swap_default -> swap
+        let mut v = old.clone();
+        for (k, x) in [("max_sandboxes", serde_json::json!(3)), ("cpus_max", 2.0.into()), ("memory_max", (1u64 << 30).into()), ("disk_max", (10u64 << 30).into()), ("swap_default", (1u64 << 20).into()), ("swap_max", (1u64 << 30).into()), ("total_cpus_max", 0.0.into()), ("total_memory_max", 0.into())] {
+            v[k] = x;
+        }
+        v.as_object_mut().unwrap().remove("total_disk_max");
+        let p: PlanLimits = serde_json::from_value(v).unwrap();
+        assert_eq!((p.cpus, p.memory, p.disk, p.swap), (6.0, 3 << 30, 30 << 30, 1 << 20));
+        // idempotent: the new shape round-trips and never writes a legacy key
+        let s = serde_json::to_value(&p).unwrap();
+        assert!(LEGACY_KEYS.iter().all(|k| s.get(*k).is_none()), "{s}");
+        assert_eq!(serde_json::from_value::<PlanLimits>(s).unwrap(), p);
+        // neither a pool key nor a legacy source -> error
+        let mut v = serde_json::to_value(seed_default()).unwrap();
+        v.as_object_mut().unwrap().remove("cpus");
+        assert!(serde_json::from_value::<PlanLimits>(v).is_err());
+    }
+
+    #[test]
+    fn terminal_flag_defaults_false_and_seeds() {
+        assert!(!seed_default().terminal);
+        assert!(seed_pro().terminal);
+        let mut v = serde_json::to_value(seed_pro()).unwrap();
+        v.as_object_mut().unwrap().remove("terminal");
+        let old: PlanLimits = serde_json::from_value(v).unwrap();
+        assert!(!old.terminal);
+    }
+
+    #[test]
+    fn seed_validate_ok() {
+        seed_default().validate().unwrap();
+        seed_pro().validate().unwrap();
+    }
+
+    #[test]
+    fn plan_json_rejects_unknown_field_and_negative() {
+        let mut v = serde_json::to_value(seed_default()).unwrap();
+        assert_eq!(serde_json::from_value::<PlanLimits>(v.clone()).unwrap(), seed_default());
+        v["memory"] = (-1).into();
+        assert!(serde_json::from_value::<PlanLimits>(v.clone()).is_err());
+        v["memory"] = 1.into();
+        v["bogus"] = 1.into();
+        assert!(serde_json::from_value::<PlanLimits>(v).is_err());
+    }
+
+    #[test]
+    fn labels_validation() {
+        let l = |k: &str| BTreeMap::from([(k.to_string(), "v".to_string())]);
+        assert!(validate_labels(&l("app")).is_ok());
+        assert!(validate_labels(&l("ct.test.run")).is_ok());
+        assert!(validate_labels(&l("ct.managed")).is_err());
+        assert!(validate_labels(&l("ct.")).is_err());
+        assert!(validate_labels(&BTreeMap::new()).is_ok());
+    }
+
+    #[test]
+    fn spec_has_no_oci_runtime() {
+        let v = serde_json::json!({"key":"k","image":"i","cpus":1.0,"cpu_weight":1,"memory_bytes":1,"swap_bytes":0,"pids":1,"nofile":1,"disk_bytes":1,"egress":"direct","labels":{},"oci_runtime":"runsc"});
+        assert!(serde_json::from_value::<SandboxSpec>(v).is_err());
+    }
+
+
+    #[test]
+    fn spec_roundtrip_and_deny_unknown() {
+        let s = SandboxSpec {
+            key: "u1-a".into(),
+            image: "alpine".into(),
+            cpus: 0.5,
+            cpu_weight: 50,
+            memory_bytes: 1,
+            swap_bytes: 2,
+            pids: 3,
+            nofile: 4,
+            disk_bytes: 5,
+            egress: EgressPolicy::Direct,
+            egress_allow: vec!["example.com".into()],
+            labels: [("ct.test.run".to_string(), "x".to_string())].into(), data: None,
+        };
+        let j = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<SandboxSpec>(&j).unwrap(), s);
+        let mut v = serde_json::to_value(&s).unwrap();
+        v["bogus"] = 1.into();
+        assert!(serde_json::from_value::<SandboxSpec>(v).is_err());
+    }
+
+    #[test]
+    fn egress_allow_defaults_when_missing() {
+        let s: SandboxSpec = serde_json::from_value(serde_json::json!({"key": "k", "image": "i", "cpus": 0.5, "cpu_weight": 1,
+            "memory_bytes": 1, "swap_bytes": 0, "pids": 1, "nofile": 1, "disk_bytes": 1, "egress": "direct", "labels": {}}))
+        .unwrap();
+        assert!(s.egress_allow.is_empty());
+    }
+
+    #[test]
+    fn egress_allow_validation() {
+        let v = |x: &[&str]| validate_egress_allow(&x.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(v(&[]).is_ok());
+        assert!(v(&["github.com", "a-b.registry.npmjs.org", "x1.io"]).is_ok());
+        for bad in ["localhost", "GitHub.com", "*.github.com", "1.2.3.4", "a..com", "-a.com", "a-.com", "a.com.", "a b.com", "a.123", "", "a_b.com"] {
+            assert!(v(&[bad]).is_err(), "{bad}");
+        }
+        assert!(v(&[&format!("{}.com", "a".repeat(64))]).is_err());
+        assert!(v(&[&format!("{0}.{0}.{0}.{0}.com", "a".repeat(62))]).is_err()); // > 253
+        let many: Vec<String> = (0..257).map(|i| format!("h{i}.com")).collect();
+        assert!(validate_egress_allow(&many).is_err());
+        assert!(validate_egress_allow(&many[..256]).is_ok());
+    }
+}

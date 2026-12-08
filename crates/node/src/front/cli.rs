@@ -1,0 +1,786 @@
+//! `cli` frontend: JSON-line RPC on a Unix socket `<state>/ctnode.sock` (owner = local). Always compiled in.
+//! Protocol: one `RpcOp` JSON per line in; one line out, `{"ok": RpcOk}` or `{"err": RtError}` (or `{"err":{"msg":..}}`
+//! for protocol errors). Lines are capped at `MAX_FRAME` (the biggest legal op is an `ArchivePut` of `MAX_BLOB` raw bytes
+//! in base64); a longer line gets an error and the connection is closed.
+//! Security: socket `<state>/cli/ctnode.sock` 0600 in its own 0700 dir, SO_PEERCRED uid must equal the daemon's euid (no
+//! allow-list; root is not special); at most `MAX_CONNS` connections; a connection idle for `IDLE` is closed. The
+//! stale-socket cleanup never follows a symlink and never removes a non-socket. It assumes the daemon already holds the
+//! `ctnode.lock` flock (task 8), so a socket found at startup is never a live peer's.
+//! Limits bookkeeping: every result goes through `Backend::after` (the link's `NodeHooks::after`), so created `l-*`
+//! sandboxes enter the LimitStore (disk quota/monitor) and removed ones are cleaned.
+//! Keys: the local namespace is `l-*`. A key given without the `l-` prefix gets it added (create/find), so `ctnode`
+//! users write plain names; a key that already has `l-` is left alone. Container ids are never touched.
+use super::{Frontend, Owner};
+use crate::agent::{dispatch, Hooks, NodeHooks};
+use crate::core::NodeCore;
+use crate::standalone::{local_key, Standalone};
+use anyhow::{bail, Context, Result};
+use ctcommon::proto::{RpcOk, RpcOp, MAX_FRAME};
+use ctcommon::{RtError, Runtime};
+use serde_json::{json, Value};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+const MAX_CONNS: usize = 16;
+const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub struct Cli {
+    sock: PathBuf,
+}
+
+// shortcut: Cli::new is wired by main.rs in task 8
+#[allow(dead_code)]
+impl Cli {
+    pub fn new(state_dir: &Path) -> Self {
+        Cli { sock: state_dir.join("cli").join("ctnode.sock") }
+    }
+}
+
+/// What the cli needs from the node (tests substitute a fake).
+#[async_trait::async_trait]
+pub(crate) trait Backend: Send + Sync {
+    async fn ensure(&self, op: &RpcOp) -> Result<()>;
+    fn rt(&self, owner: Owner) -> Arc<dyn Runtime>;
+    /// Bookkeeping after the runtime answered (limits store); may turn a success into an error.
+    async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError>;
+    /// Standalone limits (image policy, ceilings, reservation); `None` = unlimited (fakes). Err = unreadable config (fail closed).
+    fn standalone(&self) -> Result<Option<Arc<Standalone>>, String> {
+        Ok(None)
+    }
+}
+
+/// Why `run_local` did not produce a runtime answer.
+pub(crate) enum LocalErr {
+    NotReady(anyhow::Error),
+    Rt(RtError),
+}
+
+/// THE pipeline of every owner=Local op (cli and mcp): localize keys -> (create: image + ceilings) -> ensure ->
+/// (create: reservation) -> dispatch on the Local-scoped runtime -> after hook (-> remove: recount).
+/// Create and Remove run in a detached task from dispatch to after+commit/recount: a caller that disconnects cannot
+/// leave a container created but its slot released (or the reverse). Owner=Server never comes through here.
+pub(crate) async fn run_local(be: Arc<dyn Backend>, op: RpcOp) -> Result<RpcOk, LocalErr> {
+    let mut op = localize(op).map_err(LocalErr::Rt)?;
+    let is_create = matches!(op, RpcOp::Create { .. });
+    // an unreadable config blocks Create only (fail closed); List/Remove/Stop keep working
+    let sa = match be.standalone() {
+        Ok(s) => s,
+        Err(e) if is_create => return Err(LocalErr::Rt(RtError::Rejected(format!("standalone config: {e}")))),
+        Err(e) => {
+            tracing::warn!("standalone config: {e}");
+            None
+        }
+    };
+    if let (Some(sa), RpcOp::Create { spec }) = (&sa, &mut op) {
+        spec.image = sa.check_image(&spec.image).map_err(LocalErr::Rt)?;
+        sa.check_caps(spec).map_err(LocalErr::Rt)?;
+    }
+    be.ensure(&op).await.map_err(LocalErr::NotReady)?;
+    let rt = be.rt(Owner::Local);
+    let mut rsv: Option<crate::standalone::Reservation> = None;
+    if let (Some(sa), RpcOp::Create { spec }) = (&sa, &op) {
+        rsv = Some(sa.reserve(&*rt, spec).await.map_err(LocalErr::Rt)?);
+    }
+    let is_remove = matches!(op, RpcOp::Remove { .. });
+    let work = async move {
+        let res = dispatch(&*rt, op.clone()).await;
+        if let (Some(r), Ok(_)) = (rsv.take(), &res) {
+            r.commit(); // on Err the guard drop frees the slot
+        }
+        let out = be.after(&op, res).await;
+        if let (Some(sa), true) = (&sa, is_remove) {
+            sa.resync(&*rt).await; // also when the id was already gone
+        }
+        out
+    };
+    let out = if is_create || is_remove {
+        tokio::spawn(work).await.map_err(|e| LocalErr::Rt(RtError::Other(format!("task: {e}"))))?
+    } else {
+        work.await
+    };
+    out.map_err(LocalErr::Rt)
+}
+
+#[async_trait::async_trait]
+impl Backend for NodeCore {
+    async fn ensure(&self, op: &RpcOp) -> Result<()> {
+        self.ensure_for(op).await
+    }
+    async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
+        // same `NodeHooks::after` as the link. Built here without `hooks()`: that would start the proxy/gvisor on a
+        // remove; `after` only reads `lp` + `limits` (pk/gv unused).
+        let h = NodeHooks { lp: self.lp.clone(), rt: Some(self.active_runtime_for(Owner::Local)), limits: self.limits.clone(), pk: None, gv: Default::default(), gv_changed: self.gv_changed.clone(), roles: self.cfg.roles.clone(), tier: self.cfg.tier, topology: self.cfg.topology, ext_features: self.ext_features.clone() };
+        h.after(op, res).await
+    }
+    fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
+        self.active_runtime_for(owner)
+    }
+    fn standalone(&self) -> Result<Option<Arc<Standalone>>, String> {
+        NodeCore::standalone(self).map(Some)
+    }
+}
+
+#[async_trait::async_trait]
+impl Frontend for Cli {
+    fn name(&self) -> &'static str {
+        "cli"
+    }
+    fn owner(&self) -> Owner {
+        Owner::Local
+    }
+    async fn run(self: Box<Self>, core: Arc<NodeCore>, stop: CancellationToken) -> Result<()> {
+        // SAFETY: geteuid has no preconditions
+        let daemon = unsafe { libc::geteuid() };
+        serve(&self.sock, daemon, core, stop, IDLE).await
+    }
+}
+
+pub(crate) fn uid_allowed(peer: u32, daemon: u32) -> bool {
+    peer == daemon
+}
+
+/// Parent dir 0700 (created if missing), stale socket removed only when it is a socket (lstat: no symlink walk).
+fn prepare(sock: &Path) -> Result<()> {
+    if let Some(dir) = sock.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("create {}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    match std::fs::symlink_metadata(sock) {
+        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(sock).context("remove stale socket")?,
+        Ok(_) => bail!("{} exists and is not a socket; refusing to remove it", sock.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn bind(sock: &Path) -> Result<UnixListener> {
+    prepare(sock)?;
+    let l = UnixListener::bind(sock); // chmod right after; the 0700 parent dir covers the gap
+    let l = l.with_context(|| format!("bind {}", sock.display()))?;
+    std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
+    Ok(l)
+}
+
+pub(crate) async fn serve(sock: &Path, daemon: u32, be: Arc<dyn Backend>, stop: CancellationToken, idle: std::time::Duration) -> Result<()> {
+    let l = bind(sock)?;
+    let slots = Arc::new(Semaphore::new(MAX_CONNS));
+    tracing::info!("cli socket {}", sock.display());
+    loop {
+        let (mut s, _) = tokio::select! {
+            r = l.accept() => match r { Ok(x) => x, Err(e) => { tracing::warn!("cli accept: {e}"); tokio::time::sleep(std::time::Duration::from_millis(100)).await; continue } },
+            _ = stop.cancelled() => break,
+        };
+        match s.peer_cred() {
+            Ok(c) if uid_allowed(c.uid(), daemon) => {}
+            Ok(c) => {
+                tracing::warn!("cli: rejected peer uid {}", c.uid());
+                continue; // dropped = closed
+            }
+            Err(e) => {
+                tracing::warn!("cli: no peer cred: {e}");
+                continue;
+            }
+        }
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            let _ = s.write_all(b"{\"err\":{\"msg\":\"too many connections\"}}\n").await;
+            continue;
+        };
+        let (be, stop) = (be.clone(), stop.clone());
+        tokio::spawn(async move {
+            tokio::select! { _ = conn(s, be, idle) => {}, _ = stop.cancelled() => {} }
+            drop(permit);
+        });
+    }
+    // best effort: the next start also removes a stale socket
+    let _ = std::fs::remove_file(sock);
+    Ok(())
+}
+
+/// Reads one line of at most `cap` bytes (without the newline). Ok(None) = EOF; Err = too long / io.
+async fn read_line<R: AsyncBufReadExt + Unpin>(r: &mut R, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let n = (&mut *r).take(cap as u64 + 1).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        return Ok(Some(buf));
+    }
+    if buf.len() > cap {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+    }
+    Ok(Some(buf)) // last line without newline
+}
+
+async fn conn(s: UnixStream, be: Arc<dyn Backend>, idle: std::time::Duration) {
+    let (rd, mut wr) = s.into_split();
+    let mut rd = BufReader::new(rd);
+    loop {
+        // one whole line must arrive within `idle`, else the connection (and its slot) is released
+        let out = match tokio::time::timeout(idle, read_line(&mut rd, MAX_FRAME)).await {
+            Err(_) => return,
+            Ok(Ok(None)) => return,
+            Ok(Ok(Some(l))) => handle(&be, &l).await,
+            Ok(Err(e)) => {
+                let _ = wr.write_all(format!("{}\n", json!({"err": {"msg": e.to_string()}})).as_bytes()).await;
+                return; // oversize / io: close
+            }
+        };
+        if wr.write_all(out.as_bytes()).await.is_err() || wr.write_all(b"\n").await.is_err() {
+            return;
+        }
+    }
+}
+
+/// `l-` prefix on every key an op carries (idempotent); an empty or invalid name is rejected.
+pub(crate) fn localize(op: RpcOp) -> Result<RpcOp, RtError> {
+    let key = |k: String| local_key(&k).ok_or_else(|| RtError::Rejected("invalid name".into()));
+    Ok(match op {
+        RpcOp::Create { mut spec } => {
+            spec.key = key(spec.key)?;
+            RpcOp::Create { spec }
+        }
+        RpcOp::Find { key: k } => RpcOp::Find { key: key(k)? },
+        o => o,
+    })
+}
+
+// shortcut: xfer streaming and pkgcache ops are server-link only; cli users move files with exec/archive_put
+fn supported(op: &RpcOp) -> bool {
+    !matches!(
+        op,
+        RpcOp::XferPutOpen { .. } | RpcOp::XferPutChunk { .. } | RpcOp::XferPutCommit { .. } | RpcOp::XferGetOpen { .. } | RpcOp::XferGetRead { .. } | RpcOp::XferClose { .. } | RpcOp::PkgCacheStats {} | RpcOp::PkgCacheSet { .. }
+    )
+}
+
+fn err_msg(m: &str) -> String {
+    json!({"err": {"msg": m}}).to_string()
+}
+
+pub(crate) async fn handle(be: &Arc<dyn Backend>, line: &[u8]) -> String {
+    let op: RpcOp = match serde_json::from_slice(line) {
+        Ok(o) => o,
+        Err(e) => return err_msg(&format!("bad request: {e}")),
+    };
+    if !supported(&op) {
+        return err_msg("unsupported over cli");
+    }
+    let v: Value = match run_local(be.clone(), op).await {
+        Ok(ok) => json!({"ok": ok}),
+        Err(LocalErr::NotReady(e)) => return err_msg(&format!("node not ready: {e:#}")),
+        Err(LocalErr::Rt(e)) => json!({"err": e}),
+    };
+    let s = v.to_string();
+    if s.len() > MAX_FRAME {
+        return err_msg("response too large");
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ctcommon::{ExecOut, ExecReq, NodeCapacity, SandboxInfo, SandboxSpec, SandboxState};
+    use std::os::unix::fs::symlink;
+    use std::sync::Mutex;
+    use tokio::io::AsyncWriteExt;
+
+    /// key -> owner label; `rt(owner)` only sees its owner's entries.
+    #[derive(Default)]
+    /// .1 capacity override, .2 create fails, .3 create takes 200 ms, .4 limits json per sandbox id (inspect)
+    struct Store(Mutex<Vec<(String, Owner)>>, Mutex<Option<NodeCapacity>>, std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool, Mutex<std::collections::HashMap<String, Value>>);
+    struct FakeRt(Arc<Store>, Owner);
+    struct FakeBe(Arc<Store>, Mutex<Vec<&'static str>>, Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Backend for FakeBe {
+        async fn ensure(&self, op: &RpcOp) -> Result<()> {
+            if matches!(op, RpcOp::Create { .. }) {
+                self.1.lock().unwrap().push("ensure_create");
+            }
+            Ok(())
+        }
+        fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
+            Arc::new(FakeRt(self.0.clone(), owner))
+        }
+        // mirrors NodeHooks::after: create -> limits.set(key); remove -> drop keys no longer live
+        async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
+            match (op, &res) {
+                (RpcOp::Create { spec }, Ok(_)) => self.2.lock().unwrap().push(spec.key.clone()),
+                (RpcOp::Remove { .. }, Ok(_)) => {
+                    let live: Vec<_> = self.0 .0.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+                    self.2.lock().unwrap().retain(|k| live.contains(k));
+                }
+                _ => {}
+            }
+            res
+        }
+    }
+    #[async_trait::async_trait]
+    impl Runtime for FakeRt {
+        async fn create(&self, s: &SandboxSpec) -> Result<String, RtError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            tokio::task::yield_now().await;
+            if self.0 .3.load(SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            if self.0 .2.load(SeqCst) {
+                return Err(RtError::Other("boom".into()));
+            }
+            self.0 .0.lock().unwrap().push((s.key.clone(), self.1));
+            Ok(format!("id-{}", s.key))
+        }
+        async fn start(&self, _: &str) -> Result<(), RtError> { Ok(()) }
+        async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> { Ok(()) }
+        async fn restart(&self, _: &str) -> Result<(), RtError> { Ok(()) }
+        async fn remove(&self, id: &str, _: bool) -> Result<(), RtError> { self.0 .0.lock().unwrap().retain(|(k, _)| format!("id-{k}") != id); Ok(()) }
+        async fn find(&self, k: &str) -> Result<Option<String>, RtError> {
+            Ok(self.0 .0.lock().unwrap().iter().find(|(x, o)| x == k && *o == self.1).map(|(x, _)| format!("id-{x}")))
+        }
+        async fn list(&self) -> Result<Vec<SandboxState>, RtError> {
+            Ok(self.0 .0.lock().unwrap().iter().filter(|(_, o)| *o == self.1).map(|(k, _)| SandboxState { key: k.clone(), id: format!("id-{k}"), state: "running".into() }).collect())
+        }
+        async fn inspect(&self, id: &str) -> Result<SandboxInfo, RtError> {
+            let l = self.0 .4.lock().unwrap().get(id).cloned().ok_or(RtError::NotFound)?;
+            Ok(SandboxInfo { key: id.into(), image: "i".into(), state: "running".into(), started_at: None, limits: l })
+        }
+        async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> { Ok(vec![]) }
+        async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> { Ok(json!({})) }
+        async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> { Ok(None) }
+        async fn exec(&self, _: &str, _: ExecReq) -> Result<ExecOut, RtError> {
+            Ok(ExecOut { stdout: b"hi".to_vec(), stderr: vec![], exit_code: Some(0), truncated: false, timed_out: false })
+        }
+        async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> { Ok(()) }
+        async fn capacity(&self) -> Result<NodeCapacity, RtError> { Ok(self.0 .1.lock().unwrap().clone().unwrap_or(NodeCapacity { cpus: 1.0, memory_bytes: 2, disk_bytes: 3, ram_used_pct: None })) }
+        async fn xfer_put_open(&self, _: &str, _: u64) -> Result<(), RtError> { Ok(()) }
+        async fn xfer_put_chunk(&self, _: &str, _: u32, _: Vec<u8>) -> Result<(), RtError> { Ok(()) }
+        async fn xfer_put_commit(&self, _: &str, _: &str, _: &str, _: bool, _: u64) -> Result<(u64, u64), RtError> { Ok((0, 0)) }
+        async fn xfer_get_open(&self, _: &str, _: &str, _: &str, _: bool, _: u64) -> Result<u64, RtError> { Ok(0) }
+        async fn xfer_get_read(&self, _: &str, _: u64, _: u32) -> Result<Vec<u8>, RtError> { Ok(vec![]) }
+        async fn xfer_close(&self, _: &str) -> Result<(), RtError> { Ok(()) }
+    }
+
+    fn spec(key: &str) -> Value {
+        json!({"key": key, "image": "i", "cpus": 1.0, "cpu_weight": 1, "memory_bytes": 1, "swap_bytes": 1, "pids": 1, "nofile": 1, "disk_bytes": 1, "egress": "proxy_allowlist", "egress_allow": [], "labels": {}})
+    }
+
+    struct Up {
+        _d: tempfile::TempDir,
+        sock: PathBuf,
+        stop: CancellationToken,
+        store: Arc<Store>,
+        be: Arc<FakeBe>,
+    }
+    async fn up() -> Up {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("state").join("cli").join("ctnode.sock");
+        let store = Arc::new(Store::default());
+        let be = Arc::new(FakeBe(store.clone(), Default::default(), Default::default()));
+        let stop = CancellationToken::new();
+        let (s2, b2, st2) = (sock.clone(), be.clone(), stop.clone());
+        let me = unsafe { libc::geteuid() };
+        tokio::spawn(async move { serve(&s2, me, b2, st2, std::time::Duration::from_millis(1000)).await.unwrap() });
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Up { _d: d, sock, stop, store, be }
+    }
+    async fn ask(sock: &Path, line: &str) -> Value {
+        let mut s = UnixStream::connect(sock).await.unwrap();
+        s.write_all(line.as_bytes()).await.unwrap();
+        s.write_all(b"\n").await.unwrap();
+        let mut r = BufReader::new(s);
+        let mut out = String::new();
+        r.read_line(&mut out).await.unwrap();
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+    }
+
+    #[tokio::test]
+    async fn socket_is_0600_in_0700_dir_and_removed_on_stop() {
+        let u = up().await;
+        let m = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(m(&u.sock), 0o600);
+        assert_eq!(m(u.sock.parent().unwrap()), 0o700);
+        u.stop.cancel();
+        for _ in 0..100 {
+            if !u.sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!u.sock.exists());
+    }
+
+    #[tokio::test]
+    async fn create_list_find_exec_work_with_l_keys_and_prefix_is_added() {
+        let u = up().await;
+        let r = ask(&u.sock, &json!({"op": "create", "spec": spec("l-a")}).to_string()).await;
+        assert_eq!(r["ok"]["id"], "id-l-a", "{r}");
+        let r = ask(&u.sock, &json!({"op": "create", "spec": spec("b")}).to_string()).await;
+        assert_eq!(r["ok"]["id"], "id-l-b", "plain key gets l-: {r}");
+        assert_eq!(u.be.1.lock().unwrap().len(), 2, "ensure_for ran before dispatch");
+        let r = ask(&u.sock, r#"{"op":"list"}"#).await;
+        let keys: Vec<_> = r["ok"]["items"].as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap().to_string()).collect();
+        assert_eq!(keys, ["l-a", "l-b"]);
+        assert_eq!(ask(&u.sock, r#"{"op":"find","key":"b"}"#).await["ok"]["id"], "id-l-b");
+        let r = ask(&u.sock, &json!({"op": "exec", "id": "id-l-a", "req": {"argv": ["echo"], "workdir": null, "env": [], "timeout_secs": 5, "cap": 100}}).to_string()).await;
+        assert!(r["ok"]["out"].is_object(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn create_and_remove_go_through_the_after_hook() {
+        let u = up().await;
+        ask(&u.sock, &json!({"op": "create", "spec": spec("b")}).to_string()).await;
+        assert_eq!(*u.be.2.lock().unwrap(), ["l-b"], "limits get the localized key");
+        let r = ask(&u.sock, r#"{"op":"remove","id":"id-l-b","purge_work":true}"#).await;
+        assert!(r["ok"].is_object(), "{r}");
+        assert!(u.be.2.lock().unwrap().is_empty(), "limits cleaned after remove");
+    }
+
+    #[tokio::test]
+    async fn idle_connection_is_closed() {
+        let u = up().await;
+        let s = UnixStream::connect(&u.sock).await.unwrap();
+        let mut r = BufReader::new(s);
+        let mut out = String::new();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), r.read_line(&mut out)).await.expect("server closed it").unwrap_or(0);
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn server_owned_container_is_invisible() {
+        let u = up().await;
+        u.store.0.lock().unwrap().push(("u1-x".into(), Owner::Server));
+        let r = ask(&u.sock, r#"{"op":"list"}"#).await;
+        assert_eq!(r["ok"]["items"].as_array().unwrap().len(), 0, "{r}");
+        assert!(ask(&u.sock, r#"{"op":"find","key":"u1-x"}"#).await["ok"]["id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn oversize_line_is_rejected_and_connection_closed() {
+        let u = up().await;
+        let mut s = UnixStream::connect(&u.sock).await.unwrap();
+        let big = vec![b'a'; MAX_FRAME + 10];
+        let _ = s.write_all(&big).await; // peer may close early
+        let mut r = BufReader::new(s);
+        let mut out = String::new();
+        let _ = r.read_line(&mut out).await;
+        assert!(out.contains("too long"), "{out:?}");
+        let mut rest = String::new();
+        assert_eq!(r.read_line(&mut rest).await.unwrap_or(0), 0, "closed");
+    }
+
+    #[tokio::test]
+    async fn unsupported_and_bad_ops_answer_errors() {
+        let u = up().await;
+        let r = ask(&u.sock, r#"{"op":"xfer_close","xfer":"a"}"#).await;
+        assert_eq!(r["err"]["msg"], "unsupported over cli");
+        assert!(ask(&u.sock, "not json").await["err"]["msg"].as_str().unwrap().starts_with("bad request"));
+    }
+
+    #[test]
+    fn peer_uid_check() {
+        assert!(uid_allowed(1000, 1000));
+        assert!(!uid_allowed(1001, 1000));
+    }
+
+    #[test]
+    fn stale_socket_removed_but_symlink_and_files_are_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("s.sock");
+        let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        prepare(&sock).unwrap(); // stale socket: removed
+        assert!(!sock.exists());
+        let target = d.path().join("precious");
+        std::fs::write(&target, "x").unwrap();
+        symlink(&target, &sock).unwrap();
+        assert!(prepare(&sock).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
+        assert!(std::fs::symlink_metadata(&sock).is_ok(), "symlink left in place");
+        let plain = d.path().join("p.sock");
+        std::fs::write(&plain, "y").unwrap();
+        assert!(prepare(&plain).is_err() && plain.exists());
+    }
+
+    // ---- standalone limits through the shared `run_local` pipeline (cli and mcp both call it) ----
+    use std::sync::atomic::Ordering::SeqCst;
+    const MIB: u64 = 1 << 20;
+
+    struct LimBe(Arc<Store>, Arc<Standalone>, Mutex<Option<String>>, std::sync::atomic::AtomicUsize);
+    #[async_trait::async_trait]
+    impl Backend for LimBe {
+        async fn ensure(&self, _: &RpcOp) -> Result<()> {
+            self.3.fetch_add(1, SeqCst);
+            Ok(())
+        }
+        fn rt(&self, owner: Owner) -> Arc<dyn Runtime> { Arc::new(FakeRt(self.0.clone(), owner)) }
+        async fn after(&self, _: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> { res }
+        fn standalone(&self) -> Result<Option<Arc<Standalone>>, String> {
+            self.2.lock().unwrap().clone().map_or(Ok(Some(self.1.clone())), Err)
+        }
+    }
+    fn lim(max: usize) -> (Arc<Store>, Arc<LimBe>) {
+        let st = Arc::new(Store::default());
+        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1 << 40, ram_used_pct: None });
+        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: Some(max), ..Default::default() };
+        (st.clone(), Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default())))
+    }
+    fn sp(key: &str, image: &str, mem_mib: u64) -> SandboxSpec {
+        SandboxSpec { key: key.into(), image: image.into(), cpus: 1.0, cpu_weight: 1, memory_bytes: mem_mib * MIB, swap_bytes: 0, pids: 1, nofile: 1, disk_bytes: 256 * MIB, egress: ctcommon::EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None }
+    }
+    async fn mk(be: &Arc<LimBe>, key: &str) -> Result<RpcOk, LocalErr> {
+        run_local(be.clone(), RpcOp::Create { spec: sp(key, "alpine", 64) }).await
+    }
+    fn rejected(r: &Result<RpcOk, LocalErr>) -> bool {
+        matches!(r, Err(LocalErr::Rt(RtError::Rejected(_))))
+    }
+
+    #[tokio::test]
+    async fn two_parallel_creates_with_one_slot_left_exactly_one_is_rejected() {
+        let (_s, be) = lim(1);
+        let (a, b) = tokio::join!(mk(&be, "a"), mk(&be, "b"));
+        assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|x| **x).count(), 1);
+        assert!(rejected(&a) ^ rejected(&b));
+    }
+
+    #[tokio::test]
+    async fn failed_create_frees_the_slot() {
+        let (s, be) = lim(1);
+        s.2.store(true, SeqCst);
+        assert!(matches!(mk(&be, "a").await, Err(LocalErr::Rt(RtError::Other(_)))));
+        s.2.store(false, SeqCst);
+        assert!(mk(&be, "a").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_caller_still_completes_the_create_and_keeps_the_slot() {
+        let (s, be) = lim(1);
+        s.3.store(true, SeqCst); // create takes 200 ms
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), mk(&be, "a")).await.is_err(), "caller gave up");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(s.0.lock().unwrap().len(), 1, "the create finished anyway");
+        s.3.store(false, SeqCst);
+        assert!(rejected(&mk(&be, "b").await), "its slot is still counted");
+    }
+
+    #[tokio::test]
+    async fn remove_gives_the_slot_back() {
+        let (_s, be) = lim(1);
+        assert!(mk(&be, "a").await.is_ok());
+        assert!(rejected(&mk(&be, "b").await));
+        assert!(run_local(be.clone(), RpcOp::Remove { id: "id-l-a".into(), purge_work: true }).await.is_ok());
+        assert!(mk(&be, "b").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn image_policy_applies_to_every_local_create_and_runs_before_ensure() {
+        let (s, be) = lim(100);
+        for bad in ["10.0.0.5:5000/x", "localhost/x", "myreg/x", "quay.io/x"] {
+            let r = run_local(be.clone(), RpcOp::Create { spec: sp("a", bad, 64) }).await;
+            assert!(rejected(&r), "{bad}");
+        }
+        assert_eq!(be.3.load(SeqCst), 0, "rejected before ensure (no node start)");
+        for good in ["alpine", "docker.io/library/alpine:3.22"] {
+            assert!(run_local(be.clone(), RpcOp::Create { spec: sp("a", good, 64) }).await.is_ok(), "{good}");
+            s.0.lock().unwrap().clear();
+            be.1.resync(&*be.rt(Owner::Local)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn total_memory_over_node_capacity_is_rejected() {
+        let (s, be) = lim(10);
+        *s.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 100 * MIB, disk_bytes: 1 << 40, ram_used_pct: None });
+        assert!(run_local(be.clone(), RpcOp::Create { spec: sp("a", "alpine", 64) }).await.is_ok());
+        assert!(rejected(&run_local(be.clone(), RpcOp::Create { spec: sp("b", "alpine", 64) }).await));
+    }
+
+    #[tokio::test]
+    async fn total_memory_over_the_usable_machine_is_rejected_even_if_the_node_reports_more() {
+        let st = Arc::new(Store::default());
+        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1 << 40, ram_used_pct: None });
+        let cfg = crate::standalone::StandaloneCfg { total_memory_bytes: 100 * MIB, ..Default::default() };
+        let be = Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default()));
+        assert!(mk(&be, "a").await.is_ok());
+        assert!(rejected(&mk(&be, "b").await), "64 + 64 MiB > 100 MiB usable");
+    }
+
+    #[tokio::test]
+    async fn unreadable_existing_sandboxes_are_charged_the_per_sandbox_ceiling() {
+        // fail closed: what inspect cannot tell is charged at the owner's per-sandbox ceiling, never a share of capacity
+        let (s, be) = lim(4);
+        *s.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 400 * MIB, disk_bytes: 1 << 40, ram_used_pct: None });
+        for i in 0..3 {
+            s.0.lock().unwrap().push((format!("l-old{i}"), Owner::Local));
+        }
+        assert!(rejected(&mk(&be, "a").await), "3 x 8 GiB ceiling > 400 MiB node");
+        // no count ceiling must not shrink the charge: 2 existing x 400 MiB disk ceiling + 256 MiB > 1000 MiB
+        let st = Arc::new(Store::default());
+        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1000 * MIB, ram_used_pct: None });
+        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: None, max_disk_bytes: 400 * MIB, ..Default::default() };
+        let be = Arc::new(LimBe(st.clone(), Standalone::new(cfg), Default::default(), Default::default()));
+        for i in 0..2 {
+            st.0.lock().unwrap().push((format!("l-big{i}"), Owner::Local));
+        }
+        assert!(rejected(&mk(&be, "a").await), "disk of existing sandboxes is unreadable: charged 400 MiB each");
+    }
+
+    #[tokio::test]
+    async fn server_owned_containers_are_not_counted() {
+        let (s, be) = lim(1);
+        for i in 0..5 {
+            s.0.lock().unwrap().push((format!("u1-{i}"), Owner::Server));
+        }
+        assert!(mk(&be, "a").await.is_ok());
+    }
+
+    fn seeded(cap: Value) -> Arc<LimBe> {
+        let st = Arc::new(Store::default());
+        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 600 * MIB, ram_used_pct: None });
+        st.0.lock().unwrap().push(("l-old".into(), Owner::Local));
+        st.4.lock().unwrap().insert("id-l-old".into(), json!({"cap": cap}));
+        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: None, max_disk_bytes: 1 << 40, ..Default::default() };
+        Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default()))
+    }
+
+    #[tokio::test]
+    async fn recorded_cap_labels_are_what_an_existing_sandbox_is_charged() {
+        // 256 MiB recorded + 256 MiB new fits a 600 MiB disk; the 1 TiB ceiling would not
+        let be = seeded(json!({"cpus": "500", "mem": (64 * MIB).to_string(), "disk": (256 * MIB).to_string()}));
+        assert!(mk(&be, "a").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn forged_or_broken_cap_labels_fail_closed() {
+        let over = (2u64 << 40).to_string(); // above the 1 TiB ceiling
+        for bad in ["0", "abc", "-5", "1e3", " 5", "", "99999999999999999999999", over.as_str()] {
+            let be = seeded(json!({"cpus": "500", "mem": (64 * MIB).to_string(), "disk": bad}));
+            assert!(rejected(&mk(&be, "a").await), "disk label {bad:?} must not shrink the charge");
+        }
+        let be = seeded(json!({"disk": 256 * MIB})); // number, not the string the node writes
+        assert!(rejected(&mk(&be, "a").await));
+        let be = seeded(json!({}));
+        assert!(rejected(&mk(&be, "a").await), "old sandbox without labels: fail closed");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_label_above_the_current_ceiling_is_still_charged_in_full() {
+        // config lowered after the sandbox was made (256 MiB recorded, ceiling now 100 MiB): 256 + 256 > 400 MiB node disk
+        let st = Arc::new(Store::default());
+        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 400 * MIB, ram_used_pct: None });
+        st.0.lock().unwrap().push(("l-old".into(), Owner::Local));
+        st.4.lock().unwrap().insert("id-l-old".into(), json!({"cap": {"cpus": "500", "mem": (64 * MIB).to_string(), "disk": (256 * MIB).to_string(), "pids": "128"}}));
+        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: None, max_disk_bytes: 100 * MIB, ..Default::default() };
+        let be = Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default()));
+        assert!(rejected(&mk(&be, "a").await));
+    }
+
+    fn pids_be(total: u64, cap: Value) -> Arc<LimBe> {
+        let st = Arc::new(Store::default());
+        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1 << 40, ram_used_pct: None });
+        if !cap.is_null() {
+            st.0.lock().unwrap().push(("l-old".into(), Owner::Local));
+            st.4.lock().unwrap().insert("id-l-old".into(), json!({"cap": cap}));
+        }
+        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: None, total_pids: total, ..Default::default() };
+        Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default()))
+    }
+
+    #[tokio::test]
+    async fn total_pids_exhausted_is_rejected_for_capacity() {
+        let be = pids_be(300, Value::Null); // each create is charged max(1, 128) = 128 pids
+        assert!(mk(&be, "a").await.is_ok());
+        assert!(mk(&be, "b").await.is_ok());
+        match mk(&be, "c").await {
+            Err(LocalErr::Rt(RtError::Rejected(m))) => assert!(m.contains("capacity"), "{m}"),
+            o => panic!("expected capacity rejection, got ok={}", o.is_ok()),
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_sandboxes_are_charged_their_recorded_pids_and_fail_closed_without_the_label() {
+        let full = |p: Option<&str>| {
+            let mut c = json!({"cpus": "500", "mem": (64 * MIB).to_string(), "disk": (256 * MIB).to_string()});
+            if let Some(p) = p {
+                c["pids"] = json!(p);
+            }
+            c
+        };
+        assert!(mk(&pids_be(300, full(Some("100"))), "a").await.is_ok(), "100 + 128 <= 300");
+        assert!(rejected(&mk(&pids_be(300, full(Some("200"))), "a").await), "200 + 128 > 300");
+        assert!(rejected(&mk(&pids_be(300, full(None)), "a").await), "no pids label: charged the 4096 ceiling");
+        assert!(rejected(&mk(&pids_be(300, full(Some("0x10"))), "a").await), "invalid pids label: charged the ceiling");
+    }
+
+    #[tokio::test]
+    async fn without_max_sandboxes_only_the_hardware_stops_creates_and_an_explicit_count_still_blocks() {
+        let st = Arc::new(Store::default());
+        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1 << 40, ram_used_pct: None });
+        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: None, total_memory_bytes: 300 * MIB, ..Default::default() };
+        let be = Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default()));
+        for i in 0..4 {
+            assert!(mk(&be, &format!("s{i}")).await.is_ok(), "{i}: 64 MiB each fits 300 MiB");
+        }
+        match mk(&be, "s4").await {
+            Err(LocalErr::Rt(RtError::Rejected(m))) => assert!(m.contains("capacity"), "rejected for capacity, not count: {m}"),
+            o => panic!("expected capacity rejection, got ok={}", o.is_ok()),
+        }
+        let (_s, be) = lim(1);
+        assert!(mk(&be, "a").await.is_ok());
+        match mk(&be, "b").await {
+            Err(LocalErr::Rt(RtError::Rejected(m))) => assert!(m.contains("limit reached"), "{m}"),
+            o => panic!("expected count rejection, got ok={}", o.is_ok()),
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_config_blocks_only_create_and_bad_names_are_rejected() {
+        let (_s, be) = lim(5);
+        *be.2.lock().unwrap() = Some("corrupt".into());
+        assert!(rejected(&mk(&be, "a").await));
+        assert!(matches!(run_local(be.clone(), RpcOp::List {}).await, Ok(RpcOk::List { .. })));
+        assert!(run_local(be.clone(), RpcOp::Remove { id: "id-l-x".into(), purge_work: true }).await.is_ok());
+        *be.2.lock().unwrap() = None;
+        for n in ["", "l-", "A b"] {
+            assert!(rejected(&mk(&be, n).await), "{n:?}");
+        }
+    }
+
+    // ---- task 18: capacity the server sees = total - local share ----
+    #[tokio::test]
+    async fn server_view_of_capacity_excludes_local_sandboxes_and_returns_them_on_remove() {
+        use crate::standalone::advertised;
+        let (s, be) = lim(4);
+        let total = NodeCapacity { cpus: 8.0, memory_bytes: 1024 * MIB, disk_bytes: 100 * 256 * MIB, ram_used_pct: None };
+        *s.1.lock().unwrap() = Some(total.clone());
+        let local = be.rt(Owner::Local);
+        assert_eq!(advertised(total.clone(), be.1.used(&*local).await.unwrap()), total, "nothing local yet");
+        assert!(mk(&be, "a").await.is_ok());
+        let v = advertised(total.clone(), be.1.used(&*local).await.unwrap());
+        assert_eq!((v.cpus, v.memory_bytes, v.disk_bytes), (7.0, 960 * MIB, 99 * 256 * MIB));
+        assert_eq!(local.capacity().await.unwrap(), total, "owner Local still sees the real total");
+        // an in-flight reservation is charged too
+        let r = be.1.reserve(&*local, &sp("b", "alpine", 64)).await.unwrap();
+        assert_eq!(advertised(total.clone(), be.1.used(&*local).await.unwrap()).memory_bytes, 896 * MIB);
+        drop(r);
+        s.0.lock().unwrap().clear();
+        be.1.resync(&*local).await;
+        assert_eq!(advertised(total.clone(), be.1.used(&*local).await.unwrap()), total, "removed -> given back");
+    }
+
+    #[test]
+    fn advertised_never_goes_negative() {
+        let t = NodeCapacity { cpus: 1.0, memory_bytes: 10, disk_bytes: 10, ram_used_pct: None };
+        assert_eq!(crate::standalone::advertised(t, (5.0, 99, 99)), NodeCapacity { cpus: 0.0, memory_bytes: 0, disk_bytes: 0, ram_used_pct: None });
+    }
+}

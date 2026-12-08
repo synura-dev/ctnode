@@ -1,0 +1,3 @@
+# Pinned gVisor release embedded in ctnode (feature embed-gvisor). Update both fields together.
+version = "20261109.0"
+sha512 = "0a0041fd862f4ea3042a9db8d41c742f48a01f909699adc2a0256e46d85e53f97b82b9fd154b3dce636f62b8d557677639f91c77d13f3f875ff9fa535275393c"

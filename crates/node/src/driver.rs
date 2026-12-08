@@ -1,0 +1,268 @@
+//! SandboxDriver abstraction: decouples node lifecycle from Podman so a fast-lane driver
+//! (e.g. `runsc-direct`) can be plugged in alongside `PodmanDriver` without changing callers.
+use crate::local::LocalPodman;
+use ctcommon::limits::SandboxSpec;
+use ctcommon::runtime::{ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState};
+use std::fmt;
+use std::str::FromStr;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DriverKind {
+    #[default]
+    Podman,
+    RunscDirect,
+}
+
+impl fmt::Display for DriverKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DriverKind::Podman => f.write_str("podman"),
+            DriverKind::RunscDirect => f.write_str("runsc-direct"),
+        }
+    }
+}
+
+impl FromStr for DriverKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "podman" => Ok(DriverKind::Podman),
+            "runsc-direct" => Ok(DriverKind::RunscDirect),
+            other => Err(format!("unknown driver kind: {other}")),
+        }
+    }
+}
+
+pub trait SandboxDriver: Runtime + Send + Sync {
+    fn kind(&self) -> DriverKind;
+    fn name(&self) -> &'static str;
+    fn supports_fast_lane(&self) -> bool {
+        false
+    }
+}
+
+pub struct PodmanDriver {
+    inner: Arc<LocalPodman>,
+}
+
+impl PodmanDriver {
+    pub fn new(inner: Arc<LocalPodman>) -> Self {
+        Self { inner }
+    }
+
+    pub fn inner(&self) -> &Arc<LocalPodman> {
+        &self.inner
+    }
+}
+
+#[async_trait::async_trait]
+impl Runtime for PodmanDriver {
+    fn isolated_ready(&self) -> bool {
+        self.inner.isolated_ready()
+    }
+    fn supports(&self, feature: &str) -> bool {
+        self.inner.supports(feature)
+    }
+    async fn create(&self, spec: &SandboxSpec) -> RtResult<String> {
+        self.inner.create(spec).await
+    }
+    async fn start(&self, id: &str) -> RtResult<()> {
+        self.inner.start(id).await
+    }
+    async fn stop(&self, id: &str, timeout_secs: u64) -> RtResult<()> {
+        self.inner.stop(id, timeout_secs).await
+    }
+    async fn pause(&self, id: &str) -> RtResult<()> {
+        self.inner.pause(id).await
+    }
+    async fn unpause(&self, id: &str) -> RtResult<()> {
+        self.inner.unpause(id).await
+    }
+    async fn restart(&self, id: &str) -> RtResult<()> {
+        self.inner.restart(id).await
+    }
+    async fn remove(&self, id: &str, purge_work: bool) -> RtResult<()> {
+        self.inner.remove(id, purge_work).await
+    }
+    async fn find(&self, key: &str) -> RtResult<Option<String>> {
+        self.inner.find(key).await
+    }
+    async fn list(&self) -> RtResult<Vec<SandboxState>> {
+        self.inner.list().await
+    }
+    async fn inspect(&self, id: &str) -> RtResult<SandboxInfo> {
+        self.inner.inspect(id).await
+    }
+    async fn logs(&self, id: &str, tail: u32) -> RtResult<Vec<u8>> {
+        self.inner.logs(id, tail).await
+    }
+    async fn stats(&self, id: &str) -> RtResult<serde_json::Value> {
+        self.inner.stats(id).await
+    }
+    async fn disk_used(&self, id: &str) -> RtResult<Option<u64>> {
+        self.inner.disk_used(id).await
+    }
+    async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut> {
+        self.inner.exec(id, req).await
+    }
+    async fn archive_put(&self, id: &str, dir: &str, tar: Vec<u8>) -> RtResult<()> {
+        self.inner.archive_put(id, dir, tar).await
+    }
+    async fn capacity(&self) -> RtResult<NodeCapacity> {
+        self.inner.capacity().await
+    }
+    async fn xfer_put_open(&self, xfer: &str, max: u64) -> RtResult<()> {
+        self.inner.xfer_put_open(xfer, max).await
+    }
+    async fn xfer_put_chunk(&self, xfer: &str, seq: u32, data: Vec<u8>) -> RtResult<()> {
+        self.inner.xfer_put_chunk(xfer, seq, data).await
+    }
+    async fn xfer_put_commit(&self, id: &str, xfer: &str, path: &str, archive: bool, unpacked_max: u64) -> RtResult<(u64, u64)> {
+        self.inner.xfer_put_commit(id, xfer, path, archive, unpacked_max).await
+    }
+    async fn xfer_get_open(&self, id: &str, xfer: &str, path: &str, archive: bool, max: u64) -> RtResult<u64> {
+        self.inner.xfer_get_open(id, xfer, path, archive, max).await
+    }
+    async fn xfer_get_read(&self, xfer: &str, offset: u64, len: u32) -> RtResult<Vec<u8>> {
+        self.inner.xfer_get_read(xfer, offset, len).await
+    }
+    async fn xfer_close(&self, xfer: &str) -> RtResult<()> {
+        self.inner.xfer_close(xfer).await
+    }
+    async fn data_snapshot(&self, id: &str, vol: &str, url: &str, max: u64, pause: bool) -> RtResult<(u64, String)> {
+        self.inner.data_snapshot(id, vol, url, max, pause).await
+    }
+    async fn data_restore(&self, vol: &str, url: &str, unpacked_max: u64) -> RtResult<(u64, String)> {
+        self.inner.data_restore(vol, url, unpacked_max).await
+    }
+    async fn data_purge(&self, vol: &str) -> RtResult<()> {
+        self.inner.data_purge(vol).await
+    }
+}
+
+impl SandboxDriver for PodmanDriver {
+    fn kind(&self) -> DriverKind {
+        DriverKind::Podman
+    }
+
+    fn name(&self) -> &'static str {
+        "podman"
+    }
+
+    fn supports_fast_lane(&self) -> bool {
+        false
+    }
+}
+
+pub struct DriverRegistry {
+    default: Arc<dyn SandboxDriver>,
+    fast_lane: Option<Arc<dyn SandboxDriver>>,
+}
+
+impl DriverRegistry {
+    pub fn new(default: Arc<dyn SandboxDriver>) -> Self {
+        Self { default, fast_lane: None }
+    }
+
+    pub fn with_fast_lane(mut self, driver: Arc<dyn SandboxDriver>) -> Self {
+        self.fast_lane = Some(driver);
+        self
+    }
+
+    pub fn default_driver(&self) -> Arc<dyn SandboxDriver> {
+        self.default.clone()
+    }
+
+    /// Fail-closed: requesting `RunscDirect` when no fast-lane driver is registered returns `Err`,
+    /// never silently falling back to `Podman`.
+    pub fn for_kind(&self, kind: DriverKind) -> RtResult<Arc<dyn SandboxDriver>> {
+        match kind {
+            DriverKind::Podman => Ok(self.default.clone()),
+            DriverKind::RunscDirect => self
+                .fast_lane
+                .clone()
+                .ok_or_else(|| RtError::Rejected("unsupported driver: runsc-direct".into())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubDriver {
+        kind: DriverKind,
+        name: &'static str,
+        fast: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Runtime for StubDriver {
+        async fn create(&self, _spec: &SandboxSpec) -> RtResult<String> { Err(RtError::Other("stub".into())) }
+        async fn start(&self, _id: &str) -> RtResult<()> { Err(RtError::Other("stub".into())) }
+        async fn stop(&self, _id: &str, _timeout_secs: u64) -> RtResult<()> { Err(RtError::Other("stub".into())) }
+        async fn restart(&self, _id: &str) -> RtResult<()> { Err(RtError::Other("stub".into())) }
+        async fn remove(&self, _id: &str, _purge_work: bool) -> RtResult<()> { Err(RtError::Other("stub".into())) }
+        async fn find(&self, _key: &str) -> RtResult<Option<String>> { Err(RtError::Other("stub".into())) }
+        async fn list(&self) -> RtResult<Vec<SandboxState>> { Err(RtError::Other("stub".into())) }
+        async fn inspect(&self, _id: &str) -> RtResult<SandboxInfo> { Err(RtError::Other("stub".into())) }
+        async fn logs(&self, _id: &str, _tail: u32) -> RtResult<Vec<u8>> { Err(RtError::Other("stub".into())) }
+        async fn stats(&self, _id: &str) -> RtResult<serde_json::Value> { Err(RtError::Other("stub".into())) }
+        async fn disk_used(&self, _id: &str) -> RtResult<Option<u64>> { Err(RtError::Other("stub".into())) }
+        async fn exec(&self, _id: &str, _req: ExecReq) -> RtResult<ExecOut> { Err(RtError::Other("stub".into())) }
+        async fn archive_put(&self, _id: &str, _dir: &str, _tar: Vec<u8>) -> RtResult<()> { Err(RtError::Other("stub".into())) }
+        async fn capacity(&self) -> RtResult<NodeCapacity> { Err(RtError::Other("stub".into())) }
+    }
+
+    impl SandboxDriver for StubDriver {
+        fn kind(&self) -> DriverKind {
+            self.kind
+        }
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn supports_fast_lane(&self) -> bool {
+            self.fast
+        }
+    }
+
+    #[test]
+    fn driver_kind_parse_and_display() {
+        assert_eq!(DriverKind::default(), DriverKind::Podman);
+        assert_eq!(DriverKind::Podman.to_string(), "podman");
+        assert_eq!(DriverKind::RunscDirect.to_string(), "runsc-direct");
+        assert_eq!("podman".parse::<DriverKind>(), Ok(DriverKind::Podman));
+        assert_eq!("runsc-direct".parse::<DriverKind>(), Ok(DriverKind::RunscDirect));
+        assert!("docker".parse::<DriverKind>().is_err());
+        assert!("".parse::<DriverKind>().is_err());
+    }
+
+    #[test]
+    fn registry_fail_closed_without_fast_lane() {
+        let podman: Arc<dyn SandboxDriver> = Arc::new(StubDriver { kind: DriverKind::Podman, name: "podman", fast: false });
+        let reg = DriverRegistry::new(podman);
+
+        let d = reg.for_kind(DriverKind::Podman).expect("default podman driver");
+        assert_eq!(d.kind(), DriverKind::Podman);
+        assert_eq!(d.name(), "podman");
+        assert!(!d.supports_fast_lane());
+        assert_eq!(reg.default_driver().kind(), DriverKind::Podman);
+
+        let err = reg.for_kind(DriverKind::RunscDirect).err().expect("runsc-direct must fail closed");
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("unsupported")));
+    }
+
+    #[test]
+    fn registry_returns_fast_lane_when_registered() {
+        let podman: Arc<dyn SandboxDriver> = Arc::new(StubDriver { kind: DriverKind::Podman, name: "podman", fast: false });
+        let fast: Arc<dyn SandboxDriver> = Arc::new(StubDriver { kind: DriverKind::RunscDirect, name: "runsc-direct", fast: true });
+        let reg = DriverRegistry::new(podman).with_fast_lane(fast);
+
+        let d = reg.for_kind(DriverKind::RunscDirect).expect("registered fast-lane driver");
+        assert_eq!(d.kind(), DriverKind::RunscDirect);
+        assert_eq!(d.name(), "runsc-direct");
+        assert!(d.supports_fast_lane());
+    }
+}

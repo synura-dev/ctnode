@@ -1,0 +1,25 @@
+# Node runtime recipe (P0 + crun follow-up). Baked into the node image at /etc/ctnode/recipe.toml.
+# Values shown are the built-in defaults (NodeRecipe::default); tenant runtime is gVisor (ct-runsc).
+proxy_port = 3128
+userns = "auto:size=1024"
+runtime_flags = [] # must stay empty; runsc flags come from [gvisor]
+cgroup_unsupported = []
+blocked_ports = [25, 465, 587]
+volumes_dir = "/var/lib/containers/storage/volumes"
+
+[gvisor] # every tenant sandbox runs under gVisor (ct-runsc); node refuses sandboxes if the probe fails
+platform = "auto" # auto | systrap | kvm
+# overlay2 = "root:memory"
+# canary_image = "docker.io/library/busybox@sha256:..."
+# runsc_dir = "/opt/runsc" # dev only: pre-extracted runsc instead of the embedded tarball
+
+[pkg_cache]
+enabled = true
+port = 3129
+dir = "/var/lib/containers/ctnode/pkgcache"
+max_bytes = 10737418240
+min_free_pct = 10
+max_object_bytes = 1073741824
+max_meta_bytes = 134217728
+max_upstream = 32
+routes = ["npm", "pypi", "crates", "node", "pbs", "apt", "go"]

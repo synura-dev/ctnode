@@ -1,0 +1,588 @@
+//! Proxy/firewall wiring: live sandbox table (source IP -> key -> per-sandbox allowlist), the nft
+//! ruleset (proxy port open on the INPUT chain), the `Egress` gate used by `LocalPodman`, applier command.
+//! Every state change + render + apply happens under ONE lock (`Egress.st`), so concurrent creates
+//! cannot overwrite each other's ruleset.
+use crate::egress::{
+    allowlist::Allowlist,
+    nft,
+    proxy::{PolicyLookup, SourcePolicy},
+};
+use crate::local::{Gate, LocalPodman};
+use crate::net::names;
+use crate::recipe::NodeRecipe;
+use anyhow::{bail, Context, Result};
+use ctcommon::{EgressPolicy, Runtime};
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+#[derive(Default)]
+struct Inner {
+    by_ip: HashMap<IpAddr, String>,
+    by_key: HashMap<String, (EgressPolicy, Arc<Allowlist>)>,
+}
+
+/// Live view of the node's sandboxes for the proxy (`PolicyLookup`).
+#[derive(Default)]
+pub struct SandboxTable {
+    inner: RwLock<Inner>,
+}
+
+impl SandboxTable {
+    pub fn set(&self, key: &str, p: EgressPolicy, allow: &[String]) {
+        self.inner.write().unwrap().by_key.insert(key.into(), (p, Arc::new(Allowlist::new(allow))));
+    }
+    pub fn bind(&self, key: &str, ip: IpAddr) {
+        let mut g = self.inner.write().unwrap();
+        g.by_ip.retain(|_, k| k != key);
+        g.by_ip.insert(ip, key.into());
+    }
+    pub fn forget(&self, key: &str) {
+        let mut g = self.inner.write().unwrap();
+        g.by_key.remove(key);
+        g.by_ip.retain(|_, k| k != key);
+    }
+    pub fn has_direct(&self) -> bool {
+        self.inner.read().unwrap().by_key.values().any(|(p, _)| *p == EgressPolicy::Direct)
+    }
+}
+
+impl PolicyLookup for SandboxTable {
+    fn policy_for(&self, peer: IpAddr) -> Option<EgressPolicy> {
+        let g = self.inner.read().unwrap();
+        let k = g.by_ip.get(&peer)?;
+        // unknown policy = the stricter proxy allowlist
+        Some(g.by_key.get(k).map(|v| v.0).unwrap_or(EgressPolicy::ProxyAllowlist))
+    }
+    fn source_policy(&self, src: IpAddr) -> Option<SourcePolicy> {
+        let g = self.inner.read().unwrap();
+        let key = g.by_ip.get(&src)?.clone();
+        // per-sandbox list only; Direct or unknown = empty (deny all through the proxy)
+        let allow = match g.by_key.get(&key) {
+            Some((EgressPolicy::ProxyAllowlist, a)) => a.clone(),
+            _ => Arc::new(Allowlist::default()),
+        };
+        Some(SourcePolicy { key, allow })
+    }
+}
+
+fn mask(ip: IpAddr, len: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(a) => {
+            let m = if len == 0 { 0 } else { u32::MAX << (32 - len.min(32) as u32) };
+            IpAddr::V4(Ipv4Addr::from(u32::from(a) & m))
+        }
+        IpAddr::V6(a) => {
+            let m = if len == 0 { 0 } else { u128::MAX << (128 - len.min(128) as u32) };
+            IpAddr::V6(Ipv6Addr::from(u128::from(a) & m))
+        }
+    }
+}
+
+/// "10.89.7.0/24" -> (10.89.7.0, 24)
+pub fn parse_subnet(s: &str) -> Option<(IpAddr, u8)> {
+    let (ip, len) = s.split_once('/')?;
+    let (ip, len): (IpAddr, u8) = (ip.parse().ok()?, len.parse().ok()?);
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    (len <= max).then(|| (mask(ip, len), len))
+}
+
+/// nft text for the node netns. Sandboxes may reach ONLY the proxy port on the node: the renderer's
+/// input chain drops everything from sandbox subnets, so an accept for `tcp dport <proxy>` is put before each drop.
+pub fn ruleset(recipe: &NodeRecipe, host_public: &[IpAddr], subnets: &[(IpAddr, u8)]) -> String {
+    let r = nft::render(&recipe.blocked_ports, host_public, subnets);
+    let (head, tail) = r.split_once("  chain input {").expect("render has an input chain");
+    let mut o = format!("table inet ctnode {{}}\ndelete table inet ctnode\n{head}  chain input {{");
+    for line in tail.split_inclusive('\n') {
+        let t = line.trim_end();
+        if (t.trim_start().starts_with("ip saddr ") || t.trim_start().starts_with("ip6 saddr ")) && t.ends_with(" drop") {
+            o += &format!("{} tcp dport {} accept\n", &t[..t.len() - 5], recipe.proxy_port);
+            if recipe.pkg_cache.enabled {
+                o += &format!("{} tcp dport {} accept\n", &t[..t.len() - 5], recipe.pkg_cache.port);
+            }
+        }
+        o += line;
+    }
+    o
+}
+
+#[async_trait::async_trait]
+pub trait Applier: Send + Sync {
+    async fn apply(&self, text: &str) -> Result<()>;
+}
+
+/// Runs `cmd` (argv) with the ruleset on stdin.
+pub struct CmdApplier(pub Vec<String>);
+#[async_trait::async_trait]
+impl Applier for CmdApplier {
+    async fn apply(&self, text: &str) -> Result<()> {
+        let (prog, args) = self.0.split_first().context("empty egress_apply_cmd")?;
+        let mut c = tokio::process::Command::new(prog)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        c.stdin.take().context("stdin")?.write_all(text.as_bytes()).await?;
+        let o = tokio::time::timeout(Duration::from_secs(20), c.wait_with_output()).await.context("egress apply timeout")??;
+        if !o.status.success() {
+            bail!("egress apply failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+        }
+        Ok(())
+    }
+}
+
+/// Probes whether `bin` (`nft`) can manage netfilter tables (e.g. `CAP_NET_ADMIN` is present).
+pub fn probe_nft_apply_cmd_with(bin: &str, timeout: Duration) -> Option<Vec<String>> {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut child = match Command::new(bin)
+        .args(["list", "tables"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::info!(bin, err = %e, "nft auto-probe skipped: binary unavailable");
+            return None;
+        }
+    };
+
+    let deadline = Instant::now().checked_add(timeout);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if deadline.is_some_and(|d| Instant::now() < d) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::warn!(bin, timeout_ms = timeout.as_millis() as u64, "nft auto-probe timed out");
+                return None;
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::warn!(bin, err = %e, "nft auto-probe wait failed");
+                return None;
+            }
+        }
+    };
+
+    if status.success() {
+        tracing::info!(bin, "nft auto-probe succeeded; enabling table inet ctnode");
+        return Some(vec![bin.into(), "-f".into(), "-".into()]);
+    }
+
+    tracing::info!(bin, status = %status, "nft auto-probe unavailable");
+    None
+}
+
+/// Probes the default `nft` binary with a short timeout (3s).
+pub fn probe_nft_apply_cmd() -> Option<Vec<String>> {
+    probe_nft_apply_cmd_with("nft", Duration::from_secs(3))
+}
+
+/// Resolves the egress applier command: explicit config wins without probing; otherwise auto-probes
+/// `bin` unless `disable_autoprobe` is set.
+pub fn resolve_egress_apply_cmd_with(
+    explicit: Option<Vec<String>>,
+    disable_autoprobe: bool,
+    bin: &str,
+    timeout: Duration,
+) -> Option<Vec<String>> {
+    if let Some(cmd) = explicit {
+        return Some(cmd);
+    }
+    if disable_autoprobe {
+        tracing::info!("nft auto-probe disabled");
+        return None;
+    }
+    probe_nft_apply_cmd_with(bin, timeout)
+}
+
+/// Resolves the egress applier command using the default `nft` binary.
+pub fn resolve_egress_apply_cmd(explicit: Option<Vec<String>>, disable_autoprobe: bool) -> Option<Vec<String>> {
+    resolve_egress_apply_cmd_with(explicit, disable_autoprobe, "nft", Duration::from_secs(3))
+}
+
+/// Outbound-route local addresses (v4/v6) of this node: the proxy refuses to connect to them.
+/// shortcut: behind NAT the real public IP is unknown; the node-visible address is used.
+pub fn detect_host_public() -> Vec<IpAddr> {
+    let mut v = vec![];
+    for (bind, peer) in [("0.0.0.0:0", "8.8.8.8:80"), ("[::]:0", "[2001:4860:4860::8888]:80")] {
+        if let Ok(s) = std::net::UdpSocket::bind(bind) {
+            if s.connect(peer).is_ok() {
+                if let Ok(a) = s.local_addr() {
+                    v.push(a.ip());
+                }
+            }
+        }
+    }
+    v
+}
+
+#[derive(Default)]
+struct St {
+    subnets: BTreeMap<String, (IpAddr, u8)>,
+    last: String,
+    /// `rebuild_from` succeeded: `subnets` mirrors the running containers, so a ruleset rendered from it is safe to apply
+    rebuilt: bool,
+    applier: Option<Arc<dyn Applier>>,
+}
+
+/// What `rebuild` found on a managed container (limits survive a lost limits.json).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub key: String,
+    pub disk_bytes: Option<u64>,
+    pub free: bool,
+}
+
+pub struct Egress {
+    st: tokio::sync::Mutex<St>,
+    pub table: Arc<SandboxTable>,
+    recipe: NodeRecipe,
+    host_public: Arc<RwLock<Vec<IpAddr>>>,
+}
+
+impl Egress {
+    pub fn new(recipe: NodeRecipe, host_public: Arc<RwLock<Vec<IpAddr>>>, applier: Option<Arc<dyn Applier>>) -> Self {
+        let st = St { applier, ..Default::default() };
+        Self { st: tokio::sync::Mutex::new(st), table: Default::default(), recipe, host_public }
+    }
+
+    /// Installs or replaces the applier (used when auto-probing `nft` lazily during `net()`).
+    pub async fn set_applier(&self, applier: Option<Arc<dyn Applier>>) {
+        self.st.lock().await.applier = applier;
+    }
+
+    /// True when an egress applier is currently installed.
+    pub async fn has_applier(&self) -> bool {
+        self.st.lock().await.applier.is_some()
+    }
+
+    /// render + apply under the caller's lock. `force` re-applies even if the text is unchanged.
+    /// Fail-closed for `Direct` sandboxes when no applier is configured; empty / `ProxyAllowlist`-only
+    /// nodes without `nft` remain allowed.
+    async fn push(&self, st: &mut St, force: bool) -> Result<()> {
+        let Some(a) = st.applier.clone() else {
+            if self.table.has_direct() {
+                bail!("egress applier not configured (nft unavailable)");
+            }
+            return Ok(());
+        };
+        let subnets: Vec<_> = st.subnets.values().copied().collect();
+        let text = ruleset(&self.recipe, &self.host_public.read().unwrap().clone(), &subnets);
+        if force || st.last != text {
+            a.apply(&text).await?;
+            st.last = text;
+        }
+        Ok(())
+    }
+
+    /// Re-applies the current ruleset (periodic; recovers flushed rules).
+    pub async fn resync(&self) -> Result<()> {
+        let mut st = self.st.lock().await;
+        self.push(&mut st, true).await
+    }
+
+    /// Startup: re-learn subnets, policies, allowlists, IPs from managed containers (labels `ct.*`), then apply ONCE.
+    /// Any list/inspect failure is an error and nothing is applied (existing kernel rules stay).
+    pub async fn rebuild(&self, lp: &LocalPodman) -> Result<Vec<Found>> {
+        let mut items = vec![];
+        for s in lp.list().await.map_err(|e| anyhow::anyhow!("list: {e}"))? {
+            let v = lp.podman().inspect(&s.id).await.with_context(|| format!("inspect {}", s.key))?;
+            items.push((s.key, v));
+        }
+        self.rebuild_from(items).await
+    }
+
+    /// `items`: (key, podman inspect JSON).
+    pub async fn rebuild_from(&self, items: Vec<(String, serde_json::Value)>) -> Result<Vec<Found>> {
+        let mut st = self.st.lock().await;
+        let mut found = vec![];
+        for (key, v) in items {
+            let l = |k: &str| v.pointer(&format!("/Config/Labels/{k}")).and_then(|x| x.as_str()).map(str::to_string);
+            let direct = l("ct.egress").as_deref() == Some("direct");
+            let policy = if direct { EgressPolicy::Direct } else { EgressPolicy::ProxyAllowlist };
+            let allow: Vec<String> = l("ct.allow").map(|a| a.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+            if let Some(sn) = l("ct.subnet").and_then(|s| parse_subnet(&s)) {
+                st.subnets.insert(key.clone(), sn);
+            }
+            self.table.set(&key, policy, &allow);
+            let net = v.pointer(&format!("/NetworkSettings/Networks/{}/IPAddress", names(&key).0)).and_then(|x| x.as_str());
+            if let Some(ip) = net.and_then(|x| x.parse().ok()) {
+                self.table.bind(&key, ip);
+            }
+            found.push(Found { key, disk_bytes: l("ct.disk").and_then(|d| d.parse().ok()), free: !direct });
+        }
+        self.push(&mut st, true).await?;
+        st.rebuilt = true;
+        Ok(found)
+    }
+}
+
+#[async_trait::async_trait]
+impl Gate for Egress {
+    async fn add(&self, key: &str, subnet: (IpAddr, u8), egress: EgressPolicy, allow: &[String]) -> Result<(), String> {
+        let mut st = self.st.lock().await;
+        st.subnets.insert(key.into(), subnet);
+        self.table.set(key, egress, allow);
+        if let Err(e) = self.push(&mut st, false).await {
+            st.subnets.remove(key);
+            self.table.forget(key);
+            return Err(format!("{e:#}"));
+        }
+        Ok(())
+    }
+    async fn ready(&self, key: &str) -> Result<(), String> {
+        let mut st = self.st.lock().await;
+        if !st.subnets.contains_key(key) {
+            return Err(format!("no egress state for {key} (no ct.subnet label: container predates egress labels, recreate it)"));
+        }
+        self.push(&mut st, true).await.map_err(|e| format!("{e:#}"))
+    }
+    async fn bind(&self, key: &str, ip: IpAddr) {
+        self.table.bind(key, ip);
+    }
+    async fn remove(&self, key: &str) -> Result<(), String> {
+        let mut st = self.st.lock().await;
+        st.subnets.remove(key);
+        self.table.forget(key); // immediately, even if the apply below fails
+        if !st.rebuilt {
+            // state not learned from the containers: the ruleset would miss every other sandbox (fail open)
+            return Err("egress not rebuilt: refusing to apply a ruleset from empty state".into());
+        }
+        self.push(&mut st, false).await.map_err(|e| format!("{e:#}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn sandboxes_reach_only_the_proxy_port() {
+        let mut r = NodeRecipe { proxy_port: 3128, ..Default::default() };
+        r.pkg_cache.enabled = true;
+        let s = ruleset(&r, &[], &[("10.89.7.0".parse().unwrap(), 24)]);
+        let acc = s.find("ip saddr 10.89.7.0/24 tcp dport 3128 accept").expect("accept");
+        let drop = s.rfind("ip saddr 10.89.7.0/24 drop").expect("drop");
+        assert!(acc < drop && s.find("chain input").unwrap() < acc);
+        assert!(s.starts_with("table inet ctnode {}\ndelete table inet ctnode\n"));
+        // cache enabled: 3129 accepted too, still before the drop
+        let acc2 = s.find("ip saddr 10.89.7.0/24 tcp dport 3129 accept").expect("cache accept");
+        assert!(acc2 < drop);
+        // cache disabled: only the proxy port
+        r.pkg_cache.enabled = false;
+        let s = ruleset(&r, &[], &[("10.89.7.0".parse().unwrap(), 24)]);
+        assert!(s.contains("tcp dport 3128 accept") && !s.contains("3129"));
+    }
+
+    #[test]
+    fn table_per_sandbox_allowlist() {
+        let t = SandboxTable::default();
+        t.set("k1", EgressPolicy::ProxyAllowlist, &["pypi.org".into()]);
+        t.set("k2", EgressPolicy::Direct, &["pypi.org".into()]);
+        t.set("k3", EgressPolicy::ProxyAllowlist, &["npmjs.org".into()]);
+        t.bind("k1", "10.89.7.2".parse().unwrap());
+        t.bind("k2", "10.89.8.2".parse().unwrap());
+        t.bind("k3", "10.89.9.2".parse().unwrap());
+        let p = t.source_policy("10.89.7.2".parse().unwrap()).unwrap();
+        assert_eq!(p.key, "k1");
+        assert!(p.allow.allows("pypi.org") && !p.allow.allows("npmjs.org"));
+        assert!(t.source_policy("10.89.9.2".parse().unwrap()).unwrap().allow.allows("npmjs.org"));
+        assert!(!t.source_policy("10.89.8.2".parse().unwrap()).unwrap().allow.allows("pypi.org"));
+        assert!(t.source_policy("10.89.99.9".parse().unwrap()).is_none());
+        t.forget("k1");
+        assert!(t.policy_for("10.89.7.2".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn parse_subnet_masks() {
+        assert_eq!(parse_subnet("10.89.7.5/24"), Some(("10.89.7.0".parse().unwrap(), 24)));
+        assert!(parse_subnet("10.0.0.0/33").is_none() && parse_subnet("x/1").is_none());
+    }
+
+    struct Rec {
+        calls: Mutex<Vec<String>>,
+        delay: bool,
+        fail: bool,
+    }
+    #[async_trait::async_trait]
+    impl Applier for Rec {
+        async fn apply(&self, text: &str) -> Result<()> {
+            if self.delay {
+                // a snapshot without k2 (taken before the second add) lands late: only an unserialized apply can end on it
+                let ms = if text.contains("10.89.2.0") { 10 } else { 150 };
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            if self.fail {
+                bail!("boom");
+            }
+            self.calls.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_adds_final_ruleset_has_both() {
+        let rec = Arc::new(Rec { calls: Default::default(), delay: true, fail: false });
+        let eg = Arc::new(Egress::new(NodeRecipe::default(), Default::default(), Some(rec.clone())));
+        let (a, b) = (eg.clone(), eg.clone());
+        let (r1, r2) = tokio::join!(
+            async move { a.add("k1", ("10.89.1.0".parse().unwrap(), 24), EgressPolicy::Direct, &[]).await },
+            async move { b.add("k2", ("10.89.2.0".parse().unwrap(), 24), EgressPolicy::Direct, &[]).await },
+        );
+        r1.unwrap();
+        r2.unwrap();
+        let last = rec.calls.lock().unwrap().last().cloned().unwrap();
+        assert!(last.contains("10.89.1.0/24") && last.contains("10.89.2.0/24"), "{last}");
+    }
+
+    #[tokio::test]
+    async fn failed_apply_rolls_back_and_remove_forgets_ip() {
+        let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: true });
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), Some(rec));
+        assert!(eg.add("k1", ("10.89.1.0".parse().unwrap(), 24), EgressPolicy::Direct, &[]).await.is_err());
+        assert!(eg.ready("k1").await.is_err(), "no state kept after failed add");
+        eg.table.set("k2", EgressPolicy::Direct, &[]);
+        eg.table.bind("k2", "10.89.2.2".parse().unwrap());
+        assert!(eg.remove("k2").await.is_err());
+        assert!(eg.table.policy_for("10.89.2.2".parse().unwrap()).is_none(), "by_ip cleared although apply failed");
+    }
+
+    #[tokio::test]
+    async fn remove_before_rebuild_never_applies_a_ruleset() {
+        let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: false });
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), Some(rec.clone()));
+        assert!(eg.remove("k1").await.unwrap_err().contains("not rebuilt"));
+        assert!(rec.calls.lock().unwrap().is_empty(), "nothing applied from empty state");
+        eg.rebuild_from(vec![("k1".into(), labelled("10.89.1.0/24"))]).await.unwrap();
+        eg.remove("k1").await.unwrap(); // after a rebuild the normal path applies
+        assert_eq!(rec.calls.lock().unwrap().len(), 2);
+    }
+
+    fn labelled(sub: &str) -> serde_json::Value {
+        serde_json::json!({"Config":{"Labels":{"ct.egress":"direct","ct.disk":"1024","ct.allow":"a.org,b.org","ct.subnet":sub}},
+            "NetworkSettings":{"Networks":{ names("k1").0: {"IPAddress":"10.89.1.2"}}}})
+    }
+
+    #[tokio::test]
+    async fn startup_never_applies_empty_over_running() {
+        let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: false });
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), Some(rec.clone()));
+        let found = eg.rebuild_from(vec![("k1".into(), labelled("10.89.1.0/24"))]).await.unwrap();
+        let calls = rec.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "exactly one apply");
+        assert!(calls[0].contains("10.89.1.0/24"), "first apply already has the running sandbox: {}", calls[0]);
+        assert_eq!((found[0].key.as_str(), found[0].disk_bytes, found[0].free), ("k1", Some(1024), false));
+        // rebuild failure (runtime unreachable): no apply at all
+        let rec2 = Arc::new(Rec { calls: Default::default(), delay: false, fail: false });
+        let eg2 = Egress::new(NodeRecipe::default(), Default::default(), Some(rec2.clone()));
+        let lp = LocalPodman::new("/nonexistent/podman.sock".into(), NodeRecipe::default());
+        assert!(eg2.rebuild(&lp).await.is_err());
+        assert!(rec2.calls.lock().unwrap().is_empty(), "no apply when rebuild fails");
+    }
+
+    #[tokio::test]
+    async fn egress_without_applier_fails_closed() {
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), None);
+        // 0 sandboxes or ProxyAllowlist-only: allowed without nft applier
+        eg.rebuild_from(vec![]).await.expect("empty rebuild_from allowed without applier");
+        eg.add("k-proxy", ("10.89.1.0".parse().unwrap(), 24), EgressPolicy::ProxyAllowlist, &[])
+            .await
+            .expect("ProxyAllowlist add allowed without applier");
+        eg.resync().await.expect("resync with ProxyAllowlist-only allowed without applier");
+
+        // Direct egress sandbox: must fail closed without applier
+        assert!(
+            eg.add("k-direct", ("10.89.2.0".parse().unwrap(), 24), EgressPolicy::Direct, &[]).await.is_err(),
+            "Direct add must fail closed without applier"
+        );
+        let eg_direct = Egress::new(NodeRecipe::default(), Default::default(), None);
+        assert!(
+            eg_direct.rebuild_from(vec![("k1".into(), labelled("10.89.1.0/24"))]).await.is_err(),
+            "rebuild_from with Direct sandbox must fail closed without applier"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_restores_subnet_allowlist_and_limits() {
+        let rec = Arc::new(Rec { calls: Default::default(), delay: false, fail: false });
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), Some(rec));
+        let f = eg.rebuild_from(vec![("k1".into(), labelled("10.89.1.0/24"))]).await.unwrap();
+        assert_eq!((f[0].disk_bytes, f[0].free), (Some(1024), false));
+        eg.ready("k1").await.unwrap(); // subnet known again
+        assert!(eg.ready("nope").await.unwrap_err().contains("ct.subnet"));
+        let p = eg.table.source_policy("10.89.1.2".parse().unwrap()).unwrap();
+        assert_eq!(p.key, "k1");
+    }
+
+    #[cfg(unix)]
+    fn write_fake_bin(name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("ctnode-test-{name}-{}", std::process::id()));
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn resolve_egress_apply_cmd_explicit_and_disabled() {
+        let explicit = Some(vec!["/custom/nft".into(), "-f".into(), "-".into()]);
+        assert_eq!(
+            resolve_egress_apply_cmd_with(explicit.clone(), false, "/nonexistent-nft-bin", Duration::from_secs(1)),
+            explicit
+        );
+        // explicit wins even when disable_autoprobe is true
+        assert_eq!(
+            resolve_egress_apply_cmd_with(explicit.clone(), true, "/nonexistent-nft-bin", Duration::from_secs(1)),
+            explicit
+        );
+        assert_eq!(
+            resolve_egress_apply_cmd_with(None, true, "/nonexistent-nft-bin", Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_egress_apply_cmd_probes_binary() {
+        let ok_bin = write_fake_bin("nft-ok", "#!/bin/sh\nexit 0\n");
+        let fail_bin = write_fake_bin("nft-fail", "#!/bin/sh\necho 'permission denied' >&2\nexit 1\n");
+        let slow_bin = write_fake_bin("nft-slow", "#!/bin/sh\nsleep 5\n");
+
+        let ok_str = ok_bin.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_egress_apply_cmd_with(None, false, &ok_str, Duration::from_secs(2)),
+            Some(vec![ok_str, "-f".into(), "-".into()])
+        );
+        assert_eq!(
+            resolve_egress_apply_cmd_with(None, false, &fail_bin.to_string_lossy(), Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            resolve_egress_apply_cmd_with(None, false, "/nonexistent/ctnode-missing-nft", Duration::from_secs(2)),
+            None
+        );
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            resolve_egress_apply_cmd_with(None, false, &slow_bin.to_string_lossy(), Duration::from_millis(100)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "timeout probe took {:?}", started.elapsed());
+
+        let _ = std::fs::remove_file(ok_bin);
+        let _ = std::fs::remove_file(fail_bin);
+        let _ = std::fs::remove_file(slow_bin);
+    }
+}

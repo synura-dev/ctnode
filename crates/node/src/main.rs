@@ -1,0 +1,602 @@
+//! ctnode: `join --server <url> --token <t> [--name n] [--state dir] [--sock path] [--recipe file]`, then `run`.
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use ctnode::{join, monitor::MonitorCfg, recipe::NodeRecipe, serve::Mode};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "ctnode")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(clap::Args, Clone)]
+struct RunOpts {
+    #[arg(long, default_value = "/var/lib/ctnode")]
+    state: PathBuf,
+    #[arg(long, default_value = "/etc/ctnode/recipe.toml")]
+    recipe: PathBuf,
+    /// podman API socket (inside the node container)
+    #[arg(long, default_value = "/run/podman/podman.sock")]
+    sock: PathBuf,
+    /// connect here instead of creds.server (loopback only, path /node); identity and proof still use creds.server
+    /// (env CTNODE_DIAL when the flag is absent; read by hand, only in a mode with link)
+    #[arg(long)]
+    dial: Option<url::Url>,
+    /// Node roles (comma-separated: compute,storage,edge; default: all)
+    #[arg(long = "role", value_delimiter = ',')]
+    roles: Vec<ctcommon::NodeRole>,
+    /// Node capacity tier: burst | dedicated
+    #[arg(long = "tier", default_value_t = ctcommon::NodeTier::Burst)]
+    tier: ctcommon::NodeTier,
+    /// Sandbox runtime driver: podman | runsc-direct
+    #[arg(long = "driver", default_value_t = ctnode::driver::DriverKind::Podman)]
+    driver: ctnode::driver::DriverKind,
+    /// Node container topology: nested (default) | sibling (host Podman socket)
+    #[arg(long = "topology", env = "CTNODE_TOPOLOGY", default_value_t = ctnode::recipe::Topology::Nested)]
+    topology: ctnode::recipe::Topology,
+    /// Host path corresponding to --state when --topology sibling is used
+    #[arg(long = "host-state-dir", env = "CTNODE_HOST_STATE_DIR")]
+    host_state_dir: Option<PathBuf>,
+    /// Optional directory containing extension manifests (*.toml)
+    #[arg(long = "ext-dir", env = "CTNODE_EXT_DIR")]
+    ext_dir: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Join once with a join token (creds saved 0600 in --state), then run.
+    Join {
+        /// node endpoint base, e.g. https://host/node
+        #[arg(long)]
+        server: url::Url,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        run: RunOpts,
+    },
+    /// HOST, current user: delegate cgroup controllers (one-time sudo if needed). The node container installs gVisor itself.
+    Install {
+        /// Opt-in hard disk cap: preallocated XFS image of this size (e.g. 50G) loop-mounted with prjquota + root quota helper service.
+        /// Alias --disk-size. Re-run with a bigger size to grow the image online; shrinking is not supported.
+        #[arg(long, visible_alias = "disk-size", value_name = "SIZE")]
+        disk_quota: Option<String>,
+        /// Path of the XFS image file (default /var/lib/ctmgr/disk.img).
+        #[arg(long)]
+        disk_image: Option<PathBuf>,
+        /// Where the image is loop-mounted (default /var/lib/ctmgr/disk).
+        #[arg(long)]
+        disk_mount: Option<PathBuf>,
+        /// directory under the mount given to the node user (helper --root)
+        #[arg(long)]
+        disk_subdir: Option<String>,
+        /// Opt-in host RAM optimisation: none (default) | zram | zswap | both. Installs only what is not already present; `uninstall` removes only what ctnode installed. Sandbox swap is unchanged.
+        #[arg(long, default_value = "none")]
+        mem: ctnode::hostmem::Mem,
+        /// zram size: percent of RAM or absolute (e.g. 4G)
+        #[arg(long, default_value = "50%")]
+        zram_size: String,
+        /// Print the --mem plan and script, change nothing (skips delegation/disk steps too)
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// HOST: remove the delegate drop-in (and disk-quota units) created by `install`; prints how to remove the node container/unit/volume.
+    Uninstall {
+        /// also delete the disk image (default: keep it)
+        #[arg(long)]
+        purge_data: bool,
+    },
+    /// ROOT service (started by `install --disk-quota`): sets XFS project quotas for the rootless node over a Unix socket.
+    QuotaHelper {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long, default_value = ctnode::quota_helper::DEFAULT_SOCKET)]
+        socket: PathBuf,
+        /// group (name or gid) allowed to use the socket
+        #[arg(long)]
+        group: Option<String>,
+        /// only this uid (the node user) may use the socket; required: the helper never runs without the peer check
+        #[arg(long)]
+        allow_uid: u32,
+    },
+    /// gVisor runtime management.
+    Gvisor {
+        #[command(subcommand)]
+        cmd: GvisorCmd,
+    },
+    /// MCP access tokens (<state>/mcp-tokens.json).
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
+    /// Probe gVisor readiness (no server connection): prints codes + fix hints, exit 0 ok / 1 not ready.
+    Doctor {
+        #[command(flatten)]
+        run: RunOpts,
+    },
+    /// Copy this binary + ctnode.sha256 into <dir>.
+    Export { dir: std::path::PathBuf },
+    /// Self-update this binary from a minisign-verified URL.
+    Update {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        sig_url: String,
+        #[arg(long)]
+        pubkey: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run with saved creds (= `serve --mode link`).
+    Run {
+        #[command(flatten)]
+        run: RunOpts,
+    },
+    /// Local sandboxes: through the daemon socket if one runs; without one only ls|inspect|logs|stats work (one direct op under the state lock).
+    #[command(after_help = "Exit codes: exec returns the command's own code (124 = timed out); 2 = usage / refused (no daemon); 125 = ctnode tool error.")]
+    Sb {
+        #[command(subcommand)]
+        cmd: ctnode::oneshot::SbCmd,
+        #[command(flatten)]
+        run: RunOpts,
+    },
+    /// Daemon: run the frontends chosen by --mode over one shared core.
+    Serve {
+        /// cli | mcp | link, comma separated (default cli)
+        #[arg(long, env = "CTNODE_MODE", value_delimiter = ',', default_value = "cli")]
+        mode: Vec<Mode>,
+        /// mcp only; loopback only
+        #[arg(long)]
+        mcp_addr: Option<std::net::SocketAddr>,
+        /// link only: join this server first (needs --token); without it the saved creds are used
+        #[arg(long)]
+        link_url: Option<url::Url>,
+        /// link only: join token for --link-url
+        #[arg(long)]
+        token: Option<String>,
+        /// link only: node name for the first join
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        run: RunOpts,
+    },
+}
+
+/// What a daemon invocation (`serve`, `run`, `join`) resolves to.
+#[derive(Debug, PartialEq)]
+struct Plan {
+    modes: Vec<Mode>,
+    mcp_addr: std::net::SocketAddr,
+    join: Option<(url::Url, String)>,
+    name: Option<String>,
+}
+
+fn validate_serve(mode: Vec<Mode>, mcp_addr: Option<std::net::SocketAddr>, link_url: Option<url::Url>, token: Option<String>, name: Option<String>) -> Result<Plan> {
+    for (i, m) in mode.iter().enumerate() {
+        if mode[..i].contains(m) {
+            anyhow::bail!("--mode: {m:?} given twice");
+        }
+    }
+    let (mcp, link) = (mode.contains(&Mode::Mcp), mode.contains(&Mode::Link));
+    if mcp_addr.is_some() && !mcp {
+        anyhow::bail!("--mcp-addr needs --mode mcp");
+    }
+    if (link_url.is_some() || token.is_some() || name.is_some()) && !link {
+        anyhow::bail!("--link-url/--token/--name need --mode link");
+    }
+    ctnode::serve::check_modes(&mode)?; // before any join: a refused combination must not spend the join token
+    let mcp_addr = mcp_addr.unwrap_or_else(|| ctnode::serve::DEFAULT_MCP_ADDR.parse().unwrap());
+    if mcp && !mcp_addr.ip().is_loopback() {
+        anyhow::bail!("--mcp-addr {mcp_addr}: loopback only");
+    }
+    let join = match (link_url, token) {
+        (Some(u), Some(t)) => Some((u, t)),
+        (None, None) => None,
+        _ => anyhow::bail!("--link-url and --token go together"),
+    };
+    Ok(Plan { modes: mode, mcp_addr, join, name })
+}
+
+/// `serve`/`run`/`join` -> Plan + run opts; None for the other subcommands.
+fn plan_of(cmd: Cmd) -> Option<Result<(Plan, RunOpts)>> {
+    Some(match cmd {
+        Cmd::Serve { mode, mcp_addr, link_url, token, name, run } => {
+            if run.dial.is_some() && !mode.contains(&Mode::Link) {
+                return Some(Err(anyhow::anyhow!("--dial needs --mode link")));
+            }
+            validate_serve(mode, mcp_addr, link_url, token, name).map(|p| (p, run))
+        }
+        Cmd::Run { run } => validate_serve(vec![Mode::Link], None, None, None, None).map(|p| (p, run)),
+        Cmd::Join { server, token, name, run } => validate_serve(vec![Mode::Link], None, Some(server), Some(token), name).map(|p| (p, run)),
+        _ => return None,
+    })
+}
+
+#[derive(Subcommand)]
+enum GvisorCmd {
+    /// Extract the embedded runsc into <state>/gvisor/<ver>/ and register the podman runtime.
+    Install {
+        #[arg(long, default_value = "/var/lib/ctnode")]
+        state: PathBuf,
+        #[arg(long, default_value = ctnode::gvisor::DEFAULT_DROPIN)]
+        dropin: PathBuf,
+        #[arg(long, default_value = "auto")]
+        platform: String,
+        #[arg(long, default_value = "none")]
+        overlay2: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Create a token; printed once on stdout.
+    New {
+        #[arg(long, default_value = "/var/lib/ctnode")]
+        state: PathBuf,
+    },
+    List {
+        #[arg(long, default_value = "/var/lib/ctnode")]
+        state: PathBuf,
+    },
+    Revoke {
+        id: String,
+        #[arg(long, default_value = "/var/lib/ctnode")]
+        state: PathBuf,
+    },
+}
+
+async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
+    let mut recipe: NodeRecipe = match std::fs::read_to_string(&o.recipe) {
+        Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", o.recipe.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NodeRecipe::default(),
+        Err(e) => return Err(e.into()),
+    };
+    recipe.validate().map_err(|e| anyhow::anyhow!("recipe {}: {e}", o.recipe.display()))?;
+    if std::env::var("CTNODE_ALLOW_CRUN").as_deref() == Ok("1") {
+        tracing::warn!("CTNODE_ALLOW_CRUN=1: tenant sandboxes may run WITHOUT gVisor (tests only)");
+        recipe.allow_crun_for_tests = true;
+    }
+    if recipe.oci_runtime.is_some() && !recipe.allow_crun_for_tests {
+        // warn, not error: keeps old recipes booting; tenants always get ct-runsc regardless
+        tracing::warn!("recipe oci_runtime is ignored: tenant sandboxes always use ct-runsc");
+    }
+    let dial = match o.dial.clone() {
+        Some(d) => Some(d),
+        None if plan.modes.contains(&Mode::Link) => join::dial_from_env(std::env::var("CTNODE_DIAL").ok())?,
+        None => None, // no link: CTNODE_DIAL is ignored (not parsed, not logged)
+    };
+    if let Some(d) = &dial {
+        join::check_dial(d)?;
+        tracing::info!("dialing {} instead of creds.server (identity unchanged)", join::dial_display(d));
+    }
+    let cfg = ctnode::agent::AgentCfg { creds, recipe, sock: o.sock, dial, monitor: {
+        // CT_MONITOR_INTERVAL_SECS: disk monitor period (default 10s, min 1s)
+        let mut m = MonitorCfg::default();
+        if let Ok(v) = std::env::var("CT_MONITOR_INTERVAL_SECS") {
+            match v.parse::<u64>() {
+                Ok(s) => m.interval = std::time::Duration::from_secs(s.max(1)),
+                Err(e) => tracing::warn!("CT_MONITOR_INTERVAL_SECS={v:?} ignored ({e}); using {:?}", m.interval),
+            }
+        }
+        if let Some(n) = std::env::var("CT_MONITOR_MEASURE_FAILS").ok().and_then(|v| v.parse::<u32>().ok()) {
+            m.measure_fails_stop = n.max(1);
+        }
+        m
+    }, state_dir: o.state, roles: o.roles, tier: o.tier, driver: o.driver, topology: o.topology, host_state_dir: o.host_state_dir, ext_dir: o.ext_dir };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let s2 = stop.clone();
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (mut t, mut i) = (signal(SignalKind::terminate()).expect("sigterm"), signal(SignalKind::interrupt()).expect("sigint"));
+        tokio::select! { _ = t.recv() => {}, _ = i.recv() => {} }
+        s2.cancel();
+    });
+    ctnode::serve::serve(cfg, &plan.modes, plan.mcp_addr, stop).await
+}
+
+/// Lock first (before `join` writes creds), then creds, then the frontends.
+async fn daemon(plan: Plan, run: RunOpts) -> Result<()> {
+    let link = plan.modes.contains(&Mode::Link);
+    let (_lock, creds) = match (&plan.join, link) {
+        (Some((server, token)), true) => {
+            let name = plan.name.clone().unwrap_or_else(|| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "node".into()));
+            let (l, c) = join_locked(server, token, &name, &run.state).await?;
+            eprintln!("joined as {}", c.node_id);
+            (l, c)
+        }
+        _ => {
+            let l = ctnode::lock::StateLock::acquire(&run.state)?; // held for the daemon's lifetime
+            // shortcut: without link the creds are never read; a placeholder fills the slot (AgentCfg.creds is not optional)
+            let c = if link { join::NodeCreds::load(&run.state)? } else { placeholder_creds() };
+            (l, c)
+        }
+    };
+    start(run, creds, plan).await
+}
+
+fn placeholder_creds() -> join::NodeCreds {
+    join::NodeCreds { server: "http://127.0.0.1:1/node".parse().unwrap(), node_id: String::new(), node_token: String::new(), server_secret: String::new() }
+}
+
+fn main() -> Result<()> {
+    // multicall: podman runs the runtime as `<state>/gvisor/<ver>/runsc-ct` (symlink to ctnode).
+    // Sync, before any tokio runtime exists, so exec happens in a plain single-threaded process.
+    if std::env::args().next().is_some_and(|a| ctnode::gvisor::wrap::is_wrapper(&a)) {
+        eprintln!("runsc-ct: {:#}", ctnode::gvisor::wrap::exec_wrapper());
+        std::process::exit(1);
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(amain())
+}
+
+async fn amain() -> Result<()> {
+    let _ =rustls::crypto::ring::default_provider().install_default();
+    let cmd = Cli::parse().cmd;
+    if matches!(cmd, Cmd::Join { .. } | Cmd::Run { .. } | Cmd::Serve { .. }) {
+        let (plan, run) = plan_of(cmd).expect("daemon cmd").unwrap_or_else(|e| {
+            eprintln!("error: {e:#}");
+            std::process::exit(2)
+        });
+        return daemon(plan, run).await;
+    }
+    match cmd {
+        Cmd::Gvisor { cmd: GvisorCmd::Install { state, dropin, platform, overlay2 } } => {
+            let d = ctnode::gvisor::install(&state, &dropin, &platform, &overlay2)?;
+            eprintln!("gvisor installed at {}", d.display());
+            Ok(())
+        }
+        Cmd::QuotaHelper { root, socket, group, allow_uid } => ctnode::quota_helper::serve(root, socket, group, allow_uid, std::sync::Arc::new(ctnode::quota_helper::SysOps)).await,
+        Cmd::Install { disk_quota, disk_image, disk_mount, disk_subdir, mem, zram_size, dry_run } => {
+            use ctnode::install as i;
+            if dry_run {
+                i::check_host(i::in_container())?;
+                ctnode::hostmem::install(mem, &ctnode::hostmem::Roots::real(), &zram_size, true, &i::SudoRunner)?;
+                return Ok(());
+            }
+            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            let p = i::Paths::for_uid(uid);
+            let d = i::install(&p, &i::SudoRunner, i::in_container())?;
+            if d == i::Delegation::PendingLogin {
+                eprintln!("{}", i::pending_hint(p.uid));
+            }
+            eprintln!("cgroup delegation: {d:?}");
+            if let Some(sz) = disk_quota {
+                let mut o = i::DiskOpts::new(i::parse_size(&sz)?, uid, gid);
+                if let Some(v) = disk_image { o.image = v }
+                if let Some(v) = disk_mount { o.mountpoint = v }
+                if let Some(v) = disk_subdir { o.subdir = v }
+                i::prepare_disk(&mut o, i::in_container())?;
+                i::install_disk(&o, std::path::Path::new(i::UNIT_DIR), &std::env::current_exe()?, &i::SudoRunner, i::in_container())?;
+                eprintln!("disk quota: node storage root {} (socket {}); podman storage is NOT moved here", o.root().display(), o.socket.display());
+            }
+            ctnode::hostmem::install(mem, &ctnode::hostmem::Roots::real(), &zram_size, false, &i::SudoRunner)?;
+            eprintln!("{}", i::NEXT_STEP);
+            Ok(())
+        }
+        Cmd::Export { dir } => {
+            let p = ctnode::export::export(&dir)?;
+            eprintln!("exported {}", p.display());
+            Ok(())
+        }
+        Cmd::Update { url, sig_url, pubkey, dry_run } => {
+            let target_path = std::env::current_exe().context("resolve current_exe")?;
+            let spec = ctnode::updater::UpdateSpec {
+                binary_url: url,
+                sig_url,
+                pubkey,
+                target_path,
+                dry_run,
+            };
+            match ctnode::updater::fetch_and_update(&spec).await? {
+                ctnode::updater::UpdateOutcome::VerifiedDryRun { sha256 } => {
+                    eprintln!("dry-run verified (sha256: {sha256})");
+                }
+                ctnode::updater::UpdateOutcome::Updated { target, backup, sha256 } => {
+                    eprintln!("updated {} (sha256: {sha256}, backup: {:?})", target.display(), backup);
+                }
+            }
+            Ok(())
+        }
+        Cmd::Uninstall { purge_data } => {
+            use ctnode::install as i;
+            let p = i::Paths::for_uid(unsafe { libc::getuid() });
+            let removed = i::uninstall(&p, &i::SudoRunner, i::in_container())?;
+            // the options `install` recorded (custom --disk-mount/--disk-image/...); defaults when there is no record
+            let o = i::load_disk_opts(std::path::Path::new(i::DISK_CONF)).unwrap_or_else(|| i::DiskOpts::new(0, 0, 0));
+            let disk = i::uninstall_disk(&o, std::path::Path::new(i::UNIT_DIR), purge_data, &i::SudoRunner, i::in_container())?;
+            let mem = ctnode::hostmem::uninstall(&ctnode::hostmem::Roots::real(), &i::SudoRunner)?;
+            if !mem.is_empty() {
+                eprintln!("removed host memory units: {}", mem.join(" "));
+            }
+            eprintln!("{}{}\n{}", if removed { "removed delegate drop-in" } else { "no delegate drop-in" }, if disk { "; removed disk-quota units" } else { "" }, i::PURGE_HINT);
+            Ok(())
+        }
+        Cmd::Mcp { cmd: McpCmd::Token { cmd } } => {
+            use ctnode::mcp_token as t;
+            match cmd {
+                TokenCmd::New { state } => {
+                    let (id, tok) = t::new(&state)?;
+                    eprintln!("token id {id} (shown once):");
+                    println!("{tok}");
+                }
+                TokenCmd::List { state } => {
+                    for (id, created) in t::list(&state)? {
+                        println!("{id}\t{created}");
+                    }
+                }
+                TokenCmd::Revoke { id, state } => {
+                    if !t::revoke(&state, &id)? {
+                        anyhow::bail!("no such token id: {id}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        Cmd::Doctor { run } => {
+            // exit 2 = the doctor itself could not run (unreadable/invalid recipe); 1 = not ready
+            let recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
+                Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NodeRecipe::default()),
+                Err(e) => Err(anyhow::Error::from(e).context(format!("read {}", run.recipe.display()))),
+            }
+            .unwrap_or_else(|e| {
+                eprintln!("doctor: {e:#}");
+                std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
+            });
+            let view = std::sync::Arc::new(ctnode::gvisor::probe::HostView::new(run.state.clone(), recipe.gvisor.clone()));
+            let canary = ctnode::local::PodmanCanary::new(run.sock.clone(), &recipe);
+            canary.cleanup_stale().await;
+            let res = ctnode::gvisor::probe::probe(view, &canary, &recipe.gvisor).await;
+            let (text, code) = ctnode::gvisor::probe::doctor_report(&res);
+            print!("{text}");
+            std::process::exit(code);
+        }
+        Cmd::Sb { cmd, run } => {
+            if run.dial.is_some() {
+                eprintln!("error: --dial needs --mode link");
+                std::process::exit(2);
+            }
+            let recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
+                Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => NodeRecipe::default(),
+                Err(e) => return Err(e.into()),
+            };
+            // shortcut: creds are never read by a one-shot (placeholder, as in `daemon` without link); --dial is ignored
+            let cfg = ctnode::agent::AgentCfg { creds: placeholder_creds(), recipe, sock: run.sock, dial: None, monitor: MonitorCfg::default(), state_dir: run.state, roles: run.roles, tier: run.tier, driver: run.driver, topology: run.topology, host_state_dir: run.host_state_dir, ext_dir: run.ext_dir };
+            let code = ctnode::oneshot::run(cfg, cmd).await.unwrap_or_else(|e| {
+                eprintln!("error: {e:#}");
+                ctnode::oneshot::TOOL_ERR
+            });
+            std::process::exit(code);
+        }
+        Cmd::Join { .. } | Cmd::Run { .. } | Cmd::Serve { .. } => unreachable!("handled above"),
+    }
+}
+
+/// Take the state-dir lock BEFORE `join` writes creds.
+async fn join_locked(server: &url::Url, token: &str, name: &str, state: &std::path::Path) -> Result<(ctnode::lock::StateLock, join::NodeCreds)> {
+    let lock = ctnode::lock::StateLock::acquire(state)?;
+    let creds = join::join(server, token, name, state).await?;
+    Ok((lock, creds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn join_fails_on_held_lock_before_writing_creds() {
+        let d = tempfile::tempdir().unwrap();
+        let _held = ctnode::lock::StateLock::acquire(d.path()).unwrap();
+        let url: url::Url = "https://127.0.0.1:1".parse().unwrap();
+        let e = join_locked(&url, "t", "n", d.path()).await.unwrap_err();
+        assert!(e.to_string().contains("another ctnode"), "{e}");
+        assert!(!d.path().join("creds.json").exists());
+    }
+
+    // CTNODE_MODE is process-global: every parse holds this lock, mode_env sets the var under it
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn plan(args: &[&str]) -> Result<Plan> {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        plan_nolock(args)
+    }
+
+    fn plan_nolock(args: &[&str]) -> Result<Plan> {
+        let mut v = vec!["ctnode"];
+        v.extend_from_slice(args);
+        plan_of(Cli::try_parse_from(v)?.cmd).expect("daemon cmd").map(|(p, _)| p)
+    }
+
+    #[test]
+    fn serve_default_is_cli() {
+        let p = plan(&["serve"]).unwrap();
+        assert_eq!(p.modes, [Mode::Cli]);
+        assert_eq!(p.mcp_addr.to_string(), "127.0.0.1:7801");
+        assert_eq!(plan(&["serve", "--mode", "mcp"]).unwrap().modes, [Mode::Mcp]);
+        assert_eq!(plan(&["serve", "--mode", "cli,mcp"]).unwrap().modes, [Mode::Cli, Mode::Mcp]);
+        assert_eq!(plan(&["serve", "--mode", "mcp", "--mcp-addr", "127.0.0.1:9"]).unwrap().mcp_addr.port(), 9);
+        let p = plan(&["serve", "--mode", "link", "--link-url", "https://h/node", "--token", "t"]).unwrap();
+        assert_eq!(p.join.unwrap().1, "t");
+    }
+
+    #[test]
+    fn serve_rejects_bad_combos() {
+        assert!(plan(&["serve", "--mcp-addr", "127.0.0.1:9"]).is_err(), "mcp-addr without mcp");
+        assert!(plan(&["serve", "--mode", "cli,link", "--mcp-addr", "127.0.0.1:9"]).is_err());
+        assert!(plan(&["serve", "--mode", "bogus"]).is_err(), "unknown mode");
+        assert!(plan(&["serve", "--mode", "cli,cli"]).is_err(), "duplicate mode");
+        assert!(plan(&["serve", "--mode", "mcp", "--mcp-addr", "0.0.0.0:7801"]).is_err(), "non-loopback");
+        assert!(plan(&["serve", "--mode", "cli,link"]).is_err(), "link with cli blocked (live capacity updates)");
+        assert!(plan(&["serve", "--mode", "mcp,link"]).is_err(), "link with mcp blocked (live capacity updates)");
+        assert!(plan(&["serve", "--mode", "cli", "--dial", "http://127.0.0.1:1/node"]).is_err(), "dial without link");
+        assert!(plan(&["serve", "--mode", "link", "--dial", "http://127.0.0.1:1/node"]).is_ok());
+        assert!(plan(&["serve", "--mode", "cli", "--token", "t"]).is_err(), "token without link");
+        assert!(plan(&["serve", "--mode", "link", "--link-url", "https://h/node"]).is_err(), "url without token");
+    }
+
+    #[test]
+    fn run_and_join_map_to_link() {
+        let p = plan(&["run"]).unwrap();
+        assert_eq!((p.modes, p.join), (vec![Mode::Link], None));
+        let p = plan(&["join", "--server", "https://h/node", "--token", "t", "--name", "n"]).unwrap();
+        let (u, t) = p.join.unwrap();
+        assert_eq!((p.modes, u.as_str(), t.as_str(), p.name.as_deref()), (vec![Mode::Link], "https://h/node", "t", Some("n")));
+    }
+
+    // the only test that touches CTNODE_MODE (process-global): set, parse, unset
+    #[test]
+    fn mode_env() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("CTNODE_MODE", "cli,mcp");
+        let a = plan_nolock(&["serve"]);
+        let b = plan_nolock(&["serve", "--mode", "cli"]);
+        std::env::remove_var("CTNODE_MODE");
+        assert_eq!(a.unwrap().modes, [Mode::Cli, Mode::Mcp]);
+        assert_eq!(b.unwrap().modes, [Mode::Cli], "flag beats env");
+    }
+
+    #[test]
+    fn quota_helper_requires_allow_uid() {
+        assert!(Cli::try_parse_from(["ctnode", "quota-helper", "--root", "/r"]).is_err(), "no --allow-uid: must not parse");
+        assert!(Cli::try_parse_from(["ctnode", "quota-helper", "--root", "/r", "--allow-uid", "1000"]).is_ok());
+    }
+
+    #[test]
+    fn install_mem_flag() {
+        assert!(Cli::try_parse_from(["ctnode", "install", "--mem", "both", "--zram-size", "25%", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["ctnode", "install", "--mem", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn run_opts_topology_and_ext_dir_flags() {
+        let cli = Cli::try_parse_from([
+            "ctnode",
+            "run",
+            "--topology",
+            "sibling",
+            "--host-state-dir",
+            "/host/state",
+            "--ext-dir",
+            "/etc/ctnode/ext.d",
+        ])
+        .unwrap();
+        let (_, run) = plan_of(cli.cmd).unwrap().unwrap();
+        assert_eq!(run.topology, ctnode::recipe::Topology::Sibling);
+        assert_eq!(run.host_state_dir, Some(PathBuf::from("/host/state")));
+        assert_eq!(run.ext_dir, Some(PathBuf::from("/etc/ctnode/ext.d")));
+
+        assert!(Cli::try_parse_from(["ctnode", "run", "--topology", "bogus"]).is_err());
+    }
+}

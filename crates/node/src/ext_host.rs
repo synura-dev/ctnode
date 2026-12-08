@@ -1,0 +1,1058 @@
+//! Signed extension host (`AppRunner` over Unix domain socket).
+//!
+//! Security model (fail-closed):
+//! - Extension name is strictly validated (`[a-zA-Z0-9][a-zA-Z0-9_-]*`, no path traversal).
+//! - Binary/script is opened once with `O_NOFOLLOW`, verified in-memory via `minisign`,
+//!   and executed from `/proc/self/fd/<fd>` to eliminate TOCTOU races.
+//! - Child process is spawned with `env_clear()`, only `CTNODE_EXT_SOCK` set, and
+//!   mandatory `RLIMIT_AS` + `RLIMIT_CPU` applied via `setrlimit` in `pre_exec` (fail-closed).
+//! - Unix socket peer credentials (`uid` + `pid`) are verified on every connection.
+//! - All IPC calls enforce `max_body_bytes` and `timeout_ms`; child crashes return
+//!   `AppError::Unavailable` without panicking or bringing down the node.
+
+use ctcommon::app_runner::{AppError, AppLimits, AppRequest, AppResponse, AppRunner};
+use minisign_verify::{PublicKey, Signature};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+const MAX_NAME_LEN: usize = 64;
+const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_SIG_BYTES: u64 = 4096;
+const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 2_000;
+const HEALTH_CONNECT_TIMEOUT_MS: u64 = 500;
+
+/// Specification for launching a signed extension process.
+#[derive(Clone, Debug)]
+pub struct ExtensionSpec {
+    pub name: String,
+    pub binary_path: PathBuf,
+    pub sig_path: PathBuf,
+    pub pubkey: String,
+    pub socket_path: PathBuf,
+    pub limits: AppLimits,
+    pub startup_timeout_ms: u64,
+}
+
+/// Validate extension name: `[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`, no path traversal.
+pub fn validate_extension_name(name: &str) -> Result<(), AppError> {
+    if name.is_empty() || name.len() > MAX_NAME_LEN {
+        return Err(AppError::Protocol(format!(
+            "invalid extension name length: {}",
+            name.len()
+        )));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(AppError::Protocol(
+            "extension name must start with ASCII alphanumeric".into(),
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err(AppError::Protocol(
+            "extension name may only contain [a-zA-Z0-9_-]".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate resource limits fail-closed: `mem_mb` and `cpu_secs` must be non-zero
+/// and strictly below `RLIM_INFINITY`.
+fn validate_rlimits(limits: &AppLimits) -> Result<(libc::rlim_t, libc::rlim_t), AppError> {
+    if limits.mem_mb == 0 {
+        return Err(AppError::ResourceLimit("mem_mb must be > 0".into()));
+    }
+    if limits.cpu_secs == 0 {
+        return Err(AppError::ResourceLimit("cpu_secs must be > 0".into()));
+    }
+    let mem_bytes = limits
+        .mem_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| AppError::ResourceLimit("mem_mb overflow".into()))?;
+    let mem_rlim = libc::rlim_t::try_from(mem_bytes)
+        .map_err(|_| AppError::ResourceLimit("mem_mb exceeds rlim_t".into()))?;
+    if mem_rlim >= libc::RLIM_INFINITY {
+        return Err(AppError::ResourceLimit(
+            "mem_mb must be < RLIM_INFINITY".into(),
+        ));
+    }
+    let cpu_rlim = libc::rlim_t::try_from(limits.cpu_secs)
+        .map_err(|_| AppError::ResourceLimit("cpu_secs exceeds rlim_t".into()))?;
+    if cpu_rlim >= libc::RLIM_INFINITY {
+        return Err(AppError::ResourceLimit(
+            "cpu_secs must be < RLIM_INFINITY".into(),
+        ));
+    }
+    Ok((mem_rlim, cpu_rlim))
+}
+
+/// Open `binary_path` without following symlinks, check it is a regular file within size cap,
+/// and read its bytes from the same open descriptor.
+fn open_and_read_binary(binary_path: &Path) -> Result<(File, Vec<u8>), AppError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(binary_path)
+        .map_err(|e| AppError::SignatureInvalid(format!("open binary failed: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| AppError::SignatureInvalid(format!("stat binary failed: {e}")))?;
+    if !meta.is_file() {
+        return Err(AppError::SignatureInvalid(
+            "extension binary must be a regular file".into(),
+        ));
+    }
+    if meta.len() > MAX_BINARY_BYTES {
+        return Err(AppError::ResourceLimit(format!(
+            "extension binary {} exceeds max {} bytes",
+            meta.len(),
+            MAX_BINARY_BYTES
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.by_ref()
+        .take(MAX_BINARY_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| AppError::SignatureInvalid(format!("read binary failed: {e}")))?;
+    if bytes.len() as u64 > MAX_BINARY_BYTES {
+        return Err(AppError::ResourceLimit(format!(
+            "extension binary exceeds max {MAX_BINARY_BYTES} bytes"
+        )));
+    }
+    Ok((file, bytes))
+}
+
+/// Verify a `minisign` signature over in-memory `binary` bytes using `sig_path` and base64 `pubkey`.
+pub fn verify_bytes_signature(
+    binary: &[u8],
+    sig_path: &Path,
+    pubkey: &str,
+) -> Result<(), AppError> {
+    let mut sig_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(sig_path)
+        .map_err(|e| AppError::SignatureInvalid(format!("open signature failed: {e}")))?;
+    let meta = sig_file
+        .metadata()
+        .map_err(|e| AppError::SignatureInvalid(format!("stat signature failed: {e}")))?;
+    if !meta.is_file() {
+        return Err(AppError::SignatureInvalid(
+            "signature must be a regular file".into(),
+        ));
+    }
+    if meta.len() > MAX_SIG_BYTES {
+        return Err(AppError::SignatureInvalid(format!(
+            "signature file {} exceeds max {MAX_SIG_BYTES} bytes",
+            meta.len()
+        )));
+    }
+    let mut sig_bytes = Vec::with_capacity(meta.len() as usize);
+    sig_file
+        .by_ref()
+        .take(MAX_SIG_BYTES.saturating_add(1))
+        .read_to_end(&mut sig_bytes)
+        .map_err(|e| AppError::SignatureInvalid(format!("read signature failed: {e}")))?;
+    if sig_bytes.len() as u64 > MAX_SIG_BYTES {
+        return Err(AppError::SignatureInvalid(format!(
+            "signature exceeds max {MAX_SIG_BYTES} bytes"
+        )));
+    }
+    let sig_str = String::from_utf8(sig_bytes)
+        .map_err(|e| AppError::SignatureInvalid(format!("signature not utf-8: {e}")))?;
+    let pk = PublicKey::from_base64(pubkey.trim())
+        .map_err(|e| AppError::SignatureInvalid(format!("invalid public key: {e}")))?;
+    let sig = Signature::decode(&sig_str)
+        .map_err(|e| AppError::SignatureInvalid(format!("invalid signature format: {e}")))?;
+    pk.verify(binary, &sig, false)
+        .map_err(|e| AppError::SignatureInvalid(format!("signature verification failed: {e}")))?;
+    Ok(())
+}
+
+/// Verify a `minisign` signature for `binary_path` using `sig_path` and base64 `pubkey`.
+/// Fail-closed on missing files, symlinks, malformed key/signature, or verification mismatch.
+pub fn verify_extension_signature(
+    binary_path: &Path,
+    sig_path: &Path,
+    pubkey: &str,
+) -> Result<(), AppError> {
+    let (_file, binary) = open_and_read_binary(binary_path)?;
+    verify_bytes_signature(&binary, sig_path, pubkey)
+}
+
+fn verify_peer_cred(stream: &UnixStream, expected_pid: u32) -> Result<(), AppError> {
+    let cred = stream
+        .peer_cred()
+        .map_err(|e| AppError::Unavailable(format!("peer_cred failed: {e}")))?;
+    let expected_uid = unsafe { libc::geteuid() };
+    if cred.uid() != expected_uid {
+        return Err(AppError::Unavailable(format!(
+            "peer uid mismatch: got {}, expected {expected_uid}",
+            cred.uid()
+        )));
+    }
+    if cred.pid() != Some(expected_pid as i32) {
+        return Err(AppError::Unavailable(format!(
+            "peer pid mismatch: got {:?}, expected {expected_pid}",
+            cred.pid()
+        )));
+    }
+    Ok(())
+}
+
+/// Extension host running a signed child process communicating over a Unix domain socket.
+pub struct UnixSocketAppRunner {
+    name: String,
+    socket_path: PathBuf,
+    limits: AppLimits,
+    child_pid: u32,
+    child: Mutex<Option<Child>>,
+}
+
+pub type ExtensionHost = UnixSocketAppRunner;
+
+/// Read-only bind mount contributed by an extension to tenant sandboxes.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionMount {
+    pub source: PathBuf,
+    pub destination: String,
+}
+
+/// Declarative TOML manifest for an extension in `--ext-dir`.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionManifest {
+    pub name: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub ro_mounts: Vec<ExtensionMount>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub binary: Option<PathBuf>,
+    pub sig: Option<PathBuf>,
+    pub pubkey: Option<String>,
+    pub limits: Option<AppLimits>,
+    pub startup_timeout_ms: Option<u64>,
+}
+
+/// Validated extension metadata loaded from `--ext-dir`.
+#[derive(Clone, Debug)]
+pub struct LoadedExtension {
+    pub name: String,
+    pub features: Vec<String>,
+    pub ro_mounts: Vec<ExtensionMount>,
+    pub env: BTreeMap<String, String>,
+    pub binary_path: Option<PathBuf>,
+    pub sig_path: Option<PathBuf>,
+    pub pubkey: Option<String>,
+    pub limits: AppLimits,
+    pub startup_timeout_ms: u64,
+}
+
+impl LoadedExtension {
+    /// Build an `ExtensionSpec` for launching this extension via `ExtensionHost::start`, if it has a signed binary.
+    pub fn to_spec(&self, socket_dir: &Path) -> Option<ExtensionSpec> {
+        Some(ExtensionSpec {
+            name: self.name.clone(),
+            binary_path: self.binary_path.clone()?,
+            sig_path: self.sig_path.clone()?,
+            pubkey: self.pubkey.clone()?,
+            socket_path: socket_dir.join(format!("ext-{}.sock", self.name)),
+            limits: self.limits.clone(),
+            startup_timeout_ms: self.startup_timeout_ms,
+        })
+    }
+}
+
+/// Registry of extensions discovered in `--ext-dir`.
+#[derive(Clone, Debug, Default)]
+pub struct ExtensionRegistry {
+    extensions: Vec<LoadedExtension>,
+}
+
+impl ExtensionRegistry {
+    pub fn is_empty(&self) -> bool {
+        self.extensions.is_empty()
+    }
+
+    pub fn extensions(&self) -> &[LoadedExtension] {
+        &self.extensions
+    }
+
+    /// Scan `dir` for `*.toml` extension manifests, validate names/mounts, and verify minisign signatures
+    /// (fail-closed) for any extension declaring a binary.
+    pub fn load_dir(dir: &Path) -> Result<Self, AppError> {
+        let rd = std::fs::read_dir(dir)
+            .map_err(|e| AppError::Io(format!("read ext-dir {}: {e}", dir.display())))?;
+        let mut paths: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml") && p.is_file())
+            .collect();
+        paths.sort();
+
+        let mut extensions = Vec::with_capacity(paths.len());
+        let mut seen_names = HashSet::new();
+        let mut seen_dests = HashSet::new();
+        for path in paths {
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| AppError::Io(format!("read manifest {}: {e}", path.display())))?;
+            let m: ExtensionManifest = toml::from_str(&raw)
+                .map_err(|e| AppError::Protocol(format!("parse manifest {}: {e}", path.display())))?;
+            validate_extension_name(&m.name)?;
+            if !seen_names.insert(m.name.clone()) {
+                return Err(AppError::Protocol(format!(
+                    "duplicate extension name: {}",
+                    m.name
+                )));
+            }
+            for f in &m.features {
+                let t = f.trim();
+                if !t.is_empty() && !t.starts_with("ext:") {
+                    return Err(AppError::Protocol(format!(
+                        "extension {}: feature tag {:?} must start with \"ext:\"",
+                        m.name, t
+                    )));
+                }
+            }
+
+            let resolve = |p: PathBuf| if p.is_absolute() { p } else { dir.join(p) };
+            let mut ro_mounts = Vec::with_capacity(m.ro_mounts.len());
+            for rm in m.ro_mounts {
+                if !rm.destination.starts_with('/')
+                    || rm.destination.len() < 2
+                    || Path::new(&rm.destination)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(AppError::Protocol(format!(
+                        "extension {}: invalid mount destination {:?}",
+                        m.name, rm.destination
+                    )));
+                }
+                if rm
+                    .source
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(AppError::Protocol(format!(
+                        "extension {}: mount source {:?} must not contain '..'",
+                        m.name, rm.source
+                    )));
+                }
+                if !seen_dests.insert(rm.destination.clone()) {
+                    return Err(AppError::Protocol(format!(
+                        "extension {}: duplicate mount destination {:?}",
+                        m.name, rm.destination
+                    )));
+                }
+                ro_mounts.push(ExtensionMount {
+                    source: resolve(rm.source),
+                    destination: rm.destination,
+                });
+            }
+
+            let (binary_path, sig_path, pubkey) = match (m.binary, m.sig, m.pubkey) {
+                (None, None, None) => (None, None, None),
+                (Some(b), Some(s), Some(pk)) => {
+                    let b = resolve(b);
+                    let s = resolve(s);
+                    verify_extension_signature(&b, &s, &pk)?;
+                    (Some(b), Some(s), Some(pk))
+                }
+                _ => {
+                    return Err(AppError::SignatureInvalid(format!(
+                        "extension {}: binary, sig, and pubkey must all be set together",
+                        m.name
+                    )));
+                }
+            };
+
+            let limits = m.limits.unwrap_or_default();
+            validate_rlimits(&limits)?;
+
+            extensions.push(LoadedExtension {
+                name: m.name,
+                features: m.features,
+                ro_mounts,
+                env: m.env,
+                binary_path,
+                sig_path,
+                pubkey,
+                limits,
+                startup_timeout_ms: m.startup_timeout_ms.unwrap_or(DEFAULT_STARTUP_TIMEOUT_MS),
+            });
+        }
+        Ok(Self { extensions })
+    }
+
+    /// Capability/role tags to advertise in `Hello.features`: `ext:<name>` plus each extension's declared `features`.
+    pub fn feature_tags(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for ext in &self.extensions {
+            let ext_tag = format!("ext:{}", ext.name);
+            if !out.contains(&ext_tag) {
+                out.push(ext_tag);
+            }
+            for f in &ext.features {
+                let t = f.trim();
+                if !t.is_empty() && !out.iter().any(|x| x == t) {
+                    out.push(t.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Read-only bind mounts `(destination, source)` from all loaded extensions.
+    pub fn sandbox_ro_mounts(&self) -> Vec<(String, PathBuf)> {
+        self.extensions
+            .iter()
+            .flat_map(|e| e.ro_mounts.iter().map(|m| (m.destination.clone(), m.source.clone())))
+            .collect()
+    }
+
+    /// Environment variables `(key, value)` from all loaded extensions.
+    pub fn sandbox_env(&self) -> Vec<(String, String)> {
+        self.extensions
+            .iter()
+            .flat_map(|e| e.env.iter().map(|(k, v)| (k.clone(), v.clone())))
+            .collect()
+    }
+}
+
+impl UnixSocketAppRunner {
+    /// Validate spec & rlimits, open & verify binary (anti-TOCTOU), spawn isolated child
+    /// from `/proc/self/fd/<fd>`, and wait for its verified Unix socket to accept connections.
+    pub async fn start(spec: ExtensionSpec) -> Result<Self, AppError> {
+        validate_extension_name(&spec.name)?;
+        let (mem_rlim, cpu_rlim) = validate_rlimits(&spec.limits)?;
+
+        // Open once with O_NOFOLLOW and verify the exact bytes of this open file descriptor.
+        let (binary_file, binary_bytes) = open_and_read_binary(&spec.binary_path)?;
+        verify_bytes_signature(&binary_bytes, &spec.sig_path, &spec.pubkey)?;
+        drop(binary_bytes);
+
+        // Remove stale socket/dangling symlink; fail-closed if removal fails.
+        match std::fs::symlink_metadata(&spec.socket_path) {
+            Ok(_) => {
+                std::fs::remove_file(&spec.socket_path)
+                    .map_err(|e| AppError::Io(format!("remove stale socket failed: {e}")))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(AppError::Io(format!("stat stale socket failed: {e}")));
+            }
+        }
+
+        let raw_fd = binary_file.as_raw_fd();
+        let fd_path = format!("/proc/self/fd/{raw_fd}");
+
+        let mut cmd = Command::new(&fd_path);
+        cmd.env_clear()
+            .env("CTNODE_EXT_SOCK", &spec.socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        // SAFETY: `pre_exec` runs after `fork()` and before `exec()`.
+        // Only async-signal-safe `libc::fcntl` and `libc::setrlimit` are called.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let as_lim = libc::rlimit {
+                    rlim_cur: mem_rlim,
+                    rlim_max: mem_rlim,
+                };
+                if libc::setrlimit(libc::RLIMIT_AS, &as_lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let cpu_lim = libc::rlimit {
+                    rlim_cur: cpu_rlim,
+                    rlim_max: cpu_rlim,
+                };
+                if libc::setrlimit(libc::RLIMIT_CPU, &cpu_lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| AppError::Io(format!("spawn extension {} failed: {e}", spec.name)))?;
+        // Keep `binary_file` alive until after `spawn()` completes.
+        drop(binary_file);
+
+        let child_pid = child.id();
+        let runner = Self {
+            name: spec.name,
+            socket_path: spec.socket_path,
+            limits: spec.limits,
+            child_pid,
+            child: Mutex::new(Some(child)),
+        };
+
+        let startup_ms = if spec.startup_timeout_ms == 0 {
+            DEFAULT_STARTUP_TIMEOUT_MS
+        } else {
+            spec.startup_timeout_ms
+        };
+        let deadline = Instant::now() + Duration::from_millis(startup_ms);
+
+        loop {
+            if let Some(status) = runner.try_wait_child()? {
+                runner.cleanup();
+                return Err(AppError::Unavailable(format!(
+                    "extension {} exited during startup: {status}",
+                    runner.name
+                )));
+            }
+            if let Ok(stream) = UnixStream::connect(&runner.socket_path).await {
+                if verify_peer_cred(&stream, runner.child_pid).is_ok() {
+                    return Ok(runner);
+                }
+            }
+            if Instant::now() >= deadline {
+                runner.cleanup();
+                return Err(AppError::Timeout);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Kill child process and remove Unix socket file.
+    pub fn shutdown(&mut self) {
+        self.cleanup();
+    }
+
+    fn try_wait_child(&self) -> Result<Option<std::process::ExitStatus>, AppError> {
+        let mut guard = self
+            .child
+            .lock()
+            .map_err(|_| AppError::Io("child lock poisoned".into()))?;
+        match guard.as_mut() {
+            Some(c) => c
+                .try_wait()
+                .map_err(|e| AppError::Io(format!("try_wait failed: {e}"))),
+            None => Ok(None),
+        }
+    }
+
+    fn cleanup(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for UnixSocketAppRunner {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[async_trait::async_trait]
+impl AppRunner for UnixSocketAppRunner {
+    fn kind(&self) -> &'static str {
+        "unix-socket-ext"
+    }
+
+    async fn invoke(&self, req: AppRequest) -> Result<AppResponse, AppError> {
+        if req.body.len() > self.limits.max_body_bytes {
+            return Err(AppError::ResourceLimit(format!(
+                "request body {} exceeds limit {}",
+                req.body.len(),
+                self.limits.max_body_bytes
+            )));
+        }
+
+        let timeout_ms = if req.timeout_ms > 0 {
+            req.timeout_ms.min(self.limits.timeout_ms)
+        } else {
+            self.limits.timeout_ms
+        };
+
+        let mut payload = serde_json::to_vec(&req)
+            .map_err(|e| AppError::Protocol(format!("serialize request failed: {e}")))?;
+        payload.push(b'\n');
+
+        // Base64 expands body by ~4/3; allow headroom for JSON framing and headers.
+        let max_frame_bytes = self
+            .limits
+            .max_body_bytes
+            .saturating_mul(2)
+            .saturating_add(65_536);
+        let read_cap = (max_frame_bytes as u64).saturating_add(1);
+        let socket_path = self.socket_path.clone();
+        let max_body = self.limits.max_body_bytes;
+        let expected_pid = self.child_pid;
+
+        let fut = async move {
+            let mut stream = UnixStream::connect(&socket_path)
+                .await
+                .map_err(|e| AppError::Unavailable(format!("connect failed: {e}")))?;
+            verify_peer_cred(&stream, expected_pid)?;
+
+            stream
+                .write_all(&payload)
+                .await
+                .map_err(|e| AppError::Unavailable(format!("write failed: {e}")))?;
+            let _ = stream.shutdown().await;
+
+            let mut limited = BufReader::new(stream.take(read_cap));
+            let mut line = String::new();
+            let n = limited
+                .read_line(&mut line)
+                .await
+                .map_err(|e| AppError::Unavailable(format!("read failed: {e}")))?;
+
+            if n == 0 {
+                return Err(AppError::Unavailable("extension closed connection".into()));
+            }
+            if n > max_frame_bytes {
+                return Err(AppError::ResourceLimit(
+                    "response frame exceeds limit".into(),
+                ));
+            }
+
+            let resp: AppResponse = serde_json::from_str(line.trim_end())
+                .map_err(|e| AppError::Protocol(format!("invalid response json: {e}")))?;
+            if resp.body.len() > max_body {
+                return Err(AppError::ResourceLimit(format!(
+                    "response body {} exceeds limit {}",
+                    resp.body.len(),
+                    max_body
+                )));
+            }
+            Ok(resp)
+        };
+
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+            Ok(res) => res,
+            Err(_) => Err(AppError::Timeout),
+        }
+    }
+
+    async fn health(&self) -> Result<(), AppError> {
+        if let Some(status) = self.try_wait_child()? {
+            return Err(AppError::Unavailable(format!(
+                "extension {} exited: {status}",
+                self.name
+            )));
+        }
+        let has_child = self
+            .child
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if !has_child {
+            return Err(AppError::Unavailable("extension stopped".into()));
+        }
+        match tokio::time::timeout(
+            Duration::from_millis(HEALTH_CONNECT_TIMEOUT_MS),
+            UnixStream::connect(&self.socket_path),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => verify_peer_cred(&stream, self.child_pid),
+            Ok(Err(e)) => Err(AppError::Unavailable(format!("health connect failed: {e}"))),
+            Err(_) => Err(AppError::Timeout),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const TEST_PK: &str = "RWQBAgMEBQYHCHm1Vi6P5lT5QHixEuipi6eQH4U65pW+1+DjkQutBJZk";
+    const WRONG_PK: &str = "RWQREhMUFRYXGOfxYqEL7FWa/qGV5NzoS2lWjV0ssJY+tEbAaF4rF/Lw";
+    const TEST_PAYLOAD: &[u8] = b"hello ctmgr extension\n";
+    const TEST_SIG: &str = "\
+untrusted comment: ctmgr test sig
+RUQBAgMEBQYHCB93WU2c46thr8w4fNq66iAs47sOqyWrWoB8vJ7Cs33sRGTS0PuW4AJjzZIsaN5RWrp+pvW2uWlZKU38WdOyLgA=
+trusted comment: test-unit
+QiUZB4w+XhGWH2MEwZf6CCkdFAJJt3jBeaYfmfQ87On4bTkDcj6ucyVHoOqp4yj+YNBBiNT6d6mBo0sgMQcJBg==
+";
+
+    const MOCK_SCRIPT: &[u8] = br#"#!/usr/bin/python3
+import json, os, socket, time
+
+sock_path = os.environ["CTNODE_EXT_SOCK"]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+
+while True:
+    conn, _ = srv.accept()
+    try:
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            continue
+        req = json.loads(data.decode("utf-8"))
+        route = req.get("route", "")
+        if route == "/echo":
+            resp = {"status": 200, "headers": [["x-echo", "ok"]], "body": req.get("body", "")}
+        elif route == "/slow":
+            time.sleep(1.5)
+            resp = {"status": 200, "headers": [], "body": ""}
+        else:
+            resp = {"status": 404, "headers": [], "body": ""}
+        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+    finally:
+        conn.close()
+"#;
+
+    const MOCK_SIG: &str = "\
+untrusted comment: ctmgr test sig
+RUQBAgMEBQYHCPPo86ls5JWK8AKdvlzUSNnyH6FxC+/mTOLS3q5O1hoOoC3hRyyyam08kTjXhcH1xeFX6KQQ5d5Tuk/MYaUm8QE=
+trusted comment: test-mock-ext
+KhTxwXzD1L5K1FsMsdalJmasck8omW1jsqV5qx8YnqGVmSrFcWXsSRej9VpUBTTyHpAcSHRC/MqQXnyZI4rbCA==
+";
+
+    #[test]
+    fn validate_name_rejects_bad_and_traversal() {
+        assert!(validate_extension_name("my_ext-1").is_ok());
+        assert!(validate_extension_name("a").is_ok());
+        assert!(validate_extension_name("").is_err());
+        assert!(validate_extension_name("-bad").is_err());
+        assert!(validate_extension_name("_bad").is_err());
+        assert!(validate_extension_name("../evil").is_err());
+        assert!(validate_extension_name("a/b").is_err());
+        assert!(validate_extension_name(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn validate_rlimits_rejects_zero_and_overflow() {
+        assert!(validate_rlimits(&AppLimits::default()).is_ok());
+
+        let zero_mem = AppLimits {
+            mem_mb: 0,
+            ..AppLimits::default()
+        };
+        assert!(matches!(
+            validate_rlimits(&zero_mem),
+            Err(AppError::ResourceLimit(_))
+        ));
+
+        let zero_cpu = AppLimits {
+            cpu_secs: 0,
+            ..AppLimits::default()
+        };
+        assert!(matches!(
+            validate_rlimits(&zero_cpu),
+            Err(AppError::ResourceLimit(_))
+        ));
+
+        let overflow_mem = AppLimits {
+            mem_mb: u64::MAX,
+            ..AppLimits::default()
+        };
+        assert!(matches!(
+            validate_rlimits(&overflow_mem),
+            Err(AppError::ResourceLimit(_))
+        ));
+
+        let inf_cpu = AppLimits {
+            cpu_secs: u64::MAX,
+            ..AppLimits::default()
+        };
+        assert!(matches!(
+            validate_rlimits(&inf_cpu),
+            Err(AppError::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn verify_signature_valid_and_fail_closed_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ext.bin");
+        let sig = dir.path().join("ext.bin.minisig");
+
+        std::fs::write(&bin, TEST_PAYLOAD).unwrap();
+        std::fs::write(&sig, TEST_SIG).unwrap();
+
+        // Valid signature passes.
+        assert!(verify_extension_signature(&bin, &sig, TEST_PK).is_ok());
+
+        // Wrong pubkey fails closed.
+        let err = verify_extension_signature(&bin, &sig, WRONG_PK).unwrap_err();
+        assert!(matches!(err, AppError::SignatureInvalid(_)));
+
+        // Tamper 1 byte in binary -> fails closed.
+        let mut tampered = TEST_PAYLOAD.to_vec();
+        tampered[0] ^= 0x01;
+        std::fs::write(&bin, &tampered).unwrap();
+        let err = verify_extension_signature(&bin, &sig, TEST_PK).unwrap_err();
+        assert!(matches!(err, AppError::SignatureInvalid(_)));
+
+        // Restore binary, remove .minisig -> fails closed.
+        std::fs::write(&bin, TEST_PAYLOAD).unwrap();
+        std::fs::remove_file(&sig).unwrap();
+        let err = verify_extension_signature(&bin, &sig, TEST_PK).unwrap_err();
+        assert!(matches!(err, AppError::SignatureInvalid(_)));
+    }
+
+    #[tokio::test]
+    async fn start_rejects_invalid_signature_and_bad_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("mock_ext.py");
+        let sig = dir.path().join("mock_ext.py.minisig");
+        let sock = dir.path().join("ext.sock");
+
+        std::fs::write(&bin, MOCK_SCRIPT).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&sig, MOCK_SIG).unwrap();
+
+        let bad_sig_spec = ExtensionSpec {
+            name: "mock_ext-1".into(),
+            binary_path: bin.clone(),
+            sig_path: sig.clone(),
+            pubkey: WRONG_PK.into(),
+            socket_path: sock.clone(),
+            limits: AppLimits::default(),
+            startup_timeout_ms: 1_000,
+        };
+        let err = UnixSocketAppRunner::start(bad_sig_spec).await.err().unwrap();
+        assert!(matches!(err, AppError::SignatureInvalid(_)));
+        assert!(!sock.exists());
+
+        let zero_limit_spec = ExtensionSpec {
+            name: "mock_ext-1".into(),
+            binary_path: bin,
+            sig_path: sig,
+            pubkey: TEST_PK.into(),
+            socket_path: sock,
+            limits: AppLimits {
+                mem_mb: 0,
+                ..AppLimits::default()
+            },
+            startup_timeout_ms: 1_000,
+        };
+        let err = UnixSocketAppRunner::start(zero_limit_spec)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, AppError::ResourceLimit(_)));
+    }
+
+    #[tokio::test]
+    async fn unix_socket_runner_lifecycle_invoke_timeout_crash_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("mock_ext.py");
+        let sig = dir.path().join("mock_ext.py.minisig");
+        let sock = dir.path().join("ext.sock");
+
+        std::fs::write(&bin, MOCK_SCRIPT).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&sig, MOCK_SIG).unwrap();
+
+        let spec = ExtensionSpec {
+            name: "mock_ext-1".into(),
+            binary_path: bin,
+            sig_path: sig,
+            pubkey: TEST_PK.into(),
+            socket_path: sock.clone(),
+            limits: AppLimits {
+                mem_mb: 256,
+                cpu_secs: 30,
+                max_body_bytes: 1_048_576,
+                timeout_ms: 2_000,
+            },
+            startup_timeout_ms: 3_000,
+        };
+
+        let mut runner = UnixSocketAppRunner::start(spec).await.unwrap();
+        assert_eq!(runner.kind(), "unix-socket-ext");
+
+        // 1. Health check succeeds (and verifies peer_cred uid + pid).
+        runner.health().await.unwrap();
+
+        // 2. Invoke /echo succeeds.
+        let resp = runner
+            .invoke(AppRequest {
+                id: "1".into(),
+                route: "/echo".into(),
+                headers: vec![],
+                body: b"hello world".to_vec(),
+                timeout_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+
+        // 3. Invoke /slow exceeding timeout -> AppError::Timeout.
+        let err = runner
+            .invoke(AppRequest {
+                id: "2".into(),
+                route: "/slow".into(),
+                headers: vec![],
+                body: vec![],
+                timeout_ms: 150,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, AppError::Timeout);
+
+        // 4. Kill child mid-flight -> invoke returns AppError::Unavailable (host stays alive).
+        {
+            let mut guard = runner.child.lock().unwrap();
+            if let Some(c) = guard.as_mut() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        let err = runner
+            .invoke(AppRequest {
+                id: "3".into(),
+                route: "/echo".into(),
+                headers: vec![],
+                body: b"after crash".to_vec(),
+                timeout_ms: 500,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Unavailable(_)));
+
+        // 5. Shutdown cleans up socket file.
+        runner.shutdown();
+        assert!(!sock.exists());
+    }
+
+    #[test]
+    fn extension_registry_loads_manifests_and_verifies_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ext.bin");
+        let sig = dir.path().join("ext.bin.minisig");
+        std::fs::write(&bin, TEST_PAYLOAD).unwrap();
+        std::fs::write(&sig, TEST_SIG).unwrap();
+
+        let manifest = format!(
+            r#"
+name = "metrics-1"
+features = ["ext:metrics-v1", "ext:metrics-1"]
+binary = "ext.bin"
+sig = "ext.bin.minisig"
+pubkey = "{TEST_PK}"
+
+[[ro_mounts]]
+source = "share"
+destination = "/opt/metrics"
+
+[env]
+METRICS_ENABLED = "1"
+"#
+        );
+        std::fs::write(dir.path().join("01-metrics.toml"), manifest).unwrap();
+
+        let reg = ExtensionRegistry::load_dir(dir.path()).unwrap();
+        assert_eq!(reg.extensions().len(), 1);
+        assert_eq!(reg.feature_tags(), vec!["ext:metrics-1", "ext:metrics-v1"]);
+        assert_eq!(
+            reg.sandbox_ro_mounts(),
+            vec![("/opt/metrics".into(), dir.path().join("share"))]
+        );
+        assert_eq!(reg.sandbox_env(), vec![("METRICS_ENABLED".into(), "1".into())]);
+        let spec = reg.extensions()[0].to_spec(dir.path()).unwrap();
+        assert_eq!(spec.name, "metrics-1");
+        assert_eq!(spec.socket_path, dir.path().join("ext-metrics-1.sock"));
+
+        // Tamper signature -> fail-closed
+        let bad_manifest = format!(
+            r#"
+name = "bad-ext"
+binary = "ext.bin"
+sig = "ext.bin.minisig"
+pubkey = "{WRONG_PK}"
+"#
+        );
+        std::fs::write(dir.path().join("02-bad.toml"), bad_manifest).unwrap();
+        let err = ExtensionRegistry::load_dir(dir.path()).unwrap_err();
+        assert!(matches!(err, AppError::SignatureInvalid(_)));
+    }
+
+    #[test]
+    fn extension_registry_rejects_traversal_duplicates_and_non_ext_features() {
+        // 1. ParentDir in mount source
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("a.toml"),
+            "name = \"a\"\n[[ro_mounts]]\nsource = \"../etc\"\ndestination = \"/opt/a\"\n",
+        )
+        .unwrap();
+        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+
+        // 2. ParentDir in mount destination
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("a.toml"),
+            "name = \"a\"\n[[ro_mounts]]\nsource = \"share\"\ndestination = \"/opt/../etc\"\n",
+        )
+        .unwrap();
+        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+
+        // 3. Duplicate extension name
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("01.toml"), "name = \"dup\"\n").unwrap();
+        std::fs::write(d.path().join("02.toml"), "name = \"dup\"\n").unwrap();
+        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+
+        // 4. Duplicate mount destination
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("01.toml"),
+            "name = \"e1\"\n[[ro_mounts]]\nsource = \"a\"\ndestination = \"/opt/shared\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("02.toml"),
+            "name = \"e2\"\n[[ro_mounts]]\nsource = \"b\"\ndestination = \"/opt/shared\"\n",
+        )
+        .unwrap();
+        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+
+        // 5. Non-ext: feature tag rejected
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("01.toml"), "name = \"e1\"\nfeatures = [\"gvisor\"]\n").unwrap();
+        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+    }
+}
