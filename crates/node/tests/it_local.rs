@@ -36,9 +36,21 @@ fn spec(key: &str, egress: &str) -> SandboxSpec {
     .unwrap()
 }
 
+/// Writable per-process dir for the node's per-sandbox files (`sandbox-etc/<key>` lives next to `pkg_cache.dir`; the default is a
+/// system path the test user cannot write). Under CARGO_TARGET_DIR so a nested podman node that mounts it at the same path can bind it.
+fn it_cache_dir() -> String {
+    static D: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let d = D.get_or_init(|| tempfile::tempdir_in(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "/tmp".into())).unwrap());
+    d.path().join("pkgcache").to_string_lossy().into_owned()
+}
+
 fn test_recipe() -> NodeRecipe {
     // host rootless IT: no userns=auto; Direct allowed (egress enforcement is T5/T8)
-    NodeRecipe { userns: String::new(), allow_shared_userns_for_tests: true, allow_crun_for_tests: true, direct_egress_ready: true, ..NodeRecipe::default() }
+    // these ITs are not about the pkg cache: with it on, create fails closed until the agent has written its cfg (spec::write_cfgs)
+    let mut r = NodeRecipe { userns: String::new(), allow_shared_userns_for_tests: true, allow_crun_for_tests: true, direct_egress_ready: true, ..NodeRecipe::default() };
+    r.pkg_cache.enabled = false;
+    r.pkg_cache.dir = it_cache_dir();
+    r
 }
 
 fn rt(s: PathBuf) -> LocalPodman {
@@ -366,6 +378,61 @@ async fn gvisor_keyed_sandbox_over_disk_cap_is_stopped_by_monitor() {
         async move { r.list().await.unwrap().into_iter().find(|x| x.key == k).map(|x| x.state) }
     };
     assert_eq!(state(&k2).await.as_deref(), Some("exited"), "over-cap sandbox must be stopped: {ev:?}");
+    assert_eq!(state(&k1).await.as_deref(), Some("running"), "in-cap sandbox must keep running");
+    assert!(ev.iter().any(|e| matches!(e, NodeEvent::DiskOver { key } if *key == k2)));
+    assert!(!ev.iter().any(|e| matches!(e, NodeEvent::DiskOver { key } if *key == k1)));
+    r.remove(&id1, true).await.unwrap();
+    r.remove(&id2, true).await.unwrap();
+}
+
+/// Real gVisor, /work volume (not the rootfs): like the disk-cap test above but the writes go to /work, which `du` measures on the
+/// node's volumes dir. Needs CTMGR_IT_VOLDIR = host-visible path of the IT node's `storage/volumes` (inside the `ctmgr-it-store`
+/// podman volume that backs the node's /var/lib/containers), readable by the test user. Over-cap /work -> stopped; within cap -> keeps running.
+#[tokio::test]
+async fn gvisor_work_volume_over_disk_cap_is_stopped_by_monitor() {
+    let Some(s) = sock() else { return };
+    if std::env::var("CTMGR_IT_GVISOR").as_deref() != Ok("1") {
+        println!("skip: CTMGR_IT_GVISOR not set");
+        return;
+    }
+    let Ok(voldir) = std::env::var("CTMGR_IT_VOLDIR") else {
+        println!("skip: CTMGR_IT_VOLDIR not set");
+        return;
+    };
+    let mut recipe = test_recipe();
+    recipe.volumes_dir = PathBuf::from(voldir);
+    recipe.extra_labels.insert("ct.test.run".into(), tag());
+    let r = LocalPodman::new(s.clone(), recipe);
+    let cap = 64u64 << 20;
+    let mk = |t: &str| {
+        let k = key(t);
+        let mut sp = spec(&k, "proxy_allowlist");
+        sp.disk_bytes = cap;
+        (k, sp)
+    };
+    let ((k1, s1), (k2, s2)) = (mk("wkok"), mk("wkov"));
+    let (_g1, _g2) = (Guard { sock: s.clone(), key: k1.clone() }, Guard { sock: s.clone(), key: k2.clone() });
+    let (id1, id2) = (r.create(&s1).await.expect("create ok"), r.create(&s2).await.expect("create over"));
+    let o = r.exec(&id1, sh("uname -r")).await.unwrap();
+    assert!(out(&o).contains("gvisor"), "must be gVisor: {o:?}");
+    for (id, mb) in [(&id1, 16), (&id2, 160)] {
+        let o = r.exec(id, sh(&format!("dd if=/dev/zero of=/work/fill bs=1M count={mb} && sync"))).await.unwrap();
+        assert_eq!(o.exit_code, Some(0), "{o:?}");
+    }
+    let (ok, over) = (r.disk_used(&id1).await.unwrap(), r.disk_used(&id2).await.unwrap());
+    println!("/work used ok={ok:?} over={over:?} (cap {cap})");
+    assert!(ok.is_some_and(|u| u >= 16 << 20 && u < cap), "in-cap /work must be measured: {ok:?}");
+    assert!(over.is_some_and(|u| u >= 160 << 20), "over-cap /work must be measured (du of the node volume): {over:?}");
+    let limits: std::collections::HashMap<String, (u64, bool)> = [(k1.clone(), (cap, true)), (k2.clone(), (cap, true))].into();
+    let (mut fails, cfg) = (std::collections::HashMap::new(), ctnode::monitor::MonitorCfg::default());
+    let ev = ctnode::monitor::tick(&r, &limits, &mut fails, &cfg).await;
+    println!("events: {ev:?}");
+    let state = |k: &str| {
+        let k = k.to_string();
+        let r = &r;
+        async move { r.list().await.unwrap().into_iter().find(|x| x.key == k).map(|x| x.state) }
+    };
+    assert_eq!(state(&k2).await.as_deref(), Some("exited"), "over-cap /work sandbox must be stopped: {ev:?}");
     assert_eq!(state(&k1).await.as_deref(), Some("running"), "in-cap sandbox must keep running");
     assert!(ev.iter().any(|e| matches!(e, NodeEvent::DiskOver { key } if *key == k2)));
     assert!(!ev.iter().any(|e| matches!(e, NodeEvent::DiskOver { key } if *key == k1)));
