@@ -117,6 +117,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: GvisorCmd,
     },
+    /// Secret store (<data>/secrets): the value is read from stdin only.
+    Secret {
+        #[command(subcommand)]
+        cmd: SecretCmd,
+    },
     /// MCP access tokens (<state>/mcp-tokens.json).
     Mcp {
         #[command(subcommand)]
@@ -271,6 +276,17 @@ enum GvisorCmd {
         #[arg(long, default_value = "none")]
         overlay2: String,
     },
+}
+
+#[derive(Subcommand)]
+enum SecretCmd {
+    /// Store NAME; the value is read from stdin (never argv/env).
+    Set { name: String },
+    /// List names only.
+    #[command(alias = "ls")]
+    List,
+    /// Remove NAME.
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -689,7 +705,35 @@ async fn amain() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Secret { cmd } => {
+            use ctnode::secrets as s;
+            let dir = s::store_dir(&ctnode::paths::Paths::current().data);
+            match cmd {
+                SecretCmd::Set { name } => {
+                    use std::io::IsTerminal;
+                    let v =
+                        s::read_value_checked(std::io::stdin(), std::io::stdin().is_terminal())?;
+                    s::set(&dir, &name, &v)?;
+                }
+                SecretCmd::List => {
+                    for n in s::list(&dir)? {
+                        println!("{n}");
+                    }
+                }
+                SecretCmd::Rm { name } => {
+                    if !s::rm(&dir, &name)? {
+                        anyhow::bail!("no such secret: {name}");
+                    }
+                }
+            }
+            Ok(())
+        }
         Cmd::Doctor { run } => {
+            if let Some(w) = ctnode::secrets::doctor_warning(&ctnode::secrets::store_dir(
+                &ctnode::paths::Paths::current().data,
+            )) {
+                eprintln!("{w}");
+            }
             // exit 2 = the doctor itself could not run (unreadable/invalid recipe); 1 = not ready
             let mut recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
                 Ok(s) => {
