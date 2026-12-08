@@ -1,8 +1,8 @@
 use crate::net::{names, network_spec};
 use crate::podman::{is_not_found, Podman};
-use crate::recipe::NodeRecipe;
+use crate::recipe::{NodeRecipe, GVISOR_RUNTIME};
 use crate::xfer::staging::Staging;
-use crate::spec::{check_create, create_spec, etc_dir, etc_mounts_for_recipe, place_init, select_runtime, tenant_runtime, translate_bind_path, write_cfgs, write_etc};
+use crate::spec::{check_create, create_spec_with, etc_dir, etc_mounts_for_recipe, place_init, select_runtime, tenant_runtime, translate_bind_path, write_cfgs, write_etc};
 use ctcommon::proto::{MAX_BLOB, MAX_PAYLOAD};
 use ctcommon::*;
 use serde_json::{json, Value};
@@ -213,7 +213,12 @@ impl LocalPodman {
 
     /// Container (inspect JSON) runs under the tenant runtime (always true when the recipe pins none: tests only).
     fn runtime_ok(&self, v: &Value) -> bool {
-        tenant_runtime(&self.effective_recipe()).is_none_or(|rt| v["OCIRuntime"].as_str() == Some(rt.as_str()))
+        Self::runtime_matches(&tenant_runtime(&self.effective_recipe()), v)
+    }
+
+    /// `want` = the runtime selected for the create (None only for host tests with no pinned runtime): always compared when set.
+    fn runtime_matches(want: &Option<String>, v: &Value) -> bool {
+        want.as_ref().is_none_or(|rt| v["OCIRuntime"].as_str() == Some(rt.as_str()))
     }
 
     /// Late probe PASS: from now on creates see the gvisor gate of `r` (shared by every clone of the Arc).
@@ -583,6 +588,8 @@ impl Runtime for LocalPodman {
         }
         let (net, vol) = names(&s.key);
         let mut recipe = self.effective_recipe();
+        // selected ONCE: the spec and the post-create runtime check use this same value
+        let sel = select_runtime(&recipe).map_err(RtError::Rejected)?;
         let vol_new = p
             .volume_create(&vol, &labels_map(&crate::net::labels(&s.key, &s.labels, &recipe)))
             .await
@@ -636,7 +643,7 @@ impl Runtime for LocalPodman {
                 bridge_label = net_ref.bridge.clone();
                 g.add(&s.key, net_ref, s.egress, &s.egress_allow).await.map_err(|e| gate_err(&s.key, e))?;
             }
-            let mut cs = create_spec(s, &recipe, &net, &vol);
+            let mut cs = create_spec_with(s, &recipe, &net, &vol, &sel);
             // node-owned ro /etc/hosts|hostname|resolv.conf + /run/.containerenv (podman's rw copies sit on the host root disk)
             let ed = etc_dir(&recipe, &s.key);
             let ha: Vec<String> = cs["hostadd"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
@@ -674,15 +681,13 @@ impl Runtime for LocalPodman {
                 cs["labels"]["ct.bridge"] = json!(b);
             }
             // runtime below gVisor (allow_unsafe crun/hostinet, ext runtime with a lower level): marked + audited
-            if let Ok(sel) = select_runtime(&recipe) {
-                if crate::spec::mark_unsafe(&mut cs, &sel) {
-                    tracing::warn!(target: "audit", key = %s.key, runtime = %sel.name, "sandbox_unsafe_runtime");
-                }
+            if crate::spec::mark_unsafe(&mut cs, &sel) {
+                tracing::warn!(target: "audit", key = %s.key, runtime = %sel.name, "sandbox_unsafe_runtime");
             }
             let id = p.create(&cs).await.map_err(map_err)?;
             // a node that silently fell back to another runtime must not run tenant code: rollback removes it
             let made = p.inspect(&id).await.map_err(map_err)?;
-            if !self.runtime_ok(&made) {
+            if !Self::runtime_matches(&sel.oci, &made) {
                 return Err(RtError::Rejected("runtime_mismatch".into()));
             }
             self.sync_work_owner(&s.key, &made, vol_new).await?;
@@ -1022,7 +1027,9 @@ pub fn canary_sandbox_spec(name: &str, image: &str, mem: u64, pids: u32) -> Sand
 }
 
 pub fn canary_spec(r: &NodeRecipe, s: &SandboxSpec, script: &str) -> Value {
-    let mut v = create_spec(s, r, "ct-canary-net", "ct-canary-vol");
+    // pinned: the canary decides gvisor_ready, so it never goes through select_runtime (could pick crun/ext)
+    let pin = crate::spec::SelectedRuntime { name: GVISOR_RUNTIME.into(), oci: Some(GVISOR_RUNTIME.into()), level: ctcommon::isolation::IsolationLevel::Gvisor };
+    let mut v = create_spec_with(s, r, "ct-canary-net", "ct-canary-vol", &pin);
     v["command"] = json!(["/bin/sh", "-c", script]);
     v["labels"] = json!({r.managed_label.as_str(): "true", CANARY_LABEL: "1"});
     v["netns"] = json!({"nsmode": "none"});
@@ -1166,6 +1173,18 @@ fn parse_fork(code: i64, logs: &str, oom: bool) -> u32 {
 #[cfg(test)]
 mod canary_tests {
     use super::*;
+    use crate::spec::create_spec;
+
+    #[test]
+    fn canary_pins_runsc_even_when_select_would_pick_crun_or_ext() {
+        use ctcommon::isolation::IsolationLevel as L;
+        let ext = crate::runtime_ext::RegisteredRuntime { name: "x".into(), path: "/state/runtimes/x/a/x".into(), args: vec![], verified: L::Gvisor };
+        let r = NodeRecipe { gvisor_ready: false, allow_unsafe_crun: true, ext_runtimes: vec![ext], runtime_prefs: vec!["x".into()], ..NodeRecipe::default() };
+        let s = canary_sandbox_spec("ct-canary-1", "img", 64 << 20, 32);
+        assert_eq!(canary_spec(&r, &s, "true")["oci_runtime"], json!(GVISOR_RUNTIME));
+        let r2 = NodeRecipe { gvisor_ready: false, allow_unsafe_crun: true, ..NodeRecipe::default() };
+        assert_eq!(canary_spec(&r2, &s, "true")["oci_runtime"], json!(GVISOR_RUNTIME));
+    }
 
     #[test]
     fn canary_spec_is_tenant_spec_except_overrides() {

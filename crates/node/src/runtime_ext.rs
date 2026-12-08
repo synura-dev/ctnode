@@ -195,23 +195,31 @@ impl RuntimeRegistry {
     }
 }
 
-/// Create the doctor's throwaway dir under `base` (0700, exclusive: an existing path, symlink included, is an error).
-/// The name is unpredictable, so another local user cannot pre-create it.
-pub fn make_doctor_dir(base: &Path, name: &str) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    // base must be ours and closed to group/other: otherwise another user could swap or pre-create entries under it
+/// `base` must be ours and closed to group/other: otherwise another user could swap or pre-create entries under it.
+pub fn check_state_base(base: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let md = std::fs::metadata(base)?;
     if md.uid() != unsafe { libc::geteuid() } || md.mode() & 0o022 != 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "state dir not owned by us or group/other-writable"));
     }
+    Ok(())
+}
+
+/// Create the doctor's throwaway dir under `base` (0700, exclusive: an existing path, symlink included, is an error).
+/// The name is unpredictable, so another local user cannot pre-create it.
+pub fn make_doctor_dir(base: &Path, name: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    check_state_base(base)?;
     let p = base.join(name);
     std::fs::DirBuilder::new().mode(0o700).create(&p)?;
     Ok(p)
 }
 
 /// Remove `.doctor-<pid>-*` dirs under `base` whose pid is dead (a killed doctor left them). Symlinks are never followed.
-pub fn clean_stale_doctor_dirs(base: &Path) {
-    let Ok(rd) = std::fs::read_dir(base) else { return };
+/// Refuses (Err, nothing touched) when `base` fails `check_state_base`.
+pub fn clean_stale_doctor_dirs(base: &Path) -> std::io::Result<()> {
+    check_state_base(base)?;
+    let Ok(rd) = std::fs::read_dir(base) else { return Ok(()) };
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
         let Some(pid) = n.strip_prefix(".doctor-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<i32>().ok()) else { continue };
@@ -221,6 +229,7 @@ pub fn clean_stale_doctor_dirs(base: &Path) {
             remove_state_tree(&e.path());
         }
     }
+    Ok(())
 }
 
 /// `.doctor-<pid>-<random>` (random part from the rand crate).
@@ -236,7 +245,10 @@ pub fn remove_state_tree(root: &Path) {
         if !md.is_dir() {
             return;
         }
-        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+        // fchmodat(NOFOLLOW): a path swapped for a symlink after the check above is not followed
+        if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) {
+            unsafe { libc::fchmodat(libc::AT_FDCWD, c.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) };
+        }
         if let Ok(rd) = std::fs::read_dir(p) {
             for e in rd.flatten() {
                 open_up(&e.path());
@@ -591,8 +603,18 @@ pub(crate) mod tests {
             std::fs::create_dir_all(d.join("sub")).unwrap();
         }
         std::fs::set_permissions(dead.join("sub"), std::fs::Permissions::from_mode(0o500)).unwrap();
-        clean_stale_doctor_dirs(base.path());
+        clean_stale_doctor_dirs(base.path()).unwrap();
         assert!(!dead.exists() && live.exists() && other.exists());
+    }
+
+    #[test]
+    fn clean_stale_doctor_dirs_skips_group_other_writable_base() {
+        let base = tempfile::tempdir().unwrap();
+        let dead = base.path().join(".doctor-999999999-aa");
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(clean_stale_doctor_dirs(base.path()).is_err());
+        assert!(dead.exists());
     }
 
     #[test]

@@ -26,7 +26,14 @@ pub fn translate_bind_path(r: &NodeRecipe, path: &std::path::Path) -> std::path:
 
 /// Hardened libpod SpecGenerator. Hardening is fixed here; nothing in `SandboxSpec` can loosen it.
 /// /work is a named volume (never a host path).
+/// Test helper: selects the runtime itself (gVisor when nothing is selectable). Production callers pass their own `sel`.
+#[cfg(test)]
 pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Value {
+    let sel = select_runtime(r).unwrap_or(SelectedRuntime { name: GVISOR_RUNTIME.into(), oci: Some(GVISOR_RUNTIME.into()), level: ctcommon::isolation::IsolationLevel::Gvisor });
+    create_spec_with(s, r, net, vol, &sel)
+}
+
+pub fn create_spec_with(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str, sel: &SelectedRuntime) -> Value {
     let mut volumes = vec![json!({"Name": vol, "Dest": "/work", "Options": ["rw"]})];
     if let Some(ref dm) = s.data {
         assert!(ctcommon::storage::vol_id_ok(&dm.vol_id), "invalid data vol_id: must pass check_create first");
@@ -67,9 +74,8 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
         }
     }
     // tenants always get ct-runsc; a recipe may only pick another runtime for host tests
-    // check_create already refused a recipe with no runtime; the fallback only keeps create_spec total
-    let sel = select_runtime(r).ok().map(|x| x.oci).unwrap_or_else(|| Some(GVISOR_RUNTIME.into()));
-    if let Some(rt) = sel {
+    // the caller selected once (select_runtime) and compares the created container against the same value
+    if let Some(rt) = &sel.oci {
         out["oci_runtime"] = json!(rt);
     }
     // private IPC ns: host ipcns shares the node's /dev/shm across tenants
@@ -197,12 +203,14 @@ impl SelectedRuntime {
 /// Nothing fits -> `isolation_below_floor` (fail closed).
 pub fn select_runtime(r: &NodeRecipe) -> Result<SelectedRuntime, String> {
     use ctcommon::isolation::IsolationLevel as L;
-    let crun = |r: &NodeRecipe| SelectedRuntime { name: r.oci_runtime.clone().unwrap_or_else(|| "crun".into()), oci: r.oci_runtime.clone(), level: L::None };
     if r.allow_crun_for_tests {
-        return Ok(crun(r));
+        return Ok(SelectedRuntime { name: r.oci_runtime.clone().unwrap_or_else(|| "crun".into()), oci: r.oci_runtime.clone(), level: L::None });
     }
     for p in &r.runtime_prefs {
         // shortcut: a runtime with args cannot be passed by path alone (podman takes no args for an absolute --runtime), so it is never picked
+        if r.ext_runtimes.iter().any(|x| &x.name == p && !x.args.is_empty()) {
+            tracing::warn!("runtime skipped: {p} (args not supported yet)");
+        }
         if let Some(x) = r.ext_runtimes.iter().find(|x| &x.name == p && x.args.is_empty() && x.verified >= r.min_isolation) {
             return Ok(SelectedRuntime { name: x.name.clone(), oci: Some(x.path.to_string_lossy().into_owned()), level: x.verified });
         }
@@ -210,8 +218,9 @@ pub fn select_runtime(r: &NodeRecipe) -> Result<SelectedRuntime, String> {
             return Ok(SelectedRuntime { name: GVISOR_RUNTIME.into(), oci: Some(GVISOR_RUNTIME.into()), level: L::Gvisor });
         }
     }
+    // only the literal "crun": the recipe's oci_runtime never picks the binary here
     if r.allow_unsafe_crun {
-        return Ok(crun(r));
+        return Ok(SelectedRuntime { name: "crun".into(), oci: Some("crun".into()), level: L::None });
     }
     Err("isolation_below_floor".into())
 }
@@ -867,6 +876,17 @@ mod tests {
         assert_eq!(check_create(&s, &weak).unwrap_err(), "isolation_below_floor");
         let strong = NodeRecipe { gvisor_ready: false, ext_runtimes: vec![xrt("x", L::Gvisor)], runtime_prefs: vec!["x".into()], ..NodeRecipe::default() };
         assert!(check_create(&s, &strong).is_ok());
+    }
+
+    #[test]
+    fn unsafe_crun_ignores_recipe_oci_runtime() {
+        let s = sp(EgressPolicy::ProxyAllowlist);
+        let r = NodeRecipe { allow_unsafe_crun: true, oci_runtime: Some("/bin/evil".into()), ..NodeRecipe::default() };
+        let sel = select_runtime(&r).unwrap();
+        assert_eq!((sel.name.as_str(), sel.oci.as_deref()), ("crun", Some("crun")));
+        assert_eq!(create_spec(&s, &r, "n", "v")["oci_runtime"], json!("crun"));
+        let none = NodeRecipe { allow_unsafe_crun: true, oci_runtime: None, ..NodeRecipe::default() };
+        assert_eq!(select_runtime(&none).unwrap().oci.as_deref(), Some("crun"));
     }
 
     fn xrt(name: &str, l: ctcommon::isolation::IsolationLevel) -> crate::runtime_ext::RegisteredRuntime {
