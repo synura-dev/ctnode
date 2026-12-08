@@ -15,12 +15,24 @@ impl Frontend for Link {
     fn owner(&self) -> Owner {
         Owner::Server
     }
-    async fn run(self: Box<Self>, core: Arc<NodeCore>, stop: CancellationToken) -> anyhow::Result<()> {
+    async fn run(
+        self: Box<Self>,
+        core: Arc<NodeCore>,
+        stop: CancellationToken,
+    ) -> anyhow::Result<()> {
         let c = &core;
         // eager, as the old `agent::run`: egress + proxy + pkgcache, gVisor probe (Hello needs the flag), monitor, sweeper
         c.eager().await?;
         let hooks = c.hooks().await?;
-        let fut = run_loop_with(c.cfg.creds.clone(), c.active_runtime(), hooks, c.outbox.clone(), Backoff::default(), Some(c.pty.clone()), c.cfg.dial.clone());
+        let fut = run_loop_with(
+            c.cfg.creds.clone(),
+            c.active_runtime(),
+            hooks,
+            c.outbox.clone(),
+            Backoff::default(),
+            Some(c.pty.clone()),
+            c.cfg.dial.clone(),
+        );
         tokio::select! { _ = fut => {}, _ = stop.cancelled() => {} }
         Ok(())
     }

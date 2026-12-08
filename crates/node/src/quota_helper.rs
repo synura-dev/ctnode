@@ -32,8 +32,14 @@ const MAX_DEPTH: usize = 64;
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Req {
-    Set { rel: String, project: u32, bytes: u64 },
-    Clear { project: u32 },
+    Set {
+        rel: String,
+        project: u32,
+        bytes: u64,
+    },
+    Clear {
+        project: u32,
+    },
     Ping,
 }
 
@@ -55,7 +61,11 @@ pub fn parse_req(line: &str) -> Result<Req> {
     }
     let r: Req = serde_json::from_str(line.trim()).map_err(|e| anyhow!("bad request: {e}"))?;
     match &r {
-        Req::Set { rel, project, bytes } => {
+        Req::Set {
+            rel,
+            project,
+            bytes,
+        } => {
             rel_components(rel)?;
             check_project(*project)?;
             if *bytes == 0 {
@@ -88,7 +98,11 @@ pub trait Ops: Send + Sync {
 /// One request line -> one reply line (no trailing newline).
 pub fn handle(line: &str, ops: &dyn Ops, root: &Path) -> String {
     let res = parse_req(line).and_then(|r| match r {
-        Req::Set { rel, project, bytes } => {
+        Req::Set {
+            rel,
+            project,
+            bytes,
+        } => {
             let comps = rel_components(&rel)?;
             ops.set_tree(root, &comps, project)?;
             ops.set_limit(root, project, bytes)?;
@@ -112,18 +126,29 @@ pub fn handle(line: &str, ops: &dyn Ops, root: &Path) -> String {
 /// (fstype, source, mount options + super options) of the mount with this `major:minor`.
 pub fn parse_mountinfo(text: &str, majmin: &str) -> Option<(String, String, String)> {
     for l in text.lines() {
-        let Some((pre, post)) = l.split_once(" - ") else { continue };
+        let Some((pre, post)) = l.split_once(" - ") else {
+            continue;
+        };
         let p: Vec<&str> = pre.split_whitespace().collect();
         let q: Vec<&str> = post.split_whitespace().collect();
         if p.len() >= 6 && q.len() >= 3 && p[2] == majmin {
-            return Some((q[0].to_string(), q[1].to_string(), format!("{},{}", p[5], q[2])));
+            return Some((
+                q[0].to_string(),
+                q[1].to_string(),
+                format!("{},{}", p[5], q[2]),
+            ));
         }
     }
     None
 }
 
 pub fn has_prjquota(opts: &str) -> bool {
-    opts.split(',').any(|o| matches!(o, "prjquota" | "pquota" | "prjquota_enforce" | "pqnoenforce" | "prjnoenforce"))
+    opts.split(',').any(|o| {
+        matches!(
+            o,
+            "prjquota" | "pquota" | "prjquota_enforce" | "pqnoenforce" | "prjnoenforce"
+        )
+    })
 }
 
 // ---- real implementation ----
@@ -185,18 +210,37 @@ fn open_fd(r: libc::c_int) -> Result<OwnedFd> {
 /// Open `root/comps` one component at a time with O_NOFOLLOW|O_DIRECTORY (never leaves root, no symlinks).
 fn open_beneath(root: &Path, comps: &[&str]) -> Result<OwnedFd> {
     let c = CString::new(root.as_os_str().as_bytes()).map_err(|_| anyhow!("NUL in root"))?;
-    let mut fd = open_fd(unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) }).context("open root")?;
+    let mut fd = open_fd(unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    })
+    .context("open root")?;
     for comp in comps {
         let c = cstr(comp)?;
-        fd = open_fd(unsafe { libc::openat(fd.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) })
-            .with_context(|| format!("open {comp} (missing, not a directory, or a symlink)"))?;
+        fd = open_fd(unsafe {
+            libc::openat(
+                fd.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })
+        .with_context(|| format!("open {comp} (missing, not a directory, or a symlink)"))?;
     }
     Ok(fd)
 }
 
 fn apply_projid(fd: &OwnedFd, project: u32, dir: bool) -> Result<()> {
     let mut x = Fsxattr::default();
-    if unsafe { libc::ioctl(fd.as_raw_fd(), FS_IOC_FSGETXATTR as _, &mut x as *mut Fsxattr) } < 0 {
+    if unsafe {
+        libc::ioctl(
+            fd.as_raw_fd(),
+            FS_IOC_FSGETXATTR as _,
+            &mut x as *mut Fsxattr,
+        )
+    } < 0
+    {
         return Err(std::io::Error::last_os_error()).context("FSGETXATTR");
     }
     x.projid = project;
@@ -238,7 +282,15 @@ fn walk(dir: &OwnedFd, w: &mut Walk, depth: usize) -> Result<()> {
         }
         let c = CString::new(n.as_bytes())?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(dir.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } < 0
+        {
             continue; // vanished
         }
         let kind = st.st_mode & libc::S_IFMT;
@@ -250,7 +302,15 @@ fn walk(dir: &OwnedFd, w: &mut Walk, depth: usize) -> Result<()> {
         }
         match kind {
             libc::S_IFDIR => {
-                let Ok(fd) = open_fd(unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) }) else { continue };
+                let Ok(fd) = open_fd(unsafe {
+                    libc::openat(
+                        dir.as_raw_fd(),
+                        c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                }) else {
+                    continue;
+                };
                 if !same_object(&fd, libc::S_IFDIR, w.root_dev) {
                     continue; // swapped between stat and open
                 }
@@ -258,7 +318,15 @@ fn walk(dir: &OwnedFd, w: &mut Walk, depth: usize) -> Result<()> {
                 walk(&fd, w, depth + 1)?;
             }
             libc::S_IFREG => {
-                let Ok(fd) = open_fd(unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) }) else { continue };
+                let Ok(fd) = open_fd(unsafe {
+                    libc::openat(
+                        dir.as_raw_fd(),
+                        c.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                }) else {
+                    continue;
+                };
                 if !same_object(&fd, libc::S_IFREG, w.root_dev) {
                     continue;
                 }
@@ -292,9 +360,23 @@ fn dev_of(fd: &OwnedFd) -> Result<libc::dev_t> {
 /// bytes == 0 (`clear`): every limit 0 = unlimited (no inode cap left behind).
 fn limit_struct(project: u32, bytes: u64) -> FsDiskQuota {
     let blocks = bytes.div_ceil(512); // basic blocks
-    let inodes = if bytes == 0 { 0 } else { (bytes / 4096).max(4096) };
+    let inodes = if bytes == 0 {
+        0
+    } else {
+        (bytes / 4096).max(4096)
+    };
     // fieldmask: FS_DQ_ISOFT|FS_DQ_IHARD (1|2) | FS_DQ_BSOFT|FS_DQ_BHARD (4|8)
-    FsDiskQuota { d_version: 1, d_flags: 2, d_fieldmask: 1 | 2 | 4 | 8, d_id: project, d_blk_hardlimit: blocks, d_blk_softlimit: blocks, d_ino_hardlimit: inodes, d_ino_softlimit: inodes, ..Default::default() }
+    FsDiskQuota {
+        d_version: 1,
+        d_flags: 2,
+        d_fieldmask: 1 | 2 | 4 | 8,
+        d_id: project,
+        d_blk_hardlimit: blocks,
+        d_blk_softlimit: blocks,
+        d_ino_hardlimit: inodes,
+        d_ino_softlimit: inodes,
+        ..Default::default()
+    }
 }
 
 fn mount_of(root: &Path) -> Result<(String, String, String)> {
@@ -310,7 +392,14 @@ impl Ops for SysOps {
         let fd = open_beneath(root, comps)?;
         apply_projid(&fd, project, true)?;
         let apply = move |f: &OwnedFd, dir: bool| apply_projid(f, project, dir);
-        let mut w = Walk { root_dev: dev_of(&fd)?, entries: 0, skipped: 0, max_entries: WALK_MAX_ENTRIES, deadline: Instant::now() + WALK_MAX_TIME, apply: &apply };
+        let mut w = Walk {
+            root_dev: dev_of(&fd)?,
+            entries: 0,
+            skipped: 0,
+            max_entries: WALK_MAX_ENTRIES,
+            deadline: Instant::now() + WALK_MAX_TIME,
+            apply: &apply,
+        };
         walk(&fd, &mut w, 0)
     }
     fn set_limit(&self, root: &Path, project: u32, bytes: u64) -> Result<()> {
@@ -320,7 +409,15 @@ impl Ops for SysOps {
         }
         let q = limit_struct(project, bytes);
         let s = cstr(&src)?;
-        if unsafe { libc::quotactl(Q_XSETQLIM_PRJ, s.as_ptr(), project as libc::c_int, &q as *const FsDiskQuota as *mut libc::c_char) } < 0 {
+        if unsafe {
+            libc::quotactl(
+                Q_XSETQLIM_PRJ,
+                s.as_ptr(),
+                project as libc::c_int,
+                &q as *const FsDiskQuota as *mut libc::c_char,
+            )
+        } < 0
+        {
             return Err(std::io::Error::last_os_error()).context("quotactl Q_XSETQLIM");
         }
         Ok(())
@@ -353,13 +450,26 @@ async fn peer_gone<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) {
     }
 }
 
-async fn conn(s: tokio::net::UnixStream, ops: Arc<dyn Ops>, root: Arc<PathBuf>, workers: Arc<Semaphore>, _slot: tokio::sync::OwnedSemaphorePermit) {
+async fn conn(
+    s: tokio::net::UnixStream,
+    ops: Arc<dyn Ops>,
+    root: Arc<PathBuf>,
+    workers: Arc<Semaphore>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let (r, mut w) = s.into_split();
     let mut r = BufReader::new(r);
     loop {
         let mut buf = Vec::new();
-        let n = match tokio::time::timeout(CONN_TIMEOUT, (&mut r).take(MAX_REQ as u64 + 1).read_until(b'\n', &mut buf)).await {
+        let n = match tokio::time::timeout(
+            CONN_TIMEOUT,
+            (&mut r)
+                .take(MAX_REQ as u64 + 1)
+                .read_until(b'\n', &mut buf),
+        )
+        .await
+        {
             Ok(Ok(n)) => n,
             _ => return, // timeout or io error
         };
@@ -379,11 +489,22 @@ async fn conn(s: tokio::net::UnixStream, ops: Arc<dyn Ops>, root: Arc<PathBuf>, 
                 _ = peer_gone(&mut r) => return,
             };
             let Ok(_permit) = permit else { return };
-            let out = tokio::task::spawn_blocking(move || handle(&l2, o.as_ref(), &rt)).await.unwrap_or_else(|e| json!({"ok": false, "err": format!("internal: {e}")}).to_string());
-            eprintln!("quota-helper: {} -> {}", line.trim().chars().take(200).collect::<String>(), out);
+            let out = tokio::task::spawn_blocking(move || handle(&l2, o.as_ref(), &rt))
+                .await
+                .unwrap_or_else(|e| {
+                    json!({"ok": false, "err": format!("internal: {e}")}).to_string()
+                });
+            eprintln!(
+                "quota-helper: {} -> {}",
+                line.trim().chars().take(200).collect::<String>(),
+                out
+            );
             out
         };
-        if tokio::time::timeout(CONN_TIMEOUT, w.write_all(format!("{reply}\n").as_bytes())).await.is_err() {
+        if tokio::time::timeout(CONN_TIMEOUT, w.write_all(format!("{reply}\n").as_bytes()))
+            .await
+            .is_err()
+        {
             return;
         }
         if buf.len() > MAX_REQ {
@@ -408,8 +529,16 @@ fn uid_allowed(peer: Option<u32>, allow: u32) -> bool {
 }
 
 /// Run the helper until killed. Socket mode 0660; group from `--group` (name or gid), else root's.
-pub async fn serve(root: PathBuf, socket: PathBuf, group: Option<String>, allow_uid: u32, ops: Arc<dyn Ops>) -> Result<()> {
-    let root = root.canonicalize().with_context(|| format!("root {}", root.display()))?;
+pub async fn serve(
+    root: PathBuf,
+    socket: PathBuf,
+    group: Option<String>,
+    allow_uid: u32,
+    ops: Arc<dyn Ops>,
+) -> Result<()> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("root {}", root.display()))?;
     if !root.is_dir() {
         bail!("root {} is not a directory", root.display());
     }
@@ -429,7 +558,11 @@ pub async fn serve(root: PathBuf, socket: PathBuf, group: Option<String>, allow_
             return Err(std::io::Error::last_os_error()).context("chown socket");
         }
     }
-    eprintln!("quota-helper: root={} socket={} gid={gid:?}", root.display(), socket.display());
+    eprintln!(
+        "quota-helper: root={} socket={} gid={gid:?}",
+        root.display(),
+        socket.display()
+    );
     let root = Arc::new(root);
     let workers = Arc::new(Semaphore::new(MAX_WORKERS));
     let slots = Arc::new(Semaphore::new(MAX_CONNS));
@@ -446,7 +579,9 @@ pub async fn serve(root: PathBuf, socket: PathBuf, group: Option<String>, allow_
         };
         if !uid_allowed(s.peer_cred().ok().map(|c| c.uid()), allow_uid) {
             let uid = s.peer_cred().ok().map(|c| c.uid());
-            if let Some(n) = reject_log_due(&mut last_reject_log, &mut rejected_quiet, Instant::now()) {
+            if let Some(n) =
+                reject_log_due(&mut last_reject_log, &mut rejected_quiet, Instant::now())
+            {
                 eprintln!("quota-helper: peer uid {uid:?} not allowed, dropped (+{n} more since last log)");
             }
             continue;
@@ -467,10 +602,22 @@ mod tests {
         let (mut last, mut q) = (None, 0u64);
         let t0 = Instant::now();
         assert_eq!(reject_log_due(&mut last, &mut q, t0), Some(0));
-        assert_eq!(reject_log_due(&mut last, &mut q, t0 + Duration::from_secs(1)), None);
-        assert_eq!(reject_log_due(&mut last, &mut q, t0 + Duration::from_secs(9)), None);
-        assert_eq!(reject_log_due(&mut last, &mut q, t0 + Duration::from_secs(10)), Some(2));
-        assert_eq!(reject_log_due(&mut last, &mut q, t0 + Duration::from_secs(11)), None);
+        assert_eq!(
+            reject_log_due(&mut last, &mut q, t0 + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            reject_log_due(&mut last, &mut q, t0 + Duration::from_secs(9)),
+            None
+        );
+        assert_eq!(
+            reject_log_due(&mut last, &mut q, t0 + Duration::from_secs(10)),
+            Some(2)
+        );
+        assert_eq!(
+            reject_log_due(&mut last, &mut q, t0 + Duration::from_secs(11)),
+            None
+        );
     }
 
     use super::*;
@@ -483,8 +630,13 @@ mod tests {
     }
     impl Ops for Fake {
         fn set_tree(&self, _: &Path, c: &[&str], p: u32) -> Result<()> {
-            self.calls.lock().unwrap().push(format!("tree {} {p}", c.join("/")));
-            if self.fail { bail!("boom") }
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("tree {} {p}", c.join("/")));
+            if self.fail {
+                bail!("boom")
+            }
             Ok(())
         }
         fn set_limit(&self, _: &Path, p: u32, b: u64) -> Result<()> {
@@ -507,7 +659,10 @@ mod tests {
     #[test]
     fn parse_validates() {
         assert_eq!(parse_req(r#"{"op":"ping"}"#).unwrap(), Req::Ping);
-        assert_eq!(parse_req(r#"{"op":"clear","project":7}"#).unwrap(), Req::Clear { project: 7 });
+        assert_eq!(
+            parse_req(r#"{"op":"clear","project":7}"#).unwrap(),
+            Req::Clear { project: 7 }
+        );
         assert!(parse_req(r#"{"op":"set","rel":"v/x","project":5,"bytes":1048576}"#).is_ok());
         for bad in [
             r#"{"op":"set","rel":"../x","project":5,"bytes":1}"#,
@@ -528,17 +683,48 @@ mod tests {
     fn handle_set_clear_ping_and_errors() {
         let f = Fake::default();
         let r = Path::new("/r");
-        assert_eq!(handle(r#"{"op":"set","rel":"a/b","project":9,"bytes":4096}"#, &f, r), r#"{"ok":true}"#);
-        assert_eq!(handle(r#"{"op":"clear","project":9}"#, &f, r), r#"{"ok":true}"#);
-        assert_eq!(*f.calls.lock().unwrap(), vec!["tree a/b 9", "limit 9 4096", "limit 9 0"]);
-        let v: serde_json::Value = serde_json::from_str(&handle(r#"{"op":"ping"}"#, &f, r)).unwrap();
+        assert_eq!(
+            handle(
+                r#"{"op":"set","rel":"a/b","project":9,"bytes":4096}"#,
+                &f,
+                r
+            ),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            handle(r#"{"op":"clear","project":9}"#, &f, r),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            *f.calls.lock().unwrap(),
+            vec!["tree a/b 9", "limit 9 4096", "limit 9 0"]
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&handle(r#"{"op":"ping"}"#, &f, r)).unwrap();
         assert_eq!(v, json!({"ok": true, "fs": "xfs", "prjquota": true}));
-        let e: serde_json::Value = serde_json::from_str(&handle(r#"{"op":"set","rel":"..","project":9,"bytes":1}"#, &f, r)).unwrap();
+        let e: serde_json::Value = serde_json::from_str(&handle(
+            r#"{"op":"set","rel":"..","project":9,"bytes":1}"#,
+            &f,
+            r,
+        ))
+        .unwrap();
         assert_eq!(e["ok"], false);
-        let f = Fake { fail: true, ..Default::default() };
-        let e: serde_json::Value = serde_json::from_str(&handle(r#"{"op":"set","rel":"a","project":9,"bytes":1}"#, &f, r)).unwrap();
+        let f = Fake {
+            fail: true,
+            ..Default::default()
+        };
+        let e: serde_json::Value = serde_json::from_str(&handle(
+            r#"{"op":"set","rel":"a","project":9,"bytes":1}"#,
+            &f,
+            r,
+        ))
+        .unwrap();
         assert_eq!(e["ok"], false);
-        assert_eq!(f.calls.lock().unwrap().len(), 1, "no limit after failed tree walk");
+        assert_eq!(
+            f.calls.lock().unwrap().len(),
+            1,
+            "no limit after failed tree walk"
+        );
     }
 
     #[test]
@@ -566,16 +752,33 @@ mod tests {
     }
 
     /// Runs `walk` on `root` with a counting fake `apply`; returns (result, dirs, files).
-    fn run_walk(root: &Path, max_entries: u64, dev_delta: libc::dev_t) -> (Result<()>, usize, usize) {
+    fn run_walk(
+        root: &Path,
+        max_entries: u64,
+        dev_delta: libc::dev_t,
+    ) -> (Result<()>, usize, usize) {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let c = CString::new(root.as_os_str().as_bytes()).unwrap();
-        let fd = open_fd(unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) }).unwrap();
+        let fd = open_fd(unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        })
+        .unwrap();
         let (dirs, files) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let apply = |_: &OwnedFd, d: bool| {
             (if d { &dirs } else { &files }).fetch_add(1, SeqCst);
             Ok::<(), anyhow::Error>(())
         };
-        let mut w = Walk { root_dev: dev_of(&fd).unwrap().wrapping_add(dev_delta), entries: 0, skipped: 0, max_entries, deadline: Instant::now() + Duration::from_secs(30), apply: &apply };
+        let mut w = Walk {
+            root_dev: dev_of(&fd).unwrap().wrapping_add(dev_delta),
+            entries: 0,
+            skipped: 0,
+            max_entries,
+            deadline: Instant::now() + Duration::from_secs(30),
+            apply: &apply,
+        };
         let r = walk(&fd, &mut w, 0);
         (r, dirs.load(SeqCst), files.load(SeqCst))
     }
@@ -585,7 +788,8 @@ mod tests {
     fn same_dev_for_files_and_dirs(dir: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         std::fs::write(dir.join(".devprobe"), "x").unwrap();
-        let ok = std::fs::metadata(dir.join(".devprobe")).unwrap().dev() == std::fs::metadata(dir).unwrap().dev();
+        let ok = std::fs::metadata(dir.join(".devprobe")).unwrap().dev()
+            == std::fs::metadata(dir).unwrap().dev();
         std::fs::remove_file(dir.join(".devprobe")).unwrap();
         ok
     }
@@ -616,7 +820,11 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let deep = t.path().join("deep");
         std::fs::create_dir_all(deep.join(vec!["d"; MAX_DEPTH + 6].join("/"))).unwrap();
-        assert!(run_walk(&deep, 10_000, 0).0.unwrap_err().to_string().contains("too deep"));
+        assert!(run_walk(&deep, 10_000, 0)
+            .0
+            .unwrap_err()
+            .to_string()
+            .contains("too deep"));
         let r = t.path().join("wide");
         std::fs::create_dir_all(&r).unwrap();
         for i in 0..10 {
@@ -628,7 +836,7 @@ mod tests {
             return;
         }
         let (res, dirs, files) = run_walk(&r, 100, 1); // every entry "on another device"
-        // nothing applied, and skipping files on another device is an error (st_dev unreliable: no silent partial cap)
+                                                       // nothing applied, and skipping files on another device is an error (st_dev unreliable: no silent partial cap)
         assert!(res.unwrap_err().to_string().contains("another device"));
         assert_eq!((dirs, files), (0, 0));
     }
@@ -645,7 +853,15 @@ mod tests {
     #[test]
     fn limit_struct_zero_is_unlimited() {
         let q = limit_struct(7, 0);
-        assert_eq!((q.d_blk_hardlimit, q.d_blk_softlimit, q.d_ino_hardlimit, q.d_ino_softlimit), (0, 0, 0, 0));
+        assert_eq!(
+            (
+                q.d_blk_hardlimit,
+                q.d_blk_softlimit,
+                q.d_ino_hardlimit,
+                q.d_ino_softlimit
+            ),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
@@ -663,12 +879,23 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let sock = t.path().join("s.sock");
         let other = unsafe { libc::getuid() } + 1;
-        tokio::spawn(serve(root, sock.clone(), None, other, Arc::new(Fake::default())));
+        tokio::spawn(serve(
+            root,
+            sock.clone(),
+            None,
+            other,
+            Arc::new(Fake::default()),
+        ));
         let mut c = connect(&sock).await;
         let _ = c.write_all(b"{\"op\":\"clear\",\"project\":1}\n").await;
         let mut b = Vec::new();
-        let n = tokio::time::timeout(Duration::from_secs(3), c.read_to_end(&mut b)).await.expect("closed, not hung");
-        assert!(n.is_err() || b.is_empty(), "no reply for a foreign uid: {b:?}");
+        let n = tokio::time::timeout(Duration::from_secs(3), c.read_to_end(&mut b))
+            .await
+            .expect("closed, not hung");
+        assert!(
+            n.is_err() || b.is_empty(),
+            "no reply for a foreign uid: {b:?}"
+        );
     }
 
     #[tokio::test]
@@ -676,11 +903,20 @@ mod tests {
         let (a, b) = tokio::io::duplex(64);
         let mut r = tokio::io::BufReader::new(a);
         drop(b);
-        tokio::time::timeout(Duration::from_secs(2), peer_gone(&mut r)).await.expect("EOF resolves");
+        tokio::time::timeout(Duration::from_secs(2), peer_gone(&mut r))
+            .await
+            .expect("EOF resolves");
         let (a, mut b) = tokio::io::duplex(64);
-        tokio::io::AsyncWriteExt::write_all(&mut b, b"x").await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut b, b"x")
+            .await
+            .unwrap();
         let mut r = tokio::io::BufReader::new(a);
-        assert!(tokio::time::timeout(Duration::from_millis(200), peer_gone(&mut r)).await.is_err(), "pipelined bytes keep waiting");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), peer_gone(&mut r))
+                .await
+                .is_err(),
+            "pipelined bytes keep waiting"
+        );
     }
 
     #[test]
@@ -688,10 +924,26 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::write(t.path().join("f"), "x").unwrap();
         let c = CString::new(t.path().as_os_str().as_bytes()).unwrap();
-        let fd = open_fd(unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) }).unwrap();
+        let fd = open_fd(unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        })
+        .unwrap();
         let apply = |_: &OwnedFd, _: bool| Ok::<(), anyhow::Error>(());
-        let mut w = Walk { root_dev: dev_of(&fd).unwrap(), entries: 0, skipped: 0, max_entries: 10, deadline: Instant::now() - Duration::from_secs(1), apply: &apply };
-        assert!(walk(&fd, &mut w, 0).unwrap_err().to_string().contains("walk limit"));
+        let mut w = Walk {
+            root_dev: dev_of(&fd).unwrap(),
+            entries: 0,
+            skipped: 0,
+            max_entries: 10,
+            deadline: Instant::now() - Duration::from_secs(1),
+            apply: &apply,
+        };
+        assert!(walk(&fd, &mut w, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("walk limit"));
     }
 
     /// Needs ROOT and an XFS mount with prjquota: `CTNODE_XFS_DIR=/path/on/that/mount cargo test -p ctnode xfs_ -- --ignored`.
@@ -700,7 +952,9 @@ mod tests {
     #[test]
     #[ignore]
     fn xfs_overlay_copy_up_rename_needs_the_parent_dir_tagged() {
-        let Ok(base) = std::env::var("CTNODE_XFS_DIR") else { return };
+        let Ok(base) = std::env::var("CTNODE_XFS_DIR") else {
+            return;
+        };
         let base = PathBuf::from(base);
         let mk = |n: &str| {
             std::fs::create_dir_all(base.join(n).join("diff")).unwrap();
@@ -752,14 +1006,25 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let t = tempfile::tempdir().unwrap();
         let sock = t.path().join("q.sock");
-        let slow = Arc::new(Slow { cur: Default::default(), max: Default::default() });
-        tokio::spawn(serve(t.path().to_path_buf(), sock.clone(), None, unsafe { libc::getuid() }, slow.clone()));
+        let slow = Arc::new(Slow {
+            cur: Default::default(),
+            max: Default::default(),
+        });
+        tokio::spawn(serve(
+            t.path().to_path_buf(),
+            sock.clone(),
+            None,
+            unsafe { libc::getuid() },
+            slow.clone(),
+        ));
         let mut tasks = vec![];
         for _ in 0..6 {
             let sock = sock.clone();
             tasks.push(tokio::spawn(async move {
                 let (r, mut w) = connect(&sock).await.into_split();
-                w.write_all(b"{\"op\":\"set\",\"rel\":\"a\",\"project\":5,\"bytes\":1}\n").await.unwrap();
+                w.write_all(b"{\"op\":\"set\",\"rel\":\"a\",\"project\":5,\"bytes\":1}\n")
+                    .await
+                    .unwrap();
                 let mut l = String::new();
                 BufReader::new(r).read_line(&mut l).await.unwrap();
                 assert!(l.contains("\"ok\":true"), "{l}");
@@ -780,7 +1045,10 @@ mod tests {
         let (r, mut w) = extra.into_split();
         let _ = w.write_all(b"{\"op\":\"ping\"}\n").await;
         let mut l = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(3), BufReader::new(r).read_line(&mut l)).await.expect("not closed").unwrap_or(0);
+        let n = tokio::time::timeout(Duration::from_secs(3), BufReader::new(r).read_line(&mut l))
+            .await
+            .expect("not closed")
+            .unwrap_or(0);
         assert_eq!(n, 0, "extra connection got a reply: {l}");
         drop(held);
     }
@@ -803,10 +1071,19 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let sock = t.path().join("q.sock");
         let root = t.path().to_path_buf();
-        tokio::spawn(serve(root, sock.clone(), None, unsafe { libc::getuid() }, Arc::new(Fake::default())));
+        tokio::spawn(serve(
+            root,
+            sock.clone(),
+            None,
+            unsafe { libc::getuid() },
+            Arc::new(Fake::default()),
+        ));
         let mut s = None;
         for _ in 0..50 {
-            if let Ok(c) = tokio::net::UnixStream::connect(&sock).await { s = Some(c); break }
+            if let Ok(c) = tokio::net::UnixStream::connect(&sock).await {
+                s = Some(c);
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let (r, mut w) = s.unwrap().into_split();

@@ -26,7 +26,10 @@ fn verify_pin_matches_fixture_only_with_right_hash() {
     let bytes = include_bytes!("fixtures/gvisor-mini.tar.zstd");
     let right: String = {
         use sha2::{Digest, Sha512};
-        Sha512::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+        Sha512::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     };
     assert!(verify_pin(bytes, &right));
     assert!(!verify_pin(bytes, &"0".repeat(128)));

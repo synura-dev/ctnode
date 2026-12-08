@@ -26,7 +26,11 @@ impl Owner {
     }
     /// Owner from a `ct.owner` label value; missing or unknown = server (containers from before the label).
     pub fn of(label: Option<&str>) -> Owner {
-        if label == Some("local") { Owner::Local } else { Owner::Server }
+        if label == Some("local") {
+            Owner::Local
+        } else {
+            Owner::Server
+        }
     }
 }
 
@@ -36,7 +40,11 @@ pub trait Frontend: Send + Sync {
     #[allow(dead_code)]
     fn owner(&self) -> Owner;
     /// Runs until `stop` or error. Only touches the node through `core`.
-    async fn run(self: Box<Self>, core: Arc<NodeCore>, stop: CancellationToken) -> anyhow::Result<()>;
+    async fn run(
+        self: Box<Self>,
+        core: Arc<NodeCore>,
+        stop: CancellationToken,
+    ) -> anyhow::Result<()>;
 }
 
 /// Grace given to frontends to stop after `stop` fires, before they are aborted.
@@ -47,7 +55,11 @@ type Joined = (&'static str, anyhow::Result<()>);
 /// One task per frontend; an Err/panic in one is logged and the others keep running.
 /// Returns when `stop` fires (Ok) or every frontend has ended (Err if any failed or panicked,
 /// so the node exits non-zero and systemd sees it). On stop, frontends get `STOP_GRACE` then are aborted.
-pub async fn supervise(core: Arc<NodeCore>, fronts: Vec<Box<dyn Frontend>>, stop: CancellationToken) -> anyhow::Result<()> {
+pub async fn supervise(
+    core: Arc<NodeCore>,
+    fronts: Vec<Box<dyn Frontend>>,
+    stop: CancellationToken,
+) -> anyhow::Result<()> {
     let mut set = tokio::task::JoinSet::new();
     for f in fronts {
         let (name, core, stop) = (f.name(), core.clone(), stop.child_token());
@@ -71,7 +83,11 @@ fn note(r: Result<Joined, tokio::task::JoinError>, failed: &mut Vec<String>) {
     }
 }
 
-async fn drain(mut set: tokio::task::JoinSet<Joined>, stop: CancellationToken, grace: std::time::Duration) -> anyhow::Result<()> {
+async fn drain(
+    mut set: tokio::task::JoinSet<Joined>,
+    stop: CancellationToken,
+    grace: std::time::Duration,
+) -> anyhow::Result<()> {
     let mut failed: Vec<String> = Vec::new();
     loop {
         tokio::select! {
@@ -121,7 +137,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             ("good", Ok(()))
         });
-        let e = drain(s, CancellationToken::new(), G).await.unwrap_err().to_string();
+        let e = drain(s, CancellationToken::new(), G)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("bad") && !e.contains("good"), "{e}");
     }
 
@@ -162,7 +181,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             ("b", Ok(()))
         });
-        let e = drain(s, CancellationToken::new(), G).await.unwrap_err().to_string();
+        let e = drain(s, CancellationToken::new(), G)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(e.contains('a') && !e.contains('b'), "{e}");
     }
 

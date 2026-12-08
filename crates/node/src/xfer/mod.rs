@@ -1,2 +1,2 @@
-pub mod targz;
 pub mod staging;
+pub mod targz;

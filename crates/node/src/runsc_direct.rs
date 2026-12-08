@@ -3,7 +3,9 @@
 use crate::driver::{DriverKind, SandboxDriver};
 use crate::hostmem;
 use ctcommon::limits::SandboxSpec;
-use ctcommon::runtime::{ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState};
+use ctcommon::runtime::{
+    ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState,
+};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -86,7 +88,9 @@ fn statvfs_avail(path: &Path) -> Option<u64> {
 
 pub fn validate_name(s: &str) -> RtResult<()> {
     if s.is_empty() || s.len() > 128 {
-        return Err(RtError::Rejected(format!("runsc-direct: invalid name length: {s:?}")));
+        return Err(RtError::Rejected(format!(
+            "runsc-direct: invalid name length: {s:?}"
+        )));
     }
     if !s.as_bytes()[0].is_ascii_alphanumeric() {
         return Err(RtError::Rejected(format!(
@@ -94,10 +98,17 @@ pub fn validate_name(s: &str) -> RtResult<()> {
         )));
     }
     if s.contains("..") || s.contains('/') || s.contains('\\') {
-        return Err(RtError::Rejected(format!("runsc-direct: path traversal in name: {s:?}")));
+        return Err(RtError::Rejected(format!(
+            "runsc-direct: path traversal in name: {s:?}"
+        )));
     }
-    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
-        return Err(RtError::Rejected(format!("runsc-direct: invalid character in name: {s:?}")));
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(RtError::Rejected(format!(
+            "runsc-direct: invalid character in name: {s:?}"
+        )));
     }
     Ok(())
 }
@@ -105,7 +116,13 @@ pub fn validate_name(s: &str) -> RtResult<()> {
 fn sanitize_hostname(key: &str) -> String {
     let raw: String = key
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .take(63)
         .collect();
     let trimmed = raw.trim_matches('-');
@@ -125,16 +142,22 @@ pub fn build_oci_spec(spec: &SandboxSpec, rootfs: &Path, workdir: &Path) -> RtRe
     validate_name(&resolved_image)?;
 
     if spec.memory_bytes == 0 {
-        return Err(RtError::Rejected("runsc-direct: memory_bytes must be > 0".into()));
+        return Err(RtError::Rejected(
+            "runsc-direct: memory_bytes must be > 0".into(),
+        ));
     }
     if spec.pids == 0 {
         return Err(RtError::Rejected("runsc-direct: pids must be > 0".into()));
     }
     if !spec.cpus.is_finite() || spec.cpus <= 0.0 {
-        return Err(RtError::Rejected("runsc-direct: cpus must be finite and > 0".into()));
+        return Err(RtError::Rejected(
+            "runsc-direct: cpus must be finite and > 0".into(),
+        ));
     }
     if spec.data.is_some() {
-        return Err(RtError::Rejected("runsc-direct: persistent /data mount is not supported yet".into()));
+        return Err(RtError::Rejected(
+            "runsc-direct: persistent /data mount is not supported yet".into(),
+        ));
     }
 
     let mut rlimits = Vec::new();
@@ -160,7 +183,10 @@ pub fn build_oci_spec(spec: &SandboxSpec, rootfs: &Path, workdir: &Path) -> RtRe
             "swap": spec.memory_bytes,
         }),
     );
-    resources.insert("pids".into(), json!({ "limit": spec.pids.max(MIN_PIDS_LIMIT) }));
+    resources.insert(
+        "pids".into(),
+        json!({ "limit": spec.pids.max(MIN_PIDS_LIMIT) }),
+    );
     let period: u64 = 100_000;
     let quota = (spec.cpus * period as f64).round().max(1.0) as i64;
     resources.insert("cpu".into(), json!({ "period": period, "quota": quota }));
@@ -271,7 +297,11 @@ impl RunscDirectDriver {
         args
     }
 
-    async fn run_runsc(&self, sub_args: &[String], timeout: Duration) -> RtResult<std::process::Output> {
+    async fn run_runsc(
+        &self,
+        sub_args: &[String],
+        timeout: Duration,
+    ) -> RtResult<std::process::Output> {
         let mut cmd = Command::new(&self.cfg.runsc_bin);
         cmd.args(self.base_args());
         cmd.args(sub_args);
@@ -279,12 +309,14 @@ impl RunscDirectDriver {
 
         match tokio::time::timeout(timeout, cmd.output()).await {
             Ok(Ok(out)) => Ok(out),
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(RtError::Unavailable(format!(
-                "runsc binary not found at {}",
-                self.cfg.runsc_bin.display()
-            ))),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(RtError::Unavailable(
+                format!("runsc binary not found at {}", self.cfg.runsc_bin.display()),
+            )),
             Ok(Err(e)) => Err(RtError::Other(format!("runsc spawn failed: {e}"))),
-            Err(_) => Err(RtError::Other(format!("runsc timed out after {}s", timeout.as_secs()))),
+            Err(_) => Err(RtError::Other(format!(
+                "runsc timed out after {}s",
+                timeout.as_secs()
+            ))),
         }
     }
 
@@ -298,7 +330,10 @@ impl RunscDirectDriver {
             if lower.contains("not found") || lower.contains("does not exist") {
                 return Err(RtError::NotFound);
             }
-            Err(RtError::Other(format!("runsc failed ({}): {stderr}", out.status)))
+            Err(RtError::Other(format!(
+                "runsc failed ({}): {stderr}",
+                out.status
+            )))
         }
     }
 }
@@ -317,9 +352,15 @@ impl SandboxDriver for RunscDirectDriver {
     }
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
-    reader.take((limit + 1) as u64).read_to_end(&mut buf).await?;
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut buf)
+        .await?;
     if buf.len() > limit {
         buf.truncate(limit);
         Ok((buf, true))
@@ -414,7 +455,10 @@ impl Runtime for RunscDirectDriver {
 
         if let Err(e) = self.run_runsc_ok(&["start".into(), spec.key.clone()]).await {
             let _ = self
-                .run_runsc(&["delete".into(), "--force".into(), spec.key.clone()], self.cfg.cmd_timeout)
+                .run_runsc(
+                    &["delete".into(), "--force".into(), spec.key.clone()],
+                    self.cfg.cmd_timeout,
+                )
                 .await;
             cleanup();
             return Err(e);
@@ -432,7 +476,9 @@ impl Runtime for RunscDirectDriver {
     async fn stop(&self, id: &str, timeout_secs: u64) -> RtResult<()> {
         validate_name(id)?;
         let cmd_t = self.cfg.cmd_timeout;
-        let term = self.run_runsc(&["kill".into(), id.into(), "SIGTERM".into()], cmd_t).await?;
+        let term = self
+            .run_runsc(&["kill".into(), id.into(), "SIGTERM".into()], cmd_t)
+            .await?;
         if !term.status.success() {
             let stderr = String::from_utf8_lossy(&term.stderr).to_ascii_lowercase();
             if stderr.contains("not found") || stderr.contains("does not exist") {
@@ -452,7 +498,9 @@ impl Runtime for RunscDirectDriver {
             }
         }
 
-        let kill = self.run_runsc(&["kill".into(), id.into(), "SIGKILL".into()], cmd_t).await?;
+        let kill = self
+            .run_runsc(&["kill".into(), id.into(), "SIGKILL".into()], cmd_t)
+            .await?;
         if !kill.status.success() {
             let stderr = String::from_utf8_lossy(&kill.stderr).trim().to_string();
             let lower = stderr.to_ascii_lowercase();
@@ -480,12 +528,17 @@ impl Runtime for RunscDirectDriver {
     }
 
     async fn restart(&self, _id: &str) -> RtResult<()> {
-        Err(RtError::Rejected("runsc-direct: unsupported restart".into()))
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported restart".into(),
+        ))
     }
 
     async fn remove(&self, id: &str, purge_work: bool) -> RtResult<()> {
         validate_name(id)?;
-        match self.run_runsc_ok(&["delete".into(), "--force".into(), id.into()]).await {
+        match self
+            .run_runsc_ok(&["delete".into(), "--force".into(), id.into()])
+            .await
+        {
             Ok(_) | Err(RtError::NotFound) => {}
             Err(e) => return Err(e),
         }
@@ -509,11 +562,16 @@ impl Runtime for RunscDirectDriver {
     async fn find(&self, key: &str) -> RtResult<Option<String>> {
         validate_name(key)?;
         let items = self.list().await?;
-        Ok(items.into_iter().find(|s| s.key == key || s.id == key).map(|s| s.id))
+        Ok(items
+            .into_iter()
+            .find(|s| s.key == key || s.id == key)
+            .map(|s| s.id))
     }
 
     async fn list(&self) -> RtResult<Vec<SandboxState>> {
-        let stdout = self.run_runsc_ok(&["list".into(), "--format=json".into()]).await?;
+        let stdout = self
+            .run_runsc_ok(&["list".into(), "--format=json".into()])
+            .await?;
         let trimmed = String::from_utf8_lossy(&stdout).trim().to_string();
         if trimmed.is_empty() || trimmed == "null" {
             return Ok(vec![]);
@@ -524,8 +582,16 @@ impl Runtime for RunscDirectDriver {
             .into_iter()
             .filter_map(|v| {
                 let id = v.get("id")?.as_str()?.to_string();
-                let state = v.get("status").and_then(|s| s.as_str()).unwrap_or("unknown").to_string();
-                Some(SandboxState { key: id.clone(), id, state })
+                let state = v
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                Some(SandboxState {
+                    key: id.clone(),
+                    id,
+                    state,
+                })
             })
             .collect())
     }
@@ -546,8 +612,15 @@ impl Runtime for RunscDirectDriver {
             .and_then(|s| s.as_str())
             .unwrap_or("")
             .to_string();
-        let state = v.get("status").and_then(|s| s.as_str()).unwrap_or("unknown").to_string();
-        let started_at = v.get("created").and_then(|s| s.as_str()).map(|s| s.to_string());
+        let state = v
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let started_at = v
+            .get("created")
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
         Ok(SandboxInfo {
             key,
             image,
@@ -566,7 +639,9 @@ impl Runtime for RunscDirectDriver {
     }
 
     async fn disk_used(&self, _id: &str) -> RtResult<Option<u64>> {
-        Err(RtError::Rejected("runsc-direct: unsupported disk_used".into()))
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported disk_used".into(),
+        ))
     }
 
     async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut> {
@@ -612,8 +687,14 @@ impl Runtime for RunscDirectDriver {
             Err(e) => return Err(RtError::Other(format!("runsc exec spawn failed: {e}"))),
         };
 
-        let out_pipe = child.stdout.take().ok_or_else(|| RtError::Other("missing stdout pipe".into()))?;
-        let err_pipe = child.stderr.take().ok_or_else(|| RtError::Other("missing stderr pipe".into()))?;
+        let out_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| RtError::Other("missing stdout pipe".into()))?;
+        let err_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| RtError::Other("missing stderr pipe".into()))?;
 
         let work = async {
             let (out_res, err_res, status_res) = tokio::join!(
@@ -621,8 +702,10 @@ impl Runtime for RunscDirectDriver {
                 read_capped(err_pipe, limit),
                 child.wait()
             );
-            let (stdout, out_trunc) = out_res.map_err(|e| RtError::Other(format!("read stdout: {e}")))?;
-            let (stderr, err_trunc) = err_res.map_err(|e| RtError::Other(format!("read stderr: {e}")))?;
+            let (stdout, out_trunc) =
+                out_res.map_err(|e| RtError::Other(format!("read stdout: {e}")))?;
+            let (stderr, err_trunc) =
+                err_res.map_err(|e| RtError::Other(format!("read stderr: {e}")))?;
             let status = status_res.map_err(|e| RtError::Other(format!("wait exec: {e}")))?;
             Ok::<ExecOut, RtError>(ExecOut {
                 stdout,
@@ -649,11 +732,15 @@ impl Runtime for RunscDirectDriver {
     }
 
     async fn archive_put(&self, _id: &str, _dir: &str, _tar: Vec<u8>) -> RtResult<()> {
-        Err(RtError::Rejected("runsc-direct: unsupported archive_put".into()))
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported archive_put".into(),
+        ))
     }
 
     async fn capacity(&self) -> RtResult<NodeCapacity> {
-        let cpus = std::thread::available_parallelism().map(|n| n.get() as f64).unwrap_or(1.0);
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as f64)
+            .unwrap_or(1.0);
         let memory_bytes = hostmem::mem_total_kib(Path::new("/proc")).unwrap_or(0) << 10;
         const FALLBACK_DISK_BYTES: u64 = 10 * 1024 * 1024 * 1024;
         let disk_bytes = statvfs_avail(&self.cfg.state_root)
@@ -668,32 +755,74 @@ impl Runtime for RunscDirectDriver {
     }
 
     async fn xfer_put_open(&self, _xfer: &str, _max: u64) -> RtResult<()> {
-        Err(RtError::Rejected("runsc-direct: unsupported xfer_put_open".into()))
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported xfer_put_open".into(),
+        ))
     }
     async fn xfer_put_chunk(&self, _xfer: &str, _seq: u32, _data: Vec<u8>) -> RtResult<()> {
-        Err(RtError::Rejected("runsc-direct: unsupported xfer_put_chunk".into()))
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported xfer_put_chunk".into(),
+        ))
     }
-    async fn xfer_put_commit(&self, _id: &str, _xfer: &str, _path: &str, _archive: bool, _unpacked_max: u64) -> RtResult<(u64, u64)> {
-        Err(RtError::Rejected("runsc-direct: unsupported xfer_put_commit".into()))
+    async fn xfer_put_commit(
+        &self,
+        _id: &str,
+        _xfer: &str,
+        _path: &str,
+        _archive: bool,
+        _unpacked_max: u64,
+    ) -> RtResult<(u64, u64)> {
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported xfer_put_commit".into(),
+        ))
     }
-    async fn xfer_get_open(&self, _id: &str, _xfer: &str, _path: &str, _archive: bool, _max: u64) -> RtResult<u64> {
-        Err(RtError::Rejected("runsc-direct: unsupported xfer_get_open".into()))
+    async fn xfer_get_open(
+        &self,
+        _id: &str,
+        _xfer: &str,
+        _path: &str,
+        _archive: bool,
+        _max: u64,
+    ) -> RtResult<u64> {
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported xfer_get_open".into(),
+        ))
     }
     async fn xfer_get_read(&self, _xfer: &str, _offset: u64, _len: u32) -> RtResult<Vec<u8>> {
-        Err(RtError::Rejected("runsc-direct: unsupported xfer_get_read".into()))
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported xfer_get_read".into(),
+        ))
     }
     async fn xfer_close(&self, _xfer: &str) -> RtResult<()> {
-        Err(RtError::Rejected("runsc-direct: unsupported xfer_close".into()))
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported xfer_close".into(),
+        ))
     }
-    async fn data_snapshot(&self, _id: &str, _vol: &str, _url: &str, _max: u64, _pause: bool) -> RtResult<(u64, String)> {
-        Err(RtError::Rejected("runsc-direct: unsupported data_snapshot".into()))
+    async fn data_snapshot(
+        &self,
+        _id: &str,
+        _vol: &str,
+        _url: &str,
+        _max: u64,
+        _pause: bool,
+    ) -> RtResult<(u64, String)> {
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported data_snapshot".into(),
+        ))
     }
-    async fn data_restore(&self, _vol: &str, _url: &str, _unpacked_max: u64) -> RtResult<(u64, String)> {
+    async fn data_restore(
+        &self,
+        _vol: &str,
+        _url: &str,
+        _unpacked_max: u64,
+    ) -> RtResult<(u64, String)> {
         // restore blocked for any owner: userspace RNG state repeats across restores of one image (spike results 2026-12-08)
         Err(RtError::Rejected("restore-disabled: rng".into()))
     }
     async fn data_purge(&self, _vol: &str) -> RtResult<()> {
-        Err(RtError::Rejected("runsc-direct: unsupported data_purge".into()))
+        Err(RtError::Rejected(
+            "runsc-direct: unsupported data_purge".into(),
+        ))
     }
 }
 
@@ -726,8 +855,13 @@ mod tests {
 
     #[tokio::test]
     async fn restore_rejected_rng() {
-        let d = RunscDirectDriver::new(RunscDirectCfg::new("/nonexistent/s".into(), "/nonexistent/r".into()));
-        assert!(matches!(d.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "restore-disabled: rng"));
+        let d = RunscDirectDriver::new(RunscDirectCfg::new(
+            "/nonexistent/s".into(),
+            "/nonexistent/r".into(),
+        ));
+        assert!(
+            matches!(d.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "restore-disabled: rng")
+        );
     }
 
     #[test]
@@ -735,8 +869,14 @@ mod tests {
         for ok in ["sb-1", "u12_foo.bar", "A0-z9.x"] {
             assert!(validate_name(ok).is_ok(), "{ok}");
         }
-        for bad in ["", ".", "..", "-foo", ".foo", "_foo", "../etc", "a/b", "a\\b", "a..b", "bad name", "a:b", "a$b"] {
-            assert!(matches!(validate_name(bad), Err(RtError::Rejected(_))), "{bad}");
+        for bad in [
+            "", ".", "..", "-foo", ".foo", "_foo", "../etc", "a/b", "a\\b", "a..b", "bad name",
+            "a:b", "a$b",
+        ] {
+            assert!(
+                matches!(validate_name(bad), Err(RtError::Rejected(_))),
+                "{bad}"
+            );
         }
     }
 
@@ -744,13 +884,21 @@ mod tests {
     fn build_oci_spec_hardened_and_fail_closed_resources() {
         let long_key = format!("sb_{}", "a".repeat(80));
         let spec = sample_spec(&long_key, "alpine-3.20");
-        let v = build_oci_spec(&spec, Path::new("/rootfs/alpine-3.20"), Path::new("/bundles/sb/work")).unwrap();
+        let v = build_oci_spec(
+            &spec,
+            Path::new("/rootfs/alpine-3.20"),
+            Path::new("/bundles/sb/work"),
+        )
+        .unwrap();
 
         assert_eq!(v["ociVersion"], "1.0.2");
         assert_eq!(v["root"]["path"], "/rootfs/alpine-3.20");
         assert_eq!(v["root"]["readonly"], true);
         assert_eq!(v["process"]["noNewPrivileges"], true);
-        assert_eq!(v["linux"]["resources"]["memory"]["limit"], 256 * 1024 * 1024);
+        assert_eq!(
+            v["linux"]["resources"]["memory"]["limit"],
+            256 * 1024 * 1024
+        );
         assert_eq!(v["linux"]["resources"]["memory"]["swap"], 256 * 1024 * 1024);
         assert_eq!(v["linux"]["resources"]["pids"]["limit"], 128); // floored to MIN_PIDS_LIMIT
         assert_eq!(v["linux"]["resources"]["cpu"]["period"], 100_000);
@@ -761,8 +909,12 @@ mod tests {
         assert!(host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
 
         let mounts = v["mounts"].as_array().unwrap();
-        assert!(mounts.iter().any(|m| m["destination"] == "/tmp" && m["type"] == "tmpfs"));
-        assert!(mounts.iter().any(|m| m["destination"] == "/work" && m["type"] == "bind"));
+        assert!(mounts
+            .iter()
+            .any(|m| m["destination"] == "/tmp" && m["type"] == "tmpfs"));
+        assert!(mounts
+            .iter()
+            .any(|m| m["destination"] == "/work" && m["type"] == "bind"));
 
         // Fail-closed: memory_bytes == 0 rejected
         let mut zero_mem = sample_spec("sb-1", "alpine");
@@ -785,7 +937,10 @@ mod tests {
             let mut s = sample_spec("sb-1", "alpine");
             s.cpus = bad_cpu;
             assert!(
-                matches!(build_oci_spec(&s, Path::new("/r"), Path::new("/w")), Err(RtError::Rejected(_))),
+                matches!(
+                    build_oci_spec(&s, Path::new("/r"), Path::new("/w")),
+                    Err(RtError::Rejected(_))
+                ),
                 "bad cpu: {bad_cpu}"
             );
         }
@@ -927,7 +1082,10 @@ esac
         std::fs::write(&sentinel, b"alive").unwrap();
         let dup = drv.create(&sample_spec("sb-1", "alpine")).await;
         assert!(matches!(dup, Err(RtError::Rejected(ref m)) if m.contains("already exists")));
-        assert!(sentinel.exists(), "duplicate create must not delete live bundle");
+        assert!(
+            sentinel.exists(),
+            "duplicate create must not delete live bundle"
+        );
 
         // exec() respects cap and marks truncated
         let out = drv
@@ -959,12 +1117,18 @@ esac
         drv.remove(&id, false).await.unwrap();
         assert!(drv.list().await.unwrap().is_empty());
         assert!(!drv.bundle_dir(&id).join("config.json").exists());
-        assert!(sentinel.exists(), "work/ must be preserved when purge_work=false");
+        assert!(
+            sentinel.exists(),
+            "work/ must be preserved when purge_work=false"
+        );
 
         // Re-creating the same key reuses preserved work/
         let id2 = drv.create(&sample_spec("sb-1", "alpine")).await.unwrap();
         assert_eq!(id2, "sb-1");
-        assert!(sentinel.exists(), "work/ must survive recreate after remove(false)");
+        assert!(
+            sentinel.exists(),
+            "work/ must survive recreate after remove(false)"
+        );
         drv.remove(&id2, true).await.unwrap();
         assert!(!drv.bundle_dir(&id2).exists());
 
@@ -991,7 +1155,11 @@ esac
     fn build_oci_spec_accepts_qualified_image_and_rejects_traversal() {
         let rootfs = Path::new("/tmp/rootfs/alpine");
         let work = Path::new("/tmp/work");
-        for ok_img in ["alpine", "docker.io/library/alpine", "docker.io/library/alpine:latest"] {
+        for ok_img in [
+            "alpine",
+            "docker.io/library/alpine",
+            "docker.io/library/alpine:latest",
+        ] {
             let spec = sample_spec("sb-1", ok_img);
             assert!(
                 build_oci_spec(&spec, rootfs, work).is_ok(),
@@ -1001,7 +1169,10 @@ esac
         for bad_img in ["", "../etc", "a/../../b", "docker.io/library/.."] {
             let spec = sample_spec("sb-1", bad_img);
             assert!(
-                matches!(build_oci_spec(&spec, rootfs, work), Err(RtError::Rejected(_))),
+                matches!(
+                    build_oci_spec(&spec, rootfs, work),
+                    Err(RtError::Rejected(_))
+                ),
                 "expected rejected for image {bad_img:?}"
             );
         }

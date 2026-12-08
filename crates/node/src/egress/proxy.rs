@@ -44,7 +44,10 @@ pub struct SystemResolver;
 #[async_trait]
 impl Resolver for SystemResolver {
     async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
-        Ok(tokio::net::lookup_host((host, port)).await?.map(|a| a.ip()).collect())
+        Ok(tokio::net::lookup_host((host, port))
+            .await?
+            .map(|a| a.ip())
+            .collect())
     }
 }
 
@@ -159,11 +162,19 @@ pub fn serve(cfg: ProxyCfg, policy: Arc<dyn PolicyLookup>) -> tokio::task::JoinH
 }
 
 /// Bind first and return the bound address (tests use port 0).
-pub async fn serve_bound(cfg: ProxyCfg, policy: Arc<dyn PolicyLookup>) -> io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+pub async fn serve_bound(
+    cfg: ProxyCfg,
+    policy: Arc<dyn PolicyLookup>,
+) -> io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let l = TcpListener::bind(cfg.listen).await?;
     let addr = l.local_addr()?;
     let global = Arc::new(Semaphore::new(cfg.max_conns_total));
-    let sh = Arc::new(Shared { cfg, policy, conns: Mutex::new(HashMap::new()), global });
+    let sh = Arc::new(Shared {
+        cfg,
+        policy,
+        conns: Mutex::new(HashMap::new()),
+        global,
+    });
     let h = tokio::spawn(async move {
         loop {
             let (s, peer) = match l.accept().await {
@@ -188,7 +199,10 @@ pub async fn serve_bound(cfg: ProxyCfg, policy: Arc<dyn PolicyLookup>) -> io::Re
 
 async fn reply(s: &mut TcpStream, code: u16, reason: &str) -> io::Result<()> {
     let _ = s
-        .write_all(format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+        .write_all(
+            format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .await;
     let _ = s.shutdown().await;
     Ok(())
@@ -215,13 +229,19 @@ fn valid_host(h: &str, bracketed: bool) -> bool {
     if bracketed {
         return h.parse::<std::net::Ipv6Addr>().is_ok();
     }
-    !h.is_empty() && h.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-')
+    !h.is_empty()
+        && h.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-')
 }
 
 fn split_host_port(hp: &str, default: Option<u16>) -> Option<(String, u16)> {
     let (h, p, bracketed) = if let Some(rest) = hp.strip_prefix('[') {
         let (h, tail) = rest.split_once(']')?;
-        (h.to_string(), tail.strip_prefix(':').map(str::to_string), true)
+        (
+            h.to_string(),
+            tail.strip_prefix(':').map(str::to_string),
+            true,
+        )
     } else if let Some((h, p)) = hp.rsplit_once(':') {
         (h.to_string(), Some(p.to_string()), false)
     } else {
@@ -252,7 +272,12 @@ fn parse_head(head: &[u8]) -> Option<Target> {
     // a fronting-capable CDN may route an allowlisted SNI to another tenant behind the same edge.
     if method == "CONNECT" {
         let (host, port) = split_host_port(target, None)?;
-        return Some(Target { host, port, connect: true, upstream_head: Vec::new() });
+        return Some(Target {
+            host,
+            port,
+            connect: true,
+            upstream_head: Vec::new(),
+        });
     }
     if !matches!(method, "GET" | "HEAD" | "POST") {
         return None;
@@ -263,7 +288,10 @@ fn parse_head(head: &[u8]) -> Option<Target> {
     }
     let raw_host = u.host_str()?;
     let bracketed = raw_host.starts_with('[');
-    let host = raw_host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
     if !valid_host(&host, bracketed) {
         return None;
     }
@@ -288,7 +316,12 @@ fn parse_head(head: &[u8]) -> Option<Target> {
         None => out.push_str(&format!("Host: {raw_host}\r\n")),
     }
     out.push_str("Connection: close\r\n\r\n");
-    Some(Target { host, port, connect: false, upstream_head: out.into_bytes() })
+    Some(Target {
+        host,
+        port,
+        connect: false,
+        upstream_head: out.into_bytes(),
+    })
 }
 
 fn acquire(sh: &Arc<Shared>, key: &str) -> Option<CapGuard> {
@@ -344,7 +377,11 @@ fn parse_sni(b: &[u8]) -> Sni {
         x.iter().fold(0, |a, v| (a << 8) | *v as usize)
     }
     if b.len() < 5 {
-        return if b.first().is_some_and(|c| *c != 0x16) { Sni::Absent } else { Sni::NeedMore };
+        return if b.first().is_some_and(|c| *c != 0x16) {
+            Sni::Absent
+        } else {
+            Sni::NeedMore
+        };
     }
     if b[0] != 0x16 {
         return Sni::Absent;
@@ -453,7 +490,10 @@ async fn handle(sh: Arc<Shared>, mut s: TcpStream, src: IpAddr) -> io::Result<()
     };
     let Some(t) = parse_head(&buf[..end]) else {
         sh.log(&key, "-", 0, "deny:bad_request");
-        if [&b"GET https://"[..], b"HEAD https://", b"POST https://"].iter().any(|p| buf.starts_with(p)) {
+        if [&b"GET https://"[..], b"HEAD https://", b"POST https://"]
+            .iter()
+            .any(|p| buf.starts_with(p))
+        {
             let body = "use CONNECT for https\n";
             let head = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             let _ = s.write_all(head.as_bytes()).await;
@@ -462,7 +502,11 @@ async fn handle(sh: Arc<Shared>, mut s: TcpStream, src: IpAddr) -> io::Result<()
         }
         return reply(&mut s, 400, "Bad Request").await;
     };
-    let ports = if t.connect { &sh.cfg.connect_ports } else { &sh.cfg.http_ports };
+    let ports = if t.connect {
+        &sh.cfg.connect_ports
+    } else {
+        &sh.cfg.http_ports
+    };
     if !ports.contains(&t.port) {
         sh.log(&key, &t.host, t.port, "deny:port");
         return reply(&mut s, 403, "Forbidden").await;
@@ -491,20 +535,27 @@ async fn handle(sh: Arc<Shared>, mut s: TcpStream, src: IpAddr) -> io::Result<()
     let per = sh.cfg.per_addr_timeout;
     let try_all = async {
         for ip in ips {
-            if let Ok(Ok(c)) = tokio::time::timeout(per, sh.cfg.connector.connect(SocketAddr::new(ip, t.port))).await {
+            if let Ok(Ok(c)) =
+                tokio::time::timeout(per, sh.cfg.connector.connect(SocketAddr::new(ip, t.port)))
+                    .await
+            {
                 return Some(c);
             }
         }
         None
     };
-    let up = tokio::time::timeout(sh.cfg.connect_timeout, try_all).await.ok().flatten();
+    let up = tokio::time::timeout(sh.cfg.connect_timeout, try_all)
+        .await
+        .ok()
+        .flatten();
     let Some(mut up) = up else {
         sh.log(&key, &t.host, t.port, "deny:connect");
         return reply(&mut s, 502, "Bad Gateway").await;
     };
     let mut leftover = buf[end..].to_vec();
     if t.connect {
-        s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+        s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
         // Every proxied sandbox is in allowlist mode (Direct sandboxes bypass the proxy; unknown
         // policy = empty allowlist), so the ClientHello SNI must always match the CONNECT host.
         // Nothing is forwarded upstream until it does.
@@ -611,13 +662,25 @@ mod sni_tests {
     }
     #[test]
     fn duplicate_server_name_ext_denied() {
-        assert_eq!(name(&hello(&[ok_ext(), ext(0, &sn(&[(0, "b.example")]))])), None);
+        assert_eq!(
+            name(&hello(&[ok_ext(), ext(0, &sn(&[(0, "b.example")]))])),
+            None
+        );
     }
     #[test]
     fn multiple_or_non_hostname_entries_denied() {
-        assert_eq!(name(&hello(&[ext(0, &sn(&[(0, "a.example"), (0, "b.example")]))])), None);
+        assert_eq!(
+            name(&hello(&[ext(
+                0,
+                &sn(&[(0, "a.example"), (0, "b.example")])
+            )])),
+            None
+        );
         assert_eq!(name(&hello(&[ext(0, &sn(&[(1, "a.example")]))])), None);
-        assert_eq!(name(&hello(&[ext(0, &sn(&[(1, "x"), (0, "a.example")]))])), None);
+        assert_eq!(
+            name(&hello(&[ext(0, &sn(&[(1, "x"), (0, "a.example")]))])),
+            None
+        );
     }
     #[test]
     fn lying_lengths_denied() {

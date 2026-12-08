@@ -20,7 +20,10 @@ pub fn is_ip_literal(host: &str) -> bool {
     let last = h.trim_end_matches('.').rsplit('.').next().unwrap_or("");
     !last.is_empty()
         && (last.bytes().all(|c| c.is_ascii_digit())
-            || last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")).is_some_and(|x| x.bytes().all(|c| c.is_ascii_hexdigit())))
+            || last
+                .strip_prefix("0x")
+                .or_else(|| last.strip_prefix("0X"))
+                .is_some_and(|x| x.bytes().all(|c| c.is_ascii_hexdigit())))
 }
 
 impl Allowlist {
@@ -39,7 +42,10 @@ impl Allowlist {
             return false;
         }
         self.entries.iter().any(|e| {
-            h == *e || (h.len() > e.len() && h.ends_with(e.as_str()) && h.as_bytes()[h.len() - e.len() - 1] == b'.')
+            h == *e
+                || (h.len() > e.len()
+                    && h.ends_with(e.as_str())
+                    && h.as_bytes()[h.len() - e.len() - 1] == b'.')
         })
     }
 }

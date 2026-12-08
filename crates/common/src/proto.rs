@@ -18,7 +18,9 @@ pub const XFER_CHUNK: usize = 256 << 10;
 
 /// Transfer id: exactly 32 lowercase hex chars (used as a staging file name; no path chars).
 pub fn xfer_id_ok(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The only string the server HMACs to prove itself to a node (hex HMAC-SHA256(server_secret, this)).
@@ -33,14 +35,20 @@ pub fn node_proof_msg(server_url: &str, node_id: &str, nonce: &str) -> String {
 /// (80 http/ws, 443 https/wss) and trailing slashes; rejects userinfo, query, fragment, bad port/host.
 pub fn normalize_server_url(u: &str) -> Result<String, String> {
     let bad = |m: &str| Err(format!("server url: {m}"));
-    let Some((scheme, rest)) = u.split_once("://") else { return bad("missing scheme") };
+    let Some((scheme, rest)) = u.split_once("://") else {
+        return bad("missing scheme");
+    };
     let scheme = scheme.to_ascii_lowercase();
     let default = match scheme.as_str() {
         "http" | "ws" => 80u16,
         "https" | "wss" => 443,
         _ => return bad("scheme must be http/https/ws/wss"),
     };
-    if rest.contains(['@', '?', '#']) || rest.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\\') {
+    if rest.contains(['@', '?', '#'])
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\\')
+    {
         return bad("userinfo/query/fragment/whitespace not allowed");
     }
     let (auth, path) = match rest.find('/') {
@@ -48,7 +56,9 @@ pub fn normalize_server_url(u: &str) -> Result<String, String> {
         None => (rest, ""),
     };
     let (host, port) = if let Some(r) = auth.strip_prefix('[') {
-        let Some((h, after)) = r.split_once(']') else { return bad("bad ipv6 host") };
+        let Some((h, after)) = r.split_once(']') else {
+            return bad("bad ipv6 host");
+        };
         (format!("[{h}]"), after.strip_prefix(':'))
     } else {
         match auth.split_once(':') {
@@ -56,12 +66,19 @@ pub fn normalize_server_url(u: &str) -> Result<String, String> {
             None => (auth.to_string(), None),
         }
     };
-    if host.is_empty() || host == "[]" || (!host.starts_with('[') && !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')) {
+    if host.is_empty()
+        || host == "[]"
+        || (!host.starts_with('[')
+            && !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+    {
         return bad("bad host");
     }
     let port = match port {
         None => None,
-        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => match p.parse::<u16>() {
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => match p.parse::<u16>()
+        {
             Ok(n) => Some(n),
             Err(_) => return bad("bad port"),
         },
@@ -90,12 +107,24 @@ pub enum NodeMsg {
         features: Vec<String>,
     },
     /// After verifying server proof.
-    Auth { ok: bool },
-    Resp { id: u64, result: Result<RpcOk, RtError> },
-    Event { ev: NodeEvent },
-    Pong { n: u64 },
+    Auth {
+        ok: bool,
+    },
+    Resp {
+        id: u64,
+        result: Result<RpcOk, RtError>,
+    },
+    Event {
+        ev: NodeEvent,
+    },
+    Pong {
+        n: u64,
+    },
     /// PTY session event, routed by `sid` (server-allocated).
-    Pty { sid: u64, ev: PtyEv },
+    Pty {
+        sid: u64,
+        ev: PtyEv,
+    },
 }
 
 /// server -> node
@@ -104,11 +133,21 @@ pub enum NodeMsg {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
     /// Hex HMAC-SHA256(server_secret, nonce).
-    Proof { hmac: String },
-    Req { id: u64, op: RpcOp },
-    Ping { n: u64 },
+    Proof {
+        hmac: String,
+    },
+    Req {
+        id: u64,
+        op: RpcOp,
+    },
+    Ping {
+        n: u64,
+    },
     /// PTY session operation; only sent to nodes that advertised "pty1".
-    Pty { sid: u64, op: PtyOp },
+    Pty {
+        sid: u64,
+        op: PtyOp,
+    },
 }
 
 /// Output bytes per PTY frame.
@@ -126,13 +165,23 @@ pub const PTY_ROWS_MAX: u16 = 200;
 #[serde(deny_unknown_fields)]
 #[serde(tag = "p", rename_all = "snake_case")]
 pub enum PtyOp {
-    Open { id: String, cols: u16, rows: u16, max_secs: u64 },
+    Open {
+        id: String,
+        cols: u16,
+        rows: u16,
+        max_secs: u64,
+    },
     Input {
         #[serde(with = "crate::runtime::b64_bytes")]
         data: Vec<u8>,
     },
-    Resize { cols: u16, rows: u16 },
-    Ack { bytes: u32 },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    Ack {
+        bytes: u32,
+    },
     Close {},
 }
 
@@ -146,45 +195,122 @@ pub enum PtyEv {
         #[serde(with = "crate::runtime::b64_bytes")]
         data: Vec<u8>,
     },
-    Exit { code: Option<i64> },
-    Error { e: RtError },
+    Exit {
+        code: Option<i64>,
+    },
+    Error {
+        e: RtError,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RpcOp {
-    Create { spec: SandboxSpec },
-    Start { id: String },
-    Stop { id: String, timeout_secs: u64 },
+    Create {
+        spec: SandboxSpec,
+    },
+    Start {
+        id: String,
+    },
+    Stop {
+        id: String,
+        timeout_secs: u64,
+    },
     /// Freeze / thaw the sandbox processes (cgroup freezer); `Rejected` when the runtime cannot.
-    Pause { id: String },
-    Unpause { id: String },
-    Restart { id: String },
-    Remove { id: String, purge_work: bool },
-    Find { key: String },
+    Pause {
+        id: String,
+    },
+    Unpause {
+        id: String,
+    },
+    Restart {
+        id: String,
+    },
+    Remove {
+        id: String,
+        purge_work: bool,
+    },
+    Find {
+        key: String,
+    },
     List {},
-    Inspect { id: String },
-    Logs { id: String, tail: u32 },
-    Stats { id: String },
-    DiskUsed { id: String },
-    Exec { id: String, req: ExecReq },
-    ArchivePut { id: String, dir: String, tar_b64: String },
+    Inspect {
+        id: String,
+    },
+    Logs {
+        id: String,
+        tail: u32,
+    },
+    Stats {
+        id: String,
+    },
+    DiskUsed {
+        id: String,
+    },
+    Exec {
+        id: String,
+        req: ExecReq,
+    },
+    ArchivePut {
+        id: String,
+        dir: String,
+        tar_b64: String,
+    },
     Capacity {},
     /// Aggregate package-cache counters (node with "pkgcache1" only).
     PkgCacheStats {},
     /// Server override: false = pass-through without the store (in-memory on the node; server re-sends after each Hello).
-    PkgCacheSet { enabled: bool },
+    PkgCacheSet {
+        enabled: bool,
+    },
     /// File transfer (node with "xfer1" only).
-    XferPutOpen { xfer: String, max: u64 },
-    XferPutChunk { xfer: String, seq: u32, data_b64: String },
-    XferPutCommit { id: String, xfer: String, path: String, archive: bool, unpacked_max: u64 },
-    XferGetOpen { id: String, xfer: String, path: String, archive: bool, max: u64 },
-    XferGetRead { xfer: String, offset: u64, len: u32 },
-    XferClose { xfer: String },
-    DataSnapshot { id: String, vol: String, url: String, max: u64, pause: bool },
-    DataRestore { vol: String, url: String, unpacked_max: u64 },
-    DataPurge { vol: String },
+    XferPutOpen {
+        xfer: String,
+        max: u64,
+    },
+    XferPutChunk {
+        xfer: String,
+        seq: u32,
+        data_b64: String,
+    },
+    XferPutCommit {
+        id: String,
+        xfer: String,
+        path: String,
+        archive: bool,
+        unpacked_max: u64,
+    },
+    XferGetOpen {
+        id: String,
+        xfer: String,
+        path: String,
+        archive: bool,
+        max: u64,
+    },
+    XferGetRead {
+        xfer: String,
+        offset: u64,
+        len: u32,
+    },
+    XferClose {
+        xfer: String,
+    },
+    DataSnapshot {
+        id: String,
+        vol: String,
+        url: String,
+        max: u64,
+        pause: bool,
+    },
+    DataRestore {
+        vol: String,
+        url: String,
+        unpacked_max: u64,
+    },
+    DataPurge {
+        vol: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -192,34 +318,68 @@ pub enum RpcOp {
 #[serde(tag = "r", rename_all = "snake_case")]
 pub enum RpcOk {
     Unit {},
-    Id { id: String },
-    MaybeId { id: Option<String> },
-    List { items: Vec<SandboxState> },
-    Info { info: SandboxInfo },
+    Id {
+        id: String,
+    },
+    MaybeId {
+        id: Option<String>,
+    },
+    List {
+        items: Vec<SandboxState>,
+    },
+    Info {
+        info: SandboxInfo,
+    },
     Bytes {
         #[serde(with = "crate::runtime::b64_bytes")]
         data: Vec<u8>,
     },
-    Json { v: serde_json::Value },
-    Disk { bytes: Option<u64> },
-    Exec { out: ExecOut },
-    Capacity { cap: NodeCapacity },
-    XferDone { bytes: u64, unpacked: u64 },
-    XferSize { bytes: u64 },
-    SnapDone { bytes: u64, sha256: String },
+    Json {
+        v: serde_json::Value,
+    },
+    Disk {
+        bytes: Option<u64>,
+    },
+    Exec {
+        out: ExecOut,
+    },
+    Capacity {
+        cap: NodeCapacity,
+    },
+    XferDone {
+        bytes: u64,
+        unpacked: u64,
+    },
+    XferSize {
+        bytes: u64,
+    },
+    SnapDone {
+        bytes: u64,
+        sha256: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(tag = "e", rename_all = "snake_case")]
 pub enum NodeEvent {
-    DiskOver { key: String },
-    CpuHot { key: String },
-    Stopped { key: String },
+    DiskOver {
+        key: String,
+    },
+    CpuHot {
+        key: String,
+    },
+    Stopped {
+        key: String,
+    },
     /// the node could not measure the sandbox's /work size 3 times in a row (reported once)
-    MeasureFailed { key: String },
+    MeasureFailed {
+        key: String,
+    },
     /// /work size unmeasurable for too long: the node stopped the sandbox (server: audit, mark sleeping)
-    DiskUnmeasurable { key: String },
+    DiskUnmeasurable {
+        key: String,
+    },
 }
 
 /// Join (HTTPS, not WS): POST {public_url}{node_ws_path}/join.
@@ -280,81 +440,184 @@ mod tests {
     }
 
     fn cap() -> NodeCapacity {
-        NodeCapacity { cpus: 4.0, memory_bytes: 1 << 30, disk_bytes: 1 << 40, ram_used_pct: None }
+        NodeCapacity {
+            cpus: 4.0,
+            memory_bytes: 1 << 30,
+            disk_bytes: 1 << 40,
+            ram_used_pct: None,
+        }
     }
     fn info() -> SandboxInfo {
-        SandboxInfo { key: "k".into(), image: "i".into(), state: "running".into(), started_at: Some("t".into()), limits: serde_json::json!({"a":1}) }
+        SandboxInfo {
+            key: "k".into(),
+            image: "i".into(),
+            state: "running".into(),
+            started_at: Some("t".into()),
+            limits: serde_json::json!({"a":1}),
+        }
     }
     fn spec() -> SandboxSpec {
         SandboxSpec {
-            key: "u1-a".into(), image: "alpine".into(), cpus: 0.5, cpu_weight: 50, memory_bytes: 1, swap_bytes: 2, pids: 3, nofile: 4,
-            disk_bytes: 5, egress: EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None,
+            key: "u1-a".into(),
+            image: "alpine".into(),
+            cpus: 0.5,
+            cpu_weight: 50,
+            memory_bytes: 1,
+            swap_bytes: 2,
+            pids: 3,
+            nofile: 4,
+            disk_bytes: 5,
+            egress: EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
         }
     }
 
     #[test]
     fn proto_roundtrip_all_variants() {
-        let exec_out = ExecOut { stdout: vec![1], stderr: vec![2], exit_code: Some(0), truncated: false, timed_out: true };
-        let st = SandboxState { key: "k".into(), id: "i".into(), state: "running".into() };
+        let exec_out = ExecOut {
+            stdout: vec![1],
+            stderr: vec![2],
+            exit_code: Some(0),
+            truncated: false,
+            timed_out: true,
+        };
+        let st = SandboxState {
+            key: "k".into(),
+            id: "i".into(),
+            state: "running".into(),
+        };
         for m in [
-            NodeMsg::Hello { node_id: "n".into(), version: PROTO_VERSION, nonce: "x".into(), capacity: cap(), features: vec![] },
+            NodeMsg::Hello {
+                node_id: "n".into(),
+                version: PROTO_VERSION,
+                nonce: "x".into(),
+                capacity: cap(),
+                features: vec![],
+            },
             NodeMsg::Auth { ok: true },
-            NodeMsg::Resp { id: 1, result: Ok(RpcOk::Unit {}) },
-            NodeMsg::Resp { id: 2, result: Err(RtError::NotFound) },
-            NodeMsg::Resp { id: 3, result: Err(RtError::Rejected("r".into())) },
-            NodeMsg::Event { ev: NodeEvent::DiskOver { key: "k".into() } },
-            NodeMsg::Event { ev: NodeEvent::CpuHot { key: "k".into() } },
-            NodeMsg::Event { ev: NodeEvent::Stopped { key: "k".into() } },
-            NodeMsg::Event { ev: NodeEvent::MeasureFailed { key: "k".into() } },
-            NodeMsg::Event { ev: NodeEvent::DiskUnmeasurable { key: "k".into() } },
+            NodeMsg::Resp {
+                id: 1,
+                result: Ok(RpcOk::Unit {}),
+            },
+            NodeMsg::Resp {
+                id: 2,
+                result: Err(RtError::NotFound),
+            },
+            NodeMsg::Resp {
+                id: 3,
+                result: Err(RtError::Rejected("r".into())),
+            },
+            NodeMsg::Event {
+                ev: NodeEvent::DiskOver { key: "k".into() },
+            },
+            NodeMsg::Event {
+                ev: NodeEvent::CpuHot { key: "k".into() },
+            },
+            NodeMsg::Event {
+                ev: NodeEvent::Stopped { key: "k".into() },
+            },
+            NodeMsg::Event {
+                ev: NodeEvent::MeasureFailed { key: "k".into() },
+            },
+            NodeMsg::Event {
+                ev: NodeEvent::DiskUnmeasurable { key: "k".into() },
+            },
             NodeMsg::Pong { n: 9 },
         ] {
             rt(m);
         }
-        for m in [ServerMsg::Proof { hmac: "ab".into() }, ServerMsg::Ping { n: 1 }, ServerMsg::Req { id: 1, op: RpcOp::List {} }] {
+        for m in [
+            ServerMsg::Proof { hmac: "ab".into() },
+            ServerMsg::Ping { n: 1 },
+            ServerMsg::Req {
+                id: 1,
+                op: RpcOp::List {},
+            },
+        ] {
             rt(m);
         }
-        let ereq = ExecReq { argv: vec!["ls".into()], workdir: None, env: vec![("A".into(), "b".into())], timeout_secs: 5, cap: 10 };
+        let ereq = ExecReq {
+            argv: vec!["ls".into()],
+            workdir: None,
+            env: vec![("A".into(), "b".into())],
+            timeout_secs: 5,
+            cap: 10,
+        };
         for op in [
             RpcOp::Create { spec: spec() },
             RpcOp::Start { id: "i".into() },
-            RpcOp::Stop { id: "i".into(), timeout_secs: 3 },
+            RpcOp::Stop {
+                id: "i".into(),
+                timeout_secs: 3,
+            },
             RpcOp::Restart { id: "i".into() },
-            RpcOp::Remove { id: "i".into(), purge_work: true },
+            RpcOp::Remove {
+                id: "i".into(),
+                purge_work: true,
+            },
             RpcOp::Find { key: "k".into() },
             RpcOp::List {},
             RpcOp::Inspect { id: "i".into() },
-            RpcOp::Logs { id: "i".into(), tail: 10 },
+            RpcOp::Logs {
+                id: "i".into(),
+                tail: 10,
+            },
             RpcOp::Stats { id: "i".into() },
             RpcOp::DiskUsed { id: "i".into() },
-            RpcOp::Exec { id: "i".into(), req: ereq },
-            RpcOp::ArchivePut { id: "i".into(), dir: "/work".into(), tar_b64: "AA==".into() },
+            RpcOp::Exec {
+                id: "i".into(),
+                req: ereq,
+            },
+            RpcOp::ArchivePut {
+                id: "i".into(),
+                dir: "/work".into(),
+                tar_b64: "AA==".into(),
+            },
             RpcOp::Capacity {},
             RpcOp::PkgCacheStats {},
             RpcOp::PkgCacheSet { enabled: false },
             RpcOp::PkgCacheSet { enabled: true },
         ] {
-            rt(ServerMsg::Req { id: 7, op: op.clone() });
+            rt(ServerMsg::Req {
+                id: 7,
+                op: op.clone(),
+            });
             rt(op);
         }
         for ok in [
             RpcOk::Unit {},
             RpcOk::Id { id: "i".into() },
             RpcOk::MaybeId { id: None },
-            RpcOk::MaybeId { id: Some("i".into()) },
+            RpcOk::MaybeId {
+                id: Some("i".into()),
+            },
             RpcOk::List { items: vec![st] },
             RpcOk::Info { info: info() },
             RpcOk::Bytes { data: vec![0, 1] },
-            RpcOk::Json { v: serde_json::json!([1, "a"]) },
+            RpcOk::Json {
+                v: serde_json::json!([1, "a"]),
+            },
             RpcOk::Disk { bytes: Some(5) },
             RpcOk::Exec { out: exec_out },
             RpcOk::Capacity { cap: cap() },
         ] {
-            rt(NodeMsg::Resp { id: 1, result: Ok(ok.clone()) });
+            rt(NodeMsg::Resp {
+                id: 1,
+                result: Ok(ok.clone()),
+            });
             rt(ok);
         }
-        rt(JoinReq { join_token: "j".into(), node_name: "n".into() });
-        rt(JoinResp { node_id: "n".into(), node_token: "t".into(), server_secret: "s".into() });
+        rt(JoinReq {
+            join_token: "j".into(),
+            node_name: "n".into(),
+        });
+        rt(JoinResp {
+            node_id: "n".into(),
+            node_token: "t".into(),
+            server_secret: "s".into(),
+        });
     }
 
     #[test]
@@ -369,8 +632,17 @@ mod tests {
     #[test]
     fn binary_exec_out_is_base64_and_fits_frame() {
         let bin: Vec<u8> = (0..(1 << 20)).map(|i| (i * 7 % 256) as u8).collect();
-        let out = ExecOut { stdout: bin.clone(), stderr: vec![0xff; 16], exit_code: Some(0), truncated: false, timed_out: false };
-        let m = NodeMsg::Resp { id: 1, result: Ok(RpcOk::Exec { out }) };
+        let out = ExecOut {
+            stdout: bin.clone(),
+            stderr: vec![0xff; 16],
+            exit_code: Some(0),
+            truncated: false,
+            timed_out: false,
+        };
+        let m = NodeMsg::Resp {
+            id: 1,
+            result: Ok(RpcOk::Exec { out }),
+        };
         let s = encode(&m).unwrap();
         assert!(s.len() < MAX_FRAME);
         assert!(s.contains(r#""stderr":"/////"#));
@@ -379,14 +651,37 @@ mod tests {
         assert!(encode(&b).unwrap().contains(r#""data":""#));
         rt(b);
         // caps fit the frame after base64
-        let full = ExecOut { stdout: vec![0xff; MAX_PAYLOAD], stderr: vec![0xff; MAX_PAYLOAD], exit_code: None, truncated: true, timed_out: false };
-        assert!(encode(&NodeMsg::Resp { id: u64::MAX, result: Ok(RpcOk::Exec { out: full }) }).unwrap().len() <= MAX_FRAME);
-        assert!(encode(&RpcOk::Bytes { data: vec![0xff; MAX_BLOB] }).unwrap().len() <= MAX_FRAME);
+        let full = ExecOut {
+            stdout: vec![0xff; MAX_PAYLOAD],
+            stderr: vec![0xff; MAX_PAYLOAD],
+            exit_code: None,
+            truncated: true,
+            timed_out: false,
+        };
+        assert!(
+            encode(&NodeMsg::Resp {
+                id: u64::MAX,
+                result: Ok(RpcOk::Exec { out: full })
+            })
+            .unwrap()
+            .len()
+                <= MAX_FRAME
+        );
+        assert!(
+            encode(&RpcOk::Bytes {
+                data: vec![0xff; MAX_BLOB]
+            })
+            .unwrap()
+            .len()
+                <= MAX_FRAME
+        );
     }
 
     #[test]
     fn encode_errors_on_oversize_and_nan() {
-        let big = RpcOk::Bytes { data: vec![0; MAX_FRAME] };
+        let big = RpcOk::Bytes {
+            data: vec![0; MAX_FRAME],
+        };
         assert!(encode(&big).unwrap_err().to_string().contains("too large"));
         let mut c = cap();
         c.cpus = f64::NAN;
@@ -404,21 +699,42 @@ mod tests {
         assert!(decode::<RpcOp>(r#"{"op":"list"}"#).is_ok());
         assert!(decode::<RpcOp>(r#"{"op":"capacity"}"#).is_ok());
         assert!(decode::<RpcOk>(r#"{"r":"unit"}"#).is_ok());
-        assert!(decode::<ServerMsg>(r#"{"t":"req","id":1,"op":{"op":"start","id":"i","x":1}}"#).is_err());
+        assert!(
+            decode::<ServerMsg>(r#"{"t":"req","id":1,"op":{"op":"start","id":"i","x":1}}"#)
+                .is_err()
+        );
         assert!(decode::<NodeMsg>(r#"{"t":"pong","n":1,"x":1}"#).is_err());
         assert!(decode::<NodeEvent>(r#"{"e":"stopped","key":"k","x":1}"#).is_err());
         assert!(decode::<RpcOk>(r#"{"r":"id","id":"i","x":1}"#).is_err());
-        assert!(decode::<ExecOut>(r#"{"stdout":"","stderr":"","exit_code":0,"truncated":false,"timed_out":false,"x":1}"#).is_err());
-        assert!(decode::<ExecReq>(r#"{"argv":[],"workdir":null,"env":[],"timeout_secs":1,"cap":1,"x":1}"#).is_err());
-        assert!(decode::<NodeCapacity>(r#"{"cpus":1.0,"memory_bytes":1,"disk_bytes":1,"x":1}"#).is_err());
+        assert!(decode::<ExecOut>(
+            r#"{"stdout":"","stderr":"","exit_code":0,"truncated":false,"timed_out":false,"x":1}"#
+        )
+        .is_err());
+        assert!(decode::<ExecReq>(
+            r#"{"argv":[],"workdir":null,"env":[],"timeout_secs":1,"cap":1,"x":1}"#
+        )
+        .is_err());
+        assert!(
+            decode::<NodeCapacity>(r#"{"cpus":1.0,"memory_bytes":1,"disk_bytes":1,"x":1}"#)
+                .is_err()
+        );
         assert!(decode::<SandboxState>(r#"{"key":"k","id":"i","state":"s","x":1}"#).is_err());
-        assert!(decode::<SandboxInfo>(r#"{"key":"k","image":"i","state":"s","started_at":null,"limits":1,"x":1}"#).is_err());
+        assert!(decode::<SandboxInfo>(
+            r#"{"key":"k","image":"i","state":"s","started_at":null,"limits":1,"x":1}"#
+        )
+        .is_err());
     }
 
     #[test]
     fn node_proof_msg_format() {
-        assert_eq!(node_proof_msg("wss://h.io", "n1", "abc"), "ctmgr-v2|wss://h.io|n1|abc");
-        assert_ne!(node_proof_msg("wss://a.io", "n1", "abc"), node_proof_msg("wss://b.io", "n1", "abc"));
+        assert_eq!(
+            node_proof_msg("wss://h.io", "n1", "abc"),
+            "ctmgr-v2|wss://h.io|n1|abc"
+        );
+        assert_ne!(
+            node_proof_msg("wss://a.io", "n1", "abc"),
+            node_proof_msg("wss://b.io", "n1", "abc")
+        );
     }
 
     #[test]
@@ -429,7 +745,18 @@ mod tests {
         assert_eq!(n("https://ex.com:8443/x").unwrap(), "https://ex.com:8443/x");
         assert_eq!(n("ws://[::1]:80").unwrap(), "ws://[::1]");
         assert_eq!(n("http://127.0.0.1:3000").unwrap(), "http://127.0.0.1:3000");
-        for bad in ["ex.com", "ftp://ex.com", "https://u:p@ex.com", "https://ex.com?a=1", "https://ex.com/#f", "https://", "https://ex.com:", "https://ex.com:99999", "https://ex .com", "https://ex_c.com"] {
+        for bad in [
+            "ex.com",
+            "ftp://ex.com",
+            "https://u:p@ex.com",
+            "https://ex.com?a=1",
+            "https://ex.com/#f",
+            "https://",
+            "https://ex.com:",
+            "https://ex.com:99999",
+            "https://ex .com",
+            "https://ex_c.com",
+        ] {
             assert!(n(bad).is_err(), "{bad}");
         }
     }
@@ -437,48 +764,106 @@ mod tests {
     #[test]
     fn pty_roundtrip_all_variants() {
         for op in [
-            PtyOp::Open { id: "i".into(), cols: 80, rows: 24, max_secs: 14400 },
-            PtyOp::Input { data: vec![0, 1, 255] },
-            PtyOp::Resize { cols: 120, rows: 40 },
+            PtyOp::Open {
+                id: "i".into(),
+                cols: 80,
+                rows: 24,
+                max_secs: 14400,
+            },
+            PtyOp::Input {
+                data: vec![0, 1, 255],
+            },
+            PtyOp::Resize {
+                cols: 120,
+                rows: 40,
+            },
             PtyOp::Ack { bytes: 16384 },
             PtyOp::Close {},
         ] {
-            rt(ServerMsg::Pty { sid: 7, op: op.clone() });
+            rt(ServerMsg::Pty {
+                sid: 7,
+                op: op.clone(),
+            });
             rt(op);
         }
         for ev in [
             PtyEv::Opened {},
-            PtyEv::Output { data: vec![0xff; 10] },
+            PtyEv::Output {
+                data: vec![0xff; 10],
+            },
             PtyEv::Exit { code: Some(0) },
             PtyEv::Exit { code: None },
-            PtyEv::Error { e: RtError::Rejected("limit_session".into()) },
+            PtyEv::Error {
+                e: RtError::Rejected("limit_session".into()),
+            },
         ] {
-            rt(NodeMsg::Pty { sid: u64::MAX, ev: ev.clone() });
+            rt(NodeMsg::Pty {
+                sid: u64::MAX,
+                ev: ev.clone(),
+            });
             rt(ev);
         }
-        let s = encode(&ServerMsg::Pty { sid: 1, op: PtyOp::Close {} }).unwrap();
+        let s = encode(&ServerMsg::Pty {
+            sid: 1,
+            op: PtyOp::Close {},
+        })
+        .unwrap();
         assert_eq!(s, r#"{"t":"pty","sid":1,"op":{"p":"close"}}"#);
     }
 
     #[test]
     fn hello_features_optional_and_skipped_when_empty() {
         let old = r#"{"t":"hello","node_id":"n","version":1,"nonce":"x","capacity":{"cpus":1.0,"memory_bytes":1,"disk_bytes":1}}"#;
-        let NodeMsg::Hello { features, .. } = decode::<NodeMsg>(old).unwrap() else { panic!() };
+        let NodeMsg::Hello { features, .. } = decode::<NodeMsg>(old).unwrap() else {
+            panic!()
+        };
         assert!(features.is_empty());
-        let h = NodeMsg::Hello { node_id: "n".into(), version: PROTO_VERSION, nonce: "x".into(), capacity: cap(), features: vec![] };
+        let h = NodeMsg::Hello {
+            node_id: "n".into(),
+            version: PROTO_VERSION,
+            nonce: "x".into(),
+            capacity: cap(),
+            features: vec![],
+        };
         assert!(!encode(&h).unwrap().contains("features"));
-        let h = NodeMsg::Hello { node_id: "n".into(), version: PROTO_VERSION, nonce: "x".into(), capacity: cap(), features: vec!["pty1".into()] };
+        let h = NodeMsg::Hello {
+            node_id: "n".into(),
+            version: PROTO_VERSION,
+            nonce: "x".into(),
+            capacity: cap(),
+            features: vec!["pty1".into()],
+        };
         assert!(encode(&h).unwrap().contains(r#""features":["pty1"]"#));
         rt(h);
     }
 
     #[test]
     fn pkgcache_feature_and_ops_wire() {
-        let h = NodeMsg::Hello { node_id: "n".into(), version: PROTO_VERSION, nonce: "x".into(), capacity: cap(), features: vec!["pty1".into(), "pkgcache1".into()] };
+        let h = NodeMsg::Hello {
+            node_id: "n".into(),
+            version: PROTO_VERSION,
+            nonce: "x".into(),
+            capacity: cap(),
+            features: vec!["pty1".into(), "pkgcache1".into()],
+        };
         assert!(encode(&h).unwrap().contains("pkgcache1"));
         rt(h);
-        assert_eq!(encode(&ServerMsg::Req { id: 1, op: RpcOp::PkgCacheStats {} }).unwrap(), r#"{"t":"req","id":1,"op":{"op":"pkg_cache_stats"}}"#);
-        assert_eq!(encode(&ServerMsg::Req { id: 1, op: RpcOp::PkgCacheSet { enabled: false } }).unwrap(), r#"{"t":"req","id":1,"op":{"op":"pkg_cache_set","enabled":false}}"#);
+        assert_eq!(
+            encode(&ServerMsg::Req {
+                id: 1,
+                op: RpcOp::PkgCacheStats {}
+            })
+            .unwrap(),
+            r#"{"t":"req","id":1,"op":{"op":"pkg_cache_stats"}}"#
+        );
+        assert_eq!(
+            encode(&ServerMsg::Req {
+                id: 1,
+                op: RpcOp::PkgCacheSet { enabled: false }
+            })
+            .unwrap(),
+            r#"{"t":"req","id":1,"op":{"op":"pkg_cache_set","enabled":false}}"#
+        );
     }
 
     #[test]
@@ -486,7 +871,10 @@ mod tests {
         assert!(decode::<PtyOp>(r#"{"p":"close"}"#).is_ok());
         assert!(decode::<PtyOp>(r#"{"p":"close","x":1}"#).is_err());
         assert!(decode::<PtyOp>(r#"{"p":"resize","cols":1,"rows":1,"x":1}"#).is_err());
-        assert!(decode::<PtyOp>(r#"{"p":"open","id":"i","cols":1,"rows":1,"max_secs":1,"env":[]}"#).is_err());
+        assert!(decode::<PtyOp>(
+            r#"{"p":"open","id":"i","cols":1,"rows":1,"max_secs":1,"env":[]}"#
+        )
+        .is_err());
         assert!(decode::<PtyOp>(r#"{"p":"nope"}"#).is_err());
         assert!(decode::<PtyEv>(r#"{"p":"opened","x":1}"#).is_err());
         assert!(decode::<ServerMsg>(r#"{"t":"pty","sid":1,"op":{"p":"close"},"x":1}"#).is_err());
@@ -495,18 +883,34 @@ mod tests {
 
     #[test]
     fn pty_output_chunk_fits_frame() {
-        assert_eq!((PTY_CHUNK, PTY_WINDOW, PTY_INPUT_MAX), (16 << 10, 256 << 10, 64 << 10));
-        let m = NodeMsg::Pty { sid: u64::MAX, ev: PtyEv::Output { data: vec![0xff; PTY_CHUNK] } };
+        assert_eq!(
+            (PTY_CHUNK, PTY_WINDOW, PTY_INPUT_MAX),
+            (16 << 10, 256 << 10, 64 << 10)
+        );
+        let m = NodeMsg::Pty {
+            sid: u64::MAX,
+            ev: PtyEv::Output {
+                data: vec![0xff; PTY_CHUNK],
+            },
+        };
         let s = encode(&m).unwrap();
         assert!(s.len() < MAX_FRAME && s.len() > PTY_CHUNK * 4 / 3);
-        let i = ServerMsg::Pty { sid: u64::MAX, op: PtyOp::Input { data: vec![0xff; PTY_INPUT_MAX] } };
+        let i = ServerMsg::Pty {
+            sid: u64::MAX,
+            op: PtyOp::Input {
+                data: vec![0xff; PTY_INPUT_MAX],
+            },
+        };
         assert!(encode(&i).unwrap().len() < MAX_FRAME);
     }
 
     #[test]
     fn join_rejects_unknown_field() {
         assert!(decode::<JoinReq>(r#"{"join_token":"j","node_name":"n","x":1}"#).is_err());
-        assert!(decode::<JoinResp>(r#"{"node_id":"n","node_token":"t","server_secret":"s","x":1}"#).is_err());
+        assert!(decode::<JoinResp>(
+            r#"{"node_id":"n","node_token":"t","server_secret":"s","x":1}"#
+        )
+        .is_err());
     }
 }
 
@@ -523,18 +927,53 @@ mod xfer_tests {
     fn xfer_ops_roundtrip() {
         let x = "0123456789abcdef0123456789abcdef".to_string();
         for op in [
-            RpcOp::XferPutOpen { xfer: x.clone(), max: 10 },
-            RpcOp::XferPutChunk { xfer: x.clone(), seq: 1, data_b64: "AA==".into() },
-            RpcOp::XferPutCommit { id: "i".into(), xfer: x.clone(), path: "/work/a".into(), archive: true, unpacked_max: 9 },
-            RpcOp::XferGetOpen { id: "i".into(), xfer: x.clone(), path: "/work/a".into(), archive: false, max: 5 },
-            RpcOp::XferGetRead { xfer: x.clone(), offset: 3, len: 4 },
+            RpcOp::XferPutOpen {
+                xfer: x.clone(),
+                max: 10,
+            },
+            RpcOp::XferPutChunk {
+                xfer: x.clone(),
+                seq: 1,
+                data_b64: "AA==".into(),
+            },
+            RpcOp::XferPutCommit {
+                id: "i".into(),
+                xfer: x.clone(),
+                path: "/work/a".into(),
+                archive: true,
+                unpacked_max: 9,
+            },
+            RpcOp::XferGetOpen {
+                id: "i".into(),
+                xfer: x.clone(),
+                path: "/work/a".into(),
+                archive: false,
+                max: 5,
+            },
+            RpcOp::XferGetRead {
+                xfer: x.clone(),
+                offset: 3,
+                len: 4,
+            },
             RpcOp::XferClose { xfer: x.clone() },
         ] {
-            rt(ServerMsg::Req { id: 1, op: op.clone() });
+            rt(ServerMsg::Req {
+                id: 1,
+                op: op.clone(),
+            });
             rt(op);
         }
-        for ok in [RpcOk::XferDone { bytes: 1, unpacked: 2 }, RpcOk::XferSize { bytes: 3 }] {
-            rt(NodeMsg::Resp { id: 1, result: Ok(ok.clone()) });
+        for ok in [
+            RpcOk::XferDone {
+                bytes: 1,
+                unpacked: 2,
+            },
+            RpcOk::XferSize { bytes: 3 },
+        ] {
+            rt(NodeMsg::Resp {
+                id: 1,
+                result: Ok(ok.clone()),
+            });
             rt(ok);
         }
         assert!(decode::<RpcOp>(r#"{"op":"xfer_close","xfer":"a","x":1}"#).is_err());
@@ -543,25 +982,61 @@ mod xfer_tests {
     #[test]
     fn data_ops_and_spec_roundtrip() {
         for op in [
-            RpcOp::DataSnapshot { id: "i".into(), vol: "v".into(), url: "http://x/y".into(), max: 9, pause: true },
-            RpcOp::DataRestore { vol: "v".into(), url: "http://x/y".into(), unpacked_max: 8 },
+            RpcOp::DataSnapshot {
+                id: "i".into(),
+                vol: "v".into(),
+                url: "http://x/y".into(),
+                max: 9,
+                pause: true,
+            },
+            RpcOp::DataRestore {
+                vol: "v".into(),
+                url: "http://x/y".into(),
+                unpacked_max: 8,
+            },
             RpcOp::DataPurge { vol: "v".into() },
         ] {
-            rt(ServerMsg::Req { id: 1, op: op.clone() });
+            rt(ServerMsg::Req {
+                id: 1,
+                op: op.clone(),
+            });
             rt(op);
         }
-        let ok = RpcOk::SnapDone { bytes: 1, sha256: "ab".into() };
-        rt(NodeMsg::Resp { id: 1, result: Ok(ok.clone()) });
+        let ok = RpcOk::SnapDone {
+            bytes: 1,
+            sha256: "ab".into(),
+        };
+        rt(NodeMsg::Resp {
+            id: 1,
+            result: Ok(ok.clone()),
+        });
         rt(ok);
         // spec with and without data; old JSON (no `data`) still parses despite deny_unknown_fields
         let mut s = SandboxSpec {
-            key: "u1-a".into(), image: "alpine".into(), cpus: 0.5, cpu_weight: 50, memory_bytes: 1, swap_bytes: 2, pids: 3, nofile: 4,
-            disk_bytes: 5, egress: crate::EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None,
+            key: "u1-a".into(),
+            image: "alpine".into(),
+            cpus: 0.5,
+            cpu_weight: 50,
+            memory_bytes: 1,
+            swap_bytes: 2,
+            pids: 3,
+            nofile: 4,
+            disk_bytes: 5,
+            egress: crate::EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
         };
         let old = serde_json::to_string(&s).unwrap();
         assert!(!old.contains("\"data\""));
-        assert_eq!(serde_json::from_str::<SandboxSpec>(&old).unwrap().data, None);
-        s.data = Some(crate::storage::DataMount { vol_id: "a".repeat(32), quota_bytes: 7 });
+        assert_eq!(
+            serde_json::from_str::<SandboxSpec>(&old).unwrap().data,
+            None
+        );
+        s.data = Some(crate::storage::DataMount {
+            vol_id: "a".repeat(32),
+            quota_bytes: 7,
+        });
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<SandboxSpec>(&j).unwrap(), s);
     }
@@ -570,16 +1045,34 @@ mod xfer_tests {
     fn xfer_chunk_fits_frame() {
         // base64 of XFER_CHUNK bytes = ceil(n/3)*4 chars
         let b64 = "A".repeat(XFER_CHUNK.div_ceil(3) * 4);
-        let m = ServerMsg::Req { id: u64::MAX, op: RpcOp::XferPutChunk { xfer: "a".repeat(32), seq: u32::MAX, data_b64: b64 } };
+        let m = ServerMsg::Req {
+            id: u64::MAX,
+            op: RpcOp::XferPutChunk {
+                xfer: "a".repeat(32),
+                seq: u32::MAX,
+                data_b64: b64,
+            },
+        };
         assert!(encode(&m).unwrap().len() < MAX_FRAME);
-        let r = NodeMsg::Resp { id: u64::MAX, result: Ok(RpcOk::Bytes { data: vec![0xff; XFER_CHUNK] }) };
+        let r = NodeMsg::Resp {
+            id: u64::MAX,
+            result: Ok(RpcOk::Bytes {
+                data: vec![0xff; XFER_CHUNK],
+            }),
+        };
         assert!(encode(&r).unwrap().len() < MAX_FRAME);
     }
 
     #[test]
     fn xfer_id_valid() {
         assert!(xfer_id_ok("0123456789abcdef0123456789abcdef"));
-        for bad in ["", "../x", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdef0"] {
+        for bad in [
+            "",
+            "../x",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+        ] {
             assert!(!xfer_id_ok(bad), "{bad}");
         }
     }

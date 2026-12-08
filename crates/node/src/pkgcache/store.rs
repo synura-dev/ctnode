@@ -73,7 +73,8 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn is_hex(s: &str) -> bool {
-    s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    s.bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 fn valid_key(k: &str) -> bool {
@@ -82,7 +83,9 @@ fn valid_key(k: &str) -> bool {
 
 /// `<key>.<16 hex>`
 fn valid_object(key: &str, name: &str) -> bool {
-    name.strip_prefix(key).and_then(|r| r.strip_prefix('.')).is_some_and(|n| n.len() == 16 && is_hex(n))
+    name.strip_prefix(key)
+        .and_then(|r| r.strip_prefix('.'))
+        .is_some_and(|n| n.len() == 16 && is_hex(n))
 }
 
 fn statvfs_free(p: &Path) -> io::Result<(u64, u64)> {
@@ -129,7 +132,8 @@ impl Store {
     fn has_room(&self, inflight: u64) -> bool {
         match (self.free)(&self.dir) {
             Ok((total, avail)) if total > 0 => {
-                (avail.saturating_sub(inflight) as u128) * 100 >= total as u128 * self.cfg.min_free_pct as u128
+                (avail.saturating_sub(inflight) as u128) * 100
+                    >= total as u128 * self.cfg.min_free_pct as u128
             }
             _ => false,
         }
@@ -153,19 +157,26 @@ impl Store {
     fn rescan(&self) -> io::Result<()> {
         let mut found: Vec<(SystemTime, String, u64, String)> = Vec::new();
         for sub in fs::read_dir(self.dir.join("objects"))?.flatten() {
-            let Ok(rd) = fs::read_dir(sub.path()) else { continue };
+            let Ok(rd) = fs::read_dir(sub.path()) else {
+                continue;
+            };
             let shard = sub.file_name().to_string_lossy().into_owned();
             let files: Vec<_> = rd.flatten().collect();
             let mut live: HashSet<String> = HashSet::new();
             for e in &files {
                 let name = e.file_name().to_string_lossy().into_owned();
-                let Some(key) = name.strip_suffix(".json") else { continue };
+                let Some(key) = name.strip_suffix(".json") else {
+                    continue;
+                };
                 if !valid_key(key) || key[..2] != shard {
                     continue;
                 }
                 match self.read_meta(key) {
                     Some((f, m)) => {
-                        let mt = f.metadata().and_then(|x| x.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+                        let mt = f
+                            .metadata()
+                            .and_then(|x| x.modified())
+                            .unwrap_or(SystemTime::UNIX_EPOCH);
                         live.insert(m.object.clone());
                         found.push((mt, key.to_string(), m.size, m.object));
                     }
@@ -217,7 +228,11 @@ impl Store {
         let nonce: u64 = rand::random();
         let name = format!("{key}.{nonce:016x}");
         let path = self.dir.join("tmp").join(&name);
-        let file = if self.has_room(self.inflight.load(Ordering::Relaxed)) { Some(File::create(&path)?) } else { None };
+        let file = if self.has_room(self.inflight.load(Ordering::Relaxed)) {
+            Some(File::create(&path)?)
+        } else {
+            None
+        };
         Ok(TmpWriter {
             store: self,
             key: key.to_string(),
@@ -236,7 +251,10 @@ impl Store {
         let tick = g.tick;
         if let Some(e) = g.idx.get_mut(key) {
             e.tick = tick;
-            if let Ok(f) = File::options().write(true).open(self.shard(key).join(&e.object)) {
+            if let Ok(f) = File::options()
+                .write(true)
+                .open(self.shard(key).join(&e.object))
+            {
                 let _ = f.set_modified(SystemTime::now());
             }
         }
@@ -250,7 +268,8 @@ impl Store {
         }
         let mut n = 0;
         let target = self.cfg.max_bytes / 10 * 9;
-        let mut order: Vec<(u64, String)> = g.idx.iter().map(|(k, e)| (e.tick, k.clone())).collect();
+        let mut order: Vec<(u64, String)> =
+            g.idx.iter().map(|(k, e)| (e.tick, k.clone())).collect();
         order.sort();
         for (_, k) in order {
             if g.total <= target {
@@ -271,7 +290,10 @@ impl Store {
 
     pub fn stats(&self) -> Stats {
         let g = self.inner.lock().unwrap();
-        Stats { entries: g.idx.len(), total_bytes: g.total }
+        Stats {
+            entries: g.idx.len(),
+            total_bytes: g.total,
+        }
     }
 
     pub fn remove(&self, key: &str) {
@@ -313,11 +335,15 @@ impl TmpWriter<'_> {
     }
 
     pub fn write(&mut self, buf: &[u8]) -> io::Result<()> {
-        let Some(f) = self.file.as_mut() else { return Ok(()) };
+        let Some(f) = self.file.as_mut() else {
+            return Ok(());
+        };
         f.write_all(buf)?;
         self.hasher.update(buf);
         self.written += buf.len() as u64;
-        self.store.inflight.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        self.store
+            .inflight
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -325,7 +351,9 @@ impl TmpWriter<'_> {
     /// Hai writer cùng key: commit sau thắng, object cũ bị xoá sau khi meta mới đã có hiệu lực.
     pub fn commit(mut self, mut meta: Meta) -> io::Result<PutOutcome> {
         let s = self.store;
-        let Some(file) = self.file.take() else { return Ok(PutOutcome::Skipped) };
+        let Some(file) = self.file.take() else {
+            return Ok(PutOutcome::Skipped);
+        };
         if !s.has_room(0) {
             return Ok(PutOutcome::Skipped);
         }
@@ -349,7 +377,14 @@ impl TmpWriter<'_> {
             self.done = true;
             g.tick += 1;
             let tick = g.tick;
-            let old = g.idx.insert(self.key.clone(), Entry { size: meta.size, tick, object: self.name.clone() });
+            let old = g.idx.insert(
+                self.key.clone(),
+                Entry {
+                    size: meta.size,
+                    tick,
+                    object: self.name.clone(),
+                },
+            );
             if let Some(o) = &old {
                 g.total -= o.size;
             }
@@ -368,7 +403,9 @@ impl TmpWriter<'_> {
 
 impl Drop for TmpWriter<'_> {
     fn drop(&mut self) {
-        self.store.inflight.fetch_sub(self.written, Ordering::Relaxed);
+        self.store
+            .inflight
+            .fetch_sub(self.written, Ordering::Relaxed);
         if !self.done {
             let _ = fs::remove_file(&self.path);
         }
@@ -381,7 +418,11 @@ mod tests {
     use std::io::Read;
 
     fn cfg(max: u64) -> PkgCacheCfg {
-        PkgCacheCfg { max_bytes: max, min_free_pct: 10, ..Default::default() }
+        PkgCacheCfg {
+            max_bytes: max,
+            min_free_pct: 10,
+            ..Default::default()
+        }
     }
     fn open(d: &Path, max: u64) -> Store {
         Store::open_with(d, cfg(max), Box::new(|_| Ok((100, 100)))).unwrap()
@@ -411,7 +452,13 @@ mod tests {
         fs::read_dir(p)
             .unwrap()
             .flatten()
-            .map(|e| if e.path().is_dir() { walk(&e.path()) } else { 1 })
+            .map(|e| {
+                if e.path().is_dir() {
+                    walk(&e.path())
+                } else {
+                    1
+                }
+            })
             .sum()
     }
 
@@ -470,14 +517,20 @@ mod tests {
         let b = put(&s, "https://x.io/b", &[0; 30]);
         let c = put(&s, "https://x.io/c", &[0; 30]);
         s.touch(&a); // b là ít dùng nhất
-        // commit tự gọi evict_to_fit: 120 > 100 -> xoá b (ít dùng nhất) về 90.
+                     // commit tự gọi evict_to_fit: 120 > 100 -> xoá b (ít dùng nhất) về 90.
         let e = put(&s, "https://x.io/e", &[0; 30]);
         assert!(s.stats().total_bytes <= 90);
         assert!(s.get(&b).is_none());
         assert!(s.get(&c).is_some());
         assert!(s.get(&a).is_some());
         assert!(s.get(&e).is_some());
-        assert_eq!(s.stats(), Stats { entries: 3, total_bytes: 90 });
+        assert_eq!(
+            s.stats(),
+            Stats {
+                entries: 3,
+                total_bytes: 90
+            }
+        );
         assert_eq!(walk(&d.path().join("objects")), 6);
     }
 
@@ -511,7 +564,13 @@ mod tests {
             b = put(&s, "https://x.io/b", &[2; 20]);
         }
         let s = open(d.path(), 1 << 30);
-        assert_eq!(s.stats(), Stats { entries: 2, total_bytes: 30 });
+        assert_eq!(
+            s.stats(),
+            Stats {
+                entries: 2,
+                total_bytes: 30
+            }
+        );
         assert!(s.get(&a).is_some() && s.get(&b).is_some());
     }
 
@@ -528,14 +587,25 @@ mod tests {
             ob = s.get(&b).unwrap().1.object;
             _oc = s.get(&c).unwrap().1.object;
         }
-        let mp = |k: &str| d.path().join("objects").join(&k[..2]).join(format!("{k}.json"));
+        let mp = |k: &str| {
+            d.path()
+                .join("objects")
+                .join(&k[..2])
+                .join(format!("{k}.json"))
+        };
         let op = d.path().join("objects").join(&b[..2]).join(&ob);
         fs::write(mp(&a), b"{not json").unwrap();
         fs::write(&op, [2u8; 21]).unwrap(); // size lệch meta
         let s = open(d.path(), 1 << 30);
         assert!(s.get(&a).is_none() && s.get(&b).is_none());
         assert!(s.get(&c).is_some());
-        assert_eq!(s.stats(), Stats { entries: 1, total_bytes: 5 });
+        assert_eq!(
+            s.stats(),
+            Stats {
+                entries: 1,
+                total_bytes: 5
+            }
+        );
         assert!(!op.exists());
         assert_eq!(walk(&d.path().join("objects")), 2);
     }
@@ -547,7 +617,10 @@ mod tests {
         let k = s.key(&url::Url::parse("https://x.io/a").unwrap(), "");
         let mut w = s.writer(&k).unwrap();
         w.write(b"data").unwrap();
-        assert_eq!(w.commit(meta("https://x.io/a")).unwrap(), PutOutcome::Skipped);
+        assert_eq!(
+            w.commit(meta("https://x.io/a")).unwrap(),
+            PutOutcome::Skipped
+        );
         assert!(s.get(&k).is_none());
         assert_eq!(walk(&d.path().join("objects")), 0);
         assert_eq!(walk(&d.path().join("tmp")), 0);
@@ -556,11 +629,19 @@ mod tests {
     #[test]
     fn free_probe_error_fails_closed() {
         let d = tempfile::tempdir().unwrap();
-        let s = Store::open_with(d.path(), cfg(1 << 30), Box::new(|_| Err(io::Error::other("boom")))).unwrap();
+        let s = Store::open_with(
+            d.path(),
+            cfg(1 << 30),
+            Box::new(|_| Err(io::Error::other("boom"))),
+        )
+        .unwrap();
         let k = s.key(&url::Url::parse("https://x.io/a").unwrap(), "");
         let mut w = s.writer(&k).unwrap();
         w.write(b"data").unwrap();
-        assert_eq!(w.commit(meta("https://x.io/a")).unwrap(), PutOutcome::Skipped);
+        assert_eq!(
+            w.commit(meta("https://x.io/a")).unwrap(),
+            PutOutcome::Skipped
+        );
         assert!(s.get(&k).is_none());
         assert_eq!(walk(&d.path().join("tmp")), 0);
     }
@@ -574,7 +655,10 @@ mod tests {
         let mut w1 = s.writer(&s.key(&u, "1")).unwrap();
         w1.write(&[0; 150]).unwrap();
         let w2 = s.writer(&s.key(&u, "2")).unwrap();
-        assert_eq!(w2.commit(meta("https://x.io/a")).unwrap(), PutOutcome::Skipped);
+        assert_eq!(
+            w2.commit(meta("https://x.io/a")).unwrap(),
+            PutOutcome::Skipped
+        );
     }
 
     #[test]
@@ -594,7 +678,13 @@ mod tests {
         f.read_to_end(&mut b).unwrap();
         assert_eq!(b, b"second!");
         assert_eq!(m.size, 7);
-        assert_eq!(s.stats(), Stats { entries: 1, total_bytes: 7 });
+        assert_eq!(
+            s.stats(),
+            Stats {
+                entries: 1,
+                total_bytes: 7
+            }
+        );
         assert_eq!(walk(&d.path().join("tmp")), 0);
         assert_eq!(walk(&d.path().join("objects")), 2); // object cũ đã bị xoá
     }
@@ -628,12 +718,22 @@ mod tests {
             put(&s, "https://x.io/a", b"live")
         };
         // mô phỏng crash giữa rename object và rename meta: object mới không có meta trỏ tới
-        let orphan = d.path().join("objects").join(&k[..2]).join(format!("{k}.{:016x}", 0xdead_beefu64));
+        let orphan = d
+            .path()
+            .join("objects")
+            .join(&k[..2])
+            .join(format!("{k}.{:016x}", 0xdead_beefu64));
         fs::write(&orphan, b"orphan").unwrap();
         let s = open(d.path(), 1 << 30);
         assert!(!orphan.exists());
         assert!(s.get(&k).is_some());
-        assert_eq!(s.stats(), Stats { entries: 1, total_bytes: 4 });
+        assert_eq!(
+            s.stats(),
+            Stats {
+                entries: 1,
+                total_bytes: 4
+            }
+        );
         assert_eq!(walk(&d.path().join("objects")), 2);
     }
 

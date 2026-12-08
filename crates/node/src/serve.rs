@@ -39,19 +39,28 @@ pub fn check_modes(modes: &[Mode]) -> Result<()> {
 }
 
 /// One frontend per mode (in the order given). A mode missing from this build is an error.
-pub(crate) fn fronts(modes: &[Mode], state_dir: &Path, mcp_addr: SocketAddr) -> Result<Vec<Box<dyn Frontend>>> {
+pub(crate) fn fronts(
+    modes: &[Mode],
+    state_dir: &Path,
+    mcp_addr: SocketAddr,
+) -> Result<Vec<Box<dyn Frontend>>> {
     let _ = (state_dir, mcp_addr); // unused when front-mcp is off
     let mut v: Vec<Box<dyn Frontend>> = Vec::new();
     for m in modes {
         match m {
             Mode::Cli => v.push(Box::new(crate::front::cli::Cli::new(state_dir))),
             #[cfg(feature = "front-mcp")]
-            Mode::Mcp => v.push(Box::new(crate::front::mcp::McpFront { cfg: crate::front::mcp::McpCfg { bind: mcp_addr } })),
+            Mode::Mcp => v.push(Box::new(crate::front::mcp::McpFront {
+                cfg: crate::front::mcp::McpCfg { bind: mcp_addr },
+            })),
             // shortcut: link code is always compiled; front-link only gates the mode
             #[cfg(feature = "front-link")]
             Mode::Link => v.push(Box::new(crate::front::link::Link)),
             #[allow(unreachable_patterns)]
-            other => anyhow::bail!("mode {} not in this build", format!("{other:?}").to_lowercase()),
+            other => anyhow::bail!(
+                "mode {} not in this build",
+                format!("{other:?}").to_lowercase()
+            ),
         }
     }
     Ok(v)
@@ -71,7 +80,12 @@ fn guard_hint(e: anyhow::Error) -> anyhow::Error {
 }
 
 /// Build the frontends, start the core, run until `stop` fires or every frontend has ended.
-pub async fn serve(cfg: AgentCfg, modes: &[Mode], mcp_addr: SocketAddr, stop: CancellationToken) -> Result<()> {
+pub async fn serve(
+    cfg: AgentCfg,
+    modes: &[Mode],
+    mcp_addr: SocketAddr,
+    stop: CancellationToken,
+) -> Result<()> {
     let fronts = fronts(modes, &cfg.state_dir, mcp_addr)?;
     check_modes(modes)?;
     let local = modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp));
@@ -94,15 +108,29 @@ mod tests {
 
     fn names(modes: &[Mode]) -> Vec<&'static str> {
         let a: SocketAddr = DEFAULT_MCP_ADDR.parse().unwrap();
-        fronts(modes, Path::new("/tmp/x"), a).unwrap().iter().map(|f| f.name()).collect()
+        fronts(modes, Path::new("/tmp/x"), a)
+            .unwrap()
+            .iter()
+            .map(|f| f.name())
+            .collect()
     }
 
     #[test]
     fn guard_failure_gets_a_remedy_other_errors_pass_through() {
-        let e = guard_hint(anyhow::anyhow!("gateway-guard: nft INPUT guard unavailable (no applier)"));
+        let e = guard_hint(anyhow::anyhow!(
+            "gateway-guard: nft INPUT guard unavailable (no applier)"
+        ));
         let m = format!("{e:#}");
-        assert!(m.contains("install `nft`") && m.contains("CAP_NET_ADMIN") && m.contains("gateway-guard"), "{m}");
-        assert_eq!(format!("{:#}", guard_hint(anyhow::anyhow!("list: boom"))), "list: boom");
+        assert!(
+            m.contains("install `nft`")
+                && m.contains("CAP_NET_ADMIN")
+                && m.contains("gateway-guard"),
+            "{m}"
+        );
+        assert_eq!(
+            format!("{:#}", guard_hint(anyhow::anyhow!("list: boom"))),
+            "list: boom"
+        );
     }
 
     #[test]
@@ -110,7 +138,10 @@ mod tests {
         assert_eq!(names(&[Mode::Cli]), ["cli"]);
         assert_eq!(names(&[Mode::Mcp]), ["mcp"]);
         assert_eq!(names(&[Mode::Link]), ["link"]);
-        assert_eq!(names(&[Mode::Cli, Mode::Mcp, Mode::Link]), ["cli", "mcp", "link"]);
+        assert_eq!(
+            names(&[Mode::Cli, Mode::Mcp, Mode::Link]),
+            ["cli", "mcp", "link"]
+        );
     }
 
     #[test]

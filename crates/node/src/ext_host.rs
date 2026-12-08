@@ -310,8 +310,9 @@ impl ExtensionRegistry {
         for path in paths {
             let raw = std::fs::read_to_string(&path)
                 .map_err(|e| AppError::Io(format!("read manifest {}: {e}", path.display())))?;
-            let m: ExtensionManifest = toml::from_str(&raw)
-                .map_err(|e| AppError::Protocol(format!("parse manifest {}: {e}", path.display())))?;
+            let m: ExtensionManifest = toml::from_str(&raw).map_err(|e| {
+                AppError::Protocol(format!("parse manifest {}: {e}", path.display()))
+            })?;
             validate_extension_name(&m.name)?;
             if !seen_names.insert(m.name.clone()) {
                 return Err(AppError::Protocol(format!(
@@ -421,7 +422,11 @@ impl ExtensionRegistry {
     pub fn sandbox_ro_mounts(&self) -> Vec<(String, PathBuf)> {
         self.extensions
             .iter()
-            .flat_map(|e| e.ro_mounts.iter().map(|m| (m.destination.clone(), m.source.clone())))
+            .flat_map(|e| {
+                e.ro_mounts
+                    .iter()
+                    .map(|m| (m.destination.clone(), m.source.clone()))
+            })
             .collect()
     }
 
@@ -672,11 +677,7 @@ impl AppRunner for UnixSocketAppRunner {
                 self.name
             )));
         }
-        let has_child = self
-            .child
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false);
+        let has_child = self.child.lock().map(|g| g.is_some()).unwrap_or(false);
         if !has_child {
             return Err(AppError::Unavailable("extension stopped".into()));
         }
@@ -851,7 +852,10 @@ KhTxwXzD1L5K1FsMsdalJmasck8omW1jsqV5qx8YnqGVmSrFcWXsSRej9VpUBTTyHpAcSHRC/MqQXnyZ
             limits: AppLimits::default(),
             startup_timeout_ms: 1_000,
         };
-        let err = UnixSocketAppRunner::start(bad_sig_spec).await.err().unwrap();
+        let err = UnixSocketAppRunner::start(bad_sig_spec)
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(err, AppError::SignatureInvalid(_)));
         assert!(!sock.exists());
 
@@ -991,7 +995,10 @@ METRICS_ENABLED = "1"
             reg.sandbox_ro_mounts(),
             vec![("/opt/metrics".into(), dir.path().join("share"))]
         );
-        assert_eq!(reg.sandbox_env(), vec![("METRICS_ENABLED".into(), "1".into())]);
+        assert_eq!(
+            reg.sandbox_env(),
+            vec![("METRICS_ENABLED".into(), "1".into())]
+        );
         let spec = reg.extensions()[0].to_spec(dir.path()).unwrap();
         assert_eq!(spec.name, "metrics-1");
         assert_eq!(spec.socket_path, dir.path().join("ext-metrics-1.sock"));
@@ -1019,7 +1026,10 @@ pubkey = "{WRONG_PK}"
             "name = \"a\"\n[[ro_mounts]]\nsource = \"../etc\"\ndestination = \"/opt/a\"\n",
         )
         .unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        assert!(matches!(
+            ExtensionRegistry::load_dir(d.path()),
+            Err(AppError::Protocol(_))
+        ));
 
         // 2. ParentDir in mount destination
         let d = tempfile::tempdir().unwrap();
@@ -1028,13 +1038,19 @@ pubkey = "{WRONG_PK}"
             "name = \"a\"\n[[ro_mounts]]\nsource = \"share\"\ndestination = \"/opt/../etc\"\n",
         )
         .unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        assert!(matches!(
+            ExtensionRegistry::load_dir(d.path()),
+            Err(AppError::Protocol(_))
+        ));
 
         // 3. Duplicate extension name
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("01.toml"), "name = \"dup\"\n").unwrap();
         std::fs::write(d.path().join("02.toml"), "name = \"dup\"\n").unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        assert!(matches!(
+            ExtensionRegistry::load_dir(d.path()),
+            Err(AppError::Protocol(_))
+        ));
 
         // 4. Duplicate mount destination
         let d = tempfile::tempdir().unwrap();
@@ -1048,11 +1064,21 @@ pubkey = "{WRONG_PK}"
             "name = \"e2\"\n[[ro_mounts]]\nsource = \"b\"\ndestination = \"/opt/shared\"\n",
         )
         .unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        assert!(matches!(
+            ExtensionRegistry::load_dir(d.path()),
+            Err(AppError::Protocol(_))
+        ));
 
         // 5. Non-ext: feature tag rejected
         let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("01.toml"), "name = \"e1\"\nfeatures = [\"gvisor\"]\n").unwrap();
-        assert!(matches!(ExtensionRegistry::load_dir(d.path()), Err(AppError::Protocol(_))));
+        std::fs::write(
+            d.path().join("01.toml"),
+            "name = \"e1\"\nfeatures = [\"gvisor\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            ExtensionRegistry::load_dir(d.path()),
+            Err(AppError::Protocol(_))
+        ));
     }
 }

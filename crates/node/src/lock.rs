@@ -11,13 +11,25 @@ pub struct StateLock(#[allow(dead_code)] std::fs::File);
 impl StateLock {
     /// Non-blocking: a second holder on the same dir fails immediately.
     pub fn acquire(state_dir: &Path) -> Result<StateLock> {
-        std::fs::create_dir_all(state_dir).with_context(|| format!("create {}", state_dir.display()))?;
+        std::fs::create_dir_all(state_dir)
+            .with_context(|| format!("create {}", state_dir.display()))?;
         let path = state_dir.join("ctnode.lock");
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).with_context(|| format!("open {}", path.display()))?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::WouldBlock {
-                bail!("another ctnode already uses state dir {} (locked {})", state_dir.display(), path.display());
+                bail!(
+                    "another ctnode already uses state dir {} (locked {})",
+                    state_dir.display(),
+                    path.display()
+                );
             }
             return Err(e).with_context(|| format!("lock {}", path.display()));
         }
@@ -36,7 +48,11 @@ mod tests {
         let a = StateLock::acquire(d.path()).unwrap();
         let e = StateLock::acquire(d.path()).unwrap_err();
         assert!(e.to_string().contains("another ctnode"), "{e}");
-        let mode = std::fs::metadata(d.path().join("ctnode.lock")).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(d.path().join("ctnode.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
         drop(a);
         StateLock::acquire(d.path()).unwrap();

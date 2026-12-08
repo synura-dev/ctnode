@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 /// Paths containing `..` (`Component::ParentDir`) are never translated so results cannot escape `host_state_dir`.
 pub fn translate_bind_path(r: &NodeRecipe, path: &std::path::Path) -> std::path::PathBuf {
     if r.topology == Topology::Sibling
-        && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         if let (Some(state_dir), Some(host_state_dir)) = (&r.state_dir, &r.host_state_dir) {
             if let Ok(rel) = path.strip_prefix(state_dir) {
@@ -29,8 +31,13 @@ pub fn translate_bind_path(r: &NodeRecipe, path: &std::path::Path) -> std::path:
 pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Value {
     let mut volumes = vec![json!({"Name": vol, "Dest": "/work", "Options": ["rw"]})];
     if let Some(ref dm) = s.data {
-        assert!(ctcommon::storage::vol_id_ok(&dm.vol_id), "invalid data vol_id: must pass check_create first");
-        volumes.push(json!({"Name": format!("ctdata-{}", dm.vol_id), "Dest": "/data", "Options": ["rw"]}));
+        assert!(
+            ctcommon::storage::vol_id_ok(&dm.vol_id),
+            "invalid data vol_id: must pass check_create first"
+        );
+        volumes.push(
+            json!({"Name": format!("ctdata-{}", dm.vol_id), "Dest": "/data", "Options": ["rw"]}),
+        );
     }
     let mut out = json!({
         "name": s.key,
@@ -58,7 +65,9 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
         if mode == "auto" {
             // libpod ignores userns.value for auto (range sized from the image: uid 65534 = whole pool), so also send idmappings
             // shortcut: only `size=N` is forwarded; uidmapping/gidmapping options are not
-            let size = val.split(',').find_map(|o| o.strip_prefix("size=")?.parse::<u32>().ok());
+            let size = val
+                .split(',')
+                .find_map(|o| o.strip_prefix("size=")?.parse::<u32>().ok());
             let mut opts = json!({});
             if let Some(n) = size {
                 opts["Size"] = json!(n);
@@ -76,8 +85,10 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
     out["utsns"] = json!({"nsmode": "private"});
     out["hostname"] = json!(sandbox_hostname(&s.key));
     // /tmp tmpfs sized to the memory limit (df shows the limit; writes count against sandbox memory)
-    let mut mounts = vec![json!({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
-        "options": [format!("size={}", s.memory_bytes), "mode=1777", "nosuid", "nodev"]})];
+    let mut mounts = vec![
+        json!({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
+        "options": [format!("size={}", s.memory_bytes), "mode=1777", "nosuid", "nodev"]}),
+    ];
     if let Some(d) = &r.toolchain_dir {
         let host_d = translate_bind_path(r, d);
         mounts.push(ro_bind("/opt/toolchains", &host_d.to_string_lossy()));
@@ -87,9 +98,19 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
     if s.egress == EgressPolicy::ProxyAllowlist {
         if let Some(h) = &r.proxy_host {
             let u = format!("http://{h}:{}", r.proxy_port);
-            let np = if cache { "localhost,127.0.0.1,ctcache" } else { "localhost,127.0.0.1" };
-            for (k, v) in [("HTTPS_PROXY", &u), ("HTTP_PROXY", &u), ("https_proxy", &u), ("http_proxy", &u),
-                ("NO_PROXY", &np.to_string()), ("no_proxy", &np.to_string())] {
+            let np = if cache {
+                "localhost,127.0.0.1,ctcache"
+            } else {
+                "localhost,127.0.0.1"
+            };
+            for (k, v) in [
+                ("HTTPS_PROXY", &u),
+                ("HTTP_PROXY", &u),
+                ("https_proxy", &u),
+                ("http_proxy", &u),
+                ("NO_PROXY", &np.to_string()),
+                ("no_proxy", &np.to_string()),
+            ] {
                 env.insert(k.into(), json!(v));
             }
         }
@@ -116,7 +137,11 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
             set("UV_PYTHON_INSTALL_MIRROR", format!("{base}/pbs"));
         }
         if on("node") {
-            for k in ["NVM_NODEJS_ORG_MIRROR", "FNM_NODE_DIST_MIRROR", "MISE_NODE_MIRROR_URL"] {
+            for k in [
+                "NVM_NODEJS_ORG_MIRROR",
+                "FNM_NODE_DIST_MIRROR",
+                "MISE_NODE_MIRROR_URL",
+            ] {
                 set(k, format!("{base}/node/dist"));
             }
         }
@@ -129,9 +154,15 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
         let host_cfg = translate_bind_path(r, &cfg);
         mounts.push(ro_bind("/etc/ctcache", &host_cfg.to_string_lossy()));
         if on("crates") {
-            mounts.push(ro_bind("/.cargo/config.toml", &host_cfg.join("cargo.toml").to_string_lossy()));
+            mounts.push(ro_bind(
+                "/.cargo/config.toml",
+                &host_cfg.join("cargo.toml").to_string_lossy(),
+            ));
         }
-        out["hostadd"] = json!([format!("ctcache:{}", r.proxy_host.as_deref().unwrap_or_default())]);
+        out["hostadd"] = json!([format!(
+            "ctcache:{}",
+            r.proxy_host.as_deref().unwrap_or_default()
+        )]);
     }
     // apt not covered by the cache config: still give it its root sandbox user (no proxy lines).
     // Only when the node wrote the file, else podman would refuse the bind mount of a missing dir.
@@ -143,7 +174,12 @@ pub fn create_spec(s: &SandboxSpec, r: &NodeRecipe, net: &str, vol: &str) -> Val
             mounts.push(ro_bind("/etc/ctaptroot", &host_apt.to_string_lossy()));
         } else {
             static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| tracing::warn!("aptroot cfg missing ({}): apt may fail in sandboxes", d.display()));
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "aptroot cfg missing ({}): apt may fail in sandboxes",
+                    d.display()
+                )
+            });
         }
     }
     for (dest, src) in &r.ext_ro_mounts {
@@ -169,13 +205,26 @@ fn sandbox_hostname(key: &str) -> String {
         Some((id, n)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => n,
         _ => key,
     };
-    let s: String = name.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(63).collect();
+    let s: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(63)
+        .collect();
     let s = s.trim_matches('-');
-    if s.is_empty() { "sandbox".into() } else { s.into() }
+    if s.is_empty() {
+        "sandbox".into()
+    } else {
+        s.into()
+    }
 }
 
 pub fn tenant_runtime(r: &NodeRecipe) -> Option<&str> {
-    if r.allow_crun_for_tests { r.oci_runtime.as_deref() } else { Some(GVISOR_RUNTIME) }
+    if r.allow_crun_for_tests {
+        r.oci_runtime.as_deref()
+    } else {
+        Some(GVISOR_RUNTIME)
+    }
 }
 
 fn ro_bind(dest: &str, src: &str) -> Value {
@@ -192,16 +241,29 @@ pub fn etc_dir(r: &NodeRecipe, key: &str) -> std::path::PathBuf {
 
 /// (file name, destination in the sandbox, content). ProxyAllowlist resolv.conf mirrors assets/containers.conf `dns_servers`;
 /// Direct uses public resolvers so sandboxes can resolve domains without enabling podman's node-local DNS (port 53).
-pub fn etc_files(key: &str, hostadd: &[String], egress: EgressPolicy) -> [(&'static str, &'static str, String); 4] {
+pub fn etc_files(
+    key: &str,
+    hostadd: &[String],
+    egress: EgressPolicy,
+) -> [(&'static str, &'static str, String); 4] {
     let h = sandbox_hostname(key);
     // spec `hostadd` entries (`name:ip`) become `ip name` lines: DNS is off, so ctcache resolves only through here
-    let extra: String = hostadd.iter().filter_map(|e| e.split_once(':')).filter(|(n, ip)| !n.is_empty() && !ip.is_empty()).map(|(n, ip)| format!("{ip} {n}\n")).collect();
+    let extra: String = hostadd
+        .iter()
+        .filter_map(|e| e.split_once(':'))
+        .filter(|(n, ip)| !n.is_empty() && !ip.is_empty())
+        .map(|(n, ip)| format!("{ip} {n}\n"))
+        .collect();
     let resolv = match egress {
         EgressPolicy::ProxyAllowlist => "nameserver 127.0.0.1\n".into(),
         EgressPolicy::Direct => "nameserver 1.1.1.1\nnameserver 9.9.9.9\n".into(),
     };
     [
-        ("hosts", "/etc/hosts", format!("127.0.0.1 localhost\n::1 localhost\n127.0.1.1 {h}\n{extra}")),
+        (
+            "hosts",
+            "/etc/hosts",
+            format!("127.0.0.1 localhost\n::1 localhost\n127.0.1.1 {h}\n{extra}"),
+        ),
         ("hostname", "/etc/hostname", format!("{h}\n")),
         ("resolv.conf", "/etc/resolv.conf", resolv),
         ("containerenv", "/run/.containerenv", String::new()),
@@ -210,7 +272,10 @@ pub fn etc_files(key: &str, hostadd: &[String], egress: EgressPolicy) -> [(&'sta
 
 /// ro bind mounts of the node-owned files; podman skips its own file when the user mounts that destination.
 pub fn etc_mounts(dir: &std::path::Path, key: &str) -> Vec<Value> {
-    etc_files(key, &[], EgressPolicy::ProxyAllowlist).iter().map(|(n, dest, _)| ro_bind(dest, &dir.join(n).to_string_lossy())).collect()
+    etc_files(key, &[], EgressPolicy::ProxyAllowlist)
+        .iter()
+        .map(|(n, dest, _)| ro_bind(dest, &dir.join(n).to_string_lossy()))
+        .collect()
 }
 
 /// Like `etc_mounts`, translating `dir` for `Topology::Sibling` when configured on `r`.
@@ -254,7 +319,10 @@ pub fn write_cfgs(r: &NodeRecipe, dir: &std::path::Path, generate: bool) -> std:
     if cache {
         let to = dir.join("ctcache");
         if !generate && !pkgcache_cfg_dir(r).is_dir() {
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "pkg cache config not ready"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "pkg cache config not ready",
+            ));
         }
         copy_dir(&pkgcache_cfg_dir(r), &to)?;
         if generate {
@@ -264,26 +332,41 @@ pub fn write_cfgs(r: &NodeRecipe, dir: &std::path::Path, generate: bool) -> std:
                 let f = to.join(&n);
                 if !f.exists() {
                     std::fs::write(&f, c)?;
-                    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?; // umask 077 must not hide them
+                    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?;
+                    // umask 077 must not hide them
                 }
             }
         }
     }
-    if !(cache && r.pkg_cache.routes.iter().any(|x| x == "apt")) && aptroot_cfg_dir(r).join("apt.conf").exists() {
+    if !(cache && r.pkg_cache.routes.iter().any(|x| x == "apt"))
+        && aptroot_cfg_dir(r).join("apt.conf").exists()
+    {
         copy_dir(&aptroot_cfg_dir(r), &dir.join("ctaptroot"))?;
     }
     Ok(())
 }
 
 /// Host catatonit candidates (libpod's own lookup list).
-const INIT_CANDIDATES: [&str; 5] = ["/usr/libexec/podman/catatonit", "/usr/local/libexec/podman/catatonit", "/usr/libexec/catatonit/catatonit", "/usr/bin/catatonit", "/usr/local/bin/catatonit"];
+const INIT_CANDIDATES: [&str; 5] = [
+    "/usr/libexec/podman/catatonit",
+    "/usr/local/libexec/podman/catatonit",
+    "/usr/libexec/catatonit/catatonit",
+    "/usr/bin/catatonit",
+    "/usr/local/bin/catatonit",
+];
 
 /// Copies the init binary (`init: true`) into the per-sandbox dir and returns the copy's path for the spec's `init_path`
 /// (libpod would bind the host's catatonit to /run/podman-init: statfs there shows the whole host disk). None = no binary
 /// found (libpod's default stays).
 /// shortcut: first existing candidate; no recipe override.
 pub fn place_init(dir: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
-    let Some(src) = INIT_CANDIDATES.iter().map(std::path::Path::new).find(|p| p.is_file()) else { return Ok(None) };
+    let Some(src) = INIT_CANDIDATES
+        .iter()
+        .map(std::path::Path::new)
+        .find(|p| p.is_file())
+    else {
+        return Ok(None);
+    };
     mkdir_755(dir)?;
     let dst = dir.join("init");
     std::fs::copy(src, &dst)?;
@@ -291,12 +374,23 @@ pub fn place_init(dir: &std::path::Path) -> std::io::Result<Option<std::path::Pa
 }
 
 /// Write the files atomically (tmp + rename); unchanged content is left alone, so it is idempotent.
-pub fn write_etc(dir: &std::path::Path, key: &str, hostadd: &[String], egress: EgressPolicy) -> std::io::Result<()> {
+pub fn write_etc(
+    dir: &std::path::Path,
+    key: &str,
+    hostadd: &[String],
+    egress: EgressPolicy,
+) -> std::io::Result<()> {
     if key.is_empty() || key.contains('/') || key.starts_with('.') {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad sandbox key"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bad sandbox key",
+        ));
     }
     mkdir_755(dir)?;
-    let mut files: Vec<(&str, String)> = etc_files(key, hostadd, egress).into_iter().map(|(n, _, c)| (n, c)).collect();
+    let mut files: Vec<(&str, String)> = etc_files(key, hostadd, egress)
+        .into_iter()
+        .map(|(n, _, c)| (n, c))
+        .collect();
     files.push((DMI_EMPTY, String::new()));
     for (n, c) in files {
         let p = dir.join(n);
@@ -305,7 +399,11 @@ pub fn write_etc(dir: &std::path::Path, key: &str, hostadd: &[String], egress: E
         }
         // unique tmp name: concurrent creates of one key must not share it
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let t = dir.join(format!(".{n}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let t = dir.join(format!(
+            ".{n}.{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         if let Err(e) = std::fs::write(&t, &c).and_then(|_| std::fs::rename(&t, &p)) {
             let _ = std::fs::remove_file(&t);
             return Err(e);
@@ -402,14 +500,22 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
 pub fn check_cgroups(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
     // memory.swap.max always needed: resources() always sets swap (swap == memory is the hard RAM cap)
     let _ = s;
-    if tenant_runtime(r) == Some(GVISOR_RUNTIME) && r.probe_unsupported.iter().any(|u| u == "cpuset") {
+    if tenant_runtime(r) == Some(GVISOR_RUNTIME)
+        && r.probe_unsupported.iter().any(|u| u == "cpuset")
+    {
         return Err("node cannot enforce cpuset (required by gvisor)".into());
     }
     // probe findings always reject; the operator list cannot suppress them
     if let Some(n) = r.probe_unsupported.iter().find(|n| *n != "cpuset") {
         return Err(format!("node cannot enforce {n}"));
     }
-    for n in ["cpu.max", "cpu.weight", "memory.max", "pids.max", "memory.swap.max"] {
+    for n in [
+        "cpu.max",
+        "cpu.weight",
+        "memory.max",
+        "pids.max",
+        "memory.swap.max",
+    ] {
         if r.cgroup_unsupported.iter().any(|u| u == n) {
             return Err(format!("node cannot enforce {n}"));
         }
@@ -422,7 +528,15 @@ mod tests {
     #[test]
     fn pids_floor_boundaries() {
         use super::{effective_pids, MIN_PIDS};
-        for (req, want) in [(0, 128), (1, 128), (32, 128), (127, 128), (128, 128), (129, 129), (512, 512)] {
+        for (req, want) in [
+            (0, 128),
+            (1, 128),
+            (32, 128),
+            (127, 128),
+            (128, 128),
+            (129, 129),
+            (512, 512),
+        ] {
             assert_eq!(effective_pids(req), want, "pids {req}");
         }
         assert_eq!(MIN_PIDS, 128);
@@ -432,14 +546,20 @@ mod tests {
 
     fn sp(egress: EgressPolicy) -> SandboxSpec {
         // via serde so the test is independent of SandboxSpec's optional fields
-        serde_json::from_value(json!({"key": "u1-a", "image": "alpine", "cpus": 0.5, "cpu_weight": 50,
+        serde_json::from_value(
+            json!({"key": "u1-a", "image": "alpine", "cpus": 0.5, "cpu_weight": 50,
             "memory_bytes": 536870912u64, "swap_bytes": 1073741824u64, "pids": 512, "nofile": 4096,
-            "disk_bytes": 2147483648u64, "egress": egress, "labels": {}}))
+            "disk_bytes": 2147483648u64, "egress": egress, "labels": {}}),
+        )
         .unwrap()
     }
 
     fn ready() -> NodeRecipe {
-        NodeRecipe { direct_egress_ready: true, allow_crun_for_tests: true, ..NodeRecipe::default() }
+        NodeRecipe {
+            direct_egress_ready: true,
+            allow_crun_for_tests: true,
+            ..NodeRecipe::default()
+        }
     }
 
     #[test]
@@ -455,8 +575,13 @@ mod tests {
     #[test]
     fn create_rejects_direct_unless_ready() {
         let s = sp(EgressPolicy::Direct);
-        let crun = NodeRecipe { allow_crun_for_tests: true, ..NodeRecipe::default() };
-        assert!(check_create(&s, &crun).unwrap_err().contains("direct egress"));
+        let crun = NodeRecipe {
+            allow_crun_for_tests: true,
+            ..NodeRecipe::default()
+        };
+        assert!(check_create(&s, &crun)
+            .unwrap_err()
+            .contains("direct egress"));
         assert!(check_create(&s, &ready()).is_ok());
         // free plan needs no direct-egress readiness
         assert!(check_create(&sp(EgressPolicy::ProxyAllowlist), &crun).is_ok());
@@ -466,7 +591,11 @@ mod tests {
     fn create_rejects_empty_userns_unless_test_flag() {
         let s = sp(EgressPolicy::ProxyAllowlist);
         assert_eq!(NodeRecipe::default().userns, "auto:size=1024");
-        let mut r = NodeRecipe { userns: String::new(), allow_crun_for_tests: true, ..NodeRecipe::default() };
+        let mut r = NodeRecipe {
+            userns: String::new(),
+            allow_crun_for_tests: true,
+            ..NodeRecipe::default()
+        };
         assert!(check_create(&s, &r).unwrap_err().contains("userns"));
         r.allow_shared_userns_for_tests = true;
         assert!(check_create(&s, &r).is_ok());
@@ -484,7 +613,12 @@ mod tests {
     #[test]
     fn guard_rejects_bad_limits() {
         let r = ready();
-        for (k, v) in [("cpus", json!(0.0)), ("cpus", json!(-1.0)), ("memory_bytes", json!(0)), ("pids", json!(0))] {
+        for (k, v) in [
+            ("cpus", json!(0.0)),
+            ("cpus", json!(-1.0)),
+            ("memory_bytes", json!(0)),
+            ("pids", json!(0)),
+        ] {
             let mut j = serde_json::to_value(sp(EgressPolicy::ProxyAllowlist)).unwrap();
             j[k] = v;
             let s: SandboxSpec = serde_json::from_value(j).unwrap();
@@ -497,7 +631,10 @@ mod tests {
 
     #[test]
     fn spec_no_proxy_for_free() {
-        let mut r = NodeRecipe { proxy_host: Some("10.89.0.1".into()), ..NodeRecipe::default() };
+        let mut r = NodeRecipe {
+            proxy_host: Some("10.89.0.1".into()),
+            ..NodeRecipe::default()
+        };
         r.pkg_cache.enabled = false; // cache env tested separately
         let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
         assert_eq!(s["env"]["NO_PROXY"], json!("localhost,127.0.0.1"));
@@ -506,14 +643,26 @@ mod tests {
 
     #[test]
     fn spec_hardening() {
-        let s = create_spec(&sp(EgressPolicy::Direct), &NodeRecipe::default(), "ctn-u1-a", "ctv-u1-a");
+        let s = create_spec(
+            &sp(EgressPolicy::Direct),
+            &NodeRecipe::default(),
+            "ctn-u1-a",
+            "ctv-u1-a",
+        );
         assert_eq!(s["cap_drop"], json!(["ALL"]));
         assert_eq!(s["no_new_privileges"], json!(true));
         assert_eq!(s["init"], json!(true));
         assert_eq!(s["cgroups_mode"], json!("enabled"));
         assert_eq!(s["restart_policy"], json!("no"));
-        assert_eq!(s["volumes"], json!([{"Name": "ctv-u1-a", "Dest": "/work", "Options": ["rw"]}]));
-        assert_eq!(s["mounts"].as_array().unwrap().len(), 1, "only the /tmp tmpfs, no host bind");
+        assert_eq!(
+            s["volumes"],
+            json!([{"Name": "ctv-u1-a", "Dest": "/work", "Options": ["rw"]}])
+        );
+        assert_eq!(
+            s["mounts"].as_array().unwrap().len(),
+            1,
+            "only the /tmp tmpfs, no host bind"
+        );
         for k in ["privileged", "devices", "cap_add", "image_volumes"] {
             assert!(s.get(k).is_none(), "{k}");
         }
@@ -524,9 +673,17 @@ mod tests {
 
     #[test]
     fn spec_runtime_from_recipe() {
-        let mut r = NodeRecipe { userns: String::new(), allow_crun_for_tests: true, ..NodeRecipe::default() };
+        let mut r = NodeRecipe {
+            userns: String::new(),
+            allow_crun_for_tests: true,
+            ..NodeRecipe::default()
+        };
         let s = create_spec(&sp(EgressPolicy::Direct), &r, "n", "v");
-        assert!(s.get("oci_runtime").is_none() && s.get("runtime_flags").is_none() && s.get("userns").is_none());
+        assert!(
+            s.get("oci_runtime").is_none()
+                && s.get("runtime_flags").is_none()
+                && s.get("userns").is_none()
+        );
         r.oci_runtime = Some("custom".into());
         r.userns = "auto:size=1024".into();
         let s = create_spec(&sp(EgressPolicy::Direct), &r, "n", "v");
@@ -535,7 +692,10 @@ mod tests {
         r.allow_crun_for_tests = false;
         let s = create_spec(&sp(EgressPolicy::Direct), &r, "n", "v");
         assert_eq!(s["oci_runtime"], json!(GVISOR_RUNTIME));
-        assert!(s.get("runtime_flags").is_none(), "flags live in runsc-ct, never in the spec");
+        assert!(
+            s.get("runtime_flags").is_none(),
+            "flags live in runsc-ct, never in the spec"
+        );
         assert_eq!(s["userns"], json!({"nsmode": "auto", "value": "size=1024"}));
         // libpod ignores userns.value for auto: the size must also go via idmappings or storage sizes it from the image
         assert_eq!(s["idmappings"]["AutoUserNs"], json!(true));
@@ -557,10 +717,20 @@ mod tests {
         // (throttled forever, oom_kill 0); without it the sandbox is OOM-killed in ~15 s. So no runtime gets `unified`.
         let s = sp(EgressPolicy::Direct);
         for rt in [None, Some("crun"), Some(GVISOR_RUNTIME)] {
-            let r = NodeRecipe { allow_crun_for_tests: true, oci_runtime: rt.map(Into::into), ..NodeRecipe::default() };
+            let r = NodeRecipe {
+                allow_crun_for_tests: true,
+                oci_runtime: rt.map(Into::into),
+                ..NodeRecipe::default()
+            };
             let spec = create_spec(&s, &r, "n", "v");
-            assert!(spec["resource_limits"].get("unified").is_none(), "{rt:?}: {spec}");
-            assert_eq!(spec["resource_limits"]["memory"]["limit"], json!(512u64 << 20));
+            assert!(
+                spec["resource_limits"].get("unified").is_none(),
+                "{rt:?}: {spec}"
+            );
+            assert_eq!(
+                spec["resource_limits"]["memory"]["limit"],
+                json!(512u64 << 20)
+            );
         }
         let d = create_spec(&s, &NodeRecipe::default(), "n", "v");
         assert!(d["resource_limits"].get("unified").is_none(), "{d}");
@@ -572,14 +742,20 @@ mod tests {
         l.key = "l-a".into();
         l.swap_bytes = 1 << 30;
         let v = create_spec(&l, &NodeRecipe::default(), "n", "v");
-        assert_eq!(v["resource_limits"]["memory"]["swap"], v["resource_limits"]["memory"]["limit"], "swap == memory means no swap");
+        assert_eq!(
+            v["resource_limits"]["memory"]["swap"], v["resource_limits"]["memory"]["limit"],
+            "swap == memory means no swap"
+        );
     }
 
     #[test]
     fn spec_swap_and_weight() {
         let s = create_spec(&sp(EgressPolicy::Direct), &NodeRecipe::default(), "n", "v");
         assert_eq!(s["resource_limits"]["memory"]["limit"], json!(512u64 << 20));
-        assert_eq!(s["resource_limits"]["memory"]["swap"], json!((512u64 << 20) + (1u64 << 30)));
+        assert_eq!(
+            s["resource_limits"]["memory"]["swap"],
+            json!((512u64 << 20) + (1u64 << 30))
+        );
         let mut z = sp(EgressPolicy::Direct);
         z.swap_bytes = 0;
         let s0 = create_spec(&z, &NodeRecipe::default(), "n", "v");
@@ -595,22 +771,39 @@ mod tests {
     fn spec_proxy_env_only_for_free() {
         let mut r = NodeRecipe::default();
         r.pkg_cache.enabled = false; // cache env tested separately
-        assert!(create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v").get("env").is_none());
+        assert!(create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v")
+            .get("env")
+            .is_none());
         r.proxy_host = Some("10.89.0.1".into());
         let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
         assert_eq!(s["env"]["HTTPS_PROXY"], json!("http://10.89.0.1:3128"));
-        assert!(create_spec(&sp(EgressPolicy::Direct), &r, "n", "v").get("env").is_none());
+        assert!(create_spec(&sp(EgressPolicy::Direct), &r, "n", "v")
+            .get("env")
+            .is_none());
     }
 
     fn cached() -> NodeRecipe {
-        let mut r = NodeRecipe { proxy_host: Some("10.89.0.1".into()), toolchain_dir: Some("/tc".into()), ..NodeRecipe::default() };
+        let mut r = NodeRecipe {
+            proxy_host: Some("10.89.0.1".into()),
+            toolchain_dir: Some("/tc".into()),
+            ..NodeRecipe::default()
+        };
         r.pkg_cache.enabled = true;
         r
     }
 
-    const ALL_ENV: [&str; 10] = ["npm_config_registry", "PIP_INDEX_URL", "PIP_TRUSTED_HOST", "UV_DEFAULT_INDEX",
-        "UV_INDEX_URL", "UV_PYTHON_INSTALL_MIRROR", "NVM_NODEJS_ORG_MIRROR", "FNM_NODE_DIST_MIRROR",
-        "MISE_NODE_MIRROR_URL", "APT_CONFIG"];
+    const ALL_ENV: [&str; 10] = [
+        "npm_config_registry",
+        "PIP_INDEX_URL",
+        "PIP_TRUSTED_HOST",
+        "UV_DEFAULT_INDEX",
+        "UV_INDEX_URL",
+        "UV_PYTHON_INSTALL_MIRROR",
+        "NVM_NODEJS_ORG_MIRROR",
+        "FNM_NODE_DIST_MIRROR",
+        "MISE_NODE_MIRROR_URL",
+        "APT_CONFIG",
+    ];
 
     #[test]
     fn spec_pkg_cache_env_hosts_noproxy() {
@@ -619,7 +812,10 @@ mod tests {
         for k in ALL_ENV {
             assert!(s["env"].get(k).is_some(), "{k}");
         }
-        assert_eq!(s["env"]["npm_config_registry"], json!("http://ctcache:3129/npm/"));
+        assert_eq!(
+            s["env"]["npm_config_registry"],
+            json!("http://ctcache:3129/npm/")
+        );
         assert_eq!(s["env"]["APT_CONFIG"], json!("/etc/ctcache/apt.conf"));
         assert_eq!(s["env"]["NO_PROXY"], json!("localhost,127.0.0.1,ctcache"));
         assert_eq!(s["env"]["no_proxy"], json!("localhost,127.0.0.1,ctcache"));
@@ -642,12 +838,24 @@ mod tests {
         let mut r = cached();
         r.pkg_cache.routes = vec!["npm".into(), "apt".into()];
         let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
-        assert!(s["env"].get("npm_config_registry").is_some() && s["env"].get("APT_CONFIG").is_some());
-        for k in ["PIP_INDEX_URL", "UV_DEFAULT_INDEX", "UV_PYTHON_INSTALL_MIRROR", "NVM_NODEJS_ORG_MIRROR"] {
+        assert!(
+            s["env"].get("npm_config_registry").is_some() && s["env"].get("APT_CONFIG").is_some()
+        );
+        for k in [
+            "PIP_INDEX_URL",
+            "UV_DEFAULT_INDEX",
+            "UV_PYTHON_INSTALL_MIRROR",
+            "NVM_NODEJS_ORG_MIRROR",
+        ] {
             assert!(s["env"].get(k).is_none(), "{k}");
         }
         // crates off -> no cargo mount
-        let dests: Vec<_> = s["mounts"].as_array().unwrap().iter().map(|m| m["destination"].clone()).collect();
+        let dests: Vec<_> = s["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["destination"].clone())
+            .collect();
         assert!(!dests.contains(&json!("/.cargo/config.toml")));
         assert!(dests.contains(&json!("/etc/ctcache")));
     }
@@ -656,32 +864,67 @@ mod tests {
     fn spec_pkg_cache_mounts_merge_ro() {
         let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &cached(), "n", "v");
         let m = s["mounts"].as_array().unwrap();
-        let find = |d: &str| m.iter().find(|x| x["destination"] == json!(d)).unwrap_or_else(|| panic!("{d}"));
+        let find = |d: &str| {
+            m.iter()
+                .find(|x| x["destination"] == json!(d))
+                .unwrap_or_else(|| panic!("{d}"))
+        };
         assert_eq!(find("/opt/toolchains")["source"], json!("/tc"));
-        assert_eq!(find("/etc/ctcache")["source"], json!("/var/lib/containers/ctnode/sandbox-etc/u1-a/ctcache"));
-        assert_eq!(find("/.cargo/config.toml")["source"], json!("/var/lib/containers/ctnode/sandbox-etc/u1-a/ctcache/cargo.toml"));
+        assert_eq!(
+            find("/etc/ctcache")["source"],
+            json!("/var/lib/containers/ctnode/sandbox-etc/u1-a/ctcache")
+        );
+        assert_eq!(
+            find("/.cargo/config.toml")["source"],
+            json!("/var/lib/containers/ctnode/sandbox-etc/u1-a/ctcache/cargo.toml")
+        );
         assert_eq!(m.len(), 4, "3 ro binds + /tmp tmpfs");
         for x in m.iter().filter(|x| x["destination"] != json!("/tmp")) {
-            assert!(x["options"].as_array().unwrap().contains(&json!("ro")), "{x}");
+            assert!(
+                x["options"].as_array().unwrap().contains(&json!("ro")),
+                "{x}"
+            );
         }
         // no toolchain: still the two cache mounts
         let mut r = cached();
         r.toolchain_dir = None;
-        assert_eq!(create_spec(&sp(EgressPolicy::Direct), &r, "n", "v")["mounts"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            create_spec(&sp(EgressPolicy::Direct), &r, "n", "v")["mounts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[test]
     fn spec_private_ipc_and_sized_tmp() {
         // host ipcns would share the node's /dev/shm across tenants; /tmp tmpfs must show the memory limit
-        for r in [NodeRecipe::default(), NodeRecipe { gvisor_ready: true, ..NodeRecipe::default() }] {
+        for r in [
+            NodeRecipe::default(),
+            NodeRecipe {
+                gvisor_ready: true,
+                ..NodeRecipe::default()
+            },
+        ] {
             let sp = sp(EgressPolicy::Direct);
             let s = create_spec(&sp, &r, "n", "v");
             assert_eq!(s["ipcns"], json!({"nsmode": "private"}));
-            let m = s["mounts"].as_array().unwrap().iter().find(|x| x["destination"] == json!("/tmp")).unwrap();
+            let m = s["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["destination"] == json!("/tmp"))
+                .unwrap();
             assert_eq!(m["type"], json!("tmpfs"));
             assert_eq!(m["source"], json!("tmpfs"));
             let o = m["options"].as_array().unwrap();
-            for x in [format!("size={}", sp.memory_bytes), "mode=1777".into(), "nosuid".into(), "nodev".into()] {
+            for x in [
+                format!("size={}", sp.memory_bytes),
+                "mode=1777".into(),
+                "nosuid".into(),
+                "nodev".into(),
+            ] {
                 assert!(o.contains(&json!(x)), "{x}");
             }
         }
@@ -696,7 +939,9 @@ mod tests {
         assert_eq!(s["env"].as_object().unwrap().len(), 6);
         assert_eq!(s["env"]["NO_PROXY"], json!("localhost,127.0.0.1"));
         assert_eq!(s["mounts"].as_array().unwrap().len(), 2);
-        assert!(create_spec(&sp(EgressPolicy::Direct), &r, "n", "v").get("env").is_none());
+        assert!(create_spec(&sp(EgressPolicy::Direct), &r, "n", "v")
+            .get("env")
+            .is_none());
         // no proxy_host (gateway unknown) -> cache not wired either
         let mut r = cached();
         r.proxy_host = None;
@@ -713,8 +958,16 @@ mod tests {
         for e in [EgressPolicy::Direct, EgressPolicy::ProxyAllowlist] {
             let s = create_spec(&sp(e), &r, "n", "v");
             assert!(s.get("env").is_none_or(|e| e.get("APT_CONFIG").is_none()));
-            let dests: Vec<_> = s["mounts"].as_array().unwrap().iter().map(|m| m["destination"].clone()).collect();
-            assert!(!dests.contains(&json!("/etc/ctcache")) && !dests.contains(&json!("/etc/ctaptroot")));
+            let dests: Vec<_> = s["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["destination"].clone())
+                .collect();
+            assert!(
+                !dests.contains(&json!("/etc/ctcache"))
+                    && !dests.contains(&json!("/etc/ctaptroot"))
+            );
         }
     }
 
@@ -729,9 +982,22 @@ mod tests {
         std::fs::write(cfg.join("apt.conf"), aptroot_cfg_files().1).unwrap();
         let s = create_spec(&sp(EgressPolicy::Direct), &r, "n", "v");
         assert_eq!(s["env"]["APT_CONFIG"], json!("/etc/ctaptroot/apt.conf"));
-        let m = s["mounts"].as_array().unwrap().iter().find(|x| x["destination"] == json!("/etc/ctaptroot")).unwrap();
-        assert_eq!(m["source"], json!(tmp.path().join("sandbox-etc/u1-a/ctaptroot").to_string_lossy()));
-        assert!(!std::fs::read_to_string(cfg.join("apt.conf")).unwrap().contains("Proxy"));
+        let m = s["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["destination"] == json!("/etc/ctaptroot"))
+            .unwrap();
+        assert_eq!(
+            m["source"],
+            json!(tmp
+                .path()
+                .join("sandbox-etc/u1-a/ctaptroot")
+                .to_string_lossy())
+        );
+        assert!(!std::fs::read_to_string(cfg.join("apt.conf"))
+            .unwrap()
+            .contains("Proxy"));
     }
 
     #[test]
@@ -750,19 +1016,38 @@ mod tests {
         for e in [EgressPolicy::Direct, EgressPolicy::ProxyAllowlist] {
             let s = create_spec(&sp(e), &r, "n", "v");
             assert_eq!(s["env"]["APT_CONFIG"], json!("/etc/ctaptroot/apt.conf"));
-            let m = s["mounts"].as_array().unwrap().iter().find(|x| x["destination"] == json!("/etc/ctaptroot")).unwrap();
-            assert_eq!(m["source"], json!(tmp.path().join("sandbox-etc/u1-a/ctaptroot").to_string_lossy()));
+            let m = s["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["destination"] == json!("/etc/ctaptroot"))
+                .unwrap();
+            assert_eq!(
+                m["source"],
+                json!(tmp
+                    .path()
+                    .join("sandbox-etc/u1-a/ctaptroot")
+                    .to_string_lossy())
+            );
         }
         // cache on but apt route off: same fallback; apt route on: cache's own apt.conf, no aptroot mount
         r.pkg_cache.enabled = true;
         r.pkg_cache.routes = vec!["npm".into()];
         let s = create_spec(&sp(EgressPolicy::Direct), &r, "n", "v");
         assert_eq!(s["env"]["APT_CONFIG"], json!("/etc/ctaptroot/apt.conf"));
-        assert!(s["mounts"].as_array().unwrap().iter().any(|x| x["destination"] == json!("/etc/ctcache")));
+        assert!(s["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["destination"] == json!("/etc/ctcache")));
         r.pkg_cache.routes = vec!["apt".into()];
         let s = create_spec(&sp(EgressPolicy::Direct), &r, "n", "v");
         assert_eq!(s["env"]["APT_CONFIG"], json!("/etc/ctcache/apt.conf"));
-        assert!(!s["mounts"].as_array().unwrap().iter().any(|x| x["destination"] == json!("/etc/ctaptroot")));
+        assert!(!s["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["destination"] == json!("/etc/ctaptroot")));
         let f = aptroot_cfg_files();
         assert_eq!(f.0, "apt.conf");
         assert!(f.1.contains("APT::Sandbox::User \"root\";") && !f.1.contains("Proxy"));
@@ -773,7 +1058,10 @@ mod tests {
         let f = pkgcache_cfg_files(4000);
         let get = |n: &str| f.iter().find(|(k, _)| k == n).unwrap().1.clone();
         let c = get("cargo.toml");
-        assert!(c.contains("replace-with = \"ctcache\"") && c.contains("sparse+http://ctcache:4000/crates/index/"));
+        assert!(
+            c.contains("replace-with = \"ctcache\"")
+                && c.contains("sparse+http://ctcache:4000/crates/index/")
+        );
         let a = get("apt.conf");
         assert!(a.contains("APT::Sandbox::User \"root\";"));
         assert!(a.contains("Acquire::http::Proxy::deb.debian.org \"http://ctcache:4000/\";"));
@@ -784,16 +1072,24 @@ mod tests {
     fn create_fail_closed_without_gvisor() {
         let s = sp(EgressPolicy::ProxyAllowlist);
         let mut r = NodeRecipe::default();
-        assert!(check_create(&s, &r).unwrap_err().contains("gvisor_unavailable"));
+        assert!(check_create(&s, &r)
+            .unwrap_err()
+            .contains("gvisor_unavailable"));
         r.allow_crun_for_tests = true;
         assert!(check_create(&s, &r).is_ok());
-        let r = NodeRecipe { gvisor_ready: true, ..NodeRecipe::default() };
+        let r = NodeRecipe {
+            gvisor_ready: true,
+            ..NodeRecipe::default()
+        };
         assert!(check_create(&s, &r).is_ok());
     }
 
     #[test]
     fn runsc_spec_has_no_flags_and_keeps_hardening() {
-        let r = NodeRecipe { gvisor_ready: true, ..NodeRecipe::default() };
+        let r = NodeRecipe {
+            gvisor_ready: true,
+            ..NodeRecipe::default()
+        };
         let s = create_spec(&sp(EgressPolicy::Direct), &r, "n", "v");
         assert_eq!(s["oci_runtime"], json!(GVISOR_RUNTIME));
         assert!(s.get("runtime_flags").is_none() && s["mounts"].as_array().unwrap().len() == 1);
@@ -802,25 +1098,44 @@ mod tests {
 
     #[test]
     fn operator_list_cannot_suppress_probe_findings() {
-        let r = NodeRecipe { gvisor_ready: true, probe_unsupported: vec!["io".into()], cgroup_unsupported: vec!["io".into()], ..NodeRecipe::default() };
-        assert!(check_cgroups(&sp(EgressPolicy::Direct), &r).unwrap_err().contains("io"));
-        let r = NodeRecipe { probe_unsupported: vec!["cpuset".into()], cgroup_unsupported: vec!["cpuset".into()], gvisor_ready: true, ..NodeRecipe::default() };
+        let r = NodeRecipe {
+            gvisor_ready: true,
+            probe_unsupported: vec!["io".into()],
+            cgroup_unsupported: vec!["io".into()],
+            ..NodeRecipe::default()
+        };
+        assert!(check_cgroups(&sp(EgressPolicy::Direct), &r)
+            .unwrap_err()
+            .contains("io"));
+        let r = NodeRecipe {
+            probe_unsupported: vec!["cpuset".into()],
+            cgroup_unsupported: vec!["cpuset".into()],
+            gvisor_ready: true,
+            ..NodeRecipe::default()
+        };
         assert!(check_cgroups(&sp(EgressPolicy::Direct), &r).is_err());
     }
 
     #[test]
     fn runsc_requires_cpuset() {
-        let mut r = NodeRecipe { gvisor_ready: true, ..NodeRecipe::default() };
+        let mut r = NodeRecipe {
+            gvisor_ready: true,
+            ..NodeRecipe::default()
+        };
         assert!(check_cgroups(&sp(EgressPolicy::Direct), &r).is_ok());
         r.probe_unsupported = vec!["cpuset".into()];
-        assert!(check_cgroups(&sp(EgressPolicy::Direct), &r).unwrap_err().contains("cpuset"));
+        assert!(check_cgroups(&sp(EgressPolicy::Direct), &r)
+            .unwrap_err()
+            .contains("cpuset"));
         assert!(check_create(&sp(EgressPolicy::Direct), &r).is_err());
         // crun does not need cpuset
         r.allow_crun_for_tests = true;
         assert!(check_cgroups(&sp(EgressPolicy::Direct), &r).is_ok());
         // probe-reported file names merge with the static list
         r.probe_unsupported = vec!["pids.max".into()];
-        assert!(check_cgroups(&sp(EgressPolicy::Direct), &r).unwrap_err().contains("pids.max"));
+        assert!(check_cgroups(&sp(EgressPolicy::Direct), &r)
+            .unwrap_err()
+            .contains("pids.max"));
     }
 
     #[test]
@@ -828,11 +1143,15 @@ mod tests {
         let mut r = NodeRecipe::default();
         assert!(check_cgroups(&sp(EgressPolicy::Direct), &r).is_ok());
         r.cgroup_unsupported = vec!["memory.swap.max".into()];
-        assert!(check_cgroups(&sp(EgressPolicy::Direct), &r).unwrap_err().contains("memory.swap.max"));
+        assert!(check_cgroups(&sp(EgressPolicy::Direct), &r)
+            .unwrap_err()
+            .contains("memory.swap.max"));
         let mut s = sp(EgressPolicy::Direct);
         s.swap_bytes = 0;
         // resources() always sets swap, so a node without swap accounting must refuse even at swap_bytes=0
-        assert!(check_cgroups(&s, &r).unwrap_err().contains("memory.swap.max"));
+        assert!(check_cgroups(&s, &r)
+            .unwrap_err()
+            .contains("memory.swap.max"));
     }
 
     #[test]
@@ -840,10 +1159,21 @@ mod tests {
         let r = NodeRecipe::default();
         let d = etc_dir(&r, "u12-anime");
         let m = etc_mounts(&d, "u12-anime");
-        for (dest, f) in [("/etc/hosts", "hosts"), ("/etc/hostname", "hostname"), ("/etc/resolv.conf", "resolv.conf"), ("/run/.containerenv", "containerenv")] {
-            let x = m.iter().find(|x| x["destination"] == json!(dest)).unwrap_or_else(|| panic!("{dest} missing"));
+        for (dest, f) in [
+            ("/etc/hosts", "hosts"),
+            ("/etc/hostname", "hostname"),
+            ("/etc/resolv.conf", "resolv.conf"),
+            ("/run/.containerenv", "containerenv"),
+        ] {
+            let x = m
+                .iter()
+                .find(|x| x["destination"] == json!(dest))
+                .unwrap_or_else(|| panic!("{dest} missing"));
             assert_eq!(x["type"], json!("bind"));
-            assert!(x["options"].as_array().unwrap().contains(&json!("ro")), "{dest} not ro");
+            assert!(
+                x["options"].as_array().unwrap().contains(&json!("ro")),
+                "{dest} not ro"
+            );
             assert_eq!(x["source"], json!(d.join(f).to_string_lossy()));
         }
         assert_eq!(m.len(), 4);
@@ -858,7 +1188,14 @@ mod tests {
         assert_eq!(f[1].2, "anime\n");
         assert!(f[3].2.is_empty());
         let conf = include_str!("../assets/containers.conf");
-        let ns: Vec<&str> = conf.lines().find(|l| l.starts_with("dns_servers")).unwrap().split('"').skip(1).step_by(2).collect();
+        let ns: Vec<&str> = conf
+            .lines()
+            .find(|l| l.starts_with("dns_servers"))
+            .unwrap()
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .collect();
         let want: String = ns.iter().map(|n| format!("nameserver {n}\n")).collect();
         assert_eq!(f[2].2, want);
 
@@ -872,12 +1209,30 @@ mod tests {
         r.proxy_host = Some("10.89.0.1".into());
         let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
         let ha: Vec<String> = serde_json::from_value(s["hostadd"].clone()).unwrap();
-        assert!(etc_files("u1-a", &ha, EgressPolicy::ProxyAllowlist)[0].2.lines().any(|l| l == "10.89.0.1 ctcache"));
-        let off = create_spec(&sp(EgressPolicy::ProxyAllowlist), &NodeRecipe::default(), "n", "v");
+        assert!(etc_files("u1-a", &ha, EgressPolicy::ProxyAllowlist)[0]
+            .2
+            .lines()
+            .any(|l| l == "10.89.0.1 ctcache"));
+        let off = create_spec(
+            &sp(EgressPolicy::ProxyAllowlist),
+            &NodeRecipe::default(),
+            "n",
+            "v",
+        );
         assert!(off.get("hostadd").is_none());
-        assert!(!etc_files("u1-a", &[], EgressPolicy::ProxyAllowlist)[0].2.contains("ctcache"));
-        let bad = etc_files("u1-a", &["ctcache:".into(), "noip".into(), ":1.2.3.4".into()], EgressPolicy::ProxyAllowlist);
-        assert_eq!(bad[0].2, etc_files("u1-a", &[], EgressPolicy::ProxyAllowlist)[0].2, "malformed hostadd adds no line");
+        assert!(!etc_files("u1-a", &[], EgressPolicy::ProxyAllowlist)[0]
+            .2
+            .contains("ctcache"));
+        let bad = etc_files(
+            "u1-a",
+            &["ctcache:".into(), "noip".into(), ":1.2.3.4".into()],
+            EgressPolicy::ProxyAllowlist,
+        );
+        assert_eq!(
+            bad[0].2,
+            etc_files("u1-a", &[], EgressPolicy::ProxyAllowlist)[0].2,
+            "malformed hostadd adds no line"
+        );
     }
 
     /// Every bind source of a sandbox lives under its own per-sandbox dir (project-tagged); only /work volume and tmpfs differ.
@@ -896,7 +1251,10 @@ mod tests {
             let mut ms: Vec<Value> = s["mounts"].as_array().unwrap().clone();
             ms.extend(etc_mounts(&ed, "u1-a"));
             for m in ms {
-                let (dest, src) = (m["destination"].as_str().unwrap(), m["source"].as_str().unwrap());
+                let (dest, src) = (
+                    m["destination"].as_str().unwrap(),
+                    m["source"].as_str().unwrap(),
+                );
                 if m["type"] == json!("tmpfs") {
                     continue;
                 }
@@ -904,7 +1262,11 @@ mod tests {
                 if dest == "/opt/toolchains" {
                     continue;
                 }
-                assert!(std::path::Path::new(src).starts_with(&ed), "{dest} <- {src} outside {}", ed.display());
+                assert!(
+                    std::path::Path::new(src).starts_with(&ed),
+                    "{dest} <- {src} outside {}",
+                    ed.display()
+                );
             }
         }
     }
@@ -912,7 +1274,13 @@ mod tests {
     /// Invariant: every bind source the spec puts under the per-sandbox dir exists once write_cfgs ran, whatever the shared cfg dirs hold.
     #[test]
     fn every_spec_bind_source_exists_after_write_cfgs() {
-        for (cache, shared_cache, shared_apt) in [(true, false, false), (true, true, false), (true, false, true), (false, false, false), (false, false, true)] {
+        for (cache, shared_cache, shared_apt) in [
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (false, false, false),
+            (false, false, true),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let mut r = cached();
             r.pkg_cache.enabled = cache;
@@ -925,7 +1293,8 @@ mod tests {
             }
             if shared_apt {
                 std::fs::create_dir_all(aptroot_cfg_dir(&r)).unwrap();
-                std::fs::write(aptroot_cfg_dir(&r).join("apt.conf"), aptroot_cfg_files().1).unwrap();
+                std::fs::write(aptroot_cfg_dir(&r).join("apt.conf"), aptroot_cfg_files().1)
+                    .unwrap();
             }
             for routes in [vec!["npm", "apt", "crates"], vec!["npm", "crates"]] {
                 r.pkg_cache.routes = routes.iter().map(|x| x.to_string()).collect();
@@ -933,7 +1302,11 @@ mod tests {
                 let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
                 // real create: fail closed when the cache is on and the agent's cfg is missing; otherwise sources exist
                 let real = write_cfgs(&r, &etc_dir(&r, "real"), false);
-                assert_eq!(real.is_err(), cache && !shared_cache, "real create cache={cache} shared_cache={shared_cache}: {real:?}");
+                assert_eq!(
+                    real.is_err(),
+                    cache && !shared_cache,
+                    "real create cache={cache} shared_cache={shared_cache}: {real:?}"
+                );
                 if let Err(e) = real {
                     assert!(e.to_string().contains("pkg cache config not ready"), "{e}");
                 }
@@ -942,7 +1315,10 @@ mod tests {
                 if cache {
                     use std::os::unix::fs::PermissionsExt;
                     for f in std::fs::read_dir(ed.join("ctcache")).unwrap() {
-                        assert_eq!(f.unwrap().metadata().unwrap().permissions().mode() & 0o777 & 0o444, 0o444);
+                        assert_eq!(
+                            f.unwrap().metadata().unwrap().permissions().mode() & 0o777 & 0o444,
+                            0o444
+                        );
                     }
                 }
                 for m in s["mounts"].as_array().unwrap() {
@@ -968,7 +1344,15 @@ mod tests {
         unsafe { libc::umask(old) };
         res.unwrap();
         for n in ["cargo.toml", "apt.conf"] {
-            assert_eq!(std::fs::metadata(ed.join("ctcache").join(n)).unwrap().permissions().mode() & 0o777, 0o644, "{n}");
+            assert_eq!(
+                std::fs::metadata(ed.join("ctcache").join(n))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644,
+                "{n}"
+            );
         }
     }
 
@@ -985,11 +1369,23 @@ mod tests {
         let ed = etc_dir(&r, "u1-a");
         write_etc(&ed, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
         write_cfgs(&r, &ed, false).unwrap();
-        assert_eq!(std::fs::read_to_string(ed.join("ctcache/cargo.toml")).unwrap(), pkgcache_cfg_files(3129)[0].1);
+        assert_eq!(
+            std::fs::read_to_string(ed.join("ctcache/cargo.toml")).unwrap(),
+            pkgcache_cfg_files(3129)[0].1
+        );
         assert!(ed.join("ctcache/apt.conf").is_file());
-        assert!(ed.join(DMI_EMPTY).is_file() && std::fs::metadata(ed.join(DMI_EMPTY)).unwrap().len() == 0);
+        assert!(
+            ed.join(DMI_EMPTY).is_file()
+                && std::fs::metadata(ed.join(DMI_EMPTY)).unwrap().len() == 0
+        );
         // cache off + no aptroot cfg: nothing copied
-        let off = NodeRecipe { pkg_cache: crate::pkgcache::PkgCacheCfg { dir: r.pkg_cache.dir.clone(), ..Default::default() }, ..NodeRecipe::default() };
+        let off = NodeRecipe {
+            pkg_cache: crate::pkgcache::PkgCacheCfg {
+                dir: r.pkg_cache.dir.clone(),
+                ..Default::default()
+            },
+            ..NodeRecipe::default()
+        };
         let d2 = tmp.path().join("x");
         write_cfgs(&off, &d2, false).unwrap();
         assert!(!d2.exists());
@@ -1008,11 +1404,17 @@ mod tests {
         // restrictive dirs already there (as a 077-umask create would leave them) must be widened
         std::fs::create_dir_all(ed.join("ctcache")).unwrap();
         std::fs::set_permissions(&ed, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(ed.join("ctcache"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(ed.join("ctcache"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         write_etc(&ed, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
         write_cfgs(&r, &ed, false).unwrap();
         for d in [ed.clone(), ed.join("ctcache")] {
-            assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o755, "{}", d.display());
+            assert_eq!(
+                std::fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "{}",
+                d.display()
+            );
         }
     }
 
@@ -1021,24 +1423,43 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         match place_init(tmp.path()).unwrap() {
             Some(p) => assert!(p.starts_with(tmp.path()) && p.is_file()),
-            None => assert!(!INIT_CANDIDATES.iter().any(|c| std::path::Path::new(c).is_file())),
+            None => assert!(!INIT_CANDIDATES
+                .iter()
+                .any(|c| std::path::Path::new(c).is_file())),
         }
     }
 
     #[test]
     fn write_etc_atomic_idempotent() {
-        let d = std::env::temp_dir().join(format!("ctetc-{}", std::process::id())).join("k");
+        let d = std::env::temp_dir()
+            .join(format!("ctetc-{}", std::process::id()))
+            .join("k");
         let _ = std::fs::remove_dir_all(&d);
         write_etc(&d, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
         let hosts = d.join("hosts");
-        assert!(std::fs::read_to_string(&hosts).unwrap().contains("127.0.1.1 a"));
+        assert!(std::fs::read_to_string(&hosts)
+            .unwrap()
+            .contains("127.0.1.1 a"));
         let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&hosts).unwrap());
         write_etc(&d, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
-        assert_eq!(ino, std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&hosts).unwrap()), "unchanged file not rewritten");
+        assert_eq!(
+            ino,
+            std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&hosts).unwrap()),
+            "unchanged file not rewritten"
+        );
         std::fs::write(&hosts, "tampered").unwrap();
         write_etc(&d, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
-        assert!(std::fs::read_to_string(&hosts).unwrap().contains("localhost"), "regenerated");
-        let left = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
+        assert!(
+            std::fs::read_to_string(&hosts)
+                .unwrap()
+                .contains("localhost"),
+            "regenerated"
+        );
+        let left = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
         assert_eq!(left, 0, "no tmp left");
         assert!(write_etc(&d, "../x", &[], EgressPolicy::ProxyAllowlist).is_err());
         let _ = std::fs::remove_dir_all(d.parent().unwrap());
@@ -1052,9 +1473,20 @@ mod tests {
         assert_eq!(s["hostname"], json!("a"));
         assert_eq!(s["utsns"], json!({"nsmode": "private"}));
         let long = format!("u1-{}", "a".repeat(80));
-        for (key, want) in [("u12-my-box", "my-box"), ("u3-Foo_Bar", "foo-bar"), ("u3--x-", "x"), ("u3-", "sandbox"), ("weird", "weird"), (long.as_str(), &"a".repeat(63)[..])] {
+        for (key, want) in [
+            ("u12-my-box", "my-box"),
+            ("u3-Foo_Bar", "foo-bar"),
+            ("u3--x-", "x"),
+            ("u3-", "sandbox"),
+            ("weird", "weird"),
+            (long.as_str(), &"a".repeat(63)[..]),
+        ] {
             x.key = key.into();
-            assert_eq!(create_spec(&x, &r, "n", "v")["hostname"], json!(want), "{key}");
+            assert_eq!(
+                create_spec(&x, &r, "n", "v")["hostname"],
+                json!(want),
+                "{key}"
+            );
         }
     }
 
@@ -1062,7 +1494,10 @@ mod tests {
     fn spec_goproxy_env() {
         let mut r = cached();
         let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
-        assert_eq!(s["env"]["GOPROXY"], json!(format!("http://ctcache:{}/go,direct", r.pkg_cache.port)));
+        assert_eq!(
+            s["env"]["GOPROXY"],
+            json!(format!("http://ctcache:{}/go,direct", r.pkg_cache.port))
+        );
         r.pkg_cache.routes.retain(|x| x != "go");
         let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
         assert!(s["env"].get("GOPROXY").is_none());
@@ -1075,12 +1510,18 @@ mod tests {
         let s0 = sp(EgressPolicy::Direct);
         assert!(check_create(&s0, &r).is_ok());
         let spec0 = create_spec(&s0, &r, "n", "ctv-work-1");
-        assert_eq!(spec0["volumes"], json!([{"Name": "ctv-work-1", "Dest": "/work", "Options": ["rw"]}]));
+        assert_eq!(
+            spec0["volumes"],
+            json!([{"Name": "ctv-work-1", "Dest": "/work", "Options": ["rw"]}])
+        );
 
         // data: Some(valid) -> mounts both /work (ephemeral) and /data (persistent ctdata-<vol_id>)
         let vid = "0123456789abcdef0123456789abcdef";
         let mut s1 = sp(EgressPolicy::Direct);
-        s1.data = Some(ctcommon::storage::DataMount { vol_id: vid.into(), quota_bytes: 1 << 30 });
+        s1.data = Some(ctcommon::storage::DataMount {
+            vol_id: vid.into(),
+            quota_bytes: 1 << 30,
+        });
         assert!(check_create(&s1, &r).is_ok());
         let spec1 = create_spec(&s1, &r, "n", "ctv-work-1");
         assert_eq!(
@@ -1093,7 +1534,10 @@ mod tests {
 
         // invalid vol_id -> rejected fail-closed by check_create
         let mut bad = sp(EgressPolicy::Direct);
-        bad.data = Some(ctcommon::storage::DataMount { vol_id: "../bad".into(), quota_bytes: 1 << 30 });
+        bad.data = Some(ctcommon::storage::DataMount {
+            vol_id: "../bad".into(),
+            quota_bytes: 1 << 30,
+        });
         assert!(check_create(&bad, &r).unwrap_err().contains("vol_id"));
     }
 
@@ -1106,14 +1550,20 @@ mod tests {
         // Nested: unchanged
         r.topology = Topology::Nested;
         assert_eq!(
-            translate_bind_path(&r, std::path::Path::new("/var/lib/containers/ctnode/sandbox-etc/k1")),
+            translate_bind_path(
+                &r,
+                std::path::Path::new("/var/lib/containers/ctnode/sandbox-etc/k1")
+            ),
             std::path::PathBuf::from("/var/lib/containers/ctnode/sandbox-etc/k1")
         );
 
         // Sibling: translates prefix state_dir -> host_state_dir, leaves outside paths untouched
         r.topology = Topology::Sibling;
         assert_eq!(
-            translate_bind_path(&r, std::path::Path::new("/var/lib/containers/ctnode/sandbox-etc/k1/hosts")),
+            translate_bind_path(
+                &r,
+                std::path::Path::new("/var/lib/containers/ctnode/sandbox-etc/k1/hosts")
+            ),
             std::path::PathBuf::from("/home/u/.local/share/ctnode/n1/sandbox-etc/k1/hosts")
         );
         assert_eq!(
@@ -1126,7 +1576,10 @@ mod tests {
         );
         // Path traversal (`..`) must never be translated into host_state_dir
         assert_eq!(
-            translate_bind_path(&r, std::path::Path::new("/var/lib/containers/ctnode/../etc/shadow")),
+            translate_bind_path(
+                &r,
+                std::path::Path::new("/var/lib/containers/ctnode/../etc/shadow")
+            ),
             std::path::PathBuf::from("/var/lib/containers/ctnode/../etc/shadow")
         );
     }
@@ -1137,20 +1590,42 @@ mod tests {
         r.topology = Topology::Sibling;
         r.state_dir = Some(std::path::PathBuf::from("/var/lib/containers/ctnode"));
         r.host_state_dir = Some(std::path::PathBuf::from("/host/ctnode"));
-        r.toolchain_dir = Some(std::path::PathBuf::from("/var/lib/containers/ctnode/toolchains"));
-        r.ext_ro_mounts = vec![("/opt/ext/data".into(), std::path::PathBuf::from("/var/lib/containers/ctnode/ext/data"))];
+        r.toolchain_dir = Some(std::path::PathBuf::from(
+            "/var/lib/containers/ctnode/toolchains",
+        ));
+        r.ext_ro_mounts = vec![(
+            "/opt/ext/data".into(),
+            std::path::PathBuf::from("/var/lib/containers/ctnode/ext/data"),
+        )];
         r.ext_env = vec![("CT_EXT_MODE".into(), "enabled".into())];
 
         let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
         let mounts = s["mounts"].as_array().unwrap();
         let find = |dest: &str| mounts.iter().find(|m| m["destination"] == dest).unwrap();
-        assert_eq!(find("/opt/toolchains")["source"], json!("/host/ctnode/toolchains"));
-        assert_eq!(find("/etc/ctcache")["source"], json!("/host/ctnode/sandbox-etc/u1-a/ctcache"));
-        assert_eq!(find("/.cargo/config.toml")["source"], json!("/host/ctnode/sandbox-etc/u1-a/ctcache/cargo.toml"));
-        assert_eq!(find("/opt/ext/data")["source"], json!("/host/ctnode/ext/data"));
+        assert_eq!(
+            find("/opt/toolchains")["source"],
+            json!("/host/ctnode/toolchains")
+        );
+        assert_eq!(
+            find("/etc/ctcache")["source"],
+            json!("/host/ctnode/sandbox-etc/u1-a/ctcache")
+        );
+        assert_eq!(
+            find("/.cargo/config.toml")["source"],
+            json!("/host/ctnode/sandbox-etc/u1-a/ctcache/cargo.toml")
+        );
+        assert_eq!(
+            find("/opt/ext/data")["source"],
+            json!("/host/ctnode/ext/data")
+        );
         assert_eq!(s["env"]["CT_EXT_MODE"], json!("enabled"));
 
-        let em = etc_mounts_for_recipe(&r, std::path::Path::new("/var/lib/containers/ctnode/sandbox-etc/u1-a"), "u1-a");
-        assert!(em.iter().any(|m| m["destination"] == "/etc/hosts" && m["source"] == "/host/ctnode/sandbox-etc/u1-a/hosts"));
+        let em = etc_mounts_for_recipe(
+            &r,
+            std::path::Path::new("/var/lib/containers/ctnode/sandbox-etc/u1-a"),
+            "u1-a",
+        );
+        assert!(em.iter().any(|m| m["destination"] == "/etc/hosts"
+            && m["source"] == "/host/ctnode/sandbox-etc/u1-a/hosts"));
     }
 }

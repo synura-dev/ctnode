@@ -139,10 +139,24 @@ pub trait Runtime: Send + Sync {
     async fn xfer_put_chunk(&self, _xfer: &str, _seq: u32, _data: Vec<u8>) -> RtResult<()> {
         Err(RtError::Rejected("xfer_unsupported".into()))
     }
-    async fn xfer_put_commit(&self, _id: &str, _xfer: &str, _path: &str, _archive: bool, _unpacked_max: u64) -> RtResult<(u64, u64)> {
+    async fn xfer_put_commit(
+        &self,
+        _id: &str,
+        _xfer: &str,
+        _path: &str,
+        _archive: bool,
+        _unpacked_max: u64,
+    ) -> RtResult<(u64, u64)> {
         Err(RtError::Rejected("xfer_unsupported".into()))
     }
-    async fn xfer_get_open(&self, _id: &str, _xfer: &str, _path: &str, _archive: bool, _max: u64) -> RtResult<u64> {
+    async fn xfer_get_open(
+        &self,
+        _id: &str,
+        _xfer: &str,
+        _path: &str,
+        _archive: bool,
+        _max: u64,
+    ) -> RtResult<u64> {
         Err(RtError::Rejected("xfer_unsupported".into()))
     }
     async fn xfer_get_read(&self, _xfer: &str, _offset: u64, _len: u32) -> RtResult<Vec<u8>> {
@@ -151,10 +165,22 @@ pub trait Runtime: Send + Sync {
     async fn xfer_close(&self, _xfer: &str) -> RtResult<()> {
         Err(RtError::Rejected("xfer_unsupported".into()))
     }
-    async fn data_snapshot(&self, _id: &str, _vol: &str, _url: &str, _max: u64, _pause: bool) -> RtResult<(u64, String)> {
+    async fn data_snapshot(
+        &self,
+        _id: &str,
+        _vol: &str,
+        _url: &str,
+        _max: u64,
+        _pause: bool,
+    ) -> RtResult<(u64, String)> {
         Err(RtError::Rejected("data_unsupported".into()))
     }
-    async fn data_restore(&self, _vol: &str, _url: &str, _unpacked_max: u64) -> RtResult<(u64, String)> {
+    async fn data_restore(
+        &self,
+        _vol: &str,
+        _url: &str,
+        _unpacked_max: u64,
+    ) -> RtResult<(u64, String)> {
         Err(RtError::Rejected("data_unsupported".into()))
     }
     async fn data_purge(&self, _vol: &str) -> RtResult<()> {

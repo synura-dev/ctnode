@@ -13,17 +13,25 @@ fn main() {
         return;
     }
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let lock = parse_lock(&std::fs::read_to_string(dir.join("gvisor.lock")).expect("read gvisor.lock"))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let lock =
+        parse_lock(&std::fs::read_to_string(dir.join("gvisor.lock")).expect("read gvisor.lock"))
+            .unwrap_or_else(|e| panic!("{e}"));
     let path = match std::env::var_os("CT_GVISOR_TARBALL") {
         Some(p) => PathBuf::from(p),
-        None => dir.join("../../vendor/gvisor").join(&lock.version).join("gvisor.tar.zstd"),
+        None => dir
+            .join("../../vendor/gvisor")
+            .join(&lock.version)
+            .join("gvisor.tar.zstd"),
     };
     println!("cargo:rerun-if-changed={}", path.display());
     let hint = "run scripts/fetch-gvisor.sh (or set CT_GVISOR_TARBALL)";
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("gvisor tarball {}: {e}; {hint}", path.display()));
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("gvisor tarball {}: {e}; {hint}", path.display()));
     if !verify_pin(&bytes, &lock.sha512) {
-        panic!("gvisor tarball {} does not match sha512 pin in gvisor.lock; {hint}", path.display());
+        panic!(
+            "gvisor tarball {} does not match sha512 pin in gvisor.lock; {hint}",
+            path.display()
+        );
     }
     println!("cargo:rustc-env=GVISOR_EMBEDDED=1");
     // copy the VERIFIED bytes into OUT_DIR and embed that copy (no TOCTOU between check and include_bytes!)

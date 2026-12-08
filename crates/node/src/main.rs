@@ -136,7 +136,9 @@ enum Cmd {
         run: RunOpts,
     },
     /// Local sandboxes: through the daemon socket if one runs; without one only ls|inspect|logs|stats work (one direct op under the state lock).
-    #[command(after_help = "Exit codes: exec returns the command's own code (124 = timed out); 2 = usage / refused (no daemon); 125 = ctnode tool error.")]
+    #[command(
+        after_help = "Exit codes: exec returns the command's own code (124 = timed out); 2 = usage / refused (no daemon); 125 = ctnode tool error."
+    )]
     Sb {
         #[command(subcommand)]
         cmd: ctnode::oneshot::SbCmd,
@@ -146,7 +148,12 @@ enum Cmd {
     /// Daemon: run the frontends chosen by --mode over one shared core.
     Serve {
         /// cli | mcp | link, comma separated (default cli)
-        #[arg(long, env = "CTNODE_MODE", value_delimiter = ',', default_value = "cli")]
+        #[arg(
+            long,
+            env = "CTNODE_MODE",
+            value_delimiter = ',',
+            default_value = "cli"
+        )]
         mode: Vec<Mode>,
         /// mcp only; loopback only
         #[arg(long)]
@@ -174,7 +181,13 @@ struct Plan {
     name: Option<String>,
 }
 
-fn validate_serve(mode: Vec<Mode>, mcp_addr: Option<std::net::SocketAddr>, link_url: Option<url::Url>, token: Option<String>, name: Option<String>) -> Result<Plan> {
+fn validate_serve(
+    mode: Vec<Mode>,
+    mcp_addr: Option<std::net::SocketAddr>,
+    link_url: Option<url::Url>,
+    token: Option<String>,
+    name: Option<String>,
+) -> Result<Plan> {
     for (i, m) in mode.iter().enumerate() {
         if mode[..i].contains(m) {
             anyhow::bail!("--mode: {m:?} given twice");
@@ -197,20 +210,40 @@ fn validate_serve(mode: Vec<Mode>, mcp_addr: Option<std::net::SocketAddr>, link_
         (None, None) => None,
         _ => anyhow::bail!("--link-url and --token go together"),
     };
-    Ok(Plan { modes: mode, mcp_addr, join, name })
+    Ok(Plan {
+        modes: mode,
+        mcp_addr,
+        join,
+        name,
+    })
 }
 
 /// `serve`/`run`/`join` -> Plan + run opts; None for the other subcommands.
 fn plan_of(cmd: Cmd) -> Option<Result<(Plan, RunOpts)>> {
     Some(match cmd {
-        Cmd::Serve { mode, mcp_addr, link_url, token, name, run } => {
+        Cmd::Serve {
+            mode,
+            mcp_addr,
+            link_url,
+            token,
+            name,
+            run,
+        } => {
             if run.dial.is_some() && !mode.contains(&Mode::Link) {
                 return Some(Err(anyhow::anyhow!("--dial needs --mode link")));
             }
             validate_serve(mode, mcp_addr, link_url, token, name).map(|p| (p, run))
         }
-        Cmd::Run { run } => validate_serve(vec![Mode::Link], None, None, None, None).map(|p| (p, run)),
-        Cmd::Join { server, token, name, run } => validate_serve(vec![Mode::Link], None, Some(server), Some(token), name).map(|p| (p, run)),
+        Cmd::Run { run } => {
+            validate_serve(vec![Mode::Link], None, None, None, None).map(|p| (p, run))
+        }
+        Cmd::Join {
+            server,
+            token,
+            name,
+            run,
+        } => validate_serve(vec![Mode::Link], None, Some(server), Some(token), name)
+            .map(|p| (p, run)),
         _ => return None,
     })
 }
@@ -262,10 +295,15 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => NodeRecipe::default(),
         Err(e) => return Err(e.into()),
     };
-    recipe.validate().map_err(|e| anyhow::anyhow!("recipe {}: {e}", o.recipe.display()))?;
+    recipe
+        .validate()
+        .map_err(|e| anyhow::anyhow!("recipe {}: {e}", o.recipe.display()))?;
     // self-host (local cli/mcp fronts): sandbox networks need the INPUT guard (ctmgr-0026); hosted link keeps its behavior.
     // Intentional: `serve --mode link,cli` (or link,mcp) also turns the guard on for hosted sandboxes (safer, see spec D14)
-    recipe.gateway_guard = plan.modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp));
+    recipe.gateway_guard = plan
+        .modes
+        .iter()
+        .any(|m| matches!(m, Mode::Cli | Mode::Mcp));
     if std::env::var("CTNODE_ALLOW_CRUN").as_deref() == Ok("1") {
         tracing::warn!("CTNODE_ALLOW_CRUN=1: tenant sandboxes may run WITHOUT gVisor (tests only)");
         recipe.allow_crun_for_tests = true;
@@ -276,32 +314,59 @@ async fn start(o: RunOpts, creds: join::NodeCreds, plan: Plan) -> Result<()> {
     }
     let dial = match o.dial.clone() {
         Some(d) => Some(d),
-        None if plan.modes.contains(&Mode::Link) => join::dial_from_env(std::env::var("CTNODE_DIAL").ok())?,
+        None if plan.modes.contains(&Mode::Link) => {
+            join::dial_from_env(std::env::var("CTNODE_DIAL").ok())?
+        }
         None => None, // no link: CTNODE_DIAL is ignored (not parsed, not logged)
     };
     if let Some(d) = &dial {
         join::check_dial(d)?;
-        tracing::info!("dialing {} instead of creds.server (identity unchanged)", join::dial_display(d));
+        tracing::info!(
+            "dialing {} instead of creds.server (identity unchanged)",
+            join::dial_display(d)
+        );
     }
-    let cfg = ctnode::agent::AgentCfg { creds, recipe, sock: o.sock, dial, monitor: {
-        // CT_MONITOR_INTERVAL_SECS: disk monitor period (default 10s, min 1s)
-        let mut m = MonitorCfg::default();
-        if let Ok(v) = std::env::var("CT_MONITOR_INTERVAL_SECS") {
-            match v.parse::<u64>() {
-                Ok(s) => m.interval = std::time::Duration::from_secs(s.max(1)),
-                Err(e) => tracing::warn!("CT_MONITOR_INTERVAL_SECS={v:?} ignored ({e}); using {:?}", m.interval),
+    let cfg = ctnode::agent::AgentCfg {
+        creds,
+        recipe,
+        sock: o.sock,
+        dial,
+        monitor: {
+            // CT_MONITOR_INTERVAL_SECS: disk monitor period (default 10s, min 1s)
+            let mut m = MonitorCfg::default();
+            if let Ok(v) = std::env::var("CT_MONITOR_INTERVAL_SECS") {
+                match v.parse::<u64>() {
+                    Ok(s) => m.interval = std::time::Duration::from_secs(s.max(1)),
+                    Err(e) => tracing::warn!(
+                        "CT_MONITOR_INTERVAL_SECS={v:?} ignored ({e}); using {:?}",
+                        m.interval
+                    ),
+                }
             }
-        }
-        if let Some(n) = std::env::var("CT_MONITOR_MEASURE_FAILS").ok().and_then(|v| v.parse::<u32>().ok()) {
-            m.measure_fails_stop = n.max(1);
-        }
-        m
-    }, state_dir: o.state, roles: o.roles, tier: o.tier, driver: o.driver, topology: o.topology, host_state_dir: o.host_state_dir, ext_dir: o.ext_dir };
+            if let Some(n) = std::env::var("CT_MONITOR_MEASURE_FAILS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+            {
+                m.measure_fails_stop = n.max(1);
+            }
+            m
+        },
+        state_dir: o.state,
+        roles: o.roles,
+        tier: o.tier,
+        driver: o.driver,
+        topology: o.topology,
+        host_state_dir: o.host_state_dir,
+        ext_dir: o.ext_dir,
+    };
     let stop = tokio_util::sync::CancellationToken::new();
     let s2 = stop.clone();
     tokio::spawn(async move {
         use tokio::signal::unix::{signal, SignalKind};
-        let (mut t, mut i) = (signal(SignalKind::terminate()).expect("sigterm"), signal(SignalKind::interrupt()).expect("sigint"));
+        let (mut t, mut i) = (
+            signal(SignalKind::terminate()).expect("sigterm"),
+            signal(SignalKind::interrupt()).expect("sigint"),
+        );
         tokio::select! { _ = t.recv() => {}, _ = i.recv() => {} }
         s2.cancel();
     });
@@ -313,15 +378,23 @@ async fn daemon(plan: Plan, run: RunOpts) -> Result<()> {
     let link = plan.modes.contains(&Mode::Link);
     let (_lock, creds) = match (&plan.join, link) {
         (Some((server, token)), true) => {
-            let name = plan.name.clone().unwrap_or_else(|| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "node".into()));
+            let name = plan.name.clone().unwrap_or_else(|| {
+                std::fs::read_to_string("/etc/hostname")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| "node".into())
+            });
             let (l, c) = join_locked(server, token, &name, &run.state).await?;
             eprintln!("joined as {}", c.node_id);
             (l, c)
         }
         _ => {
             let l = ctnode::lock::StateLock::acquire(&run.state)?; // held for the daemon's lifetime
-            // shortcut: without link the creds are never read; a placeholder fills the slot (AgentCfg.creds is not optional)
-            let c = if link { join::NodeCreds::load(&run.state)? } else { placeholder_creds() };
+                                                                   // shortcut: without link the creds are never read; a placeholder fills the slot (AgentCfg.creds is not optional)
+            let c = if link {
+                join::NodeCreds::load(&run.state)?
+            } else {
+                placeholder_creds()
+            };
             (l, c)
         }
     };
@@ -329,21 +402,32 @@ async fn daemon(plan: Plan, run: RunOpts) -> Result<()> {
 }
 
 fn placeholder_creds() -> join::NodeCreds {
-    join::NodeCreds { server: "http://127.0.0.1:1/node".parse().unwrap(), node_id: String::new(), node_token: String::new(), server_secret: String::new() }
+    join::NodeCreds {
+        server: "http://127.0.0.1:1/node".parse().unwrap(),
+        node_id: String::new(),
+        node_token: String::new(),
+        server_secret: String::new(),
+    }
 }
 
 fn main() -> Result<()> {
     // multicall: podman runs the runtime as `<state>/gvisor/<ver>/runsc-ct` (symlink to ctnode).
     // Sync, before any tokio runtime exists, so exec happens in a plain single-threaded process.
-    if std::env::args().next().is_some_and(|a| ctnode::gvisor::wrap::is_wrapper(&a)) {
+    if std::env::args()
+        .next()
+        .is_some_and(|a| ctnode::gvisor::wrap::is_wrapper(&a))
+    {
         eprintln!("runsc-ct: {:#}", ctnode::gvisor::wrap::exec_wrapper());
         std::process::exit(1);
     }
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(amain())
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(amain())
 }
 
 async fn amain() -> Result<()> {
-    let _ =rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let cmd = Cli::parse().cmd;
     if matches!(cmd, Cmd::Join { .. } | Cmd::Run { .. } | Cmd::Serve { .. }) {
         let (plan, run) = plan_of(cmd).expect("daemon cmd").unwrap_or_else(|e| {
@@ -353,17 +437,53 @@ async fn amain() -> Result<()> {
         return daemon(plan, run).await;
     }
     match cmd {
-        Cmd::Gvisor { cmd: GvisorCmd::Install { state, dropin, platform, overlay2 } } => {
+        Cmd::Gvisor {
+            cmd:
+                GvisorCmd::Install {
+                    state,
+                    dropin,
+                    platform,
+                    overlay2,
+                },
+        } => {
             let d = ctnode::gvisor::install(&state, &dropin, &platform, &overlay2)?;
             eprintln!("gvisor installed at {}", d.display());
             Ok(())
         }
-        Cmd::QuotaHelper { root, socket, group, allow_uid } => ctnode::quota_helper::serve(root, socket, group, allow_uid, std::sync::Arc::new(ctnode::quota_helper::SysOps)).await,
-        Cmd::Install { disk_quota, disk_image, disk_mount, disk_subdir, mem, zram_size, dry_run } => {
+        Cmd::QuotaHelper {
+            root,
+            socket,
+            group,
+            allow_uid,
+        } => {
+            ctnode::quota_helper::serve(
+                root,
+                socket,
+                group,
+                allow_uid,
+                std::sync::Arc::new(ctnode::quota_helper::SysOps),
+            )
+            .await
+        }
+        Cmd::Install {
+            disk_quota,
+            disk_image,
+            disk_mount,
+            disk_subdir,
+            mem,
+            zram_size,
+            dry_run,
+        } => {
             use ctnode::install as i;
             if dry_run {
                 i::check_host(i::in_container())?;
-                ctnode::hostmem::install(mem, &ctnode::hostmem::Roots::real(), &zram_size, true, &i::SudoRunner)?;
+                ctnode::hostmem::install(
+                    mem,
+                    &ctnode::hostmem::Roots::real(),
+                    &zram_size,
+                    true,
+                    &i::SudoRunner,
+                )?;
                 return Ok(());
             }
             let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -375,14 +495,32 @@ async fn amain() -> Result<()> {
             eprintln!("cgroup delegation: {d:?}");
             if let Some(sz) = disk_quota {
                 let mut o = i::DiskOpts::new(i::parse_size(&sz)?, uid, gid);
-                if let Some(v) = disk_image { o.image = v }
-                if let Some(v) = disk_mount { o.mountpoint = v }
-                if let Some(v) = disk_subdir { o.subdir = v }
+                if let Some(v) = disk_image {
+                    o.image = v
+                }
+                if let Some(v) = disk_mount {
+                    o.mountpoint = v
+                }
+                if let Some(v) = disk_subdir {
+                    o.subdir = v
+                }
                 i::prepare_disk(&mut o, i::in_container())?;
-                i::install_disk(&o, std::path::Path::new(i::UNIT_DIR), &std::env::current_exe()?, &i::SudoRunner, i::in_container())?;
+                i::install_disk(
+                    &o,
+                    std::path::Path::new(i::UNIT_DIR),
+                    &std::env::current_exe()?,
+                    &i::SudoRunner,
+                    i::in_container(),
+                )?;
                 eprintln!("disk quota: node storage root {} (socket {}); podman storage is NOT moved here", o.root().display(), o.socket.display());
             }
-            ctnode::hostmem::install(mem, &ctnode::hostmem::Roots::real(), &zram_size, false, &i::SudoRunner)?;
+            ctnode::hostmem::install(
+                mem,
+                &ctnode::hostmem::Roots::real(),
+                &zram_size,
+                false,
+                &i::SudoRunner,
+            )?;
             eprintln!("{}", i::NEXT_STEP);
             Ok(())
         }
@@ -391,7 +529,12 @@ async fn amain() -> Result<()> {
             eprintln!("exported {}", p.display());
             Ok(())
         }
-        Cmd::Update { url, sig_url, pubkey, dry_run } => {
+        Cmd::Update {
+            url,
+            sig_url,
+            pubkey,
+            dry_run,
+        } => {
             let target_path = std::env::current_exe().context("resolve current_exe")?;
             let spec = ctnode::updater::UpdateSpec {
                 binary_url: url,
@@ -404,8 +547,16 @@ async fn amain() -> Result<()> {
                 ctnode::updater::UpdateOutcome::VerifiedDryRun { sha256 } => {
                     eprintln!("dry-run verified (sha256: {sha256})");
                 }
-                ctnode::updater::UpdateOutcome::Updated { target, backup, sha256 } => {
-                    eprintln!("updated {} (sha256: {sha256}, backup: {:?})", target.display(), backup);
+                ctnode::updater::UpdateOutcome::Updated {
+                    target,
+                    backup,
+                    sha256,
+                } => {
+                    eprintln!(
+                        "updated {} (sha256: {sha256}, backup: {:?})",
+                        target.display(),
+                        backup
+                    );
                 }
             }
             Ok(())
@@ -415,16 +566,38 @@ async fn amain() -> Result<()> {
             let p = i::Paths::for_uid(unsafe { libc::getuid() });
             let removed = i::uninstall(&p, &i::SudoRunner, i::in_container())?;
             // the options `install` recorded (custom --disk-mount/--disk-image/...); defaults when there is no record
-            let o = i::load_disk_opts(std::path::Path::new(i::DISK_CONF)).unwrap_or_else(|| i::DiskOpts::new(0, 0, 0));
-            let disk = i::uninstall_disk(&o, std::path::Path::new(i::UNIT_DIR), purge_data, &i::SudoRunner, i::in_container())?;
+            let o = i::load_disk_opts(std::path::Path::new(i::DISK_CONF))
+                .unwrap_or_else(|| i::DiskOpts::new(0, 0, 0));
+            let disk = i::uninstall_disk(
+                &o,
+                std::path::Path::new(i::UNIT_DIR),
+                purge_data,
+                &i::SudoRunner,
+                i::in_container(),
+            )?;
             let mem = ctnode::hostmem::uninstall(&ctnode::hostmem::Roots::real(), &i::SudoRunner)?;
             if !mem.is_empty() {
                 eprintln!("removed host memory units: {}", mem.join(" "));
             }
-            eprintln!("{}{}\n{}", if removed { "removed delegate drop-in" } else { "no delegate drop-in" }, if disk { "; removed disk-quota units" } else { "" }, i::PURGE_HINT);
+            eprintln!(
+                "{}{}\n{}",
+                if removed {
+                    "removed delegate drop-in"
+                } else {
+                    "no delegate drop-in"
+                },
+                if disk {
+                    "; removed disk-quota units"
+                } else {
+                    ""
+                },
+                i::PURGE_HINT
+            );
             Ok(())
         }
-        Cmd::Mcp { cmd: McpCmd::Token { cmd } } => {
+        Cmd::Mcp {
+            cmd: McpCmd::Token { cmd },
+        } => {
             use ctnode::mcp_token as t;
             match cmd {
                 TokenCmd::New { state } => {
@@ -448,15 +621,22 @@ async fn amain() -> Result<()> {
         Cmd::Doctor { run } => {
             // exit 2 = the doctor itself could not run (unreadable/invalid recipe); 1 = not ready
             let recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
-                Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display())),
+                Ok(s) => {
+                    toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display()))
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NodeRecipe::default()),
-                Err(e) => Err(anyhow::Error::from(e).context(format!("read {}", run.recipe.display()))),
+                Err(e) => {
+                    Err(anyhow::Error::from(e).context(format!("read {}", run.recipe.display())))
+                }
             }
             .unwrap_or_else(|e| {
                 eprintln!("doctor: {e:#}");
                 std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
             });
-            let view = std::sync::Arc::new(ctnode::gvisor::probe::HostView::new(run.state.clone(), recipe.gvisor.clone()));
+            let view = std::sync::Arc::new(ctnode::gvisor::probe::HostView::new(
+                run.state.clone(),
+                recipe.gvisor.clone(),
+            ));
             let canary = ctnode::local::PodmanCanary::new(run.sock.clone(), &recipe);
             canary.cleanup_stale().await;
             let res = ctnode::gvisor::probe::probe(view, &canary, &recipe.gvisor).await;
@@ -472,13 +652,28 @@ async fn amain() -> Result<()> {
                 std::process::exit(2);
             }
             let mut recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
-                Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display()))?,
+                Ok(s) => {
+                    toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display()))?
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => NodeRecipe::default(),
                 Err(e) => return Err(e.into()),
             };
             recipe.gateway_guard = true; // one-shot `sb` is always self-host
-            // shortcut: creds are never read by a one-shot (placeholder, as in `daemon` without link); --dial is ignored
-            let cfg = ctnode::agent::AgentCfg { creds: placeholder_creds(), recipe, sock: run.sock, dial: None, monitor: MonitorCfg::default(), state_dir: run.state, roles: run.roles, tier: run.tier, driver: run.driver, topology: run.topology, host_state_dir: run.host_state_dir, ext_dir: run.ext_dir };
+                                         // shortcut: creds are never read by a one-shot (placeholder, as in `daemon` without link); --dial is ignored
+            let cfg = ctnode::agent::AgentCfg {
+                creds: placeholder_creds(),
+                recipe,
+                sock: run.sock,
+                dial: None,
+                monitor: MonitorCfg::default(),
+                state_dir: run.state,
+                roles: run.roles,
+                tier: run.tier,
+                driver: run.driver,
+                topology: run.topology,
+                host_state_dir: run.host_state_dir,
+                ext_dir: run.ext_dir,
+            };
             let code = ctnode::oneshot::run(cfg, cmd).await.unwrap_or_else(|e| {
                 eprintln!("error: {e:#}");
                 ctnode::oneshot::TOOL_ERR
@@ -499,7 +694,12 @@ async fn doctor_hard_cap(cfg: &ctnode::disk_quota::DiskQuotaCfg) -> bool {
 }
 
 /// Take the state-dir lock BEFORE `join` writes creds.
-async fn join_locked(server: &url::Url, token: &str, name: &str, state: &std::path::Path) -> Result<(ctnode::lock::StateLock, join::NodeCreds)> {
+async fn join_locked(
+    server: &url::Url,
+    token: &str,
+    name: &str,
+    state: &std::path::Path,
+) -> Result<(ctnode::lock::StateLock, join::NodeCreds)> {
     let lock = ctnode::lock::StateLock::acquire(state)?;
     let creds = join::join(server, token, name, state).await?;
     Ok((lock, creds))
@@ -519,7 +719,10 @@ mod tests {
         std::fs::write(&sock, b"").unwrap();
         assert!(!doctor_hard_cap(&ctnode::disk_quota::DiskQuotaCfg::default()).await);
         // configured but nobody listens (stale file) -> soft
-        let cfg = ctnode::disk_quota::DiskQuotaCfg { socket: Some(sock.clone()), ..Default::default() };
+        let cfg = ctnode::disk_quota::DiskQuotaCfg {
+            socket: Some(sock.clone()),
+            ..Default::default()
+        };
         assert!(!doctor_hard_cap(&cfg).await);
         // live helper answering prjquota=true -> hard; prjquota=false -> soft
         std::fs::remove_file(&sock).unwrap();
@@ -529,7 +732,11 @@ mod tests {
                 let (mut c, _) = l.accept().await.unwrap();
                 let mut b = [0u8; 64];
                 let _ = c.read(&mut b).await;
-                c.write_all(format!("{{\"ok\":true,\"fs\":\"xfs\",\"prjquota\":{prj}}}\n").as_bytes()).await.unwrap();
+                c.write_all(
+                    format!("{{\"ok\":true,\"fs\":\"xfs\",\"prjquota\":{prj}}}\n").as_bytes(),
+                )
+                .await
+                .unwrap();
             }
         });
         assert!(doctor_hard_cap(&cfg).await);
@@ -557,7 +764,9 @@ mod tests {
     fn plan_nolock(args: &[&str]) -> Result<Plan> {
         let mut v = vec!["ctnode"];
         v.extend_from_slice(args);
-        plan_of(Cli::try_parse_from(v)?.cmd).expect("daemon cmd").map(|(p, _)| p)
+        plan_of(Cli::try_parse_from(v)?.cmd)
+            .expect("daemon cmd")
+            .map(|(p, _)| p)
     }
 
     #[test]
@@ -565,35 +774,106 @@ mod tests {
         let p = plan(&["serve"]).unwrap();
         assert_eq!(p.modes, [Mode::Cli]);
         assert_eq!(p.mcp_addr.to_string(), "127.0.0.1:7801");
-        assert_eq!(plan(&["serve", "--mode", "mcp"]).unwrap().modes, [Mode::Mcp]);
-        assert_eq!(plan(&["serve", "--mode", "cli,mcp"]).unwrap().modes, [Mode::Cli, Mode::Mcp]);
-        assert_eq!(plan(&["serve", "--mode", "mcp", "--mcp-addr", "127.0.0.1:9"]).unwrap().mcp_addr.port(), 9);
-        let p = plan(&["serve", "--mode", "link", "--link-url", "https://h/node", "--token", "t"]).unwrap();
+        assert_eq!(
+            plan(&["serve", "--mode", "mcp"]).unwrap().modes,
+            [Mode::Mcp]
+        );
+        assert_eq!(
+            plan(&["serve", "--mode", "cli,mcp"]).unwrap().modes,
+            [Mode::Cli, Mode::Mcp]
+        );
+        assert_eq!(
+            plan(&["serve", "--mode", "mcp", "--mcp-addr", "127.0.0.1:9"])
+                .unwrap()
+                .mcp_addr
+                .port(),
+            9
+        );
+        let p = plan(&[
+            "serve",
+            "--mode",
+            "link",
+            "--link-url",
+            "https://h/node",
+            "--token",
+            "t",
+        ])
+        .unwrap();
         assert_eq!(p.join.unwrap().1, "t");
     }
 
     #[test]
     fn serve_rejects_bad_combos() {
-        assert!(plan(&["serve", "--mcp-addr", "127.0.0.1:9"]).is_err(), "mcp-addr without mcp");
+        assert!(
+            plan(&["serve", "--mcp-addr", "127.0.0.1:9"]).is_err(),
+            "mcp-addr without mcp"
+        );
         assert!(plan(&["serve", "--mode", "cli,link", "--mcp-addr", "127.0.0.1:9"]).is_err());
         assert!(plan(&["serve", "--mode", "bogus"]).is_err(), "unknown mode");
-        assert!(plan(&["serve", "--mode", "cli,cli"]).is_err(), "duplicate mode");
-        assert!(plan(&["serve", "--mode", "mcp", "--mcp-addr", "0.0.0.0:7801"]).is_err(), "non-loopback");
-        assert!(plan(&["serve", "--mode", "cli,link"]).is_err(), "link with cli blocked (live capacity updates)");
-        assert!(plan(&["serve", "--mode", "mcp,link"]).is_err(), "link with mcp blocked (live capacity updates)");
-        assert!(plan(&["serve", "--mode", "cli", "--dial", "http://127.0.0.1:1/node"]).is_err(), "dial without link");
-        assert!(plan(&["serve", "--mode", "link", "--dial", "http://127.0.0.1:1/node"]).is_ok());
-        assert!(plan(&["serve", "--mode", "cli", "--token", "t"]).is_err(), "token without link");
-        assert!(plan(&["serve", "--mode", "link", "--link-url", "https://h/node"]).is_err(), "url without token");
+        assert!(
+            plan(&["serve", "--mode", "cli,cli"]).is_err(),
+            "duplicate mode"
+        );
+        assert!(
+            plan(&["serve", "--mode", "mcp", "--mcp-addr", "0.0.0.0:7801"]).is_err(),
+            "non-loopback"
+        );
+        assert!(
+            plan(&["serve", "--mode", "cli,link"]).is_err(),
+            "link with cli blocked (live capacity updates)"
+        );
+        assert!(
+            plan(&["serve", "--mode", "mcp,link"]).is_err(),
+            "link with mcp blocked (live capacity updates)"
+        );
+        assert!(
+            plan(&[
+                "serve",
+                "--mode",
+                "cli",
+                "--dial",
+                "http://127.0.0.1:1/node"
+            ])
+            .is_err(),
+            "dial without link"
+        );
+        assert!(plan(&[
+            "serve",
+            "--mode",
+            "link",
+            "--dial",
+            "http://127.0.0.1:1/node"
+        ])
+        .is_ok());
+        assert!(
+            plan(&["serve", "--mode", "cli", "--token", "t"]).is_err(),
+            "token without link"
+        );
+        assert!(
+            plan(&["serve", "--mode", "link", "--link-url", "https://h/node"]).is_err(),
+            "url without token"
+        );
     }
 
     #[test]
     fn run_and_join_map_to_link() {
         let p = plan(&["run"]).unwrap();
         assert_eq!((p.modes, p.join), (vec![Mode::Link], None));
-        let p = plan(&["join", "--server", "https://h/node", "--token", "t", "--name", "n"]).unwrap();
+        let p = plan(&[
+            "join",
+            "--server",
+            "https://h/node",
+            "--token",
+            "t",
+            "--name",
+            "n",
+        ])
+        .unwrap();
         let (u, t) = p.join.unwrap();
-        assert_eq!((p.modes, u.as_str(), t.as_str(), p.name.as_deref()), (vec![Mode::Link], "https://h/node", "t", Some("n")));
+        assert_eq!(
+            (p.modes, u.as_str(), t.as_str(), p.name.as_deref()),
+            (vec![Mode::Link], "https://h/node", "t", Some("n"))
+        );
     }
 
     // the only test that touches CTNODE_MODE (process-global): set, parse, unset
@@ -610,13 +890,33 @@ mod tests {
 
     #[test]
     fn quota_helper_requires_allow_uid() {
-        assert!(Cli::try_parse_from(["ctnode", "quota-helper", "--root", "/r"]).is_err(), "no --allow-uid: must not parse");
-        assert!(Cli::try_parse_from(["ctnode", "quota-helper", "--root", "/r", "--allow-uid", "1000"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["ctnode", "quota-helper", "--root", "/r"]).is_err(),
+            "no --allow-uid: must not parse"
+        );
+        assert!(Cli::try_parse_from([
+            "ctnode",
+            "quota-helper",
+            "--root",
+            "/r",
+            "--allow-uid",
+            "1000"
+        ])
+        .is_ok());
     }
 
     #[test]
     fn install_mem_flag() {
-        assert!(Cli::try_parse_from(["ctnode", "install", "--mem", "both", "--zram-size", "25%", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ctnode",
+            "install",
+            "--mem",
+            "both",
+            "--zram-size",
+            "25%",
+            "--dry-run"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["ctnode", "install", "--mem", "bogus"]).is_err());
     }
 

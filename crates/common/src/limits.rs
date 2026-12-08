@@ -70,17 +70,35 @@ struct PlanLimitsIn {
 }
 
 /// Keys of the pre-pool model: read from stored rows/patches only, refused on new writes.
-pub const LEGACY_KEYS: &[&str] =
-    &["cpus_default", "cpus_max", "memory_default", "memory_max", "swap_default", "swap_max", "disk_default", "disk_max", "total_cpus_max", "total_memory_max", "total_disk_max"];
+pub const LEGACY_KEYS: &[&str] = &[
+    "cpus_default",
+    "cpus_max",
+    "memory_default",
+    "memory_max",
+    "swap_default",
+    "swap_max",
+    "disk_default",
+    "disk_max",
+    "total_cpus_max",
+    "total_memory_max",
+    "total_disk_max",
+];
 
 /// Old -> pool: the old real cap was min(`total_*`, `max_sandboxes x *_max`) over the caps present (`total_*` 0 = unlimited).
 pub fn legacy_pool_cpus(n: u32, total: Option<f64>, max: Option<f64>) -> Option<f64> {
-    let caps = [total.filter(|t| *t > 0.0), max.map(|m| f64::from(n) * m).filter(|x| *x > 0.0)];
+    let caps = [
+        total.filter(|t| *t > 0.0),
+        max.map(|m| f64::from(n) * m).filter(|x| *x > 0.0),
+    ];
     caps.into_iter().flatten().reduce(f64::min)
 }
 
 pub fn legacy_pool_bytes(n: u32, total: Option<u64>, max: Option<u64>) -> Option<u64> {
-    let caps = [total.filter(|t| *t > 0), max.map(|m| u64::from(n).saturating_mul(m)).filter(|x| *x > 0)];
+    let caps = [
+        total.filter(|t| *t > 0),
+        max.map(|m| u64::from(n).saturating_mul(m))
+            .filter(|x| *x > 0),
+    ];
     caps.into_iter().flatten().min()
 }
 
@@ -88,9 +106,18 @@ impl TryFrom<PlanLimitsIn> for PlanLimits {
     type Error = String;
     fn try_from(i: PlanLimitsIn) -> Result<Self, String> {
         let n = i.max_sandboxes;
-        let cpus = i.cpus.or_else(|| legacy_pool_cpus(n, i.total_cpus_max, i.cpus_max)).ok_or("missing field `cpus`")?;
-        let memory = i.memory.or_else(|| legacy_pool_bytes(n, i.total_memory_max, i.memory_max)).ok_or("missing field `memory`")?;
-        let disk = i.disk.or_else(|| legacy_pool_bytes(n, i.total_disk_max, i.disk_max)).ok_or("missing field `disk`")?;
+        let cpus = i
+            .cpus
+            .or_else(|| legacy_pool_cpus(n, i.total_cpus_max, i.cpus_max))
+            .ok_or("missing field `cpus`")?;
+        let memory = i
+            .memory
+            .or_else(|| legacy_pool_bytes(n, i.total_memory_max, i.memory_max))
+            .ok_or("missing field `memory`")?;
+        let disk = i
+            .disk
+            .or_else(|| legacy_pool_bytes(n, i.total_disk_max, i.disk_max))
+            .ok_or("missing field `disk`")?;
         // dropped: there is no per-sandbox default/ceiling any more
         let _ = (i.cpus_default, i.memory_default, i.disk_default, i.swap_max);
         Ok(PlanLimits {
@@ -153,16 +180,20 @@ impl PlanLimits {
             return Err("pids/nofile must be > 0".into());
         }
         if self.pids > MAX_PIDS || self.nofile > MAX_NOFILE {
-            return Err(format!("pids must be <= {MAX_PIDS} and nofile <= {MAX_NOFILE}"));
+            return Err(format!(
+                "pids must be <= {MAX_PIDS} and nofile <= {MAX_NOFILE}"
+            ));
         }
         Ok(())
     }
 }
 
-
 /// Node-side label gate: user labels may not use the `ct.` namespace (managed-container markers), except `ct.test.run`.
 pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), String> {
-    match labels.keys().find(|k| k.starts_with("ct.") && k.as_str() != "ct.test.run") {
+    match labels
+        .keys()
+        .find(|k| k.starts_with("ct.") && k.as_str() != "ct.test.run")
+    {
         Some(k) => Err(format!("label key {k:?} not allowed")),
         None => Ok(()),
     }
@@ -179,9 +210,16 @@ pub fn validate_egress_allow(v: &[String]) -> Result<(), String> {
         let ok = s.len() <= 253
             && labels.len() >= 2
             && labels.iter().all(|l| {
-                !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                !l.is_empty()
+                    && l.len() <= 63
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+                    && l.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             })
-            && labels.last().is_some_and(|t| t.bytes().any(|b| b.is_ascii_lowercase()));
+            && labels
+                .last()
+                .is_some_and(|t| t.bytes().any(|b| b.is_ascii_lowercase()));
         if !ok {
             return Err(format!("egress_allow: invalid hostname {s:?}"));
         }
@@ -207,7 +245,6 @@ pub fn seed_default() -> PlanLimits {
         terminal: false,
     }
 }
-
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -235,7 +272,6 @@ pub struct SandboxSpec {
     pub data: Option<crate::storage::DataMount>,
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,7 +298,10 @@ mod tests {
     #[test]
     fn seed_default_matches_free_tier() {
         let f = seed_default();
-        assert_eq!((f.max_sandboxes, f.cpus, f.memory, f.disk, f.swap), (1, 0.5, 512 << 20, 2 << 30, 0));
+        assert_eq!(
+            (f.max_sandboxes, f.cpus, f.memory, f.disk, f.swap),
+            (1, 0.5, 512 << 20, 2 << 30, 0)
+        );
         assert_eq!((f.cpu_weight, f.pids, f.nofile), (50, 512, 4096));
         assert!(!f.persistent_allowed);
         assert_eq!((f.idle_sleep_secs, f.ttl_secs), (900, 86400));
@@ -320,15 +359,30 @@ mod tests {
             "memory_max": 536870912u64, "swap_default": 0, "swap_max": 0, "pids": 512, "nofile": 4096, "disk_default": 2147483648u64,
             "disk_max": 2147483648u64, "persistent_allowed": false, "idle_sleep_secs": 900, "ttl_secs": 86400, "egress": "proxy_allowlist",
             "terminal": false, "total_cpus_max": 0.5, "total_memory_max": 536870912u64, "total_disk_max": 2147483648u64});
-        assert_eq!(serde_json::from_value::<PlanLimits>(old.clone()).unwrap(), seed_default());
+        assert_eq!(
+            serde_json::from_value::<PlanLimits>(old.clone()).unwrap(),
+            seed_default()
+        );
         // total_* = 0 (unlimited) or absent -> max_sandboxes x *_max; swap_default -> swap
         let mut v = old.clone();
-        for (k, x) in [("max_sandboxes", serde_json::json!(3)), ("cpus_max", 2.0.into()), ("memory_max", (1u64 << 30).into()), ("disk_max", (10u64 << 30).into()), ("swap_default", (1u64 << 20).into()), ("swap_max", (1u64 << 30).into()), ("total_cpus_max", 0.0.into()), ("total_memory_max", 0.into())] {
+        for (k, x) in [
+            ("max_sandboxes", serde_json::json!(3)),
+            ("cpus_max", 2.0.into()),
+            ("memory_max", (1u64 << 30).into()),
+            ("disk_max", (10u64 << 30).into()),
+            ("swap_default", (1u64 << 20).into()),
+            ("swap_max", (1u64 << 30).into()),
+            ("total_cpus_max", 0.0.into()),
+            ("total_memory_max", 0.into()),
+        ] {
             v[k] = x;
         }
         v.as_object_mut().unwrap().remove("total_disk_max");
         let p: PlanLimits = serde_json::from_value(v).unwrap();
-        assert_eq!((p.cpus, p.memory, p.disk, p.swap), (6.0, 3 << 30, 30 << 30, 1 << 20));
+        assert_eq!(
+            (p.cpus, p.memory, p.disk, p.swap),
+            (6.0, 3 << 30, 30 << 30, 1 << 20)
+        );
         // idempotent: the new shape round-trips and never writes a legacy key
         let s = serde_json::to_value(&p).unwrap();
         assert!(LEGACY_KEYS.iter().all(|k| s.get(*k).is_none()), "{s}");
@@ -358,7 +412,10 @@ mod tests {
     #[test]
     fn plan_json_rejects_unknown_field_and_negative() {
         let mut v = serde_json::to_value(seed_default()).unwrap();
-        assert_eq!(serde_json::from_value::<PlanLimits>(v.clone()).unwrap(), seed_default());
+        assert_eq!(
+            serde_json::from_value::<PlanLimits>(v.clone()).unwrap(),
+            seed_default()
+        );
         v["memory"] = (-1).into();
         assert!(serde_json::from_value::<PlanLimits>(v.clone()).is_err());
         v["memory"] = 1.into();
@@ -382,7 +439,6 @@ mod tests {
         assert!(serde_json::from_value::<SandboxSpec>(v).is_err());
     }
 
-
     #[test]
     fn spec_roundtrip_and_deny_unknown() {
         let s = SandboxSpec {
@@ -397,7 +453,8 @@ mod tests {
             disk_bytes: 5,
             egress: EgressPolicy::Direct,
             egress_allow: vec!["example.com".into()],
-            labels: [("ct.test.run".to_string(), "x".to_string())].into(), data: None,
+            labels: [("ct.test.run".to_string(), "x".to_string())].into(),
+            data: None,
         };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<SandboxSpec>(&j).unwrap(), s);
@@ -416,10 +473,25 @@ mod tests {
 
     #[test]
     fn egress_allow_validation() {
-        let v = |x: &[&str]| validate_egress_allow(&x.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let v = |x: &[&str]| {
+            validate_egress_allow(&x.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
         assert!(v(&[]).is_ok());
         assert!(v(&["github.com", "a-b.registry.npmjs.org", "x1.io"]).is_ok());
-        for bad in ["localhost", "GitHub.com", "*.github.com", "1.2.3.4", "a..com", "-a.com", "a-.com", "a.com.", "a b.com", "a.123", "", "a_b.com"] {
+        for bad in [
+            "localhost",
+            "GitHub.com",
+            "*.github.com",
+            "1.2.3.4",
+            "a..com",
+            "-a.com",
+            "a-.com",
+            "a.com.",
+            "a b.com",
+            "a.123",
+            "",
+            "a_b.com",
+        ] {
             assert!(v(&[bad]).is_err(), "{bad}");
         }
         assert!(v(&[&format!("{}.com", "a".repeat(64))]).is_err());

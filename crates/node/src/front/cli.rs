@@ -37,7 +37,9 @@ pub struct Cli {
 #[allow(dead_code)]
 impl Cli {
     pub fn new(state_dir: &Path) -> Self {
-        Cli { sock: state_dir.join("cli").join("ctnode.sock") }
+        Cli {
+            sock: state_dir.join("cli").join("ctnode.sock"),
+        }
     }
 }
 
@@ -70,7 +72,11 @@ pub(crate) async fn run_local(be: Arc<dyn Backend>, op: RpcOp) -> Result<RpcOk, 
     // an unreadable config blocks Create only (fail closed); List/Remove/Stop keep working
     let sa = match be.standalone() {
         Ok(s) => s,
-        Err(e) if is_create => return Err(LocalErr::Rt(RtError::Rejected(format!("standalone config: {e}")))),
+        Err(e) if is_create => {
+            return Err(LocalErr::Rt(RtError::Rejected(format!(
+                "standalone config: {e}"
+            ))))
+        }
         Err(e) => {
             tracing::warn!("standalone config: {e}");
             None
@@ -99,7 +105,9 @@ pub(crate) async fn run_local(be: Arc<dyn Backend>, op: RpcOp) -> Result<RpcOk, 
         out
     };
     let out = if is_create || is_remove {
-        tokio::spawn(work).await.map_err(|e| LocalErr::Rt(RtError::Other(format!("task: {e}"))))?
+        tokio::spawn(work)
+            .await
+            .map_err(|e| LocalErr::Rt(RtError::Other(format!("task: {e}"))))?
     } else {
         work.await
     };
@@ -114,7 +122,18 @@ impl Backend for NodeCore {
     async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
         // same `NodeHooks::after` as the link. Built here without `hooks()`: that would start the proxy/gvisor on a
         // remove; `after` only reads `lp` + `limits` (pk/gv unused).
-        let h = NodeHooks { lp: self.lp.clone(), rt: Some(self.active_runtime_for(Owner::Local)), limits: self.limits.clone(), pk: None, gv: Default::default(), gv_changed: self.gv_changed.clone(), roles: self.cfg.roles.clone(), tier: self.cfg.tier, topology: self.cfg.topology, ext_features: self.ext_features.clone() };
+        let h = NodeHooks {
+            lp: self.lp.clone(),
+            rt: Some(self.active_runtime_for(Owner::Local)),
+            limits: self.limits.clone(),
+            pk: None,
+            gv: Default::default(),
+            gv_changed: self.gv_changed.clone(),
+            roles: self.cfg.roles.clone(),
+            tier: self.cfg.tier,
+            topology: self.cfg.topology,
+            ext_features: self.ext_features.clone(),
+        };
         h.after(op, res).await
     }
     fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
@@ -147,12 +166,21 @@ pub(crate) fn uid_allowed(peer: u32, daemon: u32) -> bool {
 /// Parent dir 0700 (created if missing), stale socket removed only when it is a socket (lstat: no symlink walk).
 fn prepare(sock: &Path) -> Result<()> {
     if let Some(dir) = sock.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("create {}", dir.display()))?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("create {}", dir.display()))?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     match std::fs::symlink_metadata(sock) {
-        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(sock).context("remove stale socket")?,
-        Ok(_) => bail!("{} exists and is not a socket; refusing to remove it", sock.display()),
+        Ok(m) if m.file_type().is_socket() => {
+            std::fs::remove_file(sock).context("remove stale socket")?
+        }
+        Ok(_) => bail!(
+            "{} exists and is not a socket; refusing to remove it",
+            sock.display()
+        ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
@@ -167,7 +195,13 @@ fn bind(sock: &Path) -> Result<UnixListener> {
     Ok(l)
 }
 
-pub(crate) async fn serve(sock: &Path, daemon: u32, be: Arc<dyn Backend>, stop: CancellationToken, idle: std::time::Duration) -> Result<()> {
+pub(crate) async fn serve(
+    sock: &Path,
+    daemon: u32,
+    be: Arc<dyn Backend>,
+    stop: CancellationToken,
+    idle: std::time::Duration,
+) -> Result<()> {
     let l = bind(sock)?;
     let slots = Arc::new(Semaphore::new(MAX_CONNS));
     tracing::info!("cli socket {}", sock.display());
@@ -188,7 +222,9 @@ pub(crate) async fn serve(sock: &Path, daemon: u32, be: Arc<dyn Backend>, stop: 
             }
         }
         let Ok(permit) = slots.clone().try_acquire_owned() else {
-            let _ = s.write_all(b"{\"err\":{\"msg\":\"too many connections\"}}\n").await;
+            let _ = s
+                .write_all(b"{\"err\":{\"msg\":\"too many connections\"}}\n")
+                .await;
             continue;
         };
         let (be, stop) = (be.clone(), stop.clone());
@@ -203,9 +239,15 @@ pub(crate) async fn serve(sock: &Path, daemon: u32, be: Arc<dyn Backend>, stop: 
 }
 
 /// Reads one line of at most `cap` bytes (without the newline). Ok(None) = EOF; Err = too long / io.
-async fn read_line<R: AsyncBufReadExt + Unpin>(r: &mut R, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
+async fn read_line<R: AsyncBufReadExt + Unpin>(
+    r: &mut R,
+    cap: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut buf = Vec::new();
-    let n = (&mut *r).take(cap as u64 + 1).read_until(b'\n', &mut buf).await?;
+    let n = (&mut *r)
+        .take(cap as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .await?;
     if n == 0 {
         return Ok(None);
     }
@@ -214,7 +256,10 @@ async fn read_line<R: AsyncBufReadExt + Unpin>(r: &mut R, cap: usize) -> std::io
         return Ok(Some(buf));
     }
     if buf.len() > cap {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "line too long",
+        ));
     }
     Ok(Some(buf)) // last line without newline
 }
@@ -229,7 +274,9 @@ async fn conn(s: UnixStream, be: Arc<dyn Backend>, idle: std::time::Duration) {
             Ok(Ok(None)) => return,
             Ok(Ok(Some(l))) => handle(&be, &l).await,
             Ok(Err(e)) => {
-                let _ = wr.write_all(format!("{}\n", json!({"err": {"msg": e.to_string()}})).as_bytes()).await;
+                let _ = wr
+                    .write_all(format!("{}\n", json!({"err": {"msg": e.to_string()}})).as_bytes())
+                    .await;
                 return; // oversize / io: close
             }
         };
@@ -256,7 +303,14 @@ pub(crate) fn localize(op: RpcOp) -> Result<RpcOp, RtError> {
 fn supported(op: &RpcOp) -> bool {
     !matches!(
         op,
-        RpcOp::XferPutOpen { .. } | RpcOp::XferPutChunk { .. } | RpcOp::XferPutCommit { .. } | RpcOp::XferGetOpen { .. } | RpcOp::XferGetRead { .. } | RpcOp::XferClose { .. } | RpcOp::PkgCacheStats {} | RpcOp::PkgCacheSet { .. }
+        RpcOp::XferPutOpen { .. }
+            | RpcOp::XferPutChunk { .. }
+            | RpcOp::XferPutCommit { .. }
+            | RpcOp::XferGetOpen { .. }
+            | RpcOp::XferGetRead { .. }
+            | RpcOp::XferClose { .. }
+            | RpcOp::PkgCacheStats {}
+            | RpcOp::PkgCacheSet { .. }
     )
 }
 
@@ -295,7 +349,13 @@ mod tests {
     /// key -> owner label; `rt(owner)` only sees its owner's entries.
     #[derive(Default)]
     /// .1 capacity override, .2 create fails, .3 create takes 200 ms, .4 limits json per sandbox id (inspect)
-    struct Store(Mutex<Vec<(String, Owner)>>, Mutex<Option<NodeCapacity>>, std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool, Mutex<std::collections::HashMap<String, Value>>);
+    struct Store(
+        Mutex<Vec<(String, Owner)>>,
+        Mutex<Option<NodeCapacity>>,
+        std::sync::atomic::AtomicBool,
+        std::sync::atomic::AtomicBool,
+        Mutex<std::collections::HashMap<String, Value>>,
+    );
     struct FakeRt(Arc<Store>, Owner);
     struct FakeBe(Arc<Store>, Mutex<Vec<&'static str>>, Mutex<Vec<String>>);
 
@@ -315,7 +375,14 @@ mod tests {
             match (op, &res) {
                 (RpcOp::Create { spec }, Ok(_)) => self.2.lock().unwrap().push(spec.key.clone()),
                 (RpcOp::Remove { .. }, Ok(_)) => {
-                    let live: Vec<_> = self.0 .0.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+                    let live: Vec<_> = self
+                        .0
+                         .0
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, _)| k.clone())
+                        .collect();
                     self.2.lock().unwrap().retain(|k| live.contains(k));
                 }
                 _ => {}
@@ -337,34 +404,126 @@ mod tests {
             self.0 .0.lock().unwrap().push((s.key.clone(), self.1));
             Ok(format!("id-{}", s.key))
         }
-        async fn start(&self, _: &str) -> Result<(), RtError> { Ok(()) }
-        async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> { Ok(()) }
-        async fn restart(&self, _: &str) -> Result<(), RtError> { Ok(()) }
-        async fn remove(&self, id: &str, _: bool) -> Result<(), RtError> { self.0 .0.lock().unwrap().retain(|(k, _)| format!("id-{k}") != id); Ok(()) }
+        async fn start(&self, _: &str) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn restart(&self, _: &str) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn remove(&self, id: &str, _: bool) -> Result<(), RtError> {
+            self.0
+                 .0
+                .lock()
+                .unwrap()
+                .retain(|(k, _)| format!("id-{k}") != id);
+            Ok(())
+        }
         async fn find(&self, k: &str) -> Result<Option<String>, RtError> {
-            Ok(self.0 .0.lock().unwrap().iter().find(|(x, o)| x == k && *o == self.1).map(|(x, _)| format!("id-{x}")))
+            Ok(self
+                .0
+                 .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(x, o)| x == k && *o == self.1)
+                .map(|(x, _)| format!("id-{x}")))
         }
         async fn list(&self) -> Result<Vec<SandboxState>, RtError> {
-            Ok(self.0 .0.lock().unwrap().iter().filter(|(_, o)| *o == self.1).map(|(k, _)| SandboxState { key: k.clone(), id: format!("id-{k}"), state: "running".into() }).collect())
+            Ok(self
+                .0
+                 .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, o)| *o == self.1)
+                .map(|(k, _)| SandboxState {
+                    key: k.clone(),
+                    id: format!("id-{k}"),
+                    state: "running".into(),
+                })
+                .collect())
         }
         async fn inspect(&self, id: &str) -> Result<SandboxInfo, RtError> {
-            let l = self.0 .4.lock().unwrap().get(id).cloned().ok_or(RtError::NotFound)?;
-            Ok(SandboxInfo { key: id.into(), image: "i".into(), state: "running".into(), started_at: None, limits: l })
+            let l = self
+                .0
+                 .4
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .ok_or(RtError::NotFound)?;
+            Ok(SandboxInfo {
+                key: id.into(),
+                image: "i".into(),
+                state: "running".into(),
+                started_at: None,
+                limits: l,
+            })
         }
-        async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> { Ok(vec![]) }
-        async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> { Ok(json!({})) }
-        async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> { Ok(None) }
+        async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> {
+            Ok(vec![])
+        }
+        async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> {
+            Ok(json!({}))
+        }
+        async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> {
+            Ok(None)
+        }
         async fn exec(&self, _: &str, _: ExecReq) -> Result<ExecOut, RtError> {
-            Ok(ExecOut { stdout: b"hi".to_vec(), stderr: vec![], exit_code: Some(0), truncated: false, timed_out: false })
+            Ok(ExecOut {
+                stdout: b"hi".to_vec(),
+                stderr: vec![],
+                exit_code: Some(0),
+                truncated: false,
+                timed_out: false,
+            })
         }
-        async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> { Ok(()) }
-        async fn capacity(&self) -> Result<NodeCapacity, RtError> { Ok(self.0 .1.lock().unwrap().clone().unwrap_or(NodeCapacity { cpus: 1.0, memory_bytes: 2, disk_bytes: 3, ram_used_pct: None })) }
-        async fn xfer_put_open(&self, _: &str, _: u64) -> Result<(), RtError> { Ok(()) }
-        async fn xfer_put_chunk(&self, _: &str, _: u32, _: Vec<u8>) -> Result<(), RtError> { Ok(()) }
-        async fn xfer_put_commit(&self, _: &str, _: &str, _: &str, _: bool, _: u64) -> Result<(u64, u64), RtError> { Ok((0, 0)) }
-        async fn xfer_get_open(&self, _: &str, _: &str, _: &str, _: bool, _: u64) -> Result<u64, RtError> { Ok(0) }
-        async fn xfer_get_read(&self, _: &str, _: u64, _: u32) -> Result<Vec<u8>, RtError> { Ok(vec![]) }
-        async fn xfer_close(&self, _: &str) -> Result<(), RtError> { Ok(()) }
+        async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn capacity(&self) -> Result<NodeCapacity, RtError> {
+            Ok(self.0 .1.lock().unwrap().clone().unwrap_or(NodeCapacity {
+                cpus: 1.0,
+                memory_bytes: 2,
+                disk_bytes: 3,
+                ram_used_pct: None,
+            }))
+        }
+        async fn xfer_put_open(&self, _: &str, _: u64) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn xfer_put_chunk(&self, _: &str, _: u32, _: Vec<u8>) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn xfer_put_commit(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: u64,
+        ) -> Result<(u64, u64), RtError> {
+            Ok((0, 0))
+        }
+        async fn xfer_get_open(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: u64,
+        ) -> Result<u64, RtError> {
+            Ok(0)
+        }
+        async fn xfer_get_read(&self, _: &str, _: u64, _: u32) -> Result<Vec<u8>, RtError> {
+            Ok(vec![])
+        }
+        async fn xfer_close(&self, _: &str) -> Result<(), RtError> {
+            Ok(())
+        }
     }
 
     fn spec(key: &str) -> Value {
@@ -382,18 +541,32 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("state").join("cli").join("ctnode.sock");
         let store = Arc::new(Store::default());
-        let be = Arc::new(FakeBe(store.clone(), Default::default(), Default::default()));
+        let be = Arc::new(FakeBe(
+            store.clone(),
+            Default::default(),
+            Default::default(),
+        ));
         let stop = CancellationToken::new();
         let (s2, b2, st2) = (sock.clone(), be.clone(), stop.clone());
         let me = unsafe { libc::geteuid() };
-        tokio::spawn(async move { serve(&s2, me, b2, st2, std::time::Duration::from_millis(1000)).await.unwrap() });
+        tokio::spawn(async move {
+            serve(&s2, me, b2, st2, std::time::Duration::from_millis(1000))
+                .await
+                .unwrap()
+        });
         for _ in 0..100 {
             if sock.exists() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        Up { _d: d, sock, stop, store, be }
+        Up {
+            _d: d,
+            sock,
+            stop,
+            store,
+            be,
+        }
     }
     async fn ask(sock: &Path, line: &str) -> Value {
         let mut s = UnixStream::connect(sock).await.unwrap();
@@ -424,15 +597,35 @@ mod tests {
     #[tokio::test]
     async fn create_list_find_exec_work_with_l_keys_and_prefix_is_added() {
         let u = up().await;
-        let r = ask(&u.sock, &json!({"op": "create", "spec": spec("l-a")}).to_string()).await;
+        let r = ask(
+            &u.sock,
+            &json!({"op": "create", "spec": spec("l-a")}).to_string(),
+        )
+        .await;
         assert_eq!(r["ok"]["id"], "id-l-a", "{r}");
-        let r = ask(&u.sock, &json!({"op": "create", "spec": spec("b")}).to_string()).await;
+        let r = ask(
+            &u.sock,
+            &json!({"op": "create", "spec": spec("b")}).to_string(),
+        )
+        .await;
         assert_eq!(r["ok"]["id"], "id-l-b", "plain key gets l-: {r}");
-        assert_eq!(u.be.1.lock().unwrap().len(), 2, "ensure_for ran before dispatch");
+        assert_eq!(
+            u.be.1.lock().unwrap().len(),
+            2,
+            "ensure_for ran before dispatch"
+        );
         let r = ask(&u.sock, r#"{"op":"list"}"#).await;
-        let keys: Vec<_> = r["ok"]["items"].as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap().to_string()).collect();
+        let keys: Vec<_> = r["ok"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["key"].as_str().unwrap().to_string())
+            .collect();
         assert_eq!(keys, ["l-a", "l-b"]);
-        assert_eq!(ask(&u.sock, r#"{"op":"find","key":"b"}"#).await["ok"]["id"], "id-l-b");
+        assert_eq!(
+            ask(&u.sock, r#"{"op":"find","key":"b"}"#).await["ok"]["id"],
+            "id-l-b"
+        );
         let r = ask(&u.sock, &json!({"op": "exec", "id": "id-l-a", "req": {"argv": ["echo"], "workdir": null, "env": [], "timeout_secs": 5, "cap": 100}}).to_string()).await;
         assert!(r["ok"]["out"].is_object(), "{r}");
     }
@@ -440,11 +633,26 @@ mod tests {
     #[tokio::test]
     async fn create_and_remove_go_through_the_after_hook() {
         let u = up().await;
-        ask(&u.sock, &json!({"op": "create", "spec": spec("b")}).to_string()).await;
-        assert_eq!(*u.be.2.lock().unwrap(), ["l-b"], "limits get the localized key");
-        let r = ask(&u.sock, r#"{"op":"remove","id":"id-l-b","purge_work":true}"#).await;
+        ask(
+            &u.sock,
+            &json!({"op": "create", "spec": spec("b")}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            *u.be.2.lock().unwrap(),
+            ["l-b"],
+            "limits get the localized key"
+        );
+        let r = ask(
+            &u.sock,
+            r#"{"op":"remove","id":"id-l-b","purge_work":true}"#,
+        )
+        .await;
         assert!(r["ok"].is_object(), "{r}");
-        assert!(u.be.2.lock().unwrap().is_empty(), "limits cleaned after remove");
+        assert!(
+            u.be.2.lock().unwrap().is_empty(),
+            "limits cleaned after remove"
+        );
     }
 
     #[tokio::test]
@@ -453,14 +661,21 @@ mod tests {
         let s = UnixStream::connect(&u.sock).await.unwrap();
         let mut r = BufReader::new(s);
         let mut out = String::new();
-        let n = tokio::time::timeout(std::time::Duration::from_secs(5), r.read_line(&mut out)).await.expect("server closed it").unwrap_or(0);
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), r.read_line(&mut out))
+            .await
+            .expect("server closed it")
+            .unwrap_or(0);
         assert_eq!(n, 0);
     }
 
     #[tokio::test]
     async fn server_owned_container_is_invisible() {
         let u = up().await;
-        u.store.0.lock().unwrap().push(("u1-x".into(), Owner::Server));
+        u.store
+            .0
+            .lock()
+            .unwrap()
+            .push(("u1-x".into(), Owner::Server));
         let r = ask(&u.sock, r#"{"op":"list"}"#).await;
         assert_eq!(r["ok"]["items"].as_array().unwrap().len(), 0, "{r}");
         assert!(ask(&u.sock, r#"{"op":"find","key":"u1-x"}"#).await["ok"]["id"].is_null());
@@ -485,7 +700,10 @@ mod tests {
         let u = up().await;
         let r = ask(&u.sock, r#"{"op":"xfer_close","xfer":"a"}"#).await;
         assert_eq!(r["err"]["msg"], "unsupported over cli");
-        assert!(ask(&u.sock, "not json").await["err"]["msg"].as_str().unwrap().starts_with("bad request"));
+        assert!(ask(&u.sock, "not json").await["err"]["msg"]
+            .as_str()
+            .unwrap()
+            .starts_with("bad request"));
     }
 
     #[test]
@@ -506,7 +724,10 @@ mod tests {
         symlink(&target, &sock).unwrap();
         assert!(prepare(&sock).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
-        assert!(std::fs::symlink_metadata(&sock).is_ok(), "symlink left in place");
+        assert!(
+            std::fs::symlink_metadata(&sock).is_ok(),
+            "symlink left in place"
+        );
         let plain = d.path().join("p.sock");
         std::fs::write(&plain, "y").unwrap();
         assert!(prepare(&plain).is_err() && plain.exists());
@@ -516,30 +737,79 @@ mod tests {
     use std::sync::atomic::Ordering::SeqCst;
     const MIB: u64 = 1 << 20;
 
-    struct LimBe(Arc<Store>, Arc<Standalone>, Mutex<Option<String>>, std::sync::atomic::AtomicUsize);
+    struct LimBe(
+        Arc<Store>,
+        Arc<Standalone>,
+        Mutex<Option<String>>,
+        std::sync::atomic::AtomicUsize,
+    );
     #[async_trait::async_trait]
     impl Backend for LimBe {
         async fn ensure(&self, _: &RpcOp) -> Result<()> {
             self.3.fetch_add(1, SeqCst);
             Ok(())
         }
-        fn rt(&self, owner: Owner) -> Arc<dyn Runtime> { Arc::new(FakeRt(self.0.clone(), owner)) }
-        async fn after(&self, _: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> { res }
+        fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
+            Arc::new(FakeRt(self.0.clone(), owner))
+        }
+        async fn after(&self, _: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
+            res
+        }
         fn standalone(&self) -> Result<Option<Arc<Standalone>>, String> {
-            self.2.lock().unwrap().clone().map_or(Ok(Some(self.1.clone())), Err)
+            self.2
+                .lock()
+                .unwrap()
+                .clone()
+                .map_or(Ok(Some(self.1.clone())), Err)
         }
     }
     fn lim(max: usize) -> (Arc<Store>, Arc<LimBe>) {
         let st = Arc::new(Store::default());
-        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1 << 40, ram_used_pct: None });
-        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: Some(max), ..Default::default() };
-        (st.clone(), Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default())))
+        *st.1.lock().unwrap() = Some(NodeCapacity {
+            cpus: 64.0,
+            memory_bytes: 1 << 40,
+            disk_bytes: 1 << 40,
+            ram_used_pct: None,
+        });
+        let cfg = crate::standalone::StandaloneCfg {
+            max_sandboxes: Some(max),
+            ..Default::default()
+        };
+        (
+            st.clone(),
+            Arc::new(LimBe(
+                st,
+                Standalone::new(cfg),
+                Default::default(),
+                Default::default(),
+            )),
+        )
     }
     fn sp(key: &str, image: &str, mem_mib: u64) -> SandboxSpec {
-        SandboxSpec { key: key.into(), image: image.into(), cpus: 1.0, cpu_weight: 1, memory_bytes: mem_mib * MIB, swap_bytes: 0, pids: 1, nofile: 1, disk_bytes: 256 * MIB, egress: ctcommon::EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None }
+        SandboxSpec {
+            key: key.into(),
+            image: image.into(),
+            cpus: 1.0,
+            cpu_weight: 1,
+            memory_bytes: mem_mib * MIB,
+            swap_bytes: 0,
+            pids: 1,
+            nofile: 1,
+            disk_bytes: 256 * MIB,
+            egress: ctcommon::EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
+        }
     }
     async fn mk(be: &Arc<LimBe>, key: &str) -> Result<RpcOk, LocalErr> {
-        run_local(be.clone(), RpcOp::Create { spec: sp(key, "alpine", 64) }).await
+        run_local(
+            be.clone(),
+            RpcOp::Create {
+                spec: sp(key, "alpine", 64),
+            },
+        )
+        .await
     }
     fn rejected(r: &Result<RpcOk, LocalErr>) -> bool {
         matches!(r, Err(LocalErr::Rt(RtError::Rejected(_))))
@@ -557,7 +827,10 @@ mod tests {
     async fn failed_create_frees_the_slot() {
         let (s, be) = lim(1);
         s.2.store(true, SeqCst);
-        assert!(matches!(mk(&be, "a").await, Err(LocalErr::Rt(RtError::Other(_)))));
+        assert!(matches!(
+            mk(&be, "a").await,
+            Err(LocalErr::Rt(RtError::Other(_)))
+        ));
         s.2.store(false, SeqCst);
         assert!(mk(&be, "a").await.is_ok());
     }
@@ -566,7 +839,12 @@ mod tests {
     async fn cancelled_caller_still_completes_the_create_and_keeps_the_slot() {
         let (s, be) = lim(1);
         s.3.store(true, SeqCst); // create takes 200 ms
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), mk(&be, "a")).await.is_err(), "caller gave up");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), mk(&be, "a"))
+                .await
+                .is_err(),
+            "caller gave up"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(s.0.lock().unwrap().len(), 1, "the create finished anyway");
         s.3.store(false, SeqCst);
@@ -578,7 +856,15 @@ mod tests {
         let (_s, be) = lim(1);
         assert!(mk(&be, "a").await.is_ok());
         assert!(rejected(&mk(&be, "b").await));
-        assert!(run_local(be.clone(), RpcOp::Remove { id: "id-l-a".into(), purge_work: true }).await.is_ok());
+        assert!(run_local(
+            be.clone(),
+            RpcOp::Remove {
+                id: "id-l-a".into(),
+                purge_work: true
+            }
+        )
+        .await
+        .is_ok());
         assert!(mk(&be, "b").await.is_ok());
     }
 
@@ -586,12 +872,32 @@ mod tests {
     async fn image_policy_applies_to_every_local_create_and_runs_before_ensure() {
         let (s, be) = lim(100);
         for bad in ["10.0.0.5:5000/x", "localhost/x", "myreg/x", "quay.io/x"] {
-            let r = run_local(be.clone(), RpcOp::Create { spec: sp("a", bad, 64) }).await;
+            let r = run_local(
+                be.clone(),
+                RpcOp::Create {
+                    spec: sp("a", bad, 64),
+                },
+            )
+            .await;
             assert!(rejected(&r), "{bad}");
         }
-        assert_eq!(be.3.load(SeqCst), 0, "rejected before ensure (no node start)");
+        assert_eq!(
+            be.3.load(SeqCst),
+            0,
+            "rejected before ensure (no node start)"
+        );
         for good in ["alpine", "docker.io/library/alpine:3.22"] {
-            assert!(run_local(be.clone(), RpcOp::Create { spec: sp("a", good, 64) }).await.is_ok(), "{good}");
+            assert!(
+                run_local(
+                    be.clone(),
+                    RpcOp::Create {
+                        spec: sp("a", good, 64)
+                    }
+                )
+                .await
+                .is_ok(),
+                "{good}"
+            );
             s.0.lock().unwrap().clear();
             be.1.resync(&*be.rt(Owner::Local)).await;
         }
@@ -600,39 +906,104 @@ mod tests {
     #[tokio::test]
     async fn total_memory_over_node_capacity_is_rejected() {
         let (s, be) = lim(10);
-        *s.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 100 * MIB, disk_bytes: 1 << 40, ram_used_pct: None });
-        assert!(run_local(be.clone(), RpcOp::Create { spec: sp("a", "alpine", 64) }).await.is_ok());
-        assert!(rejected(&run_local(be.clone(), RpcOp::Create { spec: sp("b", "alpine", 64) }).await));
+        *s.1.lock().unwrap() = Some(NodeCapacity {
+            cpus: 64.0,
+            memory_bytes: 100 * MIB,
+            disk_bytes: 1 << 40,
+            ram_used_pct: None,
+        });
+        assert!(run_local(
+            be.clone(),
+            RpcOp::Create {
+                spec: sp("a", "alpine", 64)
+            }
+        )
+        .await
+        .is_ok());
+        assert!(rejected(
+            &run_local(
+                be.clone(),
+                RpcOp::Create {
+                    spec: sp("b", "alpine", 64)
+                }
+            )
+            .await
+        ));
     }
 
     #[tokio::test]
     async fn total_memory_over_the_usable_machine_is_rejected_even_if_the_node_reports_more() {
         let st = Arc::new(Store::default());
-        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1 << 40, ram_used_pct: None });
-        let cfg = crate::standalone::StandaloneCfg { total_memory_bytes: 100 * MIB, ..Default::default() };
-        let be = Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default()));
+        *st.1.lock().unwrap() = Some(NodeCapacity {
+            cpus: 64.0,
+            memory_bytes: 1 << 40,
+            disk_bytes: 1 << 40,
+            ram_used_pct: None,
+        });
+        let cfg = crate::standalone::StandaloneCfg {
+            total_memory_bytes: 100 * MIB,
+            ..Default::default()
+        };
+        let be = Arc::new(LimBe(
+            st,
+            Standalone::new(cfg),
+            Default::default(),
+            Default::default(),
+        ));
         assert!(mk(&be, "a").await.is_ok());
-        assert!(rejected(&mk(&be, "b").await), "64 + 64 MiB > 100 MiB usable");
+        assert!(
+            rejected(&mk(&be, "b").await),
+            "64 + 64 MiB > 100 MiB usable"
+        );
     }
 
     #[tokio::test]
     async fn unreadable_existing_sandboxes_are_charged_the_per_sandbox_ceiling() {
         // fail closed: what inspect cannot tell is charged at the owner's per-sandbox ceiling, never a share of capacity
         let (s, be) = lim(4);
-        *s.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 400 * MIB, disk_bytes: 1 << 40, ram_used_pct: None });
+        *s.1.lock().unwrap() = Some(NodeCapacity {
+            cpus: 64.0,
+            memory_bytes: 400 * MIB,
+            disk_bytes: 1 << 40,
+            ram_used_pct: None,
+        });
         for i in 0..3 {
-            s.0.lock().unwrap().push((format!("l-old{i}"), Owner::Local));
+            s.0.lock()
+                .unwrap()
+                .push((format!("l-old{i}"), Owner::Local));
         }
-        assert!(rejected(&mk(&be, "a").await), "3 x 8 GiB ceiling > 400 MiB node");
+        assert!(
+            rejected(&mk(&be, "a").await),
+            "3 x 8 GiB ceiling > 400 MiB node"
+        );
         // no count ceiling must not shrink the charge: 2 existing x 400 MiB disk ceiling + 256 MiB > 1000 MiB
         let st = Arc::new(Store::default());
-        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1000 * MIB, ram_used_pct: None });
-        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: None, max_disk_bytes: 400 * MIB, ..Default::default() };
-        let be = Arc::new(LimBe(st.clone(), Standalone::new(cfg), Default::default(), Default::default()));
+        *st.1.lock().unwrap() = Some(NodeCapacity {
+            cpus: 64.0,
+            memory_bytes: 1 << 40,
+            disk_bytes: 1000 * MIB,
+            ram_used_pct: None,
+        });
+        let cfg = crate::standalone::StandaloneCfg {
+            max_sandboxes: None,
+            max_disk_bytes: 400 * MIB,
+            ..Default::default()
+        };
+        let be = Arc::new(LimBe(
+            st.clone(),
+            Standalone::new(cfg),
+            Default::default(),
+            Default::default(),
+        ));
         for i in 0..2 {
-            st.0.lock().unwrap().push((format!("l-big{i}"), Owner::Local));
+            st.0.lock()
+                .unwrap()
+                .push((format!("l-big{i}"), Owner::Local));
         }
-        assert!(rejected(&mk(&be, "a").await), "disk of existing sandboxes is unreadable: charged 400 MiB each");
+        assert!(
+            rejected(&mk(&be, "a").await),
+            "disk of existing sandboxes is unreadable: charged 400 MiB each"
+        );
     }
 
     #[tokio::test]
@@ -646,54 +1017,117 @@ mod tests {
 
     fn seeded(cap: Value) -> Arc<LimBe> {
         let st = Arc::new(Store::default());
-        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 600 * MIB, ram_used_pct: None });
+        *st.1.lock().unwrap() = Some(NodeCapacity {
+            cpus: 64.0,
+            memory_bytes: 1 << 40,
+            disk_bytes: 600 * MIB,
+            ram_used_pct: None,
+        });
         st.0.lock().unwrap().push(("l-old".into(), Owner::Local));
-        st.4.lock().unwrap().insert("id-l-old".into(), json!({"cap": cap}));
-        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: None, max_disk_bytes: 1 << 40, ..Default::default() };
-        Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default()))
+        st.4.lock()
+            .unwrap()
+            .insert("id-l-old".into(), json!({"cap": cap}));
+        let cfg = crate::standalone::StandaloneCfg {
+            max_sandboxes: None,
+            max_disk_bytes: 1 << 40,
+            ..Default::default()
+        };
+        Arc::new(LimBe(
+            st,
+            Standalone::new(cfg),
+            Default::default(),
+            Default::default(),
+        ))
     }
 
     #[tokio::test]
     async fn recorded_cap_labels_are_what_an_existing_sandbox_is_charged() {
         // 256 MiB recorded + 256 MiB new fits a 600 MiB disk; the 1 TiB ceiling would not
-        let be = seeded(json!({"cpus": "500", "mem": (64 * MIB).to_string(), "disk": (256 * MIB).to_string()}));
+        let be = seeded(
+            json!({"cpus": "500", "mem": (64 * MIB).to_string(), "disk": (256 * MIB).to_string()}),
+        );
         assert!(mk(&be, "a").await.is_ok());
     }
 
     #[tokio::test]
     async fn forged_or_broken_cap_labels_fail_closed() {
         let over = (2u64 << 40).to_string(); // above the 1 TiB ceiling
-        for bad in ["0", "abc", "-5", "1e3", " 5", "", "99999999999999999999999", over.as_str()] {
+        for bad in [
+            "0",
+            "abc",
+            "-5",
+            "1e3",
+            " 5",
+            "",
+            "99999999999999999999999",
+            over.as_str(),
+        ] {
             let be = seeded(json!({"cpus": "500", "mem": (64 * MIB).to_string(), "disk": bad}));
-            assert!(rejected(&mk(&be, "a").await), "disk label {bad:?} must not shrink the charge");
+            assert!(
+                rejected(&mk(&be, "a").await),
+                "disk label {bad:?} must not shrink the charge"
+            );
         }
         let be = seeded(json!({"disk": 256 * MIB})); // number, not the string the node writes
         assert!(rejected(&mk(&be, "a").await));
         let be = seeded(json!({}));
-        assert!(rejected(&mk(&be, "a").await), "old sandbox without labels: fail closed");
+        assert!(
+            rejected(&mk(&be, "a").await),
+            "old sandbox without labels: fail closed"
+        );
     }
 
     #[tokio::test]
     async fn a_recorded_label_above_the_current_ceiling_is_still_charged_in_full() {
         // config lowered after the sandbox was made (256 MiB recorded, ceiling now 100 MiB): 256 + 256 > 400 MiB node disk
         let st = Arc::new(Store::default());
-        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 400 * MIB, ram_used_pct: None });
+        *st.1.lock().unwrap() = Some(NodeCapacity {
+            cpus: 64.0,
+            memory_bytes: 1 << 40,
+            disk_bytes: 400 * MIB,
+            ram_used_pct: None,
+        });
         st.0.lock().unwrap().push(("l-old".into(), Owner::Local));
         st.4.lock().unwrap().insert("id-l-old".into(), json!({"cap": {"cpus": "500", "mem": (64 * MIB).to_string(), "disk": (256 * MIB).to_string(), "pids": "128"}}));
-        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: None, max_disk_bytes: 100 * MIB, ..Default::default() };
-        let be = Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default()));
+        let cfg = crate::standalone::StandaloneCfg {
+            max_sandboxes: None,
+            max_disk_bytes: 100 * MIB,
+            ..Default::default()
+        };
+        let be = Arc::new(LimBe(
+            st,
+            Standalone::new(cfg),
+            Default::default(),
+            Default::default(),
+        ));
         assert!(rejected(&mk(&be, "a").await));
     }
 
     fn pids_be(total: u64, cap: Value) -> Arc<LimBe> {
         let st = Arc::new(Store::default());
-        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1 << 40, ram_used_pct: None });
+        *st.1.lock().unwrap() = Some(NodeCapacity {
+            cpus: 64.0,
+            memory_bytes: 1 << 40,
+            disk_bytes: 1 << 40,
+            ram_used_pct: None,
+        });
         if !cap.is_null() {
             st.0.lock().unwrap().push(("l-old".into(), Owner::Local));
-            st.4.lock().unwrap().insert("id-l-old".into(), json!({"cap": cap}));
+            st.4.lock()
+                .unwrap()
+                .insert("id-l-old".into(), json!({"cap": cap}));
         }
-        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: None, total_pids: total, ..Default::default() };
-        Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default()))
+        let cfg = crate::standalone::StandaloneCfg {
+            max_sandboxes: None,
+            total_pids: total,
+            ..Default::default()
+        };
+        Arc::new(LimBe(
+            st,
+            Standalone::new(cfg),
+            Default::default(),
+            Default::default(),
+        ))
     }
 
     #[tokio::test]
@@ -708,7 +1142,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn existing_sandboxes_are_charged_their_recorded_pids_and_fail_closed_without_the_label() {
+    async fn existing_sandboxes_are_charged_their_recorded_pids_and_fail_closed_without_the_label()
+    {
         let full = |p: Option<&str>| {
             let mut c = json!({"cpus": "500", "mem": (64 * MIB).to_string(), "disk": (256 * MIB).to_string()});
             if let Some(p) = p {
@@ -716,23 +1151,56 @@ mod tests {
             }
             c
         };
-        assert!(mk(&pids_be(300, full(Some("100"))), "a").await.is_ok(), "100 + 128 <= 300");
-        assert!(rejected(&mk(&pids_be(300, full(Some("200"))), "a").await), "200 + 128 > 300");
-        assert!(rejected(&mk(&pids_be(300, full(None)), "a").await), "no pids label: charged the 4096 ceiling");
-        assert!(rejected(&mk(&pids_be(300, full(Some("0x10"))), "a").await), "invalid pids label: charged the ceiling");
+        assert!(
+            mk(&pids_be(300, full(Some("100"))), "a").await.is_ok(),
+            "100 + 128 <= 300"
+        );
+        assert!(
+            rejected(&mk(&pids_be(300, full(Some("200"))), "a").await),
+            "200 + 128 > 300"
+        );
+        assert!(
+            rejected(&mk(&pids_be(300, full(None)), "a").await),
+            "no pids label: charged the 4096 ceiling"
+        );
+        assert!(
+            rejected(&mk(&pids_be(300, full(Some("0x10"))), "a").await),
+            "invalid pids label: charged the ceiling"
+        );
     }
 
     #[tokio::test]
-    async fn without_max_sandboxes_only_the_hardware_stops_creates_and_an_explicit_count_still_blocks() {
+    async fn without_max_sandboxes_only_the_hardware_stops_creates_and_an_explicit_count_still_blocks(
+    ) {
         let st = Arc::new(Store::default());
-        *st.1.lock().unwrap() = Some(NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1 << 40, ram_used_pct: None });
-        let cfg = crate::standalone::StandaloneCfg { max_sandboxes: None, total_memory_bytes: 300 * MIB, ..Default::default() };
-        let be = Arc::new(LimBe(st, Standalone::new(cfg), Default::default(), Default::default()));
+        *st.1.lock().unwrap() = Some(NodeCapacity {
+            cpus: 64.0,
+            memory_bytes: 1 << 40,
+            disk_bytes: 1 << 40,
+            ram_used_pct: None,
+        });
+        let cfg = crate::standalone::StandaloneCfg {
+            max_sandboxes: None,
+            total_memory_bytes: 300 * MIB,
+            ..Default::default()
+        };
+        let be = Arc::new(LimBe(
+            st,
+            Standalone::new(cfg),
+            Default::default(),
+            Default::default(),
+        ));
         for i in 0..4 {
-            assert!(mk(&be, &format!("s{i}")).await.is_ok(), "{i}: 64 MiB each fits 300 MiB");
+            assert!(
+                mk(&be, &format!("s{i}")).await.is_ok(),
+                "{i}: 64 MiB each fits 300 MiB"
+            );
         }
         match mk(&be, "s4").await {
-            Err(LocalErr::Rt(RtError::Rejected(m))) => assert!(m.contains("capacity"), "rejected for capacity, not count: {m}"),
+            Err(LocalErr::Rt(RtError::Rejected(m))) => assert!(
+                m.contains("capacity"),
+                "rejected for capacity, not count: {m}"
+            ),
             o => panic!("expected capacity rejection, got ok={}", o.is_ok()),
         }
         let (_s, be) = lim(1);
@@ -748,8 +1216,19 @@ mod tests {
         let (_s, be) = lim(5);
         *be.2.lock().unwrap() = Some("corrupt".into());
         assert!(rejected(&mk(&be, "a").await));
-        assert!(matches!(run_local(be.clone(), RpcOp::List {}).await, Ok(RpcOk::List { .. })));
-        assert!(run_local(be.clone(), RpcOp::Remove { id: "id-l-x".into(), purge_work: true }).await.is_ok());
+        assert!(matches!(
+            run_local(be.clone(), RpcOp::List {}).await,
+            Ok(RpcOk::List { .. })
+        ));
+        assert!(run_local(
+            be.clone(),
+            RpcOp::Remove {
+                id: "id-l-x".into(),
+                purge_work: true
+            }
+        )
+        .await
+        .is_ok());
         *be.2.lock().unwrap() = None;
         for n in ["", "l-", "A b"] {
             assert!(rejected(&mk(&be, n).await), "{n:?}");
@@ -761,26 +1240,62 @@ mod tests {
     async fn server_view_of_capacity_excludes_local_sandboxes_and_returns_them_on_remove() {
         use crate::standalone::advertised;
         let (s, be) = lim(4);
-        let total = NodeCapacity { cpus: 8.0, memory_bytes: 1024 * MIB, disk_bytes: 100 * 256 * MIB, ram_used_pct: None };
+        let total = NodeCapacity {
+            cpus: 8.0,
+            memory_bytes: 1024 * MIB,
+            disk_bytes: 100 * 256 * MIB,
+            ram_used_pct: None,
+        };
         *s.1.lock().unwrap() = Some(total.clone());
         let local = be.rt(Owner::Local);
-        assert_eq!(advertised(total.clone(), be.1.used(&*local).await.unwrap()), total, "nothing local yet");
+        assert_eq!(
+            advertised(total.clone(), be.1.used(&*local).await.unwrap()),
+            total,
+            "nothing local yet"
+        );
         assert!(mk(&be, "a").await.is_ok());
         let v = advertised(total.clone(), be.1.used(&*local).await.unwrap());
-        assert_eq!((v.cpus, v.memory_bytes, v.disk_bytes), (7.0, 960 * MIB, 99 * 256 * MIB));
-        assert_eq!(local.capacity().await.unwrap(), total, "owner Local still sees the real total");
+        assert_eq!(
+            (v.cpus, v.memory_bytes, v.disk_bytes),
+            (7.0, 960 * MIB, 99 * 256 * MIB)
+        );
+        assert_eq!(
+            local.capacity().await.unwrap(),
+            total,
+            "owner Local still sees the real total"
+        );
         // an in-flight reservation is charged too
         let r = be.1.reserve(&*local, &sp("b", "alpine", 64)).await.unwrap();
-        assert_eq!(advertised(total.clone(), be.1.used(&*local).await.unwrap()).memory_bytes, 896 * MIB);
+        assert_eq!(
+            advertised(total.clone(), be.1.used(&*local).await.unwrap()).memory_bytes,
+            896 * MIB
+        );
         drop(r);
         s.0.lock().unwrap().clear();
         be.1.resync(&*local).await;
-        assert_eq!(advertised(total.clone(), be.1.used(&*local).await.unwrap()), total, "removed -> given back");
+        assert_eq!(
+            advertised(total.clone(), be.1.used(&*local).await.unwrap()),
+            total,
+            "removed -> given back"
+        );
     }
 
     #[test]
     fn advertised_never_goes_negative() {
-        let t = NodeCapacity { cpus: 1.0, memory_bytes: 10, disk_bytes: 10, ram_used_pct: None };
-        assert_eq!(crate::standalone::advertised(t, (5.0, 99, 99)), NodeCapacity { cpus: 0.0, memory_bytes: 0, disk_bytes: 0, ram_used_pct: None });
+        let t = NodeCapacity {
+            cpus: 1.0,
+            memory_bytes: 10,
+            disk_bytes: 10,
+            ram_used_pct: None,
+        };
+        assert_eq!(
+            crate::standalone::advertised(t, (5.0, 99, 99)),
+            NodeCapacity {
+                cpus: 0.0,
+                memory_bytes: 0,
+                disk_bytes: 0,
+                ram_used_pct: None
+            }
+        );
     }
 }

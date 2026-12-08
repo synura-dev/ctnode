@@ -14,13 +14,19 @@ pub fn valid_host(h: &str) -> bool {
         None => (h, None),
     };
     !name.is_empty()
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
         && port.is_none_or(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Host dùng để dựng URL; không hợp lệ => `ctcache:<port>`.
 pub fn effective_host(host: &str, port: u16) -> String {
-    if valid_host(host) { host.to_string() } else { format!("ctcache:{port}") }
+    if valid_host(host) {
+        host.to_string()
+    } else {
+        format!("ctcache:{port}")
+    }
 }
 
 /// Thay mọi `<pat>` (ngay sau dấu `"`) bằng `to`, trên byte, không parse JSON. Trả None nếu không thay gì.
@@ -104,7 +110,10 @@ pub fn pypi_html(html: &str, host: &str, port: u16) -> (String, HashMap<String, 
         if let Some(r) = val.strip_prefix(pyf.as_str()) {
             let (path, frag) = r.split_once('#').unwrap_or((r, ""));
             if let Some(s) = frag.strip_prefix("sha256=").filter(|s| is_sha256_hex(s)) {
-                map.insert(pct_decode(path.rsplit('/').next().unwrap_or("")), s.to_ascii_lowercase());
+                map.insert(
+                    pct_decode(path.rsplit('/').next().unwrap_or("")),
+                    s.to_ascii_lowercase(),
+                );
             }
             out.push_str(&format!("http://{h}/pypi/files/{r}"));
         } else {
@@ -124,13 +133,19 @@ pub fn pypi_json(body: &[u8], host: &str, port: u16) -> Option<(Vec<u8>, HashMap
     let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
     let mut map = HashMap::new();
     for f in v.get_mut("files")?.as_array_mut()? {
-        let Some(rest) = f.get("url").and_then(|u| u.as_str()).and_then(|s| s.strip_prefix(pyf.as_str())).map(String::from)
+        let Some(rest) = f
+            .get("url")
+            .and_then(|u| u.as_str())
+            .and_then(|s| s.strip_prefix(pyf.as_str()))
+            .map(String::from)
         else {
             continue; // url ngoài allowlist: giữ nguyên, không tin hash
         };
         if let (Some(name), Some(s)) = (
             f.get("filename").and_then(|x| x.as_str()),
-            f.get("hashes").and_then(|x| x.get("sha256")).and_then(|x| x.as_str()),
+            f.get("hashes")
+                .and_then(|x| x.get("sha256"))
+                .and_then(|x| x.as_str()),
         ) {
             if is_sha256_hex(s) {
                 map.insert(name.to_string(), s.to_ascii_lowercase());
@@ -145,7 +160,10 @@ pub fn crates_config(body: &[u8], host: &str, port: u16) -> Option<Vec<u8>> {
     let to = format!("http://{}/crates/dl", effective_host(host, port));
     replace_quoted_prefix(
         body,
-        &[b"https://static.crates.io/crates", br"https:\/\/static.crates.io\/crates"],
+        &[
+            b"https://static.crates.io/crates",
+            br"https:\/\/static.crates.io\/crates",
+        ],
         to.as_bytes(),
     )
 }
@@ -160,7 +178,20 @@ mod tests {
         assert!(valid_host("ctcache:3129"));
         assert!(valid_host("10.0.0.1:80"));
         assert!(valid_host("a-b.c"));
-        for bad in ["", "A.com", "a b", "a/b", "a@b", "a:", "a:123456", "a:1x", "a\r\nX: y", "evil.com/x", "a:1:2", "[::1]:80"] {
+        for bad in [
+            "",
+            "A.com",
+            "a b",
+            "a/b",
+            "a@b",
+            "a:",
+            "a:123456",
+            "a:1x",
+            "a\r\nX: y",
+            "evil.com/x",
+            "a:1:2",
+            "[::1]:80",
+        ] {
             assert!(!valid_host(bad), "{bad}");
         }
         assert_eq!(effective_host("ctcache:3129", 1), "ctcache:3129");
@@ -179,23 +210,41 @@ mod tests {
             "1.0.5":"junk"}});
         let out = npm_packument(doc.to_string().as_bytes(), "ctcache:3129", 3129).unwrap();
         let v: Value = serde_json::from_slice(&out).unwrap();
-        let t = |k: &str| v["versions"][k]["dist"]["tarball"].as_str().map(String::from);
-        assert_eq!(t("1.0.0").unwrap(), "http://ctcache:3129/npm/x/-/x-1.0.0.tgz");
-        assert_eq!(t("1.0.1").unwrap(), "http://ctcache:3129/npm/@s/p/-/p-1.0.1.tgz");
+        let t = |k: &str| {
+            v["versions"][k]["dist"]["tarball"]
+                .as_str()
+                .map(String::from)
+        };
+        assert_eq!(
+            t("1.0.0").unwrap(),
+            "http://ctcache:3129/npm/x/-/x-1.0.0.tgz"
+        );
+        assert_eq!(
+            t("1.0.1").unwrap(),
+            "http://ctcache:3129/npm/@s/p/-/p-1.0.1.tgz"
+        );
         assert_eq!(t("1.0.2").unwrap(), "https://evil.com/x.tgz");
-        assert_eq!(t("1.0.3").unwrap(), "https://registry.npmjs.org.evil.com/x.tgz");
+        assert_eq!(
+            t("1.0.3").unwrap(),
+            "https://registry.npmjs.org.evil.com/x.tgz"
+        );
         assert_eq!(v["versions"]["1.0.0"]["dist"]["integrity"], "sha512-q");
         assert!(npm_packument(b"not json", "h", 1).is_none());
         // host xấu => ctcache:<port>
         let o2 = npm_packument(doc.to_string().as_bytes(), "a b\r\n", 4000).unwrap();
-        assert!(String::from_utf8(o2).unwrap().contains("http://ctcache:4000/npm/x/-/x-1.0.0.tgz"));
+        assert!(String::from_utf8(o2)
+            .unwrap()
+            .contains("http://ctcache:4000/npm/x/-/x-1.0.0.tgz"));
     }
 
     #[test]
     fn npm_byte_level_escaped_and_lookalikes() {
         let body = br#"{"a":"https:\/\/registry.npmjs.org\/x\/-\/x-1.tgz","b":"https://registry.npmjs.org/y.tgz","c":"https://registry.npmjs.org.evil.com/z","d":"https://evil.com/https://registry.npmjs.org/q","e":"see https://registry.npmjs.org/w"}"#;
         let out = String::from_utf8(npm_packument(body, "h:1", 1).unwrap()).unwrap();
-        assert!(out.contains(r#""a":"http://h:1/npm/x\/-\/x-1.tgz""#), "{out}");
+        assert!(
+            out.contains(r#""a":"http://h:1/npm/x\/-\/x-1.tgz""#),
+            "{out}"
+        );
         assert!(out.contains(r#""b":"http://h:1/npm/y.tgz""#));
         assert!(out.contains(r#""c":"https://registry.npmjs.org.evil.com/z""#));
         assert!(out.contains(r#""d":"https://evil.com/https://registry.npmjs.org/q""#));
@@ -218,7 +267,10 @@ mod tests {
             "1.0.0":{"name":"x","version":"1.0.0","dist":{"tarball":"https://registry.npmjs.org/x/-/x-1.0.0.tgz","shasum":"ab"}}}});
         let out = npm_packument(doc.to_string().as_bytes(), "h.local:1", 1).unwrap();
         let v: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["versions"]["1.0.0"]["dist"]["tarball"], "http://h.local:1/npm/x/-/x-1.0.0.tgz");
+        assert_eq!(
+            v["versions"]["1.0.0"]["dist"]["tarball"],
+            "http://h.local:1/npm/x/-/x-1.0.0.tgz"
+        );
         assert_eq!(v["dist-tags"]["latest"], "1.0.0");
     }
 
@@ -233,7 +285,9 @@ mod tests {
              <a href=\"https://files.pythonhosted.org/packages/unterminated"
         );
         let (out, map) = pypi_html(&html, "ctcache:3129", 3129);
-        assert!(out.contains(&format!("href=\"http://ctcache:3129/pypi/files/packages/ab/cd/ef/foo-1.0.tar.gz#sha256={h64}\"")));
+        assert!(out.contains(&format!(
+            "href=\"http://ctcache:3129/pypi/files/packages/ab/cd/ef/foo-1.0.tar.gz#sha256={h64}\""
+        )));
         assert!(out.contains("http://ctcache:3129/pypi/files/packages/ab/cd/ef/nohash-1.whl\""));
         assert!(out.contains("https://evil.com/packages/x/bar-1.tar.gz"));
         assert!(out.contains("https://files.pythonhosted.org.evil.com/x/y.whl"));
@@ -241,7 +295,11 @@ mod tests {
         assert!(!map.contains_key("nohash-1.whl"));
         assert!(!map.contains_key("bar-1.tar.gz"));
         assert!(!map.contains_key("y.whl"));
-        let (o2, _) = pypi_html("<a href=\"https://files.pythonhosted.org/packages/a/b.whl\">", "bad host", 77);
+        let (o2, _) = pypi_html(
+            "<a href=\"https://files.pythonhosted.org/packages/a/b.whl\">",
+            "bad host",
+            77,
+        );
         assert!(o2.contains("http://ctcache:77/pypi/files/packages/a/b.whl"));
     }
 
@@ -255,9 +313,15 @@ mod tests {
             {"filename":"foo-4.whl"}, 7]});
         let (out, map) = pypi_json(doc.to_string().as_bytes(), "ctcache:3129", 3129).unwrap();
         let v: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["files"][0]["url"], "http://ctcache:3129/pypi/files/packages/a/b/c/foo-1.whl");
+        assert_eq!(
+            v["files"][0]["url"],
+            "http://ctcache:3129/pypi/files/packages/a/b/c/foo-1.whl"
+        );
         assert_eq!(v["files"][1]["url"], "https://evil.com/foo-2.whl");
-        assert_eq!(v["files"][2]["url"], "http://ctcache:3129/pypi/files/packages/a/b/c/foo-3.whl");
+        assert_eq!(
+            v["files"][2]["url"],
+            "http://ctcache:3129/pypi/files/packages/a/b/c/foo-3.whl"
+        );
         assert_eq!(v["meta"]["api-version"], "1.0");
         assert_eq!(map.get("foo-1.whl"), Some(&h));
         assert!(!map.contains_key("foo-2.whl")); // url ngoài allowlist: không tin hash
@@ -273,7 +337,9 @@ mod tests {
         assert_eq!(v["dl"], "http://ctcache:3129/crates/dl");
         assert_eq!(v["api"], "https://crates.io");
         let o2 = crates_config(doc.to_string().as_bytes(), "x y", 9).unwrap();
-        assert!(String::from_utf8(o2).unwrap().contains("http://ctcache:9/crates/dl"));
+        assert!(String::from_utf8(o2)
+            .unwrap()
+            .contains("http://ctcache:9/crates/dl"));
         assert!(crates_config(b"[]", "h", 1).is_none());
         assert!(crates_config(b"zz", "h", 1).is_none());
     }

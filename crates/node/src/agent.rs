@@ -1,27 +1,34 @@
 //! Node agent: WS client (two-way auth), RPC dispatch onto a `Runtime`, monitor + egress wiring.
 use crate::egress::proxy::{self, ProxyCfg};
+use crate::egress::proxy::{SystemResolver, TcpConnector};
 use crate::join::NodeCreds;
 use crate::local::LocalPodman;
 use crate::monitor::{self, LimitStore, MonitorCfg, WorkMeter};
+use crate::pkgcache::{
+    metrics::Metrics, serve_bound, server::ServerCfg, store::Store, upstream::UpstreamCfg,
+};
 use crate::pty_table::{PtyBackend, PtyTable};
-use crate::egress::proxy::{SystemResolver, TcpConnector};
-use crate::pkgcache::{metrics::Metrics, server::ServerCfg, store::Store, upstream::UpstreamCfg, serve_bound};
 use crate::recipe::NodeRecipe;
 use crate::spec::{aptroot_cfg_dir, aptroot_cfg_files, pkgcache_cfg_dir, pkgcache_cfg_files};
 use crate::wire::{self, Applier, CmdApplier, Egress, SandboxTable};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ctcommon::proto::{decode, encode, node_proof_msg, normalize_server_url, NodeEvent, NodeMsg, ProtoError, RpcOk, RpcOp, ServerMsg, MAX_FRAME, PROTO_VERSION};
+use ctcommon::proto::{
+    decode, encode, node_proof_msg, normalize_server_url, NodeEvent, NodeMsg, ProtoError, RpcOk,
+    RpcOp, ServerMsg, MAX_FRAME, PROTO_VERSION,
+};
 use ctcommon::{EgressPolicy, NodeCapacity, RtError, Runtime};
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use std::path::PathBuf;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig, Message};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, protocol::WebSocketConfig, Message,
+};
 
 pub struct AgentCfg {
     pub creds: NodeCreds,
@@ -48,44 +55,100 @@ pub struct AgentCfg {
 
 pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {
     Ok(match op {
-        RpcOp::Create { spec } => RpcOk::Id { id: rt.create(&spec).await? },
+        RpcOp::Create { spec } => RpcOk::Id {
+            id: rt.create(&spec).await?,
+        },
         RpcOp::Start { id } => unit(rt.start(&id).await)?,
         RpcOp::Stop { id, timeout_secs } => unit(rt.stop(&id, timeout_secs).await)?,
         RpcOp::Pause { id } => unit(rt.pause(&id).await)?,
         RpcOp::Unpause { id } => unit(rt.unpause(&id).await)?,
         RpcOp::Restart { id } => unit(rt.restart(&id).await)?,
         RpcOp::Remove { id, purge_work } => unit(rt.remove(&id, purge_work).await)?,
-        RpcOp::Find { key } => RpcOk::MaybeId { id: rt.find(&key).await? },
-        RpcOp::List {} => RpcOk::List { items: rt.list().await? },
-        RpcOp::Inspect { id } => RpcOk::Info { info: rt.inspect(&id).await? },
-        RpcOp::Logs { id, tail } => RpcOk::Bytes { data: rt.logs(&id, tail).await? },
-        RpcOp::Stats { id } => RpcOk::Json { v: rt.stats(&id).await? },
-        RpcOp::DiskUsed { id } => RpcOk::Disk { bytes: rt.disk_used(&id).await? },
-        RpcOp::Exec { id, req } => RpcOk::Exec { out: rt.exec(&id, req).await? },
+        RpcOp::Find { key } => RpcOk::MaybeId {
+            id: rt.find(&key).await?,
+        },
+        RpcOp::List {} => RpcOk::List {
+            items: rt.list().await?,
+        },
+        RpcOp::Inspect { id } => RpcOk::Info {
+            info: rt.inspect(&id).await?,
+        },
+        RpcOp::Logs { id, tail } => RpcOk::Bytes {
+            data: rt.logs(&id, tail).await?,
+        },
+        RpcOp::Stats { id } => RpcOk::Json {
+            v: rt.stats(&id).await?,
+        },
+        RpcOp::DiskUsed { id } => RpcOk::Disk {
+            bytes: rt.disk_used(&id).await?,
+        },
+        RpcOp::Exec { id, req } => RpcOk::Exec {
+            out: rt.exec(&id, req).await?,
+        },
         RpcOp::ArchivePut { id, dir, tar_b64 } => {
-            let tar = STANDARD.decode(tar_b64.as_bytes()).map_err(|_| RtError::Rejected("bad base64".into()))?;
+            let tar = STANDARD
+                .decode(tar_b64.as_bytes())
+                .map_err(|_| RtError::Rejected("bad base64".into()))?;
             unit(rt.archive_put(&id, &dir, tar).await)?
         }
-        RpcOp::Capacity {} => RpcOk::Capacity { cap: rt.capacity().await? },
+        RpcOp::Capacity {} => RpcOk::Capacity {
+            cap: rt.capacity().await?,
+        },
         // answered by `Hooks::local` (needs the node-side cache handle), never by the runtime
-        RpcOp::PkgCacheStats {} | RpcOp::PkgCacheSet { .. } => return Err(RtError::Rejected("unsupported_op".into())),
+        RpcOp::PkgCacheStats {} | RpcOp::PkgCacheSet { .. } => {
+            return Err(RtError::Rejected("unsupported_op".into()))
+        }
         RpcOp::XferPutOpen { xfer, max } => unit(rt.xfer_put_open(&xfer, max).await)?,
-        RpcOp::XferPutChunk { xfer, seq, data_b64 } => {
-            let data = STANDARD.decode(data_b64.as_bytes()).map_err(|_| RtError::Rejected("bad base64".into()))?;
+        RpcOp::XferPutChunk {
+            xfer,
+            seq,
+            data_b64,
+        } => {
+            let data = STANDARD
+                .decode(data_b64.as_bytes())
+                .map_err(|_| RtError::Rejected("bad base64".into()))?;
             unit(rt.xfer_put_chunk(&xfer, seq, data).await)?
         }
-        RpcOp::XferPutCommit { id, xfer, path, archive, unpacked_max } => {
-            let (bytes, unpacked) = rt.xfer_put_commit(&id, &xfer, &path, archive, unpacked_max).await?;
+        RpcOp::XferPutCommit {
+            id,
+            xfer,
+            path,
+            archive,
+            unpacked_max,
+        } => {
+            let (bytes, unpacked) = rt
+                .xfer_put_commit(&id, &xfer, &path, archive, unpacked_max)
+                .await?;
             RpcOk::XferDone { bytes, unpacked }
         }
-        RpcOp::XferGetOpen { id, xfer, path, archive, max } => RpcOk::XferSize { bytes: rt.xfer_get_open(&id, &xfer, &path, archive, max).await? },
-        RpcOp::XferGetRead { xfer, offset, len } => RpcOk::Bytes { data: rt.xfer_get_read(&xfer, offset, len).await? },
+        RpcOp::XferGetOpen {
+            id,
+            xfer,
+            path,
+            archive,
+            max,
+        } => RpcOk::XferSize {
+            bytes: rt.xfer_get_open(&id, &xfer, &path, archive, max).await?,
+        },
+        RpcOp::XferGetRead { xfer, offset, len } => RpcOk::Bytes {
+            data: rt.xfer_get_read(&xfer, offset, len).await?,
+        },
         RpcOp::XferClose { xfer } => unit(rt.xfer_close(&xfer).await)?,
-        RpcOp::DataSnapshot { id, vol, url, max, pause } => {
+        RpcOp::DataSnapshot {
+            id,
+            vol,
+            url,
+            max,
+            pause,
+        } => {
             let (bytes, sha256) = rt.data_snapshot(&id, &vol, &url, max, pause).await?;
             RpcOk::SnapDone { bytes, sha256 }
         }
-        RpcOp::DataRestore { vol, url, unpacked_max } => {
+        RpcOp::DataRestore {
+            vol,
+            url,
+            unpacked_max,
+        } => {
             let (bytes, sha256) = rt.data_restore(&vol, &url, unpacked_max).await?;
             RpcOk::SnapDone { bytes, sha256 }
         }
@@ -163,7 +226,10 @@ pub struct Backoff {
 }
 impl Default for Backoff {
     fn default() -> Self {
-        Self { min: Duration::from_secs(1), max: Duration::from_secs(60) }
+        Self {
+            min: Duration::from_secs(1),
+            max: Duration::from_secs(60),
+        }
     }
 }
 
@@ -171,20 +237,38 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// Constant-time check of the server's HMAC proof. `server_url` = normalized `creds.server` (the identity), not the `--dial` URL.
-pub fn verify_proof(secret: &str, server_url: &str, node_id: &str, nonce: &str, proof_hex: &str) -> bool {
-    let Some(want) = hex_decode(proof_hex) else { return false };
-    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()) else { return false };
+pub fn verify_proof(
+    secret: &str,
+    server_url: &str,
+    node_id: &str,
+    nonce: &str,
+    proof_hex: &str,
+) -> bool {
+    let Some(want) = hex_decode(proof_hex) else {
+        return false;
+    };
+    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
     mac.update(node_proof_msg(server_url, node_id, nonce).as_bytes());
     mac.verify_slice(&want).is_ok()
 }
 
 fn ws_url(server: &url::Url) -> Result<String> {
     let mut u = server.clone();
-    u.set_scheme(if matches!(server.scheme(), "https" | "wss") { "wss" } else { "ws" }).map_err(|_| anyhow!("scheme"))?;
+    u.set_scheme(if matches!(server.scheme(), "https" | "wss") {
+        "wss"
+    } else {
+        "ws"
+    })
+    .map_err(|_| anyhow!("scheme"))?;
     let p = format!("{}/ws", u.path().trim_end_matches('/'));
     u.set_path(&p);
     Ok(u.to_string())
@@ -210,14 +294,25 @@ fn wire_text(m: &NodeMsg) -> Option<String> {
         Ok(s) => Some(s),
         Err(e) => {
             // never send > MAX_FRAME: answer with a small error instead
-            let NodeMsg::Resp { id, .. } = m else { return None };
-            let msg = if matches!(e, ProtoError::TooLarge { .. }) { "response too large" } else { "response not encodable" };
-            encode(&NodeMsg::Resp { id: *id, result: Err(RtError::Other(msg.into())) }).ok()
+            let NodeMsg::Resp { id, .. } = m else {
+                return None;
+            };
+            let msg = if matches!(e, ProtoError::TooLarge { .. }) {
+                "response too large"
+            } else {
+                "response not encodable"
+            };
+            encode(&NodeMsg::Resp {
+                id: *id,
+                result: Err(RtError::Other(msg.into())),
+            })
+            .ok()
         }
     }
 }
 
-type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn send_msg(ws: &mut Ws, m: &NodeMsg) -> Result<()> {
     if let Some(s) = wire_text(m) {
@@ -229,22 +324,67 @@ async fn send_msg(ws: &mut Ws, m: &NodeMsg) -> Result<()> {
 /// One connection: connect, authenticate both ways, serve RPC until the socket closes.
 /// At most `MAX_INFLIGHT` requests are read ahead: the read loop owns a permit BEFORE it spawns.
 /// Returns Ok(true) if the session authenticated (used to reset the backoff).
-pub async fn session(creds: &NodeCreds, rt: Arc<dyn Runtime>, hooks: Arc<dyn Hooks>, outbox: &Outbox) -> Result<bool> {
+pub async fn session(
+    creds: &NodeCreds,
+    rt: Arc<dyn Runtime>,
+    hooks: Arc<dyn Hooks>,
+    outbox: &Outbox,
+) -> Result<bool> {
     session_with(creds, rt, hooks, outbox, None, None).await
 }
 
 /// `pty`: when set, the node advertises "pty1" and serves PTY sessions; all die with this connection.
-pub async fn session_with(creds: &NodeCreds, rt: Arc<dyn Runtime>, hooks: Arc<dyn Hooks>, outbox: &Outbox, pty: Option<Arc<dyn PtyBackend>>, dial: Option<&url::Url>) -> Result<bool> {
+pub async fn session_with(
+    creds: &NodeCreds,
+    rt: Arc<dyn Runtime>,
+    hooks: Arc<dyn Hooks>,
+    outbox: &Outbox,
+    pty: Option<Arc<dyn PtyBackend>>,
+    dial: Option<&url::Url>,
+) -> Result<bool> {
     let (connect, server_norm) = dial_target(&creds.server, dial)?;
     let mut req = connect.into_client_request()?;
-    req.headers_mut().insert("Authorization", format!("Bearer {}", creds.node_token).parse()?);
-    let cfg = WebSocketConfig::default().max_message_size(Some(MAX_FRAME)).max_frame_size(Some(MAX_FRAME));
-    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async_with_config(req, Some(cfg), false))
-        .await
-        .context("ws connect timeout")??;
-    let nonce: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
-    let cap = rt.capacity().await.unwrap_or(NodeCapacity { cpus: 0.0, memory_bytes: 0, disk_bytes: 0, ram_used_pct: None });
-    let hello = NodeMsg::Hello { node_id: creds.node_id.clone(), version: PROTO_VERSION, nonce: nonce.clone(), capacity: cap, features: { let mut f = if pty.is_some() { vec!["pty1".to_string()] } else { vec![] }; for tag in hooks.features() { if !f.contains(&tag) { f.push(tag); } } f } };
+    req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", creds.node_token).parse()?,
+    );
+    let cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
+    let (mut ws, _) = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio_tungstenite::connect_async_with_config(req, Some(cfg), false),
+    )
+    .await
+    .context("ws connect timeout")??;
+    let nonce: String = (0..16)
+        .map(|_| format!("{:02x}", rand::random::<u8>()))
+        .collect();
+    let cap = rt.capacity().await.unwrap_or(NodeCapacity {
+        cpus: 0.0,
+        memory_bytes: 0,
+        disk_bytes: 0,
+        ram_used_pct: None,
+    });
+    let hello = NodeMsg::Hello {
+        node_id: creds.node_id.clone(),
+        version: PROTO_VERSION,
+        nonce: nonce.clone(),
+        capacity: cap,
+        features: {
+            let mut f = if pty.is_some() {
+                vec!["pty1".to_string()]
+            } else {
+                vec![]
+            };
+            for tag in hooks.features() {
+                if !f.contains(&tag) {
+                    f.push(tag);
+                }
+            }
+            f
+        },
+    };
     send_msg(&mut ws, &hello).await?;
     // server proof (constant-time) before anything else is accepted
     let proof = tokio::time::timeout(Duration::from_secs(15), async {
@@ -353,14 +493,37 @@ pub fn session_idle(inflight: usize, queued_replies: usize, ptys: usize) -> bool
 }
 
 /// Reconnects forever with exponential backoff (reset after an authenticated session).
-pub async fn run_loop(creds: NodeCreds, rt: Arc<dyn Runtime>, hooks: Arc<dyn Hooks>, outbox: Outbox, bo: Backoff) {
+pub async fn run_loop(
+    creds: NodeCreds,
+    rt: Arc<dyn Runtime>,
+    hooks: Arc<dyn Hooks>,
+    outbox: Outbox,
+    bo: Backoff,
+) {
     run_loop_with(creds, rt, hooks, outbox, bo, None, None).await
 }
 
-pub async fn run_loop_with(creds: NodeCreds, rt: Arc<dyn Runtime>, hooks: Arc<dyn Hooks>, outbox: Outbox, bo: Backoff, pty: Option<Arc<dyn PtyBackend>>, dial: Option<url::Url>) {
+pub async fn run_loop_with(
+    creds: NodeCreds,
+    rt: Arc<dyn Runtime>,
+    hooks: Arc<dyn Hooks>,
+    outbox: Outbox,
+    bo: Backoff,
+    pty: Option<Arc<dyn PtyBackend>>,
+    dial: Option<url::Url>,
+) {
     let mut delay = bo.min;
     loop {
-        match session_with(&creds, rt.clone(), hooks.clone(), &outbox, pty.clone(), dial.as_ref()).await {
+        match session_with(
+            &creds,
+            rt.clone(),
+            hooks.clone(),
+            &outbox,
+            pty.clone(),
+            dial.as_ref(),
+        )
+        .await
+        {
             Ok(_) => delay = bo.min,
             Err(e) => tracing::warn!("session ended: {e:#}"),
         }
@@ -385,7 +548,9 @@ pub(crate) fn with_recipe(mut lp: LocalPodman, recipe: &NodeRecipe) -> Arc<Local
 /// feature ready (`disk-hard` in the next Hello, forced by `changed`) and re-apply the cap to existing containers that have no
 /// confirmed record. Until then (or if a re-apply fails) those keys stay under the soft monitor.
 pub(crate) fn start_disk_quota(lp: Arc<LocalPodman>, changed: Arc<tokio::sync::Notify>) {
-    let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&lp.recipe.disk_quota) else { return };
+    let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&lp.recipe.disk_quota) else {
+        return;
+    };
     tokio::spawn(async move {
         loop {
             match dq.ping().await {
@@ -451,7 +616,11 @@ impl Hooks for NodeHooks {
     }
     async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
         match (op, &res) {
-            (RpcOp::Create { spec }, Ok(_)) => self.limits.set(&spec.key, spec.disk_bytes, spec.egress == EgressPolicy::ProxyAllowlist),
+            (RpcOp::Create { spec }, Ok(_)) => self.limits.set(
+                &spec.key,
+                spec.disk_bytes,
+                spec.egress == EgressPolicy::ProxyAllowlist,
+            ),
             (RpcOp::Remove { .. }, Ok(_)) => {
                 let listed = match &self.rt {
                     Some(rt) => rt.list().await,
@@ -475,7 +644,10 @@ impl Hooks for NodeHooks {
 
 /// Startup egress: state from container labels first, then ONE apply; on failure nothing was applied.
 pub async fn bring_up(egress: &Egress, lp: &LocalPodman) -> Result<Vec<wire::Found>> {
-    egress.rebuild(lp).await.context("egress state rebuild/apply")
+    egress
+        .rebuild(lp)
+        .await
+        .context("egress state rebuild/apply")
 }
 
 /// Running package cache: bound address, its store/metrics, and the listener task.
@@ -526,14 +698,20 @@ pub fn write_aptroot_cfg(recipe: &NodeRecipe) {
 }
 
 /// Starts the package cache if enabled. None when disabled, or on a setup/bind error (the cache is optional).
-pub async fn start_pkgcache(recipe: &NodeRecipe, table: Arc<SandboxTable>, host_public: Arc<RwLock<Vec<std::net::IpAddr>>>) -> Option<PkgCacheHandle> {
+pub async fn start_pkgcache(
+    recipe: &NodeRecipe,
+    table: Arc<SandboxTable>,
+    host_public: Arc<RwLock<Vec<std::net::IpAddr>>>,
+) -> Option<PkgCacheHandle> {
     let pk = recipe.pkg_cache.clone();
     write_aptroot_cfg(recipe);
     if !pk.enabled {
         return None;
     }
     let res: Result<PkgCacheHandle> = async {
-        let store = Arc::new(Store::open(std::path::Path::new(&pk.dir), pk.clone()).context("pkgcache store")?);
+        let store = Arc::new(
+            Store::open(std::path::Path::new(&pk.dir), pk.clone()).context("pkgcache store")?,
+        );
         // exactly the dir spec.rs mounts at /etc/ctcache (sibling of pkg_cache.dir; default dir = <state>/pkgcache)
         let cfgdir = pkgcache_cfg_dir(recipe);
         use std::os::unix::fs::PermissionsExt;
@@ -545,15 +723,24 @@ pub async fn start_pkgcache(recipe: &NodeRecipe, table: Arc<SandboxTable>, host_
         for (name, body) in pkgcache_cfg_files(pk.port) {
             let f = cfgdir.join(name);
             std::fs::write(&f, body)?;
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?; // umask 077 must not hide them
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?;
+            // umask 077 must not hide them
         }
         let mut up = UpstreamCfg::new(Arc::new(SystemResolver), Arc::new(TcpConnector));
         up.host_public = host_public;
         let metrics = Arc::new(Metrics::default());
         let scfg = ServerCfg::new(std::net::SocketAddr::from(([0, 0, 0, 0], pk.port)), pk);
         let enabled = scfg.enabled.clone();
-        let (addr, serve) = serve_bound(scfg, store.clone(), table, Arc::new(up), metrics.clone()).await.context("pkgcache bind")?;
-        Ok(PkgCacheHandle { enabled, addr, store, metrics, serve })
+        let (addr, serve) = serve_bound(scfg, store.clone(), table, Arc::new(up), metrics.clone())
+            .await
+            .context("pkgcache bind")?;
+        Ok(PkgCacheHandle {
+            enabled,
+            addr,
+            store,
+            metrics,
+            serve,
+        })
     }
     .await;
     match res {
@@ -567,7 +754,11 @@ pub async fn start_pkgcache(recipe: &NodeRecipe, table: Arc<SandboxTable>, host_
 
 /// Hello tag: only when the cache is actually running.
 pub fn pkgcache_features(h: Option<&PkgCacheHandle>) -> Vec<String> {
-    if h.is_some() { vec!["pkgcache1".into()] } else { vec![] }
+    if h.is_some() {
+        vec!["pkgcache1".into()]
+    } else {
+        vec![]
+    }
 }
 
 /// PkgCacheStats/PkgCacheSet; None when the cache is not running (or the op is not a cache op).
@@ -578,7 +769,9 @@ pub fn local_pkgcache(h: Option<&PkgCacheHandle>, op: &RpcOp) -> Option<Result<R
             h.set_enabled(*enabled);
             Some(Ok(RpcOk::Unit {}))
         }
-        (RpcOp::PkgCacheStats {} | RpcOp::PkgCacheSet { .. }, None) => Some(Err(RtError::Rejected("pkgcache_off".into()))),
+        (RpcOp::PkgCacheStats {} | RpcOp::PkgCacheSet { .. }, None) => {
+            Some(Err(RtError::Rejected("pkgcache_off".into())))
+        }
         _ => None,
     }
 }
@@ -627,63 +820,210 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl Runtime for Fake {
-        async fn create(&self, _: &SandboxSpec) -> Result<String, RtError> { self.n("create"); Ok("c1".into()) }
-        async fn start(&self, _: &str) -> Result<(), RtError> { self.n("start"); Ok(()) }
-        async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> { self.n("stop"); Ok(()) }
-        async fn restart(&self, _: &str) -> Result<(), RtError> { self.n("restart"); Ok(()) }
-        async fn remove(&self, _: &str, _: bool) -> Result<(), RtError> { self.n("remove"); Ok(()) }
-        async fn find(&self, _: &str) -> Result<Option<String>, RtError> { self.n("find"); Ok(Some("c1".into())) }
-        async fn list(&self) -> Result<Vec<SandboxState>, RtError> { self.n("list"); Ok(vec![]) }
+        async fn create(&self, _: &SandboxSpec) -> Result<String, RtError> {
+            self.n("create");
+            Ok("c1".into())
+        }
+        async fn start(&self, _: &str) -> Result<(), RtError> {
+            self.n("start");
+            Ok(())
+        }
+        async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> {
+            self.n("stop");
+            Ok(())
+        }
+        async fn restart(&self, _: &str) -> Result<(), RtError> {
+            self.n("restart");
+            Ok(())
+        }
+        async fn remove(&self, _: &str, _: bool) -> Result<(), RtError> {
+            self.n("remove");
+            Ok(())
+        }
+        async fn find(&self, _: &str) -> Result<Option<String>, RtError> {
+            self.n("find");
+            Ok(Some("c1".into()))
+        }
+        async fn list(&self) -> Result<Vec<SandboxState>, RtError> {
+            self.n("list");
+            Ok(vec![])
+        }
         async fn inspect(&self, _: &str) -> Result<SandboxInfo, RtError> {
             self.n("inspect");
-            Ok(SandboxInfo { key: "k".into(), image: "i".into(), state: "running".into(), started_at: None, limits: serde_json::json!({}) })
+            Ok(SandboxInfo {
+                key: "k".into(),
+                image: "i".into(),
+                state: "running".into(),
+                started_at: None,
+                limits: serde_json::json!({}),
+            })
         }
-        async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> { self.n("logs"); Ok(b"x".to_vec()) }
-        async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> { self.n("stats"); Ok(serde_json::json!({"a":1})) }
-        async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> { self.n("disk"); Ok(Some(7)) }
+        async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> {
+            self.n("logs");
+            Ok(b"x".to_vec())
+        }
+        async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> {
+            self.n("stats");
+            Ok(serde_json::json!({"a":1}))
+        }
+        async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> {
+            self.n("disk");
+            Ok(Some(7))
+        }
         async fn exec(&self, _: &str, _: ExecReq) -> Result<ExecOut, RtError> {
             self.n("exec");
-            Ok(ExecOut { stdout: vec![1], stderr: vec![], exit_code: Some(0), truncated: false, timed_out: false })
+            Ok(ExecOut {
+                stdout: vec![1],
+                stderr: vec![],
+                exit_code: Some(0),
+                truncated: false,
+                timed_out: false,
+            })
         }
         async fn archive_put(&self, _: &str, _: &str, t: Vec<u8>) -> Result<(), RtError> {
             self.n("archive");
             assert_eq!(t, b"hi");
             Ok(())
         }
-        async fn capacity(&self) -> Result<NodeCapacity, RtError> { self.n("cap"); Ok(NodeCapacity { cpus: 1.0, memory_bytes: 2, disk_bytes: 3, ram_used_pct: None }) }
-        async fn xfer_put_open(&self, x: &str, m: u64) -> Result<(), RtError> { self.n("xput_open"); assert_eq!((x, m), ("a", 9)); Ok(()) }
-        async fn xfer_put_chunk(&self, _: &str, q: u32, d: Vec<u8>) -> Result<(), RtError> { self.n("xput_chunk"); assert_eq!((q, d.as_slice()), (2, &b"hi"[..])); Ok(()) }
-        async fn xfer_put_commit(&self, _: &str, _: &str, _: &str, ar: bool, _: u64) -> Result<(u64, u64), RtError> { self.n("xput_commit"); Ok((5, if ar { 6 } else { 0 })) }
-        async fn xfer_get_open(&self, _: &str, _: &str, _: &str, _: bool, _: u64) -> Result<u64, RtError> { self.n("xget_open"); Ok(4) }
-        async fn xfer_get_read(&self, _: &str, o: u64, l: u32) -> Result<Vec<u8>, RtError> { self.n("xget_read"); assert_eq!((o, l), (3, 4)); Ok(b"zz".to_vec()) }
-        async fn xfer_close(&self, _: &str) -> Result<(), RtError> { self.n("xclose"); Ok(()) }
+        async fn capacity(&self) -> Result<NodeCapacity, RtError> {
+            self.n("cap");
+            Ok(NodeCapacity {
+                cpus: 1.0,
+                memory_bytes: 2,
+                disk_bytes: 3,
+                ram_used_pct: None,
+            })
+        }
+        async fn xfer_put_open(&self, x: &str, m: u64) -> Result<(), RtError> {
+            self.n("xput_open");
+            assert_eq!((x, m), ("a", 9));
+            Ok(())
+        }
+        async fn xfer_put_chunk(&self, _: &str, q: u32, d: Vec<u8>) -> Result<(), RtError> {
+            self.n("xput_chunk");
+            assert_eq!((q, d.as_slice()), (2, &b"hi"[..]));
+            Ok(())
+        }
+        async fn xfer_put_commit(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            ar: bool,
+            _: u64,
+        ) -> Result<(u64, u64), RtError> {
+            self.n("xput_commit");
+            Ok((5, if ar { 6 } else { 0 }))
+        }
+        async fn xfer_get_open(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: u64,
+        ) -> Result<u64, RtError> {
+            self.n("xget_open");
+            Ok(4)
+        }
+        async fn xfer_get_read(&self, _: &str, o: u64, l: u32) -> Result<Vec<u8>, RtError> {
+            self.n("xget_read");
+            assert_eq!((o, l), (3, 4));
+            Ok(b"zz".to_vec())
+        }
+        async fn xfer_close(&self, _: &str) -> Result<(), RtError> {
+            self.n("xclose");
+            Ok(())
+        }
     }
 
     #[tokio::test]
     async fn dispatch_routes_xfer_ops() {
         let f = Fake(Default::default());
         let ops = vec![
-            (RpcOp::XferPutOpen { xfer: "a".into(), max: 9 }, RpcOk::Unit {}),
-            (RpcOp::XferPutChunk { xfer: "a".into(), seq: 2, data_b64: STANDARD.encode(b"hi") }, RpcOk::Unit {}),
-            (RpcOp::XferPutCommit { id: "i".into(), xfer: "a".into(), path: "/w".into(), archive: true, unpacked_max: 1 }, RpcOk::XferDone { bytes: 5, unpacked: 6 }),
-            (RpcOp::XferGetOpen { id: "i".into(), xfer: "a".into(), path: "/w".into(), archive: false, max: 1 }, RpcOk::XferSize { bytes: 4 }),
-            (RpcOp::XferGetRead { xfer: "a".into(), offset: 3, len: 4 }, RpcOk::Bytes { data: b"zz".to_vec() }),
+            (
+                RpcOp::XferPutOpen {
+                    xfer: "a".into(),
+                    max: 9,
+                },
+                RpcOk::Unit {},
+            ),
+            (
+                RpcOp::XferPutChunk {
+                    xfer: "a".into(),
+                    seq: 2,
+                    data_b64: STANDARD.encode(b"hi"),
+                },
+                RpcOk::Unit {},
+            ),
+            (
+                RpcOp::XferPutCommit {
+                    id: "i".into(),
+                    xfer: "a".into(),
+                    path: "/w".into(),
+                    archive: true,
+                    unpacked_max: 1,
+                },
+                RpcOk::XferDone {
+                    bytes: 5,
+                    unpacked: 6,
+                },
+            ),
+            (
+                RpcOp::XferGetOpen {
+                    id: "i".into(),
+                    xfer: "a".into(),
+                    path: "/w".into(),
+                    archive: false,
+                    max: 1,
+                },
+                RpcOk::XferSize { bytes: 4 },
+            ),
+            (
+                RpcOp::XferGetRead {
+                    xfer: "a".into(),
+                    offset: 3,
+                    len: 4,
+                },
+                RpcOk::Bytes {
+                    data: b"zz".to_vec(),
+                },
+            ),
             (RpcOp::XferClose { xfer: "a".into() }, RpcOk::Unit {}),
         ];
         for (op, want) in ops {
             assert_eq!(dispatch(&f, op.clone()).await.unwrap(), want, "{op:?}");
         }
         assert_eq!(f.0.lock().unwrap().len(), 6);
-        let bad = RpcOp::XferPutChunk { xfer: "a".into(), seq: 0, data_b64: "!!".into() };
+        let bad = RpcOp::XferPutChunk {
+            xfer: "a".into(),
+            seq: 0,
+            data_b64: "!!".into(),
+        };
         assert!(matches!(dispatch(&f, bad).await, Err(RtError::Rejected(_))));
     }
 
     #[tokio::test]
     async fn hello_features_xfer1_only_with_staging() {
         let d = tempfile::tempdir().unwrap();
-        let mk = |lp: LocalPodman| NodeHooks { lp: Arc::new(lp), rt: None, limits: Arc::new(LimitStore::open(d.path().join("l.json"))), pk: None, gv: Arc::new(RwLock::new(vec![])), gv_changed: Default::default(), roles: vec![], tier: ctcommon::NodeTier::Burst, topology: crate::recipe::Topology::Nested, ext_features: vec![] };
-        assert!(!mk(LocalPodman::new("/x".into(), NodeRecipe::default())).features().iter().any(|f| f == "xfer1"));
-        let lp = LocalPodman::new("/x".into(), NodeRecipe::default()).with_staging(d.path().join("xfer"));
+        let mk = |lp: LocalPodman| NodeHooks {
+            lp: Arc::new(lp),
+            rt: None,
+            limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
+            pk: None,
+            gv: Arc::new(RwLock::new(vec![])),
+            gv_changed: Default::default(),
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            topology: crate::recipe::Topology::Nested,
+            ext_features: vec![],
+        };
+        assert!(!mk(LocalPodman::new("/x".into(), NodeRecipe::default()))
+            .features()
+            .iter()
+            .any(|f| f == "xfer1"));
+        let lp = LocalPodman::new("/x".into(), NodeRecipe::default())
+            .with_staging(d.path().join("xfer"));
         let f = mk(lp).features();
         assert!(f.iter().any(|t| t == "xfer1"));
         assert!(f.iter().any(|t| t == "role:compute") && f.iter().any(|t| t == "tier:burst"));
@@ -691,36 +1031,126 @@ mod tests {
 
     fn spec() -> SandboxSpec {
         SandboxSpec {
-            key: "k".into(), image: "i".into(), cpus: 1.0, cpu_weight: 1, memory_bytes: 1, swap_bytes: 1, pids: 1, nofile: 1,
-            disk_bytes: 1, egress: EgressPolicy::ProxyAllowlist, egress_allow: vec![], labels: Default::default(), data: None,
+            key: "k".into(),
+            image: "i".into(),
+            cpus: 1.0,
+            cpu_weight: 1,
+            memory_bytes: 1,
+            swap_bytes: 1,
+            pids: 1,
+            nofile: 1,
+            disk_bytes: 1,
+            egress: EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
         }
     }
 
     #[tokio::test]
     async fn dispatch_maps_all_ops() {
         let f = Fake(Default::default());
-        let ereq = ExecReq { argv: vec![], workdir: None, env: vec![], timeout_secs: 1, cap: 1 };
+        let ereq = ExecReq {
+            argv: vec![],
+            workdir: None,
+            env: vec![],
+            timeout_secs: 1,
+            cap: 1,
+        };
         let ops = vec![
-            (RpcOp::Create { spec: spec() }, RpcOk::Id { id: "c1".into() }),
+            (
+                RpcOp::Create { spec: spec() },
+                RpcOk::Id { id: "c1".into() },
+            ),
             (RpcOp::Start { id: "a".into() }, RpcOk::Unit {}),
-            (RpcOp::Stop { id: "a".into(), timeout_secs: 1 }, RpcOk::Unit {}),
+            (
+                RpcOp::Stop {
+                    id: "a".into(),
+                    timeout_secs: 1,
+                },
+                RpcOk::Unit {},
+            ),
             (RpcOp::Restart { id: "a".into() }, RpcOk::Unit {}),
-            (RpcOp::Remove { id: "a".into(), purge_work: true }, RpcOk::Unit {}),
-            (RpcOp::Find { key: "k".into() }, RpcOk::MaybeId { id: Some("c1".into()) }),
+            (
+                RpcOp::Remove {
+                    id: "a".into(),
+                    purge_work: true,
+                },
+                RpcOk::Unit {},
+            ),
+            (
+                RpcOp::Find { key: "k".into() },
+                RpcOk::MaybeId {
+                    id: Some("c1".into()),
+                },
+            ),
             (RpcOp::List {}, RpcOk::List { items: vec![] }),
-            (RpcOp::Logs { id: "a".into(), tail: 1 }, RpcOk::Bytes { data: b"x".to_vec() }),
-            (RpcOp::Stats { id: "a".into() }, RpcOk::Json { v: serde_json::json!({"a":1}) }),
-            (RpcOp::DiskUsed { id: "a".into() }, RpcOk::Disk { bytes: Some(7) }),
-            (RpcOp::ArchivePut { id: "a".into(), dir: "/w".into(), tar_b64: STANDARD.encode(b"hi") }, RpcOk::Unit {}),
-            (RpcOp::Capacity {}, RpcOk::Capacity { cap: NodeCapacity { cpus: 1.0, memory_bytes: 2, disk_bytes: 3, ram_used_pct: None } }),
+            (
+                RpcOp::Logs {
+                    id: "a".into(),
+                    tail: 1,
+                },
+                RpcOk::Bytes {
+                    data: b"x".to_vec(),
+                },
+            ),
+            (
+                RpcOp::Stats { id: "a".into() },
+                RpcOk::Json {
+                    v: serde_json::json!({"a":1}),
+                },
+            ),
+            (
+                RpcOp::DiskUsed { id: "a".into() },
+                RpcOk::Disk { bytes: Some(7) },
+            ),
+            (
+                RpcOp::ArchivePut {
+                    id: "a".into(),
+                    dir: "/w".into(),
+                    tar_b64: STANDARD.encode(b"hi"),
+                },
+                RpcOk::Unit {},
+            ),
+            (
+                RpcOp::Capacity {},
+                RpcOk::Capacity {
+                    cap: NodeCapacity {
+                        cpus: 1.0,
+                        memory_bytes: 2,
+                        disk_bytes: 3,
+                        ram_used_pct: None,
+                    },
+                },
+            ),
         ];
         for (op, want) in ops {
             assert_eq!(dispatch(&f, op.clone()).await.unwrap(), want, "{op:?}");
         }
-        assert!(matches!(dispatch(&f, RpcOp::Inspect { id: "a".into() }).await.unwrap(), RpcOk::Info { .. }));
-        assert!(matches!(dispatch(&f, RpcOp::Exec { id: "a".into(), req: ereq }).await.unwrap(), RpcOk::Exec { .. }));
+        assert!(matches!(
+            dispatch(&f, RpcOp::Inspect { id: "a".into() })
+                .await
+                .unwrap(),
+            RpcOk::Info { .. }
+        ));
+        assert!(matches!(
+            dispatch(
+                &f,
+                RpcOp::Exec {
+                    id: "a".into(),
+                    req: ereq
+                }
+            )
+            .await
+            .unwrap(),
+            RpcOk::Exec { .. }
+        ));
         assert_eq!(f.0.lock().unwrap().len(), 14);
-        let bad = RpcOp::ArchivePut { id: "a".into(), dir: "/w".into(), tar_b64: "!!".into() };
+        let bad = RpcOp::ArchivePut {
+            id: "a".into(),
+            dir: "/w".into(),
+            tar_b64: "!!".into(),
+        };
         assert!(matches!(dispatch(&f, bad).await, Err(RtError::Rejected(_))));
     }
 
@@ -737,13 +1167,27 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let d = tempfile::tempdir().unwrap();
         let hp = Arc::new(RwLock::new(vec![]));
-        let h = start_pkgcache(&pk_recipe(true, 0, d.path()), Arc::new(SandboxTable::default()), hp).await.expect("handle");
+        let h = start_pkgcache(
+            &pk_recipe(true, 0, d.path()),
+            Arc::new(SandboxTable::default()),
+            hp,
+        )
+        .await
+        .expect("handle");
         let c = std::fs::read_to_string(d.path().join("pkgcache-cfg/cargo.toml")).unwrap();
         assert!(c.contains("replace-with = \"ctcache\""));
-        assert!(std::fs::read_to_string(d.path().join("pkgcache-cfg/apt.conf")).unwrap().contains("deb.debian.org"));
+        assert!(
+            std::fs::read_to_string(d.path().join("pkgcache-cfg/apt.conf"))
+                .unwrap()
+                .contains("deb.debian.org")
+        );
         assert!(d.path().join("pkgcache/objects").is_dir()); // store at pkg_cache.dir; cfg in its sibling
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", h.addr.port())).await.unwrap();
-        s.write_all(b"GET /npm/x HTTP/1.1\r\nHost: ctcache\r\n\r\n").await.unwrap();
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", h.addr.port()))
+            .await
+            .unwrap();
+        s.write_all(b"GET /npm/x HTTP/1.1\r\nHost: ctcache\r\n\r\n")
+            .await
+            .unwrap();
         let mut out = String::new();
         let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_string(&mut out)).await;
         assert!(out.starts_with("HTTP/1.1 403"), "{out}");
@@ -757,19 +1201,36 @@ mod tests {
         let table = Arc::new(SandboxTable::default());
         table.set("k", EgressPolicy::ProxyAllowlist, &[]);
         table.bind("k", "127.0.0.1".parse().unwrap());
-        let h = start_pkgcache(&pk_recipe(true, 0, d.path()), table, Arc::new(RwLock::new(vec![]))).await.expect("handle");
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", h.addr.port())).await.unwrap();
-        s.write_all(b"GET /npm/x HTTP/1.1\r\nHost: ctcache\r\nConnection: close\r\n\r\n").await.unwrap();
+        let h = start_pkgcache(
+            &pk_recipe(true, 0, d.path()),
+            table,
+            Arc::new(RwLock::new(vec![])),
+        )
+        .await
+        .expect("handle");
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", h.addr.port()))
+            .await
+            .unwrap();
+        s.write_all(b"GET /npm/x HTTP/1.1\r\nHost: ctcache\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
         let mut out = String::new();
         let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_string(&mut out)).await;
-        assert!(out.starts_with("HTTP/1.1 ") && !out.starts_with("HTTP/1.1 403"), "{out}");
+        assert!(
+            out.starts_with("HTTP/1.1 ") && !out.starts_with("HTTP/1.1 403"),
+            "{out}"
+        );
         h.serve.abort();
     }
 
     async fn raw_status(port: u16) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s.write_all(b"GET /npm/x HTTP/1.1\r\nHost: ctcache\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s.write_all(b"GET /npm/x HTTP/1.1\r\nHost: ctcache\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
         let mut out = String::new();
         let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_string(&mut out)).await;
         out.lines().next().unwrap_or("").to_string()
@@ -781,21 +1242,62 @@ mod tests {
         let table = Arc::new(SandboxTable::default());
         table.set("k", EgressPolicy::ProxyAllowlist, &[]);
         table.bind("k", "127.0.0.1".parse().unwrap());
-        let h = start_pkgcache(&pk_recipe(true, 0, d.path()), table, Arc::new(RwLock::new(vec![]))).await.expect("handle");
+        let h = start_pkgcache(
+            &pk_recipe(true, 0, d.path()),
+            table,
+            Arc::new(RwLock::new(vec![])),
+        )
+        .await
+        .expect("handle");
         assert_eq!(pkgcache_features(Some(&h)), vec!["pkgcache1".to_string()]);
         assert!(pkgcache_features(None).is_empty());
-        let Some(Ok(RpcOk::Json { v })) = local_pkgcache(Some(&h), &RpcOp::PkgCacheStats {}) else { panic!() };
+        let Some(Ok(RpcOk::Json { v })) = local_pkgcache(Some(&h), &RpcOp::PkgCacheStats {}) else {
+            panic!()
+        };
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        let mut want: Vec<String> = ["hits", "misses", "stale_served", "revalidated", "passthrough", "verify_fail", "upstream_err", "denied", "bytes_served", "bytes_upstream", "stored_bytes", "objects", "evictions", "store_skipped_low_disk", "hit_rate", "entries", "bytes"].iter().map(|s| s.to_string()).collect();
+        let mut want: Vec<String> = [
+            "hits",
+            "misses",
+            "stale_served",
+            "revalidated",
+            "passthrough",
+            "verify_fail",
+            "upstream_err",
+            "denied",
+            "bytes_served",
+            "bytes_upstream",
+            "stored_bytes",
+            "objects",
+            "evictions",
+            "store_skipped_low_disk",
+            "hit_rate",
+            "entries",
+            "bytes",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         want.sort();
         assert_eq!(keys, want);
-        assert_eq!(local_pkgcache(Some(&h), &RpcOp::PkgCacheSet { enabled: false }), Some(Ok(RpcOk::Unit {})));
+        assert_eq!(
+            local_pkgcache(Some(&h), &RpcOp::PkgCacheSet { enabled: false }),
+            Some(Ok(RpcOk::Unit {}))
+        );
         assert!(!h.enabled.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(!raw_status(h.addr.port()).await.contains(" 503"), "disabled = pass-through, never 503");
-        assert_eq!(local_pkgcache(Some(&h), &RpcOp::PkgCacheSet { enabled: true }), Some(Ok(RpcOk::Unit {})));
+        assert!(
+            !raw_status(h.addr.port()).await.contains(" 503"),
+            "disabled = pass-through, never 503"
+        );
+        assert_eq!(
+            local_pkgcache(Some(&h), &RpcOp::PkgCacheSet { enabled: true }),
+            Some(Ok(RpcOk::Unit {}))
+        );
         assert!(!raw_status(h.addr.port()).await.contains(" 503"));
-        assert!(matches!(local_pkgcache(None, &RpcOp::PkgCacheStats {}), Some(Err(RtError::Rejected(_)))));
+        assert!(matches!(
+            local_pkgcache(None, &RpcOp::PkgCacheStats {}),
+            Some(Err(RtError::Rejected(_)))
+        ));
         assert!(local_pkgcache(Some(&h), &RpcOp::Capacity {}).is_none());
         h.serve.abort();
     }
@@ -804,11 +1306,23 @@ mod tests {
     async fn pkgcache_disabled_is_none_and_writes_nothing() {
         let d = tempfile::tempdir().unwrap();
         let hp = Arc::new(RwLock::new(vec![]));
-        assert!(start_pkgcache(&pk_recipe(false, 0, d.path()), Arc::new(SandboxTable::default()), hp).await.is_none());
+        assert!(start_pkgcache(
+            &pk_recipe(false, 0, d.path()),
+            Arc::new(SandboxTable::default()),
+            hp
+        )
+        .await
+        .is_none());
         // no cache files; only the apt root-sandbox-user config for cache-off sandboxes
-        let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("aptroot-cfg")]);
-        assert_eq!(std::fs::read_to_string(d.path().join("aptroot-cfg/apt.conf")).unwrap(), "APT::Sandbox::User \"root\";\n");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("aptroot-cfg/apt.conf")).unwrap(),
+            "APT::Sandbox::User \"root\";\n"
+        );
     }
 
     #[test]
@@ -842,11 +1356,28 @@ mod tests {
         use crate::gvisor::fakes::{C, V};
         let d = tempfile::tempdir().unwrap();
         let hp = Arc::new(RwLock::new(vec![]));
-        let h = start_pkgcache(&pk_recipe(true, 0, d.path()), Arc::new(SandboxTable::default()), hp).await.map(Arc::new);
+        let h = start_pkgcache(
+            &pk_recipe(true, 0, d.path()),
+            Arc::new(SandboxTable::default()),
+            hp,
+        )
+        .await
+        .map(Arc::new);
         for (ok, want) in [(true, "gvisor"), (false, "gvisor-err:hash")] {
             let mut r = NodeRecipe::default();
             let gv = crate::gvisor::startup(&mut r, Arc::new(V(ok)), &C).await;
-            let hooks = NodeHooks { lp: with_recipe(LocalPodman::new("/x".into(), NodeRecipe::default()), &r), rt: None, limits: Arc::new(LimitStore::open(d.path().join("l.json"))), pk: h.clone(), gv: Arc::new(RwLock::new(gv)), gv_changed: Default::default(), roles: vec![], tier: ctcommon::NodeTier::Burst, topology: crate::recipe::Topology::Nested, ext_features: vec![] };
+            let hooks = NodeHooks {
+                lp: with_recipe(LocalPodman::new("/x".into(), NodeRecipe::default()), &r),
+                rt: None,
+                limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
+                pk: h.clone(),
+                gv: Arc::new(RwLock::new(gv)),
+                gv_changed: Default::default(),
+                roles: vec![],
+                tier: ctcommon::NodeTier::Burst,
+                topology: crate::recipe::Topology::Nested,
+                ext_features: vec![],
+            };
             let f = hooks.features();
             assert_eq!(&f[..2], &["pkgcache1".to_string(), want.to_string()]);
             // the recipe LocalPodman uses for check_create carries the gate (fails if with_recipe stops assigning)
@@ -860,7 +1391,10 @@ mod tests {
 
     #[test]
     fn direct_egress_refused_without_applier() {
-        let mut r = NodeRecipe { direct_egress_ready: true, ..Default::default() };
+        let mut r = NodeRecipe {
+            direct_egress_ready: true,
+            ..Default::default()
+        };
         assert!(r.egress_apply_cmd.is_none());
         gate_direct(&mut r, false); // what run() does when no applier ran
         let mut s = spec();
@@ -875,21 +1409,37 @@ mod tests {
         use hmac::Mac;
         let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(b"sec").unwrap();
         m.update(node_proof_msg("wss://h/node/ws", "n", "x").as_bytes());
-        let hex: String = m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = m
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert!(verify_proof("sec", "wss://h/node/ws", "n", "x", &hex));
-        assert!(!verify_proof("sec", "wss://evil/node/ws", "n", "x", &hex), "proof is bound to the dialed server");
+        assert!(
+            !verify_proof("sec", "wss://evil/node/ws", "n", "x", &hex),
+            "proof is bound to the dialed server"
+        );
         assert!(!verify_proof("sec", "wss://h/node/ws", "n", "y", &hex));
         assert!(!verify_proof("other", "wss://h/node/ws", "n", "x", &hex));
         assert!(!verify_proof("sec", "wss://h/node/ws", "n", "x", "zz"));
-        assert_eq!(ws_url(&"https://h/node".parse().unwrap()).unwrap(), "wss://h/node/ws");
-        assert_eq!(ws_url(&"http://127.0.0.1:9/n/".parse().unwrap()).unwrap(), "ws://127.0.0.1:9/n/ws");
+        assert_eq!(
+            ws_url(&"https://h/node".parse().unwrap()).unwrap(),
+            "wss://h/node/ws"
+        );
+        assert_eq!(
+            ws_url(&"http://127.0.0.1:9/n/".parse().unwrap()).unwrap(),
+            "ws://127.0.0.1:9/n/ws"
+        );
     }
 
     #[test]
     fn event_queue_bounded_drop_oldest() {
         let q = EventQueue::default();
         for i in 0..(EVENT_CAP + 5) {
-            q.push(NodeEvent::Stopped { key: format!("k{i}") });
+            q.push(NodeEvent::Stopped {
+                key: format!("k{i}"),
+            });
         }
         assert_eq!(q.len(), EVENT_CAP);
         let d = q.drain();
@@ -912,7 +1462,11 @@ mod tests {
         let eg = Egress::new(NodeRecipe::default(), Default::default(), Some(a.clone()));
         let lp = LocalPodman::new("/nonexistent/podman.sock".into(), NodeRecipe::default());
         assert!(bring_up(&eg, &lp).await.is_err());
-        assert_eq!(*a.0.lock().unwrap(), 0, "an empty ruleset must never replace the kernel rules");
+        assert_eq!(
+            *a.0.lock().unwrap(),
+            0,
+            "an empty ruleset must never replace the kernel rules"
+        );
     }
 
     #[test]
@@ -927,7 +1481,12 @@ mod tests {
 
     #[test]
     fn oversize_reply_becomes_small_error() {
-        let big = NodeMsg::Resp { id: 5, result: Ok(RpcOk::Bytes { data: vec![0; MAX_FRAME] }) };
+        let big = NodeMsg::Resp {
+            id: 5,
+            result: Ok(RpcOk::Bytes {
+                data: vec![0; MAX_FRAME],
+            }),
+        };
         let s = wire_text(&big).unwrap();
         assert!(s.len() < 200 && s.contains("response too large"), "{s}");
         assert!(wire_text(&NodeMsg::Pong { n: 1 }).is_some());
@@ -946,13 +1505,25 @@ mod tests {
             roles: vec![ctcommon::NodeRole::Compute],
             tier: ctcommon::NodeTier::Dedicated,
             topology: crate::recipe::Topology::Sibling,
-            ext_features: vec!["ext:gpu-helper".into(), "gvisor".into(), "disk-hard".into(), "tier:dedicated".into(), "role:gpu".into()],
+            ext_features: vec![
+                "ext:gpu-helper".into(),
+                "gvisor".into(),
+                "disk-hard".into(),
+                "tier:dedicated".into(),
+                "role:gpu".into(),
+            ],
         };
         let f = hooks.features();
         assert!(f.contains(&"topology:sibling".to_string()), "{f:?}");
         assert!(f.contains(&"ext:gpu-helper".to_string()), "{f:?}");
-        assert!(!f.contains(&"role:gpu".to_string()), "non-ext: feature must be filtered: {f:?}");
-        assert!(!f.contains(&"disk-hard".to_string()), "non-ext: feature must be filtered: {f:?}");
+        assert!(
+            !f.contains(&"role:gpu".to_string()),
+            "non-ext: feature must be filtered: {f:?}"
+        );
+        assert!(
+            !f.contains(&"disk-hard".to_string()),
+            "non-ext: feature must be filtered: {f:?}"
+        );
         assert!(f.contains(&"gvisor".to_string()), "{f:?}");
     }
 }

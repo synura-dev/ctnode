@@ -43,8 +43,13 @@ pub(crate) fn symlink_atomic(target: &Path, link: &Path) -> Result<()> {
 /// Extract the embedded runsc into `<state>/gvisor/<ver>/`, add the `runsc-ct` symlink and
 /// `flags.json` (0444), and write the podman drop-in. Returns the version dir.
 pub fn install(state: &Path, dropin: &Path, platform: &str, overlay2: &str) -> Result<PathBuf> {
-    let emb = embed::embedded().ok_or_else(|| anyhow!("not-embedded: build with --features embed-gvisor"))?;
-    let cfg = wrap::Cfg { platform: platform.into(), overlay2: overlay2.into(), extra: vec![] };
+    let emb = embed::embedded()
+        .ok_or_else(|| anyhow!("not-embedded: build with --features embed-gvisor"))?;
+    let cfg = wrap::Cfg {
+        platform: platform.into(),
+        overlay2: overlay2.into(),
+        extra: vec![],
+    };
     wrap::runsc_argv(&cfg, &[])?; // reject forbidden flags before writing anything
     let dir = embed::ensure_extracted(state, emb.bytes, emb.version, emb.sha512)?;
     write_atomic(&dir.join("flags.json"), &serde_json::to_vec(&cfg)?, 0o444)?;
@@ -68,7 +73,13 @@ pub fn try_install(state: &Path, dropin: &Path, cfg: &crate::recipe::GvisorCfg) 
         return Ok(false);
     }
     if let Some(e) = embed::embedded() {
-        if dropin.exists() && state.join("gvisor").join(e.version).join("flags.json").exists() {
+        if dropin.exists()
+            && state
+                .join("gvisor")
+                .join(e.version)
+                .join("flags.json")
+                .exists()
+        {
             return Ok(false);
         }
     }
@@ -77,7 +88,12 @@ pub fn try_install(state: &Path, dropin: &Path, cfg: &crate::recipe::GvisorCfg) 
         P::Systrap => "systrap",
         P::Kvm => "kvm",
     };
-    install(state, dropin, platform, cfg.overlay2.as_deref().unwrap_or(DEFAULT_OVERLAY2))?;
+    install(
+        state,
+        dropin,
+        platform,
+        cfg.overlay2.as_deref().unwrap_or(DEFAULT_OVERLAY2),
+    )?;
     Ok(true)
 }
 
@@ -92,19 +108,34 @@ pub fn ensure_installed(state: &Path, cfg: &crate::recipe::GvisorCfg) {
 const CLEANUP_CAP: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Node probe (startup and every retry): old-canary cleanup (capped), then a fresh canary so its deadline starts after the cleanup.
-pub async fn probe_node(sock: &Path, state: &Path, recipe: &mut crate::recipe::NodeRecipe) -> Vec<String> {
+pub async fn probe_node(
+    sock: &Path,
+    state: &Path,
+    recipe: &mut crate::recipe::NodeRecipe,
+) -> Vec<String> {
     let c0 = crate::local::PodmanCanary::new(sock.to_path_buf(), recipe);
-    if tokio::time::timeout(CLEANUP_CAP, c0.cleanup_stale()).await.is_err() {
+    if tokio::time::timeout(CLEANUP_CAP, c0.cleanup_stale())
+        .await
+        .is_err()
+    {
         tracing::warn!("canary cleanup timed out");
     }
     let canary = crate::local::PodmanCanary::new(sock.to_path_buf(), recipe);
-    let view = std::sync::Arc::new(probe::HostView::new(state.to_path_buf(), recipe.gvisor.clone()));
+    let view = std::sync::Arc::new(probe::HostView::new(
+        state.to_path_buf(),
+        recipe.gvisor.clone(),
+    ));
     startup(recipe, view, &canary).await
 }
 
 /// Retry schedule for a failed probe: 15s, 30s, 60s, then every 120s.
 pub fn retry_delay(n: u32) -> std::time::Duration {
-    std::time::Duration::from_secs(match n { 0 => 15, 1 => 30, 2 => 60, _ => 120 })
+    std::time::Duration::from_secs(match n {
+        0 => 15,
+        1 => 30,
+        2 => 60,
+        _ => 120,
+    })
 }
 
 /// Run `attempt` (true = PASS) until it passes, sleeping `delay(n)` after the n-th failure. Returns the attempt count.
@@ -132,7 +163,10 @@ fn is_fixed_refusal(code: &str) -> bool {
 static LAST_FIXED_WARN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// True (and records now) when `every` has passed since the last true.
-fn warn_due(last: &std::sync::Mutex<Option<std::time::Instant>>, every: std::time::Duration) -> bool {
+fn warn_due(
+    last: &std::sync::Mutex<Option<std::time::Instant>>,
+    every: std::time::Duration,
+) -> bool {
     let mut g = last.lock().unwrap();
     let due = g.is_none_or(|t| t.elapsed() >= every);
     if due {
@@ -143,7 +177,11 @@ fn warn_due(last: &std::sync::Mutex<Option<std::time::Instant>>, every: std::tim
 
 /// Probe + gate the recipe; returns the Hello features. Never fails: a refused probe yields `gvisor-err:<code>` tags.
 /// A failed probe is retried by the caller (`retry_until`); a PASS is never re-checked while running.
-pub async fn startup(recipe: &mut crate::recipe::NodeRecipe, v: std::sync::Arc<dyn probe::CgroupView>, c: &dyn probe::Canary) -> Vec<String> {
+pub async fn startup(
+    recipe: &mut crate::recipe::NodeRecipe,
+    v: std::sync::Arc<dyn probe::CgroupView>,
+    c: &dyn probe::Canary,
+) -> Vec<String> {
     let res = probe::probe(v, c, &recipe.gvisor).await;
     match &res {
         Ok(r) => tracing::info!("gvisor ready: platform {} {:?}", r.platform, r.warnings),
@@ -169,18 +207,40 @@ pub(crate) mod fakes {
     /// Fake host: `V(true)` = healthy, `V(false)` = runsc hash mismatch.
     pub struct V(pub bool);
     impl CgroupView for V {
-        fn controllers(&self) -> Vec<String> { ["cpu", "cpuset", "io", "memory", "pids"].map(String::from).to_vec() }
-        fn apply_platform(&self, _: &str) -> Result<(), String> { Ok(()) }
-        fn has_swap_max(&self) -> bool { true }
-        fn kvm_rw(&self) -> bool { false }
-        fn runsc(&self) -> Result<(), &'static str> { if self.0 { Ok(()) } else { Err("hash") } }
+        fn controllers(&self) -> Vec<String> {
+            ["cpu", "cpuset", "io", "memory", "pids"]
+                .map(String::from)
+                .to_vec()
+        }
+        fn apply_platform(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn has_swap_max(&self) -> bool {
+            true
+        }
+        fn kvm_rw(&self) -> bool {
+            false
+        }
+        fn runsc(&self) -> Result<(), &'static str> {
+            if self.0 {
+                Ok(())
+            } else {
+                Err("hash")
+            }
+        }
     }
     pub struct C;
     #[async_trait::async_trait]
     impl Canary for C {
-        async fn mem_hog(&self) -> Result<i64, String> { Ok(137) }
-        async fn fork_bomb(&self) -> Result<u32, String> { Ok(1) }
-        async fn leaks(&self) -> Result<String, String> { Ok("MEMTOTAL_KB=65536\nNPROC=1\nCPUINFO=1\nDMI=\n".into()) }
+        async fn mem_hog(&self) -> Result<i64, String> {
+            Ok(137)
+        }
+        async fn fork_bomb(&self) -> Result<u32, String> {
+            Ok(1)
+        }
+        async fn leaks(&self) -> Result<String, String> {
+            Ok("MEMTOTAL_KB=65536\nNPROC=1\nCPUINFO=1\nDMI=\n".into())
+        }
     }
 }
 
@@ -193,7 +253,10 @@ mod tests {
     fn try_install_skips_with_dev_runsc_dir() {
         let t = tempfile::tempdir().unwrap();
         let dropin = t.path().join("d.conf");
-        let cfg = crate::recipe::GvisorCfg { runsc_dir: Some(t.path().into()), ..Default::default() };
+        let cfg = crate::recipe::GvisorCfg {
+            runsc_dir: Some(t.path().into()),
+            ..Default::default()
+        };
         assert!(!try_install(t.path(), &dropin, &cfg).unwrap());
         assert!(!dropin.exists());
     }
@@ -215,23 +278,33 @@ mod tests {
     #[tokio::test]
     async fn startup_ok_advertises_gvisor_and_gates_recipe() {
         let mut r = crate::recipe::NodeRecipe::default();
-        assert_eq!(startup(&mut r, std::sync::Arc::new(V(true)), &C).await, vec!["gvisor".to_string()]);
+        assert_eq!(
+            startup(&mut r, std::sync::Arc::new(V(true)), &C).await,
+            vec!["gvisor".to_string()]
+        );
         assert!(r.gvisor_ready);
     }
 
     #[tokio::test]
     async fn startup_err_advertises_code_not_gvisor() {
-        let mut r = crate::recipe::NodeRecipe { gvisor_ready: true, ..Default::default() };
+        let mut r = crate::recipe::NodeRecipe {
+            gvisor_ready: true,
+            ..Default::default()
+        };
         let f = startup(&mut r, std::sync::Arc::new(V(false)), &C).await;
         assert_eq!(f, vec!["gvisor-err:hash".to_string()]);
         assert!(!f.contains(&"gvisor".to_string()));
         assert!(!r.gvisor_ready);
     }
 
-
     #[test]
     fn fixed_refusals_warn_rarely() {
-        assert!(is_fixed_refusal("cgroup-cpuset") && is_fixed_refusal("swap") && is_fixed_refusal("runsc-exec") && !is_fixed_refusal("canary-image"));
+        assert!(
+            is_fixed_refusal("cgroup-cpuset")
+                && is_fixed_refusal("swap")
+                && is_fixed_refusal("runsc-exec")
+                && !is_fixed_refusal("canary-image")
+        );
         let last = std::sync::Mutex::new(None);
         let h = std::time::Duration::from_secs(3600);
         assert!(warn_due(&last, h));
@@ -248,7 +321,14 @@ mod tests {
     #[tokio::test]
     async fn retry_until_pass_retries_after_transient_failures() {
         let calls = std::sync::atomic::AtomicU32::new(0);
-        let n = retry_until(|| { let k = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst); async move { k >= 2 } }, |_| std::time::Duration::ZERO).await;
+        let n = retry_until(
+            || {
+                let k = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { k >= 2 }
+            },
+            |_| std::time::Duration::ZERO,
+        )
+        .await;
         assert_eq!(n, 3);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
@@ -256,9 +336,18 @@ mod tests {
     #[test]
     fn only_old_or_foreign_named_canaries_are_stale() {
         let now = 10_000u64;
-        assert!(!crate::local::stale_canary(&format!("ct-canary-{:x}-{:016x}", now - 5, 1u64), now), "fresh: belongs to a live run");
-        assert!(crate::local::stale_canary(&format!("/ct-canary-{:x}-{:016x}", now - 3600, 1u64), now), "old, leading slash");
-        assert!(crate::local::stale_canary("ct-canary-00000000000000ff", now), "legacy name without stamp");
+        assert!(
+            !crate::local::stale_canary(&format!("ct-canary-{:x}-{:016x}", now - 5, 1u64), now),
+            "fresh: belongs to a live run"
+        );
+        assert!(
+            crate::local::stale_canary(&format!("/ct-canary-{:x}-{:016x}", now - 3600, 1u64), now),
+            "old, leading slash"
+        );
+        assert!(
+            crate::local::stale_canary("ct-canary-00000000000000ff", now),
+            "legacy name without stamp"
+        );
     }
 
     #[test]
@@ -271,7 +360,11 @@ mod tests {
         write_atomic(&p, b"new", 0o444).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "orig");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
-        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 2, "tmp left behind");
+        assert_eq!(
+            std::fs::read_dir(t.path()).unwrap().count(),
+            2,
+            "tmp left behind"
+        );
     }
 
     #[test]

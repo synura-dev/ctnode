@@ -10,13 +10,27 @@ pub fn it_cache_dir() -> String {
     static D: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let d = D.get_or_init(|| {
         let target = std::env::var("CARGO_TARGET_DIR").ok();
-        let base = target.as_ref().map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let base = target
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
         if target.is_some() {
             let old = std::time::Duration::from_secs(24 * 3600);
             for e in std::fs::read_dir(&base).into_iter().flatten().flatten() {
-                let pid = e.file_name().to_string_lossy().strip_prefix("ctnode-it-").and_then(|p| p.parse::<u32>().ok());
-                let aged = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > old);
-                if aged && pid.is_some_and(|p| !std::path::Path::new(&format!("/proc/{p}")).exists()) {
+                let pid = e
+                    .file_name()
+                    .to_string_lossy()
+                    .strip_prefix("ctnode-it-")
+                    .and_then(|p| p.parse::<u32>().ok());
+                let aged = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|a| a > old);
+                if aged
+                    && pid.is_some_and(|p| !std::path::Path::new(&format!("/proc/{p}")).exists())
+                {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }

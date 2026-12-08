@@ -19,7 +19,12 @@ pub struct MonitorCfg {
 }
 impl Default for MonitorCfg {
     fn default() -> Self {
-        Self { interval: Duration::from_secs(10), disk_fails_stop: 2, measure_fails_stop: 6, cpu_hot_secs: 60 }
+        Self {
+            interval: Duration::from_secs(10),
+            disk_fails_stop: 2,
+            measure_fails_stop: 6,
+            cpu_hot_secs: 60,
+        }
     }
 }
 
@@ -34,16 +39,29 @@ pub fn total_used(rw: u64, work: Option<u64>) -> u64 {
 pub async fn du_bytes(p: &std::path::Path, timeout: Duration) -> Result<u64, String> {
     let o = tokio::time::timeout(
         timeout,
-        tokio::process::Command::new("nice").args(["-n19", "ionice", "-c3", "du", "-sB1"]).arg(p).kill_on_drop(true).output(),
+        tokio::process::Command::new("nice")
+            .args(["-n19", "ionice", "-c3", "du", "-sB1"])
+            .arg(p)
+            .kill_on_drop(true)
+            .output(),
     )
     .await
     .map_err(|_| format!("du {} timed out after {timeout:?}", p.display()))?
     .map_err(|e| format!("du {}: {e}", p.display()))?;
     if !o.status.success() {
         let err = String::from_utf8_lossy(&o.stderr);
-        return Err(format!("du {}: {} {}", p.display(), o.status, err.lines().next().unwrap_or("")));
+        return Err(format!(
+            "du {}: {} {}",
+            p.display(),
+            o.status,
+            err.lines().next().unwrap_or("")
+        ));
     }
-    String::from_utf8_lossy(&o.stdout).split_whitespace().next().and_then(|s| s.parse().ok()).ok_or_else(|| format!("du {}: empty output", p.display()))
+    String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("du {}: empty output", p.display()))
 }
 
 #[derive(Default)]
@@ -78,10 +96,19 @@ impl WorkMeter {
         if interval < Duration::from_secs(6) {
             tracing::warn!("monitor interval {interval:?} is below the 5s du timeout floor: measurement passes may overlap");
         }
-        Self::with(volumes_dir, interval * 2, (interval * 9 / 10).clamp(Duration::from_secs(5), Duration::from_secs(20)))
+        Self::with(
+            volumes_dir,
+            interval * 2,
+            (interval * 9 / 10).clamp(Duration::from_secs(5), Duration::from_secs(20)),
+        )
     }
     pub fn with(volumes_dir: PathBuf, ttl: Duration, timeout: Duration) -> Self {
-        Self { volumes_dir, ttl, timeout, st: Default::default() }
+        Self {
+            volumes_dir,
+            ttl,
+            timeout,
+            st: Default::default(),
+        }
     }
     fn st(&self) -> std::sync::MutexGuard<'_, MeterState> {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
@@ -98,7 +125,9 @@ impl WorkMeter {
                 }
             }
             if s.attempt.get(key).is_some_and(|t| t.elapsed() <= self.ttl) {
-                return last.map(|l| l.0).ok_or_else(|| "work size not measurable".into());
+                return last
+                    .map(|l| l.0)
+                    .ok_or_else(|| "work size not measurable".into());
             }
         }
         self.measure(key).await
@@ -108,10 +137,18 @@ impl WorkMeter {
     pub async fn measure(&self, key: &str) -> Result<u64, String> {
         crate::net::valid_key(key).map_err(|e| e.to_string())?;
         if !self.st().inflight.insert(key.to_string()) {
-            return self.st().last.get(key).map(|l| l.0).ok_or_else(|| "measurement already running".into());
+            return self
+                .st()
+                .last
+                .get(key)
+                .map(|l| l.0)
+                .ok_or_else(|| "measurement already running".into());
         }
         let _guard = Inflight(self, key.to_string()); // declared before `s`: `s` is released first on drop
-        let p = self.volumes_dir.join(crate::net::names(key).1).join("_data");
+        let p = self
+            .volumes_dir
+            .join(crate::net::names(key).1)
+            .join("_data");
         let r = du_bytes(&p, self.timeout).await;
         let mut s = self.st();
         s.attempt.insert(key.to_string(), Instant::now());
@@ -147,8 +184,15 @@ impl WorkMeter {
     /// Keys whose measurement has now failed >= 3 times in a row; each key is reported once until it recovers.
     pub fn newly_failing(&self) -> Vec<String> {
         let mut s = self.st();
-        let bad: Vec<String> = s.errs.iter().filter(|(_, n)| **n >= 3).map(|(k, _)| k.clone()).collect();
-        bad.into_iter().filter(|k| s.alerted.insert(k.clone())).collect()
+        let bad: Vec<String> = s
+            .errs
+            .iter()
+            .filter(|(_, n)| **n >= 3)
+            .map(|(k, _)| k.clone())
+            .collect();
+        bad.into_iter()
+            .filter(|k| s.alerted.insert(k.clone()))
+            .collect()
     }
     pub fn forget(&self, key: &str) {
         let mut s = self.st();
@@ -175,17 +219,39 @@ impl WorkMeter {
 /// has a limit, at most `par` at a time. A sandbox whose size could not be measured `unmeasurable_after`
 /// times in a row is stopped (DiskUnmeasurable + Stopped): otherwise a tree too big to `du` escapes the cap.
 /// MeasureFailed is a warning event after 3 failures.
-pub async fn refresh(rt: &dyn Runtime, meter: &WorkMeter, limits: &HashMap<String, (u64, bool)>, par: usize, unmeasurable_after: u32) -> Vec<NodeEvent> {
+pub async fn refresh(
+    rt: &dyn Runtime,
+    meter: &WorkMeter,
+    limits: &HashMap<String, (u64, bool)>,
+    par: usize,
+    unmeasurable_after: u32,
+) -> Vec<NodeEvent> {
     refresh_except(rt, meter, limits, par, unmeasurable_after, &HashSet::new()).await
 }
 
 /// `refresh`, but keys in `hard_capped` (kernel-enforced disk cap) are measured for reporting and never stopped as unmeasurable.
-pub async fn refresh_except(rt: &dyn Runtime, meter: &WorkMeter, limits: &HashMap<String, (u64, bool)>, par: usize, unmeasurable_after: u32, hard_capped: &HashSet<String>) -> Vec<NodeEvent> {
+pub async fn refresh_except(
+    rt: &dyn Runtime,
+    meter: &WorkMeter,
+    limits: &HashMap<String, (u64, bool)>,
+    par: usize,
+    unmeasurable_after: u32,
+    hard_capped: &HashSet<String>,
+) -> Vec<NodeEvent> {
     use futures_util::stream::{self, StreamExt};
-    let Ok(list) = rt.list().await else { return vec![] };
-    let run: Vec<_> = list.iter().filter(|s| s.state == "running" && limits.contains_key(&s.key)).collect();
+    let Ok(list) = rt.list().await else {
+        return vec![];
+    };
+    let run: Vec<_> = list
+        .iter()
+        .filter(|s| s.state == "running" && limits.contains_key(&s.key))
+        .collect();
     meter.retain(&run.iter().map(|s| s.key.clone()).collect());
-    stream::iter(run.iter().map(|s| s.key.clone())).for_each_concurrent(par.max(1), |k| async move { let _ = meter.measure(&k).await; }).await;
+    stream::iter(run.iter().map(|s| s.key.clone()))
+        .for_each_concurrent(par.max(1), |k| async move {
+            let _ = meter.measure(&k).await;
+        })
+        .await;
     let mut ev = vec![];
     for s in run {
         if meter.fail_count(&s.key) >= unmeasurable_after.max(1) && !hard_capped.contains(&s.key) {
@@ -197,7 +263,12 @@ pub async fn refresh_except(rt: &dyn Runtime, meter: &WorkMeter, limits: &HashMa
             meter.forget(&s.key); // a restarted sandbox starts clean
         }
     }
-    ev.extend(meter.newly_failing().into_iter().map(|key| NodeEvent::MeasureFailed { key }));
+    ev.extend(
+        meter
+            .newly_failing()
+            .into_iter()
+            .map(|key| NodeEvent::MeasureFailed { key }),
+    );
     ev
 }
 
@@ -210,16 +281,25 @@ impl LimitStore {
     pub fn open(path: PathBuf) -> Self {
         let map = match std::fs::read_to_string(&path) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-                tracing::warn!("limits file {} unreadable ({e}); limits are rebuilt from container labels", path.display());
+                tracing::warn!(
+                    "limits file {} unreadable ({e}); limits are rebuilt from container labels",
+                    path.display()
+                );
                 Default::default()
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => {
-                tracing::warn!("limits file {}: {e}; limits are rebuilt from container labels", path.display());
+                tracing::warn!(
+                    "limits file {}: {e}; limits are rebuilt from container labels",
+                    path.display()
+                );
                 Default::default()
             }
         };
-        Self { path, map: Mutex::new(map) }
+        Self {
+            path,
+            map: Mutex::new(map),
+        }
     }
     fn flush(&self, m: &HashMap<String, (u64, bool)>) {
         let r = (|| -> std::io::Result<()> {
@@ -260,8 +340,12 @@ pub async fn tick(
     let Ok(list) = rt.list().await else { return ev };
     fails.retain(|k, _| list.iter().any(|s| &s.key == k));
     for s in list.iter().filter(|s| s.state == "running") {
-        let Some(&(disk, _free)) = limits.get(&s.key) else { continue };
-        let Ok(Some(rw)) = rt.disk_used(&s.id).await else { continue };
+        let Some(&(disk, _free)) = limits.get(&s.key) else {
+            continue;
+        };
+        let Ok(Some(rw)) = rt.disk_used(&s.id).await else {
+            continue;
+        };
         let used = rw; // Runtime::disk_used = rw layer + /work (cached WorkMeter)
         if used <= disk {
             fails.remove(&s.key);
@@ -314,13 +398,21 @@ mod tests {
     #[tokio::test]
     async fn du_counts_allocated_blocks_not_apparent_size() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::File::create(d.path().join("sparse")).unwrap().set_len(200 << 20).unwrap();
-        assert!(du_bytes(d.path(), T).await.unwrap() < (1 << 20), "sparse 200MB file must not count as 200MB");
+        std::fs::File::create(d.path().join("sparse"))
+            .unwrap()
+            .set_len(200 << 20)
+            .unwrap();
+        assert!(
+            du_bytes(d.path(), T).await.unwrap() < (1 << 20),
+            "sparse 200MB file must not count as 200MB"
+        );
     }
 
     #[tokio::test]
     async fn du_failure_is_an_error_not_a_total() {
-        let e = du_bytes(&PathBuf::from("/nonexistent/ctnode-du-test"), T).await.unwrap_err();
+        let e = du_bytes(&PathBuf::from("/nonexistent/ctnode-du-test"), T)
+            .await
+            .unwrap_err();
         assert!(e.contains("du /nonexistent"), "{e}");
     }
 
@@ -338,7 +430,11 @@ mod tests {
         assert!(m.work("k1").await.is_err(), "no last value: error, not 0");
         m.seed("k1", 777);
         std::thread::sleep(Duration::from_millis(2));
-        assert_eq!(m.work("k1").await, Ok(777), "stale value is used when du fails");
+        assert_eq!(
+            m.work("k1").await,
+            Ok(777),
+            "stale value is used when du fails"
+        );
         assert_eq!(m.st().errs["k1"], 2);
     }
 
@@ -366,7 +462,11 @@ mod tests {
         let _ = m.measure("k1").await;
         assert_eq!(m.st().errs["k1"], 1);
         let _ = m.work("k1").await; // tick / quota path: cache only while an attempt is fresh
-        assert_eq!(m.st().errs["k1"], 1, "no second du, no double-counted failure");
+        assert_eq!(
+            m.st().errs["k1"],
+            1,
+            "no second du, no double-counted failure"
+        );
     }
 
     #[tokio::test]
@@ -384,25 +484,57 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl Runtime for FakeRt {
-        async fn create(&self, _: &ctcommon::SandboxSpec) -> ctcommon::RtResult<String> { unimplemented!() }
-        async fn start(&self, _: &str) -> ctcommon::RtResult<()> { unimplemented!() }
+        async fn create(&self, _: &ctcommon::SandboxSpec) -> ctcommon::RtResult<String> {
+            unimplemented!()
+        }
+        async fn start(&self, _: &str) -> ctcommon::RtResult<()> {
+            unimplemented!()
+        }
         async fn stop(&self, id: &str, _: u64) -> ctcommon::RtResult<()> {
             self.stopped.lock().unwrap().push(id.into());
             Ok(())
         }
-        async fn restart(&self, _: &str) -> ctcommon::RtResult<()> { unimplemented!() }
-        async fn remove(&self, _: &str, _: bool) -> ctcommon::RtResult<()> { unimplemented!() }
-        async fn find(&self, _: &str) -> ctcommon::RtResult<Option<String>> { unimplemented!() }
-        async fn list(&self) -> ctcommon::RtResult<Vec<ctcommon::runtime::SandboxState>> {
-            Ok(vec![ctcommon::runtime::SandboxState { key: "l-a".into(), id: "id1".into(), state: "running".into() }])
+        async fn restart(&self, _: &str) -> ctcommon::RtResult<()> {
+            unimplemented!()
         }
-        async fn inspect(&self, _: &str) -> ctcommon::RtResult<ctcommon::runtime::SandboxInfo> { unimplemented!() }
-        async fn logs(&self, _: &str, _: u32) -> ctcommon::RtResult<Vec<u8>> { unimplemented!() }
-        async fn stats(&self, _: &str) -> ctcommon::RtResult<serde_json::Value> { unimplemented!() }
-        async fn disk_used(&self, _: &str) -> ctcommon::RtResult<Option<u64>> { Ok(Some(self.used)) }
-        async fn exec(&self, _: &str, _: ctcommon::runtime::ExecReq) -> ctcommon::RtResult<ctcommon::runtime::ExecOut> { unimplemented!() }
-        async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> ctcommon::RtResult<()> { unimplemented!() }
-        async fn capacity(&self) -> ctcommon::RtResult<ctcommon::runtime::NodeCapacity> { unimplemented!() }
+        async fn remove(&self, _: &str, _: bool) -> ctcommon::RtResult<()> {
+            unimplemented!()
+        }
+        async fn find(&self, _: &str) -> ctcommon::RtResult<Option<String>> {
+            unimplemented!()
+        }
+        async fn list(&self) -> ctcommon::RtResult<Vec<ctcommon::runtime::SandboxState>> {
+            Ok(vec![ctcommon::runtime::SandboxState {
+                key: "l-a".into(),
+                id: "id1".into(),
+                state: "running".into(),
+            }])
+        }
+        async fn inspect(&self, _: &str) -> ctcommon::RtResult<ctcommon::runtime::SandboxInfo> {
+            unimplemented!()
+        }
+        async fn logs(&self, _: &str, _: u32) -> ctcommon::RtResult<Vec<u8>> {
+            unimplemented!()
+        }
+        async fn stats(&self, _: &str) -> ctcommon::RtResult<serde_json::Value> {
+            unimplemented!()
+        }
+        async fn disk_used(&self, _: &str) -> ctcommon::RtResult<Option<u64>> {
+            Ok(Some(self.used))
+        }
+        async fn exec(
+            &self,
+            _: &str,
+            _: ctcommon::runtime::ExecReq,
+        ) -> ctcommon::RtResult<ctcommon::runtime::ExecOut> {
+            unimplemented!()
+        }
+        async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> ctcommon::RtResult<()> {
+            unimplemented!()
+        }
+        async fn capacity(&self) -> ctcommon::RtResult<ctcommon::runtime::NodeCapacity> {
+            unimplemented!()
+        }
     }
 
     #[tokio::test]
@@ -411,15 +543,27 @@ mod tests {
         let limits: HashMap<String, (u64, bool)> = [("l-a".to_string(), (1000u64, true))].into();
         let mut fails = HashMap::new();
         // within the cap: nothing
-        let rt = FakeRt { used: 900, stopped: Default::default() };
+        let rt = FakeRt {
+            used: 900,
+            stopped: Default::default(),
+        };
         assert!(tick(&rt, &limits, &mut fails, &cfg).await.is_empty());
         // far over (> 125%): stopped on the first tick with DiskOver + Stopped
-        let rt = FakeRt { used: 2000, stopped: Default::default() };
+        let rt = FakeRt {
+            used: 2000,
+            stopped: Default::default(),
+        };
         let ev = tick(&rt, &limits, &mut fails, &cfg).await;
         assert_eq!(*rt.stopped.lock().unwrap(), vec!["id1".to_string()]);
-        assert!(ev.iter().any(|e| matches!(e, NodeEvent::DiskOver { .. })) && ev.iter().any(|e| matches!(e, NodeEvent::Stopped { .. })));
+        assert!(
+            ev.iter().any(|e| matches!(e, NodeEvent::DiskOver { .. }))
+                && ev.iter().any(|e| matches!(e, NodeEvent::Stopped { .. }))
+        );
         // slightly over: stopped after disk_fails_stop consecutive ticks
-        let rt = FakeRt { used: 1100, stopped: Default::default() };
+        let rt = FakeRt {
+            used: 1100,
+            stopped: Default::default(),
+        };
         assert!(tick(&rt, &limits, &mut fails, &cfg).await.is_empty());
         assert!(!tick(&rt, &limits, &mut fails, &cfg).await.is_empty());
     }
@@ -427,9 +571,13 @@ mod tests {
     #[test]
     fn inflight_cleared_even_if_measure_is_cancelled() {
         let m = WorkMeter::with("/nonexistent".into(), Duration::ZERO, T);
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
-            let _ = tokio::time::timeout(Duration::ZERO, m.measure("k1")).await; // cancelled mid-flight
+            let _ = tokio::time::timeout(Duration::ZERO, m.measure("k1")).await;
+            // cancelled mid-flight
         });
         assert!(m.st().inflight.is_empty());
     }

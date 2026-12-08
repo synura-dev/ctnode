@@ -19,18 +19,38 @@ pub fn export_from(src: &Path, dir: &Path) -> Result<PathBuf> {
 
 /// Write a temp file then rename over the target (never writes through a pre-existing symlink at the target).
 fn put(dir: &Path, name: &str, data: &[u8], mode: u32) -> Result<()> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    put_via(dir, name, &format!(".{name}.{}.{nanos:08x}.tmp", std::process::id()), data, mode)
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    put_via(
+        dir,
+        name,
+        &format!(".{name}.{}.{nanos:08x}.tmp", std::process::id()),
+        data,
+        mode,
+    )
 }
 
 /// The temp file is created with O_EXCL (fails on any existing path, symlink included), so nothing is written through a planted link.
 fn put_via(dir: &Path, name: &str, tmp_name: &str, data: &[u8], mode: u32) -> Result<()> {
     use std::io::Write;
     let tmp = dir.join(tmp_name);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-    let res = f.write_all(data).and_then(|_| f.sync_all()).with_context(|| format!("write {}", tmp.display()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    let res = f
+        .write_all(data)
+        .and_then(|_| f.sync_all())
+        .with_context(|| format!("write {}", tmp.display()));
     drop(f);
-    let res = res.and_then(|_| std::fs::rename(&tmp, dir.join(name)).with_context(|| format!("rename to {}", dir.join(name).display())));
+    let res = res.and_then(|_| {
+        std::fs::rename(&tmp, dir.join(name))
+            .with_context(|| format!("rename to {}", dir.join(name).display()))
+    });
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -81,8 +101,18 @@ mod tests {
         export_from(&src, &out).unwrap();
         assert_eq!(std::fs::read(out.join("ctnode")).unwrap(), b"hello bin");
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
-        assert_eq!(std::fs::metadata(out.join("ctnode")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            std::fs::metadata(out.join("ctnode"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
         let want = format!("{}  ctnode\n", hex(&Sha256::digest(b"hello bin")));
-        assert_eq!(std::fs::read_to_string(out.join("ctnode.sha256")).unwrap(), want);
+        assert_eq!(
+            std::fs::read_to_string(out.join("ctnode.sha256")).unwrap(),
+            want
+        );
     }
 }

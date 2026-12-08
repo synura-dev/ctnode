@@ -25,9 +25,20 @@ impl FakeResolver {
     fn new(v: &[(&str, Vec<Vec<&str>>)]) -> Arc<Self> {
         let m = v
             .iter()
-            .map(|(h, rounds)| (h.to_string(), rounds.iter().map(|r| r.iter().map(|i| i.parse().unwrap()).collect()).collect()))
+            .map(|(h, rounds)| {
+                (
+                    h.to_string(),
+                    rounds
+                        .iter()
+                        .map(|r| r.iter().map(|i| i.parse().unwrap()).collect())
+                        .collect(),
+                )
+            })
             .collect();
-        Arc::new(Self { answers: Mutex::new(m), calls: Mutex::new(vec![]) })
+        Arc::new(Self {
+            answers: Mutex::new(m),
+            calls: Mutex::new(vec![]),
+        })
     }
 }
 #[async_trait]
@@ -35,8 +46,14 @@ impl Resolver for FakeResolver {
     async fn resolve(&self, host: &str, _p: u16) -> io::Result<Vec<IpAddr>> {
         self.calls.lock().unwrap().push(host.to_string());
         let mut m = self.answers.lock().unwrap();
-        let rounds = m.get_mut(host).ok_or_else(|| io::Error::other("nxdomain"))?;
-        Ok(if rounds.len() > 1 { rounds.remove(0) } else { rounds[0].clone() })
+        let rounds = m
+            .get_mut(host)
+            .ok_or_else(|| io::Error::other("nxdomain"))?;
+        Ok(if rounds.len() > 1 {
+            rounds.remove(0)
+        } else {
+            rounds[0].clone()
+        })
     }
 }
 
@@ -59,7 +76,10 @@ impl PolicyLookup for Pol {
         self.0.as_ref().map(|_| EgressPolicy::ProxyAllowlist)
     }
     fn source_policy(&self, _: IpAddr) -> Option<SourcePolicy> {
-        self.0.clone().map(|allow| SourcePolicy { key: "sb1".into(), allow })
+        self.0.clone().map(|allow| SourcePolicy {
+            key: "sb1".into(),
+            allow,
+        })
     }
 }
 
@@ -76,7 +96,9 @@ async fn upstream_counted() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>)
     let a = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
             let g = g2.clone();
             tokio::spawn(async move {
                 let mut b = [0u8; 4096];
@@ -100,26 +122,45 @@ struct Env {
     logs: Arc<Mutex<Vec<String>>>,
 }
 
-async fn env_with(answers: &[(&str, Vec<Vec<&str>>)], known: bool, tweak: impl FnOnce(&mut ProxyCfg)) -> Env {
+async fn env_with(
+    answers: &[(&str, Vec<Vec<&str>>)],
+    known: bool,
+    tweak: impl FnOnce(&mut ProxyCfg),
+) -> Env {
     let allow = known.then(|| vec!["pypi.org".to_string()]);
     env_full(answers, allow, tweak).await
 }
 
-async fn env_full(answers: &[(&str, Vec<Vec<&str>>)], allow: Option<Vec<String>>, tweak: impl FnOnce(&mut ProxyCfg)) -> Env {
+async fn env_full(
+    answers: &[(&str, Vec<Vec<&str>>)],
+    allow: Option<Vec<String>>,
+    tweak: impl FnOnce(&mut ProxyCfg),
+) -> Env {
     let (up, up_bytes) = upstream_counted().await;
     let res = FakeResolver::new(answers);
-    let conn = Arc::new(Redirect { to: up, seen: Mutex::new(vec![]) });
+    let conn = Arc::new(Redirect {
+        to: up,
+        seen: Mutex::new(vec![]),
+    });
     let logs = Arc::new(Mutex::new(vec![]));
     let mut cfg = ProxyCfg::new("127.0.0.1:0".parse().unwrap());
     cfg.resolver = res.clone();
     cfg.connector = conn.clone();
     let l2 = logs.clone();
-    cfg.log_sink = Some(Arc::new(move |s: &str| l2.lock().unwrap().push(s.to_string())));
+    cfg.log_sink = Some(Arc::new(move |s: &str| {
+        l2.lock().unwrap().push(s.to_string())
+    }));
     cfg.idle_timeout = Duration::from_secs(5);
     tweak(&mut cfg);
     let allow = allow.map(|a| Arc::new(Allowlist::new(&a)));
     let (proxy, _h) = serve_bound(cfg, Arc::new(Pol(allow))).await.unwrap();
-    Env { up_bytes, proxy, res, conn, logs }
+    Env {
+        up_bytes,
+        proxy,
+        res,
+        conn,
+        logs,
+    }
 }
 
 async fn env(answers: &[(&str, Vec<Vec<&str>>)]) -> Env {
@@ -137,14 +178,22 @@ async fn status(proxy: SocketAddr, req: &str) -> (String, TcpStream) {
         }
         got.push(b[0]);
     }
-    let line = String::from_utf8_lossy(&got).lines().next().unwrap_or("").to_string();
+    let line = String::from_utf8_lossy(&got)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
     (line, s)
 }
 
 #[tokio::test]
 async fn connect_allowed_host_ok() {
     let e = env(&[("pypi.org", vec![vec!["151.101.0.223"]])]).await;
-    let (line, mut s) = status(e.proxy, "CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n").await;
+    let (line, mut s) = status(
+        e.proxy,
+        "CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n",
+    )
+    .await;
     assert!(line.contains(" 200 "), "{line}");
     let hello = client_hello(Some("pypi.org"));
     s.write_all(&hello).await.unwrap();
@@ -189,10 +238,17 @@ async fn tunnel_passes(e: &Env, host: &str, payload: &[u8]) -> bool {
     assert!(line.contains(" 200 "), "{line}");
     let _ = s.write_all(payload).await;
     let mut b = [0u8; 1];
-    let passed = matches!(tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await, Ok(Ok(1)));
+    let passed = matches!(
+        tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await,
+        Ok(Ok(1))
+    );
     if !passed {
         // denied: upstream must have received nothing at all
-        assert_eq!(e.up_bytes.load(std::sync::atomic::Ordering::SeqCst), 0, "upstream got bytes on a denied tunnel");
+        assert_eq!(
+            e.up_bytes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "upstream got bytes on a denied tunnel"
+        );
     }
     passed
 }
@@ -232,7 +288,12 @@ async fn sni_split_across_writes_ok() {
 #[tokio::test]
 async fn connect_ip_literal_denied() {
     let e = env(&[("pypi.org", vec![vec!["151.101.0.223"]])]).await;
-    for t in ["8.8.8.8:443", "127.0.0.1:443", "[::1]:443", "169.254.169.254:80"] {
+    for t in [
+        "8.8.8.8:443",
+        "127.0.0.1:443",
+        "[::1]:443",
+        "169.254.169.254:80",
+    ] {
         let (line, _) = status(e.proxy, &format!("CONNECT {t} HTTP/1.1\r\n\r\n")).await;
         assert!(line.contains(" 403 "), "{t}: {line}");
     }
@@ -241,12 +302,29 @@ async fn connect_ip_literal_denied() {
 
     // Exotic literal forms, with an allowlist that would otherwise match them and a resolver that
     // would answer with a PUBLIC ip: only the IP-literal rule may stop these.
-    let forms = ["127.0.0.1", "0x7f.0.0.1", "0177.0.0.1", "2130706433", "0x7f.1", "[::1]", "[::ffff:127.0.0.1]", "1"];
+    let forms = [
+        "127.0.0.1",
+        "0x7f.0.0.1",
+        "0177.0.0.1",
+        "2130706433",
+        "0x7f.1",
+        "[::1]",
+        "[::ffff:127.0.0.1]",
+        "1",
+    ];
     let ans: Vec<(&str, Vec<Vec<&str>>)> = forms
         .iter()
-        .map(|f| (f.trim_matches(|c| c == '[' || c == ']'), vec![vec!["151.101.0.223"]]))
+        .map(|f| {
+            (
+                f.trim_matches(|c| c == '[' || c == ']'),
+                vec![vec!["151.101.0.223"]],
+            )
+        })
         .collect();
-    let allow: Vec<String> = forms.iter().map(|f| f.trim_matches(|c| c == '[' || c == ']').to_string()).collect();
+    let allow: Vec<String> = forms
+        .iter()
+        .map(|f| f.trim_matches(|c| c == '[' || c == ']').to_string())
+        .collect();
     let e = env_full(&ans, Some(allow), |_| {}).await;
     for f in forms {
         let (line, _) = status(e.proxy, &format!("CONNECT {f}:443 HTTP/1.1\r\n\r\n")).await;
@@ -259,13 +337,23 @@ async fn connect_ip_literal_denied() {
 #[tokio::test]
 async fn connect_host_charset_rejected() {
     let e = env(&[("pypi.org", vec![vec!["151.101.0.223"]])]).await;
-    for t in ["pypi.org/x?y=1:443", "pypi.org\0:443", "pypi.org?a=b:443", "py pi.org:443", "pypi.org\\x:443", "pypi_org:443"] {
+    for t in [
+        "pypi.org/x?y=1:443",
+        "pypi.org\0:443",
+        "pypi.org?a=b:443",
+        "py pi.org:443",
+        "pypi.org\\x:443",
+        "pypi_org:443",
+    ] {
         let (line, _) = status(e.proxy, &format!("CONNECT {t} HTTP/1.1\r\n\r\n")).await;
         assert!(line.contains(" 400 "), "{t:?}: {line}");
     }
     assert!(e.conn.seen.lock().unwrap().is_empty());
     let logs = e.logs.lock().unwrap().join("\n");
-    assert!(!logs.contains("/x") && !logs.contains("y=1") && !logs.contains("a=b"), "{logs}");
+    assert!(
+        !logs.contains("/x") && !logs.contains("y=1") && !logs.contains("a=b"),
+        "{logs}"
+    );
     // uppercase is normalised, not rejected
     let (line, _) = status(e.proxy, "CONNECT PyPI.org:443 HTTP/1.1\r\n\r\n").await;
     assert!(line.contains(" 200 "), "{line}");
@@ -275,27 +363,43 @@ async fn connect_host_charset_rejected() {
 async fn host_header_rewritten_from_url() {
     let e = env(&[("pypi.org", vec![vec!["151.101.0.223"]])]).await;
     let mut s = TcpStream::connect(e.proxy).await.unwrap();
-    s.write_all(b"GET http://pypi.org/x HTTP/1.1\r\nHost: attacker.example\r\nhOsT: other.example\r\n\r\n").await.unwrap();
+    s.write_all(
+        b"GET http://pypi.org/x HTTP/1.1\r\nHost: attacker.example\r\nhOsT: other.example\r\n\r\n",
+    )
+    .await
+    .unwrap();
     let mut got = vec![0u8; 4096];
     let n = s.read(&mut got).await.unwrap();
     let echoed = String::from_utf8_lossy(&got[..n]).to_string();
     assert!(echoed.contains("Host: pypi.org\r\n"), "{echoed}");
-    assert!(!echoed.to_lowercase().contains("attacker") && !echoed.to_lowercase().contains("other.example"), "{echoed}");
+    assert!(
+        !echoed.to_lowercase().contains("attacker")
+            && !echoed.to_lowercase().contains("other.example"),
+        "{echoed}"
+    );
 }
 
 #[tokio::test]
 async fn slow_head_times_out() {
-    let e = env_with(&[("pypi.org", vec![vec!["151.101.0.223"]])], true, |c| c.head_timeout = Duration::from_millis(300)).await;
+    let e = env_with(&[("pypi.org", vec![vec!["151.101.0.223"]])], true, |c| {
+        c.head_timeout = Duration::from_millis(300)
+    })
+    .await;
     let mut s = TcpStream::connect(e.proxy).await.unwrap();
     s.write_all(b"CONNECT pypi.org:4").await.unwrap(); // never completes
     let mut b = [0u8; 16];
-    let r = tokio::time::timeout(Duration::from_secs(3), s.read(&mut b)).await.expect("proxy must close the slow connection");
+    let r = tokio::time::timeout(Duration::from_secs(3), s.read(&mut b))
+        .await
+        .expect("proxy must close the slow connection");
     assert!(matches!(r, Ok(0) | Err(_)));
 }
 
 #[tokio::test]
 async fn cap_applies_before_head_read() {
-    let e = env_with(&[("pypi.org", vec![vec!["151.101.0.223"]])], true, |c| c.max_conns_per_source = 1).await;
+    let e = env_with(&[("pypi.org", vec![vec!["151.101.0.223"]])], true, |c| {
+        c.max_conns_per_source = 1
+    })
+    .await;
     let _idle = TcpStream::connect(e.proxy).await.unwrap(); // holds the slot, sends nothing
     tokio::time::sleep(Duration::from_millis(100)).await;
     let (line, _) = status(e.proxy, "CONNECT pypi.org:443 HTTP/1.1\r\n\r\n").await;
@@ -304,11 +408,20 @@ async fn cap_applies_before_head_read() {
 
 #[tokio::test]
 async fn dns_rebind_private_denied() {
-    for bad in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "::ffff:192.168.1.1", "fd00::1"] {
+    for bad in [
+        "127.0.0.1",
+        "10.0.0.5",
+        "169.254.169.254",
+        "::ffff:192.168.1.1",
+        "fd00::1",
+    ] {
         let e = env(&[("pypi.org", vec![vec![bad]])]).await;
         let (line, _) = status(e.proxy, "CONNECT pypi.org:443 HTTP/1.1\r\n\r\n").await;
         assert!(line.contains(" 403 "), "{bad}: {line}");
-        assert!(e.conn.seen.lock().unwrap().is_empty(), "{bad} was connected");
+        assert!(
+            e.conn.seen.lock().unwrap().is_empty(),
+            "{bad} was connected"
+        );
     }
     // one private answer among public ones also denies
     let e = env(&[("pypi.org", vec![vec!["151.101.0.223", "127.0.0.1"]])]).await;
@@ -324,7 +437,10 @@ async fn connects_to_checked_ip_only() {
     let (line, _) = status(e.proxy, "CONNECT pypi.org:443 HTTP/1.1\r\n\r\n").await;
     assert!(line.contains(" 200 "), "{line}");
     assert_eq!(e.res.calls.lock().unwrap().len(), 1);
-    assert_eq!(*e.conn.seen.lock().unwrap(), vec!["151.101.0.223:443".parse::<SocketAddr>().unwrap()]);
+    assert_eq!(
+        *e.conn.seen.lock().unwrap(),
+        vec!["151.101.0.223:443".parse::<SocketAddr>().unwrap()]
+    );
 }
 
 #[tokio::test]
@@ -334,7 +450,10 @@ async fn port_not_allowed() {
         let (line, _) = status(e.proxy, &format!("CONNECT pypi.org:{p} HTTP/1.1\r\n\r\n")).await;
         assert!(line.contains(" 403 "), "{p}: {line}");
     }
-    for r in ["CONNECT pypi.org:80 HTTP/1.1\r\n\r\n", "GET http://pypi.org:443/ HTTP/1.1\r\n\r\n"] {
+    for r in [
+        "CONNECT pypi.org:80 HTTP/1.1\r\n\r\n",
+        "GET http://pypi.org:443/ HTTP/1.1\r\n\r\n",
+    ] {
         let (line, _) = status(e.proxy, r).await;
         assert!(line.contains(" 403 "), "{r}: {line}");
     }
@@ -358,7 +477,10 @@ async fn unknown_source_403() {
 
 #[tokio::test]
 async fn per_source_conn_cap() {
-    let e = env_with(&[("pypi.org", vec![vec!["151.101.0.223"]])], true, |c| c.max_conns_per_source = 2).await;
+    let e = env_with(&[("pypi.org", vec![vec!["151.101.0.223"]])], true, |c| {
+        c.max_conns_per_source = 2
+    })
+    .await;
     let mut held = vec![];
     for _ in 0..2 {
         let (line, s) = status(e.proxy, "CONNECT pypi.org:443 HTTP/1.1\r\n\r\n").await;
@@ -381,7 +503,10 @@ async fn http_absolute_form_forwarded_origin_form() {
     let mut got = vec![0u8; 4096];
     let n = s.read(&mut got).await.unwrap();
     let echoed = String::from_utf8_lossy(&got[..n]).to_string(); // upstream echoes what it received
-    assert!(echoed.starts_with("GET /simple/pip/?x=1 HTTP/1.1\r\n"), "{echoed}");
+    assert!(
+        echoed.starts_with("GET /simple/pip/?x=1 HTTP/1.1\r\n"),
+        "{echoed}"
+    );
     assert!(!echoed.to_lowercase().contains("proxy-"), "{echoed}");
     let (line, _) = status(e.proxy, "GET http://8.8.8.8/ HTTP/1.1\r\n\r\n").await;
     assert!(line.contains(" 403 "), "{line}");
@@ -396,8 +521,19 @@ async fn log_has_no_path() {
     let _ = s.read(&mut b).await;
     let _ = status(e.proxy, "CONNECT evil.com:443 HTTP/1.1\r\n\r\n").await;
     let logs = e.logs.lock().unwrap().join("\n");
-    assert!(logs.contains("host=pypi.org") && logs.contains("verdict=allow"), "{logs}");
-    for leak in ["secret", "path", "token", "SEKRET", "Bearer", "ZZZ", "Authorization"] {
+    assert!(
+        logs.contains("host=pypi.org") && logs.contains("verdict=allow"),
+        "{logs}"
+    );
+    for leak in [
+        "secret",
+        "path",
+        "token",
+        "SEKRET",
+        "Bearer",
+        "ZZZ",
+        "Authorization",
+    ] {
         assert!(!logs.contains(leak), "log leaks {leak}: {logs}");
     }
 }
@@ -421,9 +557,13 @@ impl Connector for V6Hangs {
 #[tokio::test]
 async fn v6_hang_does_not_delay_v4() {
     let up = upstream().await;
-    let conn = Arc::new(V6Hangs { to: up, seen: Mutex::new(vec![]) });
+    let conn = Arc::new(V6Hangs {
+        to: up,
+        seen: Mutex::new(vec![]),
+    });
     let mut cfg = ProxyCfg::new("127.0.0.1:0".parse().unwrap());
-    cfg.resolver = FakeResolver::new(&[("pypi.org", vec![vec!["2a04:4e42::223", "151.101.0.223"]])]);
+    cfg.resolver =
+        FakeResolver::new(&[("pypi.org", vec![vec!["2a04:4e42::223", "151.101.0.223"]])]);
     cfg.connector = conn.clone();
     cfg.connect_timeout = Duration::from_secs(10);
     cfg.per_addr_timeout = Duration::from_secs(3);
@@ -433,7 +573,10 @@ async fn v6_hang_does_not_delay_v4() {
     let (line, _) = status(proxy, "CONNECT pypi.org:443 HTTP/1.1\r\n\r\n").await;
     assert!(line.contains(" 200 "), "{line}");
     assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
-    assert_eq!(conn.seen.lock().unwrap()[0], "151.101.0.223:443".parse::<SocketAddr>().unwrap());
+    assert_eq!(
+        conn.seen.lock().unwrap()[0],
+        "151.101.0.223:443".parse::<SocketAddr>().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -448,7 +591,9 @@ async fn any_blocked_among_mixed_families_denies_all() {
 async fn https_via_get_gets_clear_400() {
     let e = env(&[("pypi.org", vec![vec!["151.101.0.223"]])]).await;
     let mut s = TcpStream::connect(e.proxy).await.unwrap();
-    s.write_all(b"GET https://pypi.org/ HTTP/1.1\r\n\r\n").await.unwrap();
+    s.write_all(b"GET https://pypi.org/ HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).await.unwrap();
     assert!(out.starts_with("HTTP/1.1 400 "), "{out}");
@@ -458,11 +603,19 @@ async fn https_via_get_gets_clear_400() {
 
 #[tokio::test]
 async fn sni_silent_client_times_out_and_is_closed() {
-    let e = env_with(&[("pypi.org", vec![vec!["151.101.0.223"]])], true, |c| c.sni_timeout = Duration::from_millis(200)).await;
+    let e = env_with(&[("pypi.org", vec![vec!["151.101.0.223"]])], true, |c| {
+        c.sni_timeout = Duration::from_millis(200)
+    })
+    .await;
     let (line, mut s) = status(e.proxy, "CONNECT pypi.org:443 HTTP/1.1\r\n\r\n").await;
     assert!(line.contains(" 200 "), "{line}");
     let mut b = [0u8; 1];
     let r = tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await;
     assert!(matches!(r, Ok(Ok(0)) | Ok(Err(_))), "{r:?}");
-    assert!(e.logs.lock().unwrap().iter().any(|l| l.contains("deny:sni_timeout")));
+    assert!(e
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("deny:sni_timeout")));
 }

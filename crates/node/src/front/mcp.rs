@@ -6,21 +6,21 @@
 use super::cli::{run_local, Backend, LocalErr};
 use super::{Frontend, Owner};
 use crate::core::NodeCore;
-use crate::standalone::{local_key, valid_image, MAX_CPUS, MAX_DISK, MAX_MEM, MIN_DISK, MIN_MEM};
 use crate::mcp_token::TokenStore;
+use crate::standalone::{local_key, valid_image, MAX_CPUS, MAX_DISK, MAX_MEM, MIN_DISK, MIN_MEM};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use ctcommon::proto::{RpcOk, RpcOp};
+use ctcommon::{EgressPolicy, ExecReq, RtError, SandboxSpec};
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler};
-use ctcommon::proto::{RpcOk, RpcOp};
-use ctcommon::{EgressPolicy, ExecReq, RtError, SandboxSpec};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -74,7 +74,11 @@ pub struct Guard {
 #[allow(dead_code)]
 impl Guard {
     pub fn new() -> Self {
-        Self { heavy: Arc::new(Semaphore::new(HEAVY_MAX)), buckets: Mutex::new(HashMap::new()), fails: Mutex::new(HashMap::new()) }
+        Self {
+            heavy: Arc::new(Semaphore::new(HEAVY_MAX)),
+            buckets: Mutex::new(HashMap::new()),
+            fails: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn heavy(&self) -> Arc<Semaphore> {
@@ -90,15 +94,24 @@ impl Guard {
 
     fn reject_at(&self, ip: IpAddr, count: bool, now: Instant) -> bool {
         let ip = lock_key(ip);
-        let Ok(mut m) = self.fails.lock() else { return true };
-        if m.get(&ip).and_then(|f| f.locked_until).is_some_and(|u| u > now) {
+        let Ok(mut m) = self.fails.lock() else {
+            return true;
+        };
+        if m.get(&ip)
+            .and_then(|f| f.locked_until)
+            .is_some_and(|u| u > now)
+        {
             return true;
         }
         if !count {
             return false;
         }
         if !m.contains_key(&ip) && m.len() >= MAX_TRACKED_IPS {
-            m.retain(|_, f| f.last().is_some_and(|t| now.duration_since(t) < FAIL_WINDOW) || f.locked_until.is_some_and(|u| u > now));
+            m.retain(|_, f| {
+                f.last()
+                    .is_some_and(|t| now.duration_since(t) < FAIL_WINDOW)
+                    || f.locked_until.is_some_and(|u| u > now)
+            });
             if m.len() >= MAX_TRACKED_IPS {
                 // still full of live entries: evict the least recently active one
                 if let Some(old) = m.iter().min_by_key(|(_, f)| f.last()).map(|(k, _)| *k) {
@@ -107,7 +120,11 @@ impl Guard {
             }
         }
         let f = m.entry(ip).or_default();
-        while f.times.front().is_some_and(|t| now.duration_since(*t) >= FAIL_WINDOW) {
+        while f
+            .times
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= FAIL_WINDOW)
+        {
             f.times.pop_front();
         }
         f.times.push_back(now);
@@ -120,7 +137,9 @@ impl Guard {
 
     /// Token bucket per (kind, token id); takes `n` at once or nothing. Ids come from the store, so the map is bounded by it.
     fn take(&self, key: String, n: f64, per_min: f64, burst: f64) -> bool {
-        let Ok(mut m) = self.buckets.lock() else { return false };
+        let Ok(mut m) = self.buckets.lock() else {
+            return false;
+        };
         let now = Instant::now();
         let e = m.entry(key).or_insert((burst, now));
         let refill = now.duration_since(e.1).as_secs_f64() * per_min / 60.0;
@@ -143,7 +162,11 @@ struct Gate {
 impl Gate {
     fn host_ok(&self, host: &str) -> bool {
         let h = host.to_ascii_lowercase();
-        let name = if let Some(r) = h.strip_prefix('[') { r.split(']').next().unwrap_or("").to_string() } else { h.split(':').next().unwrap_or("").to_string() };
+        let name = if let Some(r) = h.strip_prefix('[') {
+            r.split(']').next().unwrap_or("").to_string()
+        } else {
+            h.split(':').next().unwrap_or("").to_string()
+        };
         // bind is always loopback, so only loopback names/IPs are legitimate Host values (any port)
         name == "localhost" || name.parse::<IpAddr>().is_ok_and(|i| i.is_loopback())
     }
@@ -152,10 +175,12 @@ impl Gate {
 fn deny(code: StatusCode) -> Response {
     let mut r = code.into_response();
     if code == StatusCode::UNAUTHORIZED {
-        r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        r.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
     if code == StatusCode::TOO_MANY_REQUESTS {
-        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
     }
     r
 }
@@ -176,9 +201,18 @@ fn bearer(req: &Request) -> Option<String> {
     (scheme.eq_ignore_ascii_case("bearer") && it.next().is_none()).then(|| tok.to_string())
 }
 
-async fn gate(State(g): State<Arc<Gate>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
+async fn gate(
+    State(g): State<Arc<Gate>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
     let ip = peer.ip().to_canonical();
-    let host_ok = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).is_some_and(|h| g.host_ok(h));
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| g.host_ok(h));
     if !host_ok {
         tracing::warn!("mcp: rejected host from {ip}");
         return deny(StatusCode::FORBIDDEN);
@@ -188,7 +222,10 @@ async fn gate(State(g): State<Arc<Gate>>, ConnectInfo(peer): ConnectInfo<SocketA
     let store = g.store.clone();
     // verify does small synchronous file IO (reload on change): keep it off the async workers.
     // A valid token passes even from a locked IP (loopback clients share one IP; a local process must not lock out the agent).
-    let id = tokio::task::spawn_blocking(move || store.verify(&tok)).await.ok().flatten();
+    let id = tokio::task::spawn_blocking(move || store.verify(&tok))
+        .await
+        .ok()
+        .flatten();
     let Some(id) = id else {
         // missing header: 401 only, not counted; present but wrong/malformed: counted
         if g.guard.reject(ip, has_auth) {
@@ -206,18 +243,36 @@ async fn gate(State(g): State<Arc<Gate>>, ConnectInfo(peer): ConnectInfo<SocketA
     let req = if req.method() == axum::http::Method::POST {
         use http_body_util::BodyExt;
         let (parts, body) = req.into_parts();
-        let bytes = match tokio::time::timeout(BODY_READ_TIMEOUT, http_body_util::Limited::new(body, MAX_BODY).collect()).await {
+        let bytes = match tokio::time::timeout(
+            BODY_READ_TIMEOUT,
+            http_body_util::Limited::new(body, MAX_BODY).collect(),
+        )
+        .await
+        {
             Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
             Ok(Ok(b)) => b.to_bytes(),
-            Ok(Err(e)) if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Ok(Err(e))
+                if e.downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some() =>
+            {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response()
+            }
             Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
         };
         let n = count_calls(&bytes);
         if n as f64 > RATE_BURST {
             // can never fit in the bucket: a retry would 429 forever
-            return (StatusCode::PAYLOAD_TOO_LARGE, format!("batch has {n} tools/call, max {RATE_BURST} per request")).into_response();
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("batch has {n} tools/call, max {RATE_BURST} per request"),
+            )
+                .into_response();
         }
-        if n > 0 && !g.guard.take(format!("c:{id}"), n as f64, RATE_PER_MIN, RATE_BURST) {
+        if n > 0
+            && !g
+                .guard
+                .take(format!("c:{id}"), n as f64, RATE_PER_MIN, RATE_BURST)
+        {
             tracing::warn!("mcp: rate limited (tools/call x{n}) token {id} from {ip}");
             return deny(StatusCode::TOO_MANY_REQUESTS);
         }
@@ -266,7 +321,13 @@ async fn body_limit(req: Request, next: Next) -> Response {
     use http_body_util::BodyExt;
     let (parts, body) = req.into_parts();
     match http_body_util::Limited::new(body, MAX_BODY).collect().await {
-        Ok(b) => next.run(Request::from_parts(parts, axum::body::Body::from(b.to_bytes()))).await,
+        Ok(b) => {
+            next.run(Request::from_parts(
+                parts,
+                axum::body::Body::from(b.to_bytes()),
+            ))
+            .await
+        }
         Err(_) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     }
 }
@@ -360,7 +421,11 @@ pub struct NodeTools {
 
 impl NodeTools {
     fn new(guard: Arc<Guard>, be: Arc<dyn Backend>) -> Self {
-        Self { guard, be, tool_router: Self::tool_router() }
+        Self {
+            guard,
+            be,
+            tool_router: Self::tool_router(),
+        }
     }
 
     /// Same pipeline as the cli: ensure -> dispatch on the local runtime -> after hook. Err = client-safe text.
@@ -385,7 +450,10 @@ impl NodeTools {
     }
 
     fn busy(&self) -> Result<tokio::sync::OwnedSemaphorePermit, CallToolResult> {
-        self.guard.heavy().try_acquire_owned().map_err(|_| text(false, "busy".into()))
+        self.guard
+            .heavy()
+            .try_acquire_owned()
+            .map_err(|_| text(false, "busy".into()))
     }
 }
 
@@ -395,21 +463,40 @@ type Res = Result<CallToolResult, ErrorData>;
 impl NodeTools {
     #[tool(description = "Node name and version.")]
     async fn node_info(&self) -> Res {
-        let s = serde_json::json!({"name": "ctnode", "version": env!("CARGO_PKG_VERSION")}).to_string();
+        let s =
+            serde_json::json!({"name": "ctnode", "version": env!("CARGO_PKG_VERSION")}).to_string();
         Ok(CallToolResult::success(vec![ContentBlock::text(s)]))
     }
 
     #[tool(description = "Create a sandbox on this node. Returns its id.")]
     async fn sandbox_create(&self, Parameters(a): Parameters<CreateArg>) -> Res {
         let image = a.image.unwrap_or_else(|| DEFAULT_IMAGE.into());
-        let (cpus, memory, disk) = (a.cpus.unwrap_or(DEF_CPUS), a.memory.unwrap_or(DEF_MEM), a.disk.unwrap_or(DEF_DISK));
+        let (cpus, memory, disk) = (
+            a.cpus.unwrap_or(DEF_CPUS),
+            a.memory.unwrap_or(DEF_MEM),
+            a.disk.unwrap_or(DEF_DISK),
+        );
         let Some(key) = local_key(&a.name).filter(|_| valid_image(&image)) else {
             return Ok(text(false, "invalid name or image".into()));
         };
         // ceilings come from the effective standalone limits; with no readable config run_local rejects the create anyway
         // (shortcut: without a readable config the old fixed sanity ceilings stand in)
-        let (mc, mm, md) = self.be.standalone().ok().flatten().map_or((MAX_CPUS, MAX_MEM, MAX_DISK), |s| (s.cfg().max_cpus, s.cfg().max_memory_bytes, s.cfg().max_disk_bytes));
-        if !(cpus.is_finite() && cpus > 0.0 && cpus <= mc) || !(MIN_MEM..=mm.max(MIN_MEM)).contains(&memory) || !(MIN_DISK..=md.max(MIN_DISK)).contains(&disk) {
+        let (mc, mm, md) =
+            self.be
+                .standalone()
+                .ok()
+                .flatten()
+                .map_or((MAX_CPUS, MAX_MEM, MAX_DISK), |s| {
+                    (
+                        s.cfg().max_cpus,
+                        s.cfg().max_memory_bytes,
+                        s.cfg().max_disk_bytes,
+                    )
+                });
+        if !(cpus.is_finite() && cpus > 0.0 && cpus <= mc)
+            || !(MIN_MEM..=mm.max(MIN_MEM)).contains(&memory)
+            || !(MIN_DISK..=md.max(MIN_DISK)).contains(&disk)
+        {
             return Ok(text(false, "cpus/memory/disk out of range".into()));
         }
         let _p = match self.busy() {
@@ -429,7 +516,8 @@ impl NodeTools {
             disk_bytes: disk,
             egress: EgressPolicy::ProxyAllowlist,
             egress_allow: vec![],
-            labels: Default::default(), data: None,
+            labels: Default::default(),
+            data: None,
         };
         Ok(match self.op(RpcOp::Create { spec }).await {
             Ok(RpcOk::Id { id }) => text(true, serde_json::json!({"id": id}).to_string()),
@@ -441,7 +529,9 @@ impl NodeTools {
     #[tool(description = "List this node's local sandboxes.")]
     async fn sandbox_list(&self) -> Res {
         Ok(match self.op(RpcOp::List {}).await {
-            Ok(RpcOk::List { items }) => text(true, serde_json::json!({"items": items}).to_string()),
+            Ok(RpcOk::List { items }) => {
+                text(true, serde_json::json!({"items": items}).to_string())
+            }
             Ok(_) => text(false, "node error".into()),
             Err(m) => text(false, m),
         })
@@ -450,7 +540,13 @@ impl NodeTools {
     #[tool(description = "Run a program in a sandbox (argv array, no shell). Output is capped.")]
     async fn sandbox_exec(&self, Parameters(a): Parameters<ExecArg>) -> Res {
         let t = a.timeout_secs.unwrap_or(EXEC_TIMEOUT_DEF);
-        if a.argv.is_empty() || a.argv.len() > ARGV_MAX || a.argv.iter().any(|s| s.len() > ARG_LEN_MAX || s.contains('\0')) || !(1..=EXEC_TIMEOUT_MAX).contains(&t) {
+        if a.argv.is_empty()
+            || a.argv.len() > ARGV_MAX
+            || a.argv
+                .iter()
+                .any(|s| s.len() > ARG_LEN_MAX || s.contains('\0'))
+            || !(1..=EXEC_TIMEOUT_MAX).contains(&t)
+        {
             return Ok(text(false, "invalid argv or timeout_secs".into()));
         }
         let _p = match self.busy() {
@@ -461,7 +557,13 @@ impl NodeTools {
             Ok(i) => i,
             Err(m) => return Ok(text(false, m)),
         };
-        let req = ExecReq { argv: a.argv, workdir: None, env: vec![], timeout_secs: t, cap: EXEC_OUT_CAP };
+        let req = ExecReq {
+            argv: a.argv,
+            workdir: None,
+            env: vec![],
+            timeout_secs: t,
+            cap: EXEC_OUT_CAP,
+        };
         Ok(match self.op(RpcOp::Exec { id, req }).await {
             Ok(RpcOk::Exec { out }) => {
                 let v = serde_json::json!({"exit_code": out.exit_code, "stdout": lossy(&out.stdout, EXEC_OUT_CAP), "stderr": lossy(&out.stderr, EXEC_OUT_CAP), "truncated": out.truncated, "timed_out": out.timed_out});
@@ -499,10 +601,18 @@ impl NodeTools {
             Ok(i) => i,
             Err(m) => return Ok(text(false, m)),
         };
-        Ok(match self.op(RpcOp::Remove { id, purge_work: true }).await {
-            Ok(_) => text(true, "deleted".into()),
-            Err(m) => text(false, m),
-        })
+        Ok(
+            match self
+                .op(RpcOp::Remove {
+                    id,
+                    purge_work: true,
+                })
+                .await
+            {
+                Ok(_) => text(true, "deleted".into()),
+                Err(m) => text(false, m),
+            },
+        )
     }
 }
 
@@ -522,17 +632,28 @@ pub struct Bound {
 impl Bound {
     #[allow(dead_code)]
     pub fn local_addr(&self) -> SocketAddr {
-        self.listener.local_addr().expect("bound listener has an address")
+        self.listener
+            .local_addr()
+            .expect("bound listener has an address")
     }
 
     pub async fn serve(self, stop: CancellationToken) -> anyhow::Result<()> {
-        axum::serve(self.listener, self.app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop.cancelled_owned()).await?;
+        axum::serve(
+            self.listener,
+            self.app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(stop.cancelled_owned())
+        .await?;
         Ok(())
     }
 }
 
 /// Fail closed: non-loopback bind without `allow_remote`, or no token in the store, is an error.
-pub(crate) async fn start(cfg: &McpCfg, store: Arc<TokenStore>, be: Arc<dyn Backend>) -> anyhow::Result<Bound> {
+pub(crate) async fn start(
+    cfg: &McpCfg,
+    store: Arc<TokenStore>,
+    be: Arc<dyn Backend>,
+) -> anyhow::Result<Bound> {
     if !cfg.bind.ip().is_loopback() {
         anyhow::bail!("mcp: refusing non-loopback bind {}", cfg.bind);
     }
@@ -542,9 +663,17 @@ pub(crate) async fn start(cfg: &McpCfg, store: Arc<TokenStore>, be: Arc<dyn Back
     }
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     let guard = Arc::new(Guard::new());
-    let scfg = StreamableHttpServerConfig::default().with_legacy_session_mode(false).with_json_response(true).disable_allowed_hosts().disable_allowed_origins();
+    let scfg = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .disable_allowed_hosts()
+        .disable_allowed_origins();
     let g2 = guard.clone();
-    let svc = StreamableHttpService::new(move || Ok(NodeTools::new(g2.clone(), be.clone())), Arc::new(NeverSessionManager::default()), scfg);
+    let svc = StreamableHttpService::new(
+        move || Ok(NodeTools::new(g2.clone(), be.clone())),
+        Arc::new(NeverSessionManager::default()),
+        scfg,
+    );
     let gate_state = Arc::new(Gate { guard, store });
     let app = Router::new()
         .route_service("/mcp", svc)
@@ -561,7 +690,11 @@ impl Frontend for McpFront {
     fn owner(&self) -> Owner {
         Owner::Local
     }
-    async fn run(self: Box<Self>, core: Arc<NodeCore>, stop: CancellationToken) -> anyhow::Result<()> {
+    async fn run(
+        self: Box<Self>,
+        core: Arc<NodeCore>,
+        stop: CancellationToken,
+    ) -> anyhow::Result<()> {
         let store = Arc::new(TokenStore::new(&core.cfg.state_dir));
         start(&self.cfg, store, core).await?.serve(stop).await
     }
@@ -574,7 +707,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn cfg() -> McpCfg {
-        McpCfg { bind: "127.0.0.1:0".parse().unwrap() }
+        McpCfg {
+            bind: "127.0.0.1:0".parse().unwrap(),
+        }
     }
 
     struct Up {
@@ -598,12 +733,33 @@ mod tests {
     }
     impl Default for FakeBe {
         fn default() -> Self {
-            let m = crate::standalone::Machine { pids: 100_000, mem: 16 << 30, cpus: 8.0, disk: 100 << 30 };
-            let (cfg, _) = crate::standalone::StandaloneCfg::load_with(std::path::Path::new("/nonexistent-ctnode-state"), &m).unwrap();
-            FakeBe { store: Default::default(), ensured: Default::default(), limits: Default::default(), entered: Default::default(), gate: Arc::new(Semaphore::new(0)), sa: crate::standalone::Standalone::new(cfg) }
+            let m = crate::standalone::Machine {
+                pids: 100_000,
+                mem: 16 << 30,
+                cpus: 8.0,
+                disk: 100 << 30,
+            };
+            let (cfg, _) = crate::standalone::StandaloneCfg::load_with(
+                std::path::Path::new("/nonexistent-ctnode-state"),
+                &m,
+            )
+            .unwrap();
+            FakeBe {
+                store: Default::default(),
+                ensured: Default::default(),
+                limits: Default::default(),
+                entered: Default::default(),
+                gate: Arc::new(Semaphore::new(0)),
+                sa: crate::standalone::Standalone::new(cfg),
+            }
         }
     }
-    struct FakeRt(Arc<Mutex<Vec<(String, Owner)>>>, Owner, Arc<std::sync::atomic::AtomicUsize>, Arc<Semaphore>);
+    struct FakeRt(
+        Arc<Mutex<Vec<(String, Owner)>>>,
+        Owner,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Semaphore>,
+    );
 
     #[async_trait::async_trait]
     impl Backend for FakeBe {
@@ -614,7 +770,12 @@ mod tests {
             Ok(())
         }
         fn rt(&self, owner: Owner) -> Arc<dyn ctcommon::Runtime> {
-            Arc::new(FakeRt(self.store.clone(), owner, self.entered.clone(), self.gate.clone()))
+            Arc::new(FakeRt(
+                self.store.clone(),
+                owner,
+                self.entered.clone(),
+                self.gate.clone(),
+            ))
         }
         fn standalone(&self) -> Result<Option<Arc<crate::standalone::Standalone>>, String> {
             Ok(Some(self.sa.clone()))
@@ -631,48 +792,131 @@ mod tests {
         async fn create(&self, s: &SandboxSpec) -> Result<String, RtError> {
             match s.key.as_str() {
                 "l-rej" => return Err(RtError::Rejected("sandbox already exists".into())),
-                "l-oth" => return Err(RtError::Other("open /home/me/.local/share/containers: denied".into())),
+                "l-oth" => {
+                    return Err(RtError::Other(
+                        "open /home/me/.local/share/containers: denied".into(),
+                    ))
+                }
                 _ => {}
             }
             self.0.lock().unwrap().push((s.key.clone(), self.1));
             Ok(format!("id-{}", s.key))
         }
-        async fn start(&self, _: &str) -> Result<(), RtError> { Ok(()) }
-        async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> { Ok(()) }
-        async fn restart(&self, _: &str) -> Result<(), RtError> { Ok(()) }
+        async fn start(&self, _: &str) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn restart(&self, _: &str) -> Result<(), RtError> {
+            Ok(())
+        }
         async fn remove(&self, id: &str, _: bool) -> Result<(), RtError> {
-            self.0.lock().unwrap().retain(|(k, _)| format!("id-{k}") != id);
+            self.0
+                .lock()
+                .unwrap()
+                .retain(|(k, _)| format!("id-{k}") != id);
             Ok(())
         }
         async fn find(&self, k: &str) -> Result<Option<String>, RtError> {
-            Ok(self.0.lock().unwrap().iter().find(|(x, o)| x == k && *o == self.1).map(|(x, _)| format!("id-{x}")))
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(x, o)| x == k && *o == self.1)
+                .map(|(x, _)| format!("id-{x}")))
         }
         async fn list(&self) -> Result<Vec<ctcommon::SandboxState>, RtError> {
-            Ok(self.0.lock().unwrap().iter().filter(|(_, o)| *o == self.1).map(|(k, _)| ctcommon::SandboxState { key: k.clone(), id: format!("id-{k}"), state: "running".into() }).collect())
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, o)| *o == self.1)
+                .map(|(k, _)| ctcommon::SandboxState {
+                    key: k.clone(),
+                    id: format!("id-{k}"),
+                    state: "running".into(),
+                })
+                .collect())
         }
-        async fn inspect(&self, _: &str) -> Result<ctcommon::SandboxInfo, RtError> { Err(RtError::NotFound) }
-        async fn logs(&self, _: &str, tail: u32) -> Result<Vec<u8>, RtError> { Ok(format!("tail={tail}").into_bytes()) }
-        async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> { Ok(serde_json::json!({})) }
-        async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> { Ok(None) }
+        async fn inspect(&self, _: &str) -> Result<ctcommon::SandboxInfo, RtError> {
+            Err(RtError::NotFound)
+        }
+        async fn logs(&self, _: &str, tail: u32) -> Result<Vec<u8>, RtError> {
+            Ok(format!("tail={tail}").into_bytes())
+        }
+        async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> {
+            Ok(None)
+        }
         async fn exec(&self, _: &str, r: ExecReq) -> Result<ctcommon::ExecOut, RtError> {
             if r.argv[0] == "block" {
                 self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = self.3.acquire().await;
             }
-            Ok(ctcommon::ExecOut { stdout: b"hi".to_vec(), stderr: vec![], exit_code: Some(0), truncated: false, timed_out: false })
+            Ok(ctcommon::ExecOut {
+                stdout: b"hi".to_vec(),
+                stderr: vec![],
+                exit_code: Some(0),
+                truncated: false,
+                timed_out: false,
+            })
         }
-        async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> { Ok(()) }
-        async fn capacity(&self) -> Result<ctcommon::NodeCapacity, RtError> { Ok(ctcommon::NodeCapacity { cpus: 64.0, memory_bytes: 1 << 40, disk_bytes: 1 << 40, ram_used_pct: None }) }
-        async fn xfer_put_open(&self, _: &str, _: u64) -> Result<(), RtError> { Ok(()) }
-        async fn xfer_put_chunk(&self, _: &str, _: u32, _: Vec<u8>) -> Result<(), RtError> { Ok(()) }
-        async fn xfer_put_commit(&self, _: &str, _: &str, _: &str, _: bool, _: u64) -> Result<(u64, u64), RtError> { Ok((0, 0)) }
-        async fn xfer_get_open(&self, _: &str, _: &str, _: &str, _: bool, _: u64) -> Result<u64, RtError> { Ok(0) }
-        async fn xfer_get_read(&self, _: &str, _: u64, _: u32) -> Result<Vec<u8>, RtError> { Ok(vec![]) }
-        async fn xfer_close(&self, _: &str) -> Result<(), RtError> { Ok(()) }
+        async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn capacity(&self) -> Result<ctcommon::NodeCapacity, RtError> {
+            Ok(ctcommon::NodeCapacity {
+                cpus: 64.0,
+                memory_bytes: 1 << 40,
+                disk_bytes: 1 << 40,
+                ram_used_pct: None,
+            })
+        }
+        async fn xfer_put_open(&self, _: &str, _: u64) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn xfer_put_chunk(&self, _: &str, _: u32, _: Vec<u8>) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn xfer_put_commit(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: u64,
+        ) -> Result<(u64, u64), RtError> {
+            Ok((0, 0))
+        }
+        async fn xfer_get_open(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: u64,
+        ) -> Result<u64, RtError> {
+            Ok(0)
+        }
+        async fn xfer_get_read(&self, _: &str, _: u64, _: u32) -> Result<Vec<u8>, RtError> {
+            Ok(vec![])
+        }
+        async fn xfer_close(&self, _: &str) -> Result<(), RtError> {
+            Ok(())
+        }
     }
 
     /// tools/call over real HTTP; returns (is_error, text) or the JSON-RPC error object as Err.
-    async fn call(u: &Up, tool: &str, args: serde_json::Value) -> Result<(bool, String), serde_json::Value> {
+    async fn call(
+        u: &Up,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> Result<(bool, String), serde_json::Value> {
         let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
         let (code, t) = post(u.addr, &u.addr.to_string(), Some(&u.tok), &body).await;
         assert_eq!(code, 200, "{t}");
@@ -682,18 +926,30 @@ mod tests {
             return Err(v["error"].clone());
         }
         let r = &v["result"];
-        Ok((r["isError"].as_bool().unwrap_or(false), r["content"][0]["text"].as_str().unwrap().to_string()))
+        Ok((
+            r["isError"].as_bool().unwrap_or(false),
+            r["content"][0]["text"].as_str().unwrap().to_string(),
+        ))
     }
 
     async fn up() -> Up {
         let state = tempfile::tempdir().unwrap();
         let (id, tok) = crate::mcp_token::new(state.path()).unwrap();
         let be = Arc::new(FakeBe::default());
-        let b = start(&cfg(), Arc::new(TokenStore::new(state.path())), be.clone()).await.unwrap();
+        let b = start(&cfg(), Arc::new(TokenStore::new(state.path())), be.clone())
+            .await
+            .unwrap();
         let addr = b.local_addr();
         let stop = CancellationToken::new();
         tokio::spawn(b.serve(stop.clone()));
-        Up { addr, state, stop, id, tok, be }
+        Up {
+            addr,
+            state,
+            stop,
+            id,
+            tok,
+            be,
+        }
     }
 
     fn jv(s: &str) -> serde_json::Value {
@@ -703,15 +959,29 @@ mod tests {
     #[tokio::test]
     async fn create_adds_l_prefix_lists_and_goes_through_ensure_and_after() {
         let u = up().await;
-        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "x"})).await.unwrap();
+        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "x"}))
+            .await
+            .unwrap();
         assert!(!err, "{t}");
         assert_eq!(jv(&t)["id"], "id-l-x");
-        assert_eq!(*u.be.ensured.lock().unwrap(), ["l-x"], "ensure_for ran with the localized key");
-        assert_eq!(*u.be.limits.lock().unwrap(), ["l-x"], "after hook saw the create");
-        let (_, t) = call(&u, "sandbox_list", serde_json::json!({})).await.unwrap();
+        assert_eq!(
+            *u.be.ensured.lock().unwrap(),
+            ["l-x"],
+            "ensure_for ran with the localized key"
+        );
+        assert_eq!(
+            *u.be.limits.lock().unwrap(),
+            ["l-x"],
+            "after hook saw the create"
+        );
+        let (_, t) = call(&u, "sandbox_list", serde_json::json!({}))
+            .await
+            .unwrap();
         assert_eq!(jv(&t)["items"][0]["key"], "l-x", "{t}");
         // an already-prefixed name is left alone
-        call(&u, "sandbox_create", serde_json::json!({"name": "l-y"})).await.unwrap();
+        call(&u, "sandbox_create", serde_json::json!({"name": "l-y"}))
+            .await
+            .unwrap();
         assert_eq!(*u.be.limits.lock().unwrap(), ["l-x", "l-y"]);
         u.stop.cancel();
     }
@@ -719,16 +989,37 @@ mod tests {
     #[tokio::test]
     async fn exec_returns_stdout_logs_and_delete_work() {
         let u = up().await;
-        call(&u, "sandbox_create", serde_json::json!({"name": "x"})).await.unwrap();
-        let (err, t) = call(&u, "sandbox_exec", serde_json::json!({"name": "x", "argv": ["echo", "hi"]})).await.unwrap();
+        call(&u, "sandbox_create", serde_json::json!({"name": "x"}))
+            .await
+            .unwrap();
+        let (err, t) = call(
+            &u,
+            "sandbox_exec",
+            serde_json::json!({"name": "x", "argv": ["echo", "hi"]}),
+        )
+        .await
+        .unwrap();
         assert!(!err, "{t}");
         let v = jv(&t);
-        assert_eq!((v["stdout"].as_str(), v["exit_code"].as_i64()), (Some("hi"), Some(0)));
-        let (_, t) = call(&u, "sandbox_logs", serde_json::json!({"name": "x", "tail": 5})).await.unwrap();
+        assert_eq!(
+            (v["stdout"].as_str(), v["exit_code"].as_i64()),
+            (Some("hi"), Some(0))
+        );
+        let (_, t) = call(
+            &u,
+            "sandbox_logs",
+            serde_json::json!({"name": "x", "tail": 5}),
+        )
+        .await
+        .unwrap();
         assert_eq!(t, "tail=5");
-        let (err, _) = call(&u, "sandbox_delete", serde_json::json!({"name": "x"})).await.unwrap();
+        let (err, _) = call(&u, "sandbox_delete", serde_json::json!({"name": "x"}))
+            .await
+            .unwrap();
         assert!(!err);
-        let (_, t) = call(&u, "sandbox_list", serde_json::json!({})).await.unwrap();
+        let (_, t) = call(&u, "sandbox_list", serde_json::json!({}))
+            .await
+            .unwrap();
         assert_eq!(jv(&t)["items"].as_array().unwrap().len(), 0);
         u.stop.cancel();
     }
@@ -736,10 +1027,22 @@ mod tests {
     #[tokio::test]
     async fn server_owned_container_is_invisible_and_untouchable() {
         let u = up().await;
-        u.be.store.lock().unwrap().push(("u1-x".into(), Owner::Server));
-        let (_, t) = call(&u, "sandbox_list", serde_json::json!({})).await.unwrap();
+        u.be.store
+            .lock()
+            .unwrap()
+            .push(("u1-x".into(), Owner::Server));
+        let (_, t) = call(&u, "sandbox_list", serde_json::json!({}))
+            .await
+            .unwrap();
         assert_eq!(jv(&t)["items"].as_array().unwrap().len(), 0, "{t}");
-        for (tool, args) in [("sandbox_delete", serde_json::json!({"name": "u1-x"})), ("sandbox_exec", serde_json::json!({"name": "u1-x", "argv": ["id"]})), ("sandbox_logs", serde_json::json!({"name": "u1-x"}))] {
+        for (tool, args) in [
+            ("sandbox_delete", serde_json::json!({"name": "u1-x"})),
+            (
+                "sandbox_exec",
+                serde_json::json!({"name": "u1-x", "argv": ["id"]}),
+            ),
+            ("sandbox_logs", serde_json::json!({"name": "u1-x"})),
+        ] {
             let (err, t) = call(&u, tool, args).await.unwrap();
             assert!(err && t == "not found", "{tool}: {t}");
         }
@@ -750,11 +1053,20 @@ mod tests {
     #[tokio::test]
     async fn fifth_concurrent_heavy_op_is_busy() {
         let u = Arc::new(up().await);
-        call(&u, "sandbox_create", serde_json::json!({"name": "x"})).await.unwrap();
+        call(&u, "sandbox_create", serde_json::json!({"name": "x"}))
+            .await
+            .unwrap();
         let mut hs = vec![];
         for _ in 0..4 {
             let u = u.clone();
-            hs.push(tokio::spawn(async move { call(&u, "sandbox_exec", serde_json::json!({"name": "x", "argv": ["block"]})).await }));
+            hs.push(tokio::spawn(async move {
+                call(
+                    &u,
+                    "sandbox_exec",
+                    serde_json::json!({"name": "x", "argv": ["block"]}),
+                )
+                .await
+            }));
         }
         for _ in 0..200 {
             if u.be.entered.load(std::sync::atomic::Ordering::SeqCst) == 4 {
@@ -763,30 +1075,76 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(u.be.entered.load(std::sync::atomic::Ordering::SeqCst), 4);
-        let (err, t) = call(&u, "sandbox_exec", serde_json::json!({"name": "x", "argv": ["echo"]})).await.unwrap();
+        let (err, t) = call(
+            &u,
+            "sandbox_exec",
+            serde_json::json!({"name": "x", "argv": ["echo"]}),
+        )
+        .await
+        .unwrap();
         assert!(err && t == "busy", "{t}");
-        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "y"})).await.unwrap();
+        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "y"}))
+            .await
+            .unwrap();
         assert!(err && t == "busy", "{t}");
         // light ops still work while saturated
-        assert!(!call(&u, "sandbox_list", serde_json::json!({})).await.unwrap().0);
+        assert!(
+            !call(&u, "sandbox_list", serde_json::json!({}))
+                .await
+                .unwrap()
+                .0
+        );
         u.be.gate.add_permits(10);
         for h in hs {
             assert!(!h.await.unwrap().unwrap().0);
         }
-        assert!(!call(&u, "sandbox_exec", serde_json::json!({"name": "x", "argv": ["echo"]})).await.unwrap().0, "permits returned");
+        assert!(
+            !call(
+                &u,
+                "sandbox_exec",
+                serde_json::json!({"name": "x", "argv": ["echo"]})
+            )
+            .await
+            .unwrap()
+            .0,
+            "permits returned"
+        );
         u.stop.cancel();
     }
 
     #[tokio::test]
     async fn unknown_fields_and_out_of_range_inputs_are_rejected() {
         let u = up().await;
-        call(&u, "sandbox_create", serde_json::json!({"name": "x"})).await.unwrap();
+        call(&u, "sandbox_create", serde_json::json!({"name": "x"}))
+            .await
+            .unwrap();
         // rejected = JSON-RPC error or an isError result; either way the op must not run
         let bad = |r: Result<(bool, String), serde_json::Value>| r.map_or(true, |(e, _)| e);
-        assert!(bad(call(&u, "sandbox_create", serde_json::json!({"name": "z", "privileged": true})).await));
-        assert!(!u.be.store.lock().unwrap().iter().any(|(k, _)| k == "l-z"), "unknown field must not create");
-        assert!(bad(call(&u, "sandbox_exec", serde_json::json!({"name": "x", "argv": ["a"], "cmd": "sh"})).await));
-        assert!(bad(call(&u, "sandbox_exec", serde_json::json!({"name": "x", "argv": "ls -l"})).await), "argv must be an array");
+        assert!(bad(call(
+            &u,
+            "sandbox_create",
+            serde_json::json!({"name": "z", "privileged": true})
+        )
+        .await));
+        assert!(
+            !u.be.store.lock().unwrap().iter().any(|(k, _)| k == "l-z"),
+            "unknown field must not create"
+        );
+        assert!(bad(call(
+            &u,
+            "sandbox_exec",
+            serde_json::json!({"name": "x", "argv": ["a"], "cmd": "sh"})
+        )
+        .await));
+        assert!(
+            bad(call(
+                &u,
+                "sandbox_exec",
+                serde_json::json!({"name": "x", "argv": "ls -l"})
+            )
+            .await),
+            "argv must be an array"
+        );
         for args in [
             serde_json::json!({"name": "X"}),
             serde_json::json!({"name": "../x"}),
@@ -798,11 +1156,31 @@ mod tests {
             let (err, _) = call(&u, "sandbox_create", args.clone()).await.unwrap();
             assert!(err, "{args}");
         }
-        assert_eq!(u.be.store.lock().unwrap().len(), 1, "only the first sandbox exists");
-        for args in [serde_json::json!({"name": "x", "argv": []}), serde_json::json!({"name": "x", "argv": ["a"], "timeout_secs": 9999}), serde_json::json!({"name": "x", "argv": ["a"], "timeout_secs": 0})] {
-            assert!(call(&u, "sandbox_exec", args.clone()).await.unwrap().0, "{args}");
+        assert_eq!(
+            u.be.store.lock().unwrap().len(),
+            1,
+            "only the first sandbox exists"
+        );
+        for args in [
+            serde_json::json!({"name": "x", "argv": []}),
+            serde_json::json!({"name": "x", "argv": ["a"], "timeout_secs": 9999}),
+            serde_json::json!({"name": "x", "argv": ["a"], "timeout_secs": 0}),
+        ] {
+            assert!(
+                call(&u, "sandbox_exec", args.clone()).await.unwrap().0,
+                "{args}"
+            );
         }
-        assert!(call(&u, "sandbox_logs", serde_json::json!({"name": "x", "tail": 100000})).await.unwrap().0);
+        assert!(
+            call(
+                &u,
+                "sandbox_logs",
+                serde_json::json!({"name": "x", "tail": 100000})
+            )
+            .await
+            .unwrap()
+            .0
+        );
         u.stop.cancel();
     }
 
@@ -810,9 +1188,13 @@ mod tests {
     async fn empty_or_prefix_only_names_are_rejected_everywhere() {
         let u = up().await;
         for n in ["", "l-", "-", "l--x"] {
-            let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": n})).await.unwrap();
+            let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": n}))
+                .await
+                .unwrap();
             assert!(err && t == "invalid name or image", "create {n:?}: {t}");
-            let (err, t) = call(&u, "sandbox_delete", serde_json::json!({"name": n})).await.unwrap();
+            let (err, t) = call(&u, "sandbox_delete", serde_json::json!({"name": n}))
+                .await
+                .unwrap();
             assert!(err && t == "invalid name", "delete {n:?}: {t}");
         }
         assert!(u.be.store.lock().unwrap().is_empty());
@@ -822,29 +1204,56 @@ mod tests {
     #[tokio::test]
     async fn tool_level_runtime_errors_forward_rejected_and_hide_other() {
         let u = up().await;
-        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "rej"})).await.unwrap();
+        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "rej"}))
+            .await
+            .unwrap();
         assert!(err && t == "sandbox already exists", "{t}");
-        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "oth"})).await.unwrap();
+        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "oth"}))
+            .await
+            .unwrap();
         assert!(err && t == "node error", "{t}");
         u.stop.cancel();
     }
 
     #[test]
     fn runtime_errors_do_not_leak_details() {
-        assert_eq!(rt_msg(RtError::Other("open /home/me/.local/share/containers: denied".into())), "node error");
-        assert_eq!(rt_msg(RtError::Unavailable("podman at /run/user/1000/podman.sock".into())), "node error");
+        assert_eq!(
+            rt_msg(RtError::Other(
+                "open /home/me/.local/share/containers: denied".into()
+            )),
+            "node error"
+        );
+        assert_eq!(
+            rt_msg(RtError::Unavailable(
+                "podman at /run/user/1000/podman.sock".into()
+            )),
+            "node error"
+        );
         assert_eq!(rt_msg(RtError::Rejected("busy".into())), "busy");
     }
 
     /// Raw HTTP/1.1 POST /mcp; returns (status, body).
     async fn post(addr: SocketAddr, host: &str, tok: Option<&str>, body: &str) -> (u16, String) {
-        post_raw(addr, host, tok.map(|t| format!("Bearer {t}")).as_deref(), body).await
+        post_raw(
+            addr,
+            host,
+            tok.map(|t| format!("Bearer {t}")).as_deref(),
+            body,
+        )
+        .await
     }
 
     /// `auth` is the raw Authorization header value.
-    async fn post_raw(addr: SocketAddr, host: &str, auth: Option<&str>, body: &str) -> (u16, String) {
+    async fn post_raw(
+        addr: SocketAddr,
+        host: &str,
+        auth: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let auth = auth.map(|t| format!("Authorization: {t}\r\n")).unwrap_or_default();
+        let auth = auth
+            .map(|t| format!("Authorization: {t}\r\n"))
+            .unwrap_or_default();
         let req = format!(
             "POST /mcp HTTP/1.1\r\nHost: {host}\r\n{auth}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -853,7 +1262,11 @@ mod tests {
         let mut out = Vec::new();
         let _ = s.read_to_end(&mut out).await;
         let t = String::from_utf8_lossy(&out).to_string();
-        let code = t.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let code = t
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
         (code, t)
     }
 
@@ -886,9 +1299,32 @@ mod tests {
     #[tokio::test]
     async fn foreign_host_403_localhost_ok() {
         let u = up().await;
-        assert_eq!(post(u.addr, "evil.example.com", Some(&u.tok), CALL).await.0, 403);
-        assert_eq!(post(u.addr, &format!("localhost:{}", u.addr.port()), Some(&u.tok), CALL).await.0, 200);
-        assert_eq!(post(u.addr, &format!("[::1]:{}", u.addr.port()), Some(&u.tok), CALL).await.0, 200);
+        assert_eq!(
+            post(u.addr, "evil.example.com", Some(&u.tok), CALL).await.0,
+            403
+        );
+        assert_eq!(
+            post(
+                u.addr,
+                &format!("localhost:{}", u.addr.port()),
+                Some(&u.tok),
+                CALL
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            post(
+                u.addr,
+                &format!("[::1]:{}", u.addr.port()),
+                Some(&u.tok),
+                CALL
+            )
+            .await
+            .0,
+            200
+        );
         u.stop.cancel();
     }
 
@@ -898,15 +1334,29 @@ mod tests {
         crate::mcp_token::new(state.path()).unwrap();
         let store = Arc::new(TokenStore::new(state.path()));
         for a in ["0.0.0.0:0", "[::]:0"] {
-            let bad = McpCfg { bind: a.parse().unwrap() };
-            assert!(start(&bad, store.clone(), Arc::new(FakeBe::default())).await.is_err(), "{a}");
+            let bad = McpCfg {
+                bind: a.parse().unwrap(),
+            };
+            assert!(
+                start(&bad, store.clone(), Arc::new(FakeBe::default()))
+                    .await
+                    .is_err(),
+                "{a}"
+            );
         }
     }
 
     #[tokio::test]
     async fn empty_store_fails_closed() {
         let state = tempfile::tempdir().unwrap();
-        let e = start(&cfg(), Arc::new(TokenStore::new(state.path())), Arc::new(FakeBe::default())).await.err().expect("must fail");
+        let e = start(
+            &cfg(),
+            Arc::new(TokenStore::new(state.path())),
+            Arc::new(FakeBe::default()),
+        )
+        .await
+        .err()
+        .expect("must fail");
         assert!(e.to_string().contains("token"), "{e}");
     }
 
@@ -963,7 +1413,15 @@ mod tests {
         let h = u.addr.to_string();
         let c = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"node_info","arguments":{}}}"#;
         let n = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-        let batch = |k: usize| format!("[{}]", std::iter::repeat_n(c, k).chain([n]).collect::<Vec<_>>().join(","));
+        let batch = |k: usize| {
+            format!(
+                "[{}]",
+                std::iter::repeat_n(c, k)
+                    .chain([n])
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
         // refill is 1 token/s, so margins below are several seconds wide
         // 19 calls (+1 notification) spend 19 of 20; a second batch of 10 does not fit (429 with Retry-After)
         assert_ne!(post(u.addr, &h, Some(&u.tok), &batch(19)).await.0, 429);
@@ -984,7 +1442,10 @@ mod tests {
         let u = up().await;
         let h = u.addr.to_string();
         let c = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"node_info","arguments":{}}}"#;
-        let b = format!("[{}]", std::iter::repeat_n(c, 21).collect::<Vec<_>>().join(","));
+        let b = format!(
+            "[{}]",
+            std::iter::repeat_n(c, 21).collect::<Vec<_>>().join(",")
+        );
         let (code, t) = post(u.addr, &h, Some(&u.tok), &b).await;
         assert_eq!(code, 413, "{t}");
         assert!(t.contains("max 20"), "{t}");
@@ -993,11 +1454,21 @@ mod tests {
 
     #[test]
     fn count_calls_is_fail_closed() {
-        assert_eq!(count_calls(br#"{"method":"tools/call","method":"ping"}"#), 1);
-        assert_eq!(count_calls(br#"{"method":"ping","method":"tools/call"}"#), 1);
+        assert_eq!(
+            count_calls(br#"{"method":"tools/call","method":"ping"}"#),
+            1
+        );
+        assert_eq!(
+            count_calls(br#"{"method":"ping","method":"tools/call"}"#),
+            1
+        );
         assert_eq!(count_calls(br#"{"method":"tools\/call"}"#), 1);
         assert_eq!(count_calls(br#"{"method":"ping"}"#), 0);
-        assert_eq!(count_calls(br#"{"method":"ping"}"#), 0, "escapes are decoded");
+        assert_eq!(
+            count_calls(br#"{"method":"ping"}"#),
+            0,
+            "escapes are decoded"
+        );
         assert_eq!(count_calls(br#"[{"method":"ping"},{"method":"tools/call","method":"ping"},{"method":"tools/call"}]"#), 2);
         assert_eq!(count_calls(b"{not json"), 1);
         assert_eq!(count_calls(b"5"), 1);
@@ -1033,11 +1504,25 @@ mod tests {
     async fn authorization_tolerates_tabs_and_extra_spaces() {
         let u = up().await;
         let h = u.addr.to_string();
-        for v in [format!("Bearer \t {}", u.tok), format!("bearer   {}", u.tok), format!("Bearer\t{}", u.tok)] {
+        for v in [
+            format!("Bearer \t {}", u.tok),
+            format!("bearer   {}", u.tok),
+            format!("Bearer\t{}", u.tok),
+        ] {
             assert_eq!(post_raw(u.addr, &h, Some(&v), CALL).await.0, 200, "{v:?}");
         }
-        assert_eq!(post_raw(u.addr, &h, Some(&format!("Bearer {} extra", u.tok)), CALL).await.0, 401);
-        assert_eq!(post_raw(u.addr, &h, Some(&format!("Basic {}", u.tok)), CALL).await.0, 401);
+        assert_eq!(
+            post_raw(u.addr, &h, Some(&format!("Bearer {} extra", u.tok)), CALL)
+                .await
+                .0,
+            401
+        );
+        assert_eq!(
+            post_raw(u.addr, &h, Some(&format!("Basic {}", u.tok)), CALL)
+                .await
+                .0,
+            401
+        );
         u.stop.cancel();
     }
 
@@ -1112,15 +1597,27 @@ mod tests {
         // global subscriber (set once): scoped ones race with callsites other tests cached as disabled
         static BUF: std::sync::OnceLock<Buf> = std::sync::OnceLock::new();
         let buf = BUF.get_or_init(Buf::default).clone();
-        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_max_level(tracing::Level::TRACE).finish();
-        tracing::subscriber::set_global_default(sub).expect("no other global subscriber in this test binary");
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::set_global_default(sub)
+            .expect("no other global subscriber in this test binary");
         let u = up().await;
         let h = u.addr.to_string();
         assert_eq!(post(u.addr, &h, Some(&u.tok), CALL).await.0, 200);
-        assert_eq!(post(u.addr, &h, Some("supersecretwrongtoken"), CALL).await.0, 401);
+        assert_eq!(
+            post(u.addr, &h, Some("supersecretwrongtoken"), CALL)
+                .await
+                .0,
+            401
+        );
         let log = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
         assert!(log.contains("auth failed"), "{log}");
-        assert!(!log.contains(&u.tok) && !log.contains("supersecretwrongtoken"), "{log}");
+        assert!(
+            !log.contains(&u.tok) && !log.contains("supersecretwrongtoken"),
+            "{log}"
+        );
         u.stop.cancel();
     }
 }

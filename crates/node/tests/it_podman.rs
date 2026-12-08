@@ -52,7 +52,10 @@ async fn mk(test: &str, cmd: serde_json::Value) -> Option<(Podman, Guard)> {
             "labels": {"ct.test.run": run_tag()}, "remove": false}))
         .await
         .expect("create");
-    let g = Guard { sock: s, id: id.clone() };
+    let g = Guard {
+        sock: s,
+        id: id.clone(),
+    };
     p.start(&id).await.expect("start");
     Some((p, g))
 }
@@ -67,8 +70,13 @@ fn argv(a: &[&str]) -> Vec<String> {
 
 #[tokio::test]
 async fn t3_list_filters_by_label() {
-    let Some((p, g)) = mk("list", sleeper()).await else { return };
-    let l = p.list(&[("ct.test.run", run_tag().as_str())], false).await.unwrap();
+    let Some((p, g)) = mk("list", sleeper()).await else {
+        return;
+    };
+    let l = p
+        .list(&[("ct.test.run", run_tag().as_str())], false)
+        .await
+        .unwrap();
     assert!(l.iter().any(|c| c.id == g.id
         && c.labels.get("ct.test.run").map(|s| s.as_str()) == Some(run_tag().as_str())));
     let l = p.list(&[("ct.nope", "x")], true).await.unwrap();
@@ -79,10 +87,19 @@ async fn t3_list_filters_by_label() {
 
 #[tokio::test]
 async fn t3_exec_echo() {
-    let Some((p, g)) = mk("echo", sleeper()).await else { return };
+    let Some((p, g)) = mk("echo", sleeper()).await else {
+        return;
+    };
     let id = &g.id;
     let o = p
-        .exec(id, &argv(&["echo", "hi"]), None, &[], Duration::from_secs(10), 65536)
+        .exec(
+            id,
+            &argv(&["echo", "hi"]),
+            None,
+            &[],
+            Duration::from_secs(10),
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(o.stdout, b"hi\n");
@@ -106,17 +123,33 @@ async fn t3_exec_echo() {
 
 #[tokio::test]
 async fn t3_exec_timeout_kills() {
-    let Some((p, g)) = mk("timeout", sleeper()).await else { return };
+    let Some((p, g)) = mk("timeout", sleeper()).await else {
+        return;
+    };
     let t = Instant::now();
     let o = p
-        .exec(&g.id, &argv(&["sleep", "30"]), None, &[], Duration::from_secs(2), 65536)
+        .exec(
+            &g.id,
+            &argv(&["sleep", "30"]),
+            None,
+            &[],
+            Duration::from_secs(2),
+            65536,
+        )
         .await
         .unwrap();
     assert!(o.timed_out);
     assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     tokio::time::sleep(Duration::from_millis(300)).await;
     let ps = p
-        .exec(&g.id, &argv(&["ps"]), None, &[], Duration::from_secs(10), 65536)
+        .exec(
+            &g.id,
+            &argv(&["ps"]),
+            None,
+            &[],
+            Duration::from_secs(10),
+            65536,
+        )
         .await
         .unwrap();
     let s = String::from_utf8_lossy(&ps.stdout);
@@ -133,12 +166,18 @@ async fn t3_exec_timeout_kills() {
         )
         .await
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&pf.stdout).trim(), "1", "pid file left");
+    assert_eq!(
+        String::from_utf8_lossy(&pf.stdout).trim(),
+        "1",
+        "pid file left"
+    );
 }
 
 #[tokio::test]
 async fn t3_exec_binary_output_capped() {
-    let Some((p, g)) = mk("bin", sleeper()).await else { return };
+    let Some((p, g)) = mk("bin", sleeper()).await else {
+        return;
+    };
     let o = p
         .exec(
             &g.id,
@@ -156,7 +195,9 @@ async fn t3_exec_binary_output_capped() {
 
 #[tokio::test]
 async fn t3_archive_roundtrip() {
-    let Some((p, g)) = mk("arch", sleeper()).await else { return };
+    let Some((p, g)) = mk("arch", sleeper()).await else {
+        return;
+    };
     let data = b"hello archive\n\x00\xff".to_vec();
     let mut b = tar::Builder::new(Vec::new());
     let mut h = tar::Header::new_gnu();
@@ -180,7 +221,11 @@ async fn t3_archive_roundtrip() {
 async fn t3_logs_tail_demux() {
     let Some((p, g)) = mk(
         "logs",
-        json!(["sh", "-c", "for i in 1 2 3; do echo l$i; done; sleep infinity"]),
+        json!([
+            "sh",
+            "-c",
+            "for i in 1 2 3; do echo l$i; done; sleep infinity"
+        ]),
     )
     .await
     else {
@@ -199,7 +244,9 @@ async fn t3_logs_tail_demux() {
 
 #[tokio::test]
 async fn t3_stop_start_restart() {
-    let Some((p, g)) = mk("life", sleeper()).await else { return };
+    let Some((p, g)) = mk("life", sleeper()).await else {
+        return;
+    };
     let st = |v: serde_json::Value| v["State"]["Running"].as_bool().unwrap();
     assert!(st(p.inspect(&g.id).await.unwrap()));
     p.stop(&g.id, 1).await.unwrap();
@@ -214,50 +261,104 @@ async fn t3_stop_start_restart() {
 async fn pidfiles(p: &Podman, id: &str) -> String {
     // the checking exec owns exactly one pid file itself
     let o = p
-        .exec(id, &argv(&["sh", "-c", "ls -A /tmp | grep -c ctmgr"]), None, &[], Duration::from_secs(10), 4096)
+        .exec(
+            id,
+            &argv(&["sh", "-c", "ls -A /tmp | grep -c ctmgr"]),
+            None,
+            &[],
+            Duration::from_secs(10),
+            4096,
+        )
         .await
         .unwrap();
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
 async fn ps(p: &Podman, id: &str) -> String {
-    let o = p.exec(id, &argv(&["ps"]), None, &[], Duration::from_secs(10), 65536).await.unwrap();
+    let o = p
+        .exec(
+            id,
+            &argv(&["ps"]),
+            None,
+            &[],
+            Duration::from_secs(10),
+            65536,
+        )
+        .await
+        .unwrap();
     String::from_utf8_lossy(&o.stdout).to_string()
 }
 
 #[tokio::test]
 async fn t3_exec_timeout_kills_tree() {
-    let Some((p, g)) = mk("tree", sleeper()).await else { return };
+    let Some((p, g)) = mk("tree", sleeper()).await else {
+        return;
+    };
     let o = p
-        .exec(&g.id, &argv(&["sh", "-c", "yes >/dev/null & sleep 30"]), None, &[], Duration::from_secs(2), 65536)
+        .exec(
+            &g.id,
+            &argv(&["sh", "-c", "yes >/dev/null & sleep 30"]),
+            None,
+            &[],
+            Duration::from_secs(2),
+            65536,
+        )
         .await
         .unwrap();
     assert!(o.timed_out);
     tokio::time::sleep(Duration::from_millis(500)).await;
     // PID 1 here is `sleep infinity`, which never reaps: killed orphans stay as "[yes]" zombies.
-    let s: String = ps(&p, &g.id).await.lines().filter(|l| !l.contains('[')).collect::<Vec<_>>().join("\n");
+    let s: String = ps(&p, &g.id)
+        .await
+        .lines()
+        .filter(|l| !l.contains('['))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(!s.contains("yes") && !s.contains("sleep 30"), "{s}");
     assert_eq!(pidfiles(&p, &g.id).await, "1");
 }
 
 #[tokio::test]
 async fn t3_exec_timeout_kills_orphans() {
-    let Some((p, g)) = mk("orph", sleeper()).await else { return };
+    let Some((p, g)) = mk("orph", sleeper()).await else {
+        return;
+    };
     let o = p
-        .exec(&g.id, &argv(&["sh", "-c", "(yes >/dev/null &) ; sleep 30"]), None, &[], Duration::from_secs(2), 65536)
+        .exec(
+            &g.id,
+            &argv(&["sh", "-c", "(yes >/dev/null &) ; sleep 30"]),
+            None,
+            &[],
+            Duration::from_secs(2),
+            65536,
+        )
         .await
         .unwrap();
     assert!(o.timed_out);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let s: String = ps(&p, &g.id).await.lines().filter(|l| !l.contains('[')).collect::<Vec<_>>().join("\n");
+    let s: String = ps(&p, &g.id)
+        .await
+        .lines()
+        .filter(|l| !l.contains('['))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(!s.contains("yes") && !s.contains("sleep 30"), "{s}");
 }
 
 #[tokio::test]
 async fn t3_exec_timeout_immediate() {
-    let Some((p, g)) = mk("imm", sleeper()).await else { return };
+    let Some((p, g)) = mk("imm", sleeper()).await else {
+        return;
+    };
     let o = p
-        .exec(&g.id, &argv(&["sleep", "30"]), None, &[], Duration::from_millis(1), 65536)
+        .exec(
+            &g.id,
+            &argv(&["sleep", "30"]),
+            None,
+            &[],
+            Duration::from_millis(1),
+            65536,
+        )
         .await
         .unwrap();
     assert!(o.timed_out);
@@ -269,9 +370,18 @@ async fn t3_exec_timeout_immediate() {
 
 #[tokio::test]
 async fn t3_exec_user_sh_not_found_is_not_nosh() {
-    let Some((p, g)) = mk("nf", sleeper()).await else { return };
+    let Some((p, g)) = mk("nf", sleeper()).await else {
+        return;
+    };
     let o = p
-        .exec(&g.id, &argv(&["/bin/sh", "-c", "nonexistentcmd"]), None, &[], Duration::from_secs(10), 65536)
+        .exec(
+            &g.id,
+            &argv(&["/bin/sh", "-c", "nonexistentcmd"]),
+            None,
+            &[],
+            Duration::from_secs(10),
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(o.exit_code, Some(127));
@@ -292,7 +402,9 @@ async fn t3_logs_overflow_keeps_tail() {
     let p = p.with_logs_cap(1000);
     let l = p.logs(&g.id, 100).await.unwrap();
     assert!(l.starts_with("[truncated]\n"), "{l}");
-    assert!(l.trim_end().ends_with("line-100-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+    assert!(l
+        .trim_end()
+        .ends_with("line-100-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
     assert!(!l.contains("line-1-"));
 }
 
@@ -336,9 +448,14 @@ async fn read_until(r: &mut (impl tokio::io::AsyncRead + Unpin), needle: &str) -
 #[tokio::test]
 async fn pty_echo_resize_kill() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let Some((p, g)) = mk("pty", sleeper()).await else { return };
+    let Some((p, g)) = mk("pty", sleeper()).await else {
+        return;
+    };
     let mut h = p.exec_pty(&g.id, 100, 30, &[]).await.expect("exec_pty");
-    h.writer.write_all(b"echo PTY_$((20+22)); id -u; stty size\n").await.unwrap();
+    h.writer
+        .write_all(b"echo PTY_$((20+22)); id -u; stty size\n")
+        .await
+        .unwrap();
     let s = read_until(&mut h.reader, "30 100").await;
     println!("PTY OUTPUT: {s:?}");
     assert!(s.contains("PTY_42"), "{s}");
