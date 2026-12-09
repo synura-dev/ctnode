@@ -417,6 +417,7 @@ pub const DMI_EMPTY: &str = "dmi-empty";
 /// (pkgcache disabled/not started): sandboxes must not get config pointing at a ctcache service that does not exist.
 pub fn write_cfgs(r: &NodeRecipe, dir: &std::path::Path, generate: bool) -> std::io::Result<()> {
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         // shortcut: a missing shared dir (agent not started yet) is skipped; podman then refuses the missing bind source, as before
         if !from.is_dir() {
             return Ok(());
@@ -425,7 +426,10 @@ pub fn write_cfgs(r: &NodeRecipe, dir: &std::path::Path, generate: bool) -> std:
         for e in std::fs::read_dir(from)? {
             let e = e?;
             if e.file_type()?.is_file() {
-                std::fs::copy(e.path(), to.join(e.file_name()))?;
+                // fs::copy keeps the source mode (0600 from a umask-077 node/test); the sandbox user must be able to read it
+                let f = to.join(e.file_name());
+                std::fs::copy(e.path(), &f)?;
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?;
             }
         }
         Ok(())
@@ -1613,27 +1617,42 @@ mod tests {
     }
 
     #[test]
-    fn generated_cfg_files_are_0644_under_umask_077() {
+    fn copied_cfg_files_are_0644_whatever_the_source_mode() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let mut r = cached();
         r.pkg_cache.dir = tmp.path().join("pkgcache").to_string_lossy().into();
+        r.pkg_cache.routes = vec!["npm".into(), "crates".into()];
+        // sources 0600 (what a umask-077 node writes); no process-wide umask change, so no race with other tests
+        let dirs = [pkgcache_cfg_dir(&r), aptroot_cfg_dir(&r)];
+        for d in &dirs {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for (n, b) in pkgcache_cfg_files(r.pkg_cache.port) {
+            std::fs::write(dirs[0].join(n), b).unwrap();
+        }
+        std::fs::write(dirs[1].join("apt.conf"), aptroot_cfg_files().1).unwrap();
+        for d in &dirs {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
         let ed = etc_dir(&r, "u1-a");
-        // shortcut: umask is process-wide; only files created in this window are affected and the other tests chmod explicitly
-        let old = unsafe { libc::umask(0o077) };
-        let res = write_cfgs(&r, &ed, true);
-        unsafe { libc::umask(old) };
-        res.unwrap();
-        for n in ["cargo.toml", "apt.conf"] {
-            assert_eq!(
-                std::fs::metadata(ed.join("ctcache").join(n))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o644,
-                "{n}"
-            );
+        write_cfgs(&r, &ed, false).unwrap();
+        for sub in ["ctcache", "ctaptroot"] {
+            let mut n = 0;
+            for f in std::fs::read_dir(ed.join(sub)).unwrap() {
+                n += 1;
+                let f = f.unwrap();
+                assert_eq!(
+                    f.metadata().unwrap().permissions().mode() & 0o777,
+                    0o644,
+                    "{sub}/{:?}",
+                    f.file_name()
+                );
+            }
+            assert!(n > 0, "{sub} empty");
         }
     }
 
