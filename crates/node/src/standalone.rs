@@ -1266,6 +1266,38 @@ mod tests {
             .capacity_shortfall(0.5, u64::MAX, u64::MAX, 1.0, Some(1), Some(1), Some(1))
             .unwrap();
         assert!(e.contains("cpus"), "{e}");
+        let e = c
+            .capacity_shortfall(
+                8.0,
+                u64::MAX,
+                u64::MAX,
+                1.0,
+                Some(u64::MAX),
+                Some(1),
+                Some(1),
+            )
+            .unwrap();
+        assert!(e.contains(": memory (limit "), "{e}");
+        let e = c
+            .capacity_shortfall(
+                8.0,
+                u64::MAX,
+                u64::MAX,
+                1.0,
+                Some(1),
+                Some(u64::MAX),
+                Some(1),
+            )
+            .unwrap();
+        assert!(e.contains(": disk (limit "), "{e}");
+        let e = c
+            .capacity_shortfall(8.0, u64::MAX, u64::MAX, 1.0, Some(1), Some(1), None)
+            .unwrap();
+        assert!(e.contains("need overflow"), "{e}");
+        let e = c
+            .capacity_shortfall(8.0, u64::MAX, u64::MAX, 1.0, None, Some(1), Some(1))
+            .unwrap();
+        assert!(e.contains("memory") && e.contains("need overflow"), "{e}");
     }
 
     fn loaded(toml: Option<&str>, m: Machine) -> (StandaloneCfg, Vec<String>) {

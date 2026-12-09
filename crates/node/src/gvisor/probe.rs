@@ -511,13 +511,17 @@ pub fn runtime_problem(
 
 /// `<bin> --version` with a 10s cap.
 pub fn run_version(bin: &std::path::Path) -> Result<(), String> {
+    run_version_within(bin, std::time::Duration::from_secs(10))
+}
+
+fn run_version_within(bin: &std::path::Path, cap: std::time::Duration) -> Result<(), String> {
     let mut child = std::process::Command::new(bin)
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let end = std::time::Instant::now() + cap;
     loop {
         match child.try_wait() {
             Ok(Some(s)) if s.success() => return Ok(()),
@@ -1195,6 +1199,24 @@ mod tests {
         });
         gate_gvisor(&mut r, &ok);
         assert_eq!(r.gvisor_reason, "");
+    }
+
+    #[test]
+    fn run_version_reports_bad_exit_and_hang() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let p = t.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cap = std::time::Duration::from_millis(300);
+        assert_eq!(run_version_within(&script("ok", "exit 0"), cap), Ok(()));
+        let e = run_version_within(&script("bad", "exit 3"), cap).unwrap_err();
+        assert!(e.contains("exited"), "{e}");
+        let e = run_version_within(&script("hang", "exec sleep 30"), cap).unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
     }
 
     #[test]

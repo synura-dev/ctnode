@@ -773,7 +773,7 @@ async fn amain() -> Result<()> {
                 run.state.clone(),
                 recipe.gvisor.clone(),
             ));
-            if let Some(w) = ctnode::standalone::doctor_pids_warning(&run.state) {
+            if let Some(w) = ctnode::doctor_pids_warning(&run.state) {
                 println!("warning: {w}");
             }
             if let Some(p) = ctnode::gvisor::probe::installed_runtime_problem() {
