@@ -17,6 +17,17 @@ pub enum Mode {
 /// Default `--mcp-addr`.
 pub const DEFAULT_MCP_ADDR: &str = "127.0.0.1:7801";
 
+/// `ctnode mcp stdio`: MCP over stdin/stdout, forwarded to the running daemon's cli socket.
+#[cfg(feature = "front-mcp")]
+pub async fn mcp_stdio(state: &Path) -> Result<()> {
+    crate::front::mcp::serve_stdio(state).await
+}
+
+#[cfg(not(feature = "front-mcp"))]
+pub async fn mcp_stdio(_: &Path) -> Result<()> {
+    anyhow::bail!("mode mcp not in this build")
+}
+
 /// Refuse what must not start: a mode missing from this build, and link together with cli/mcp.
 /// Cheap and side-effect free, so callers run it before anything is joined or locked.
 pub fn check_modes(modes: &[Mode]) -> Result<()> {

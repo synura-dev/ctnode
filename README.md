@@ -92,60 +92,42 @@ weaker runtime.
 
 ## Connect an AI client
 
-The node has an MCP frontend (streamable HTTP, bearer token, tools
-`node_info`, `sandbox_create`, `sandbox_list`, `sandbox_exec`, `sandbox_logs`,
-`sandbox_delete`). It only binds `127.0.0.1` inside the container and refuses
-to start without a token. A published podman port does not reach a loopback
-bind (the connection is reset), and the node never listens on a network
-address. So clients talk to it over stdio: `podman exec -i` runs a small
-bridge inside the container that forwards each JSON-RPC line to
-`127.0.0.1:7801`. Nothing is exposed on the host.
+The node exposes the same tools to an AI client over MCP (`node_info`,
+`sandbox_create`, `sandbox_list`, `sandbox_exec`, `sandbox_logs`,
+`sandbox_delete`). `ctnode mcp stdio` speaks MCP on stdin/stdout and forwards
+each call to the running daemon over its local unix socket, so no network port
+is opened and no token is needed: anyone who can `podman exec` into the node
+already controls it.
 
-1. Start the node with the MCP frontend (same flags as Quickstart, plus
-   `-e CTNODE_MODE=cli,mcp`). Create a token, then restart so the node sees it
-   (it refuses `mcp` mode while the token store is empty). `--state` is
-   required for the token commands:
-
-       podman run -d --name ctnode --init --privileged --device /dev/fuse \
-         --pids-limit 16384 --security-opt label=disable \
-         -e CTNODE_MODE=cli,mcp -v ctnode-data:/var/lib/containers \
-         ghcr.io/synura-dev/ctnode-node:latest
-       TOKEN=$(podman exec ctnode ctnode mcp token new --state /var/lib/containers/ctnode)
-       podman restart ctnode
-
-   The token is shown once. List or revoke with `ctnode mcp token list|revoke
-   <id> --state /var/lib/containers/ctnode`.
+1. Start the node with the cli frontend (it is the default for a standalone
+   node; the Quickstart command is enough). Check it answers:
+   `podman exec ctnode ctnode sb ls`.
 
 2. Claude Code:
 
-       BRIDGE='import sys,os,urllib.request as u
-       for l in sys.stdin:
-        r=u.Request("http://127.0.0.1:7801/mcp",l.encode(),{"Authorization":"Bearer "+os.environ["CTNODE_MCP_TOKEN"],"Content-Type":"application/json","Accept":"application/json, text/event-stream"})
-        b=u.urlopen(r,timeout=300).read().decode().strip()
-        if b: print(b,flush=True)'
-       claude mcp add ctnode -e CTNODE_MCP_TOKEN="$TOKEN" -- \
-         podman exec -i -e CTNODE_MCP_TOKEN ctnode python3 -c "$BRIDGE"
+       claude mcp add ctnode -- podman exec -i ctnode ctnode mcp stdio
 
-   Other MCP clients (Cursor, Claude Desktop): put the same command in the
-   client's config, with the bridge code as the last argument:
+   Other MCP clients (Cursor, Claude Desktop): add this to the client's MCP
+   config:
 
        {
          "mcpServers": {
            "ctnode": {
              "command": "podman",
-             "args": ["exec", "-i", "-e", "CTNODE_MCP_TOKEN", "ctnode", "python3", "-c",
-                      "<BRIDGE code from above, as one string with \\n line breaks>"],
-             "env": { "CTNODE_MCP_TOKEN": "<token>" }
+             "args": ["exec", "-i", "ctnode", "ctnode", "mcp", "stdio"]
            }
          }
        }
 
-   The token sits in the client's config file; keep that file private.
-
-Tested with Claude Code headless (`claude -p`, `--mcp-config` with the JSON
+Tested with Claude Code headless (`claude -p --mcp-config` with the JSON
 above): the model created a sandbox, ran `uname -a && dmesg | head -2` in it
 (output showed `4.19.0-gvisor` and `Starting gVisor...`), then deleted it.
 Not tested with Cursor or Claude Desktop.
+
+An optional HTTP frontend (`ctnode serve --mode cli,mcp`) listens on
+`127.0.0.1:7801` inside the container with bearer tokens
+(`ctnode mcp token new|list|revoke`). A published podman port cannot reach
+that loopback bind, so use stdio for clients on the host.
 
 ## Limitations
 
