@@ -7,7 +7,7 @@ WORKDIR /src
 # Copied before the sources so code edits do not re-download it (same dir layout: the script derives ROOT from its own path).
 COPY scripts/fetch-gvisor.sh scripts/fetch-gvisor.sh
 COPY crates/node/gvisor.lock crates/node/gvisor.lock
-RUN CT_GVISOR_CACHE=/gvisor-cache scripts/fetch-gvisor.sh > /gvisor.path \
+RUN CT_GVISOR_CACHE=/gvisor-cache sh scripts/fetch-gvisor.sh > /gvisor.path \
     && zstd -t "$(cat /gvisor.path)"
 COPY . .
 ENV CC_x86_64_unknown_linux_musl=musl-gcc
@@ -23,6 +23,7 @@ COPY --from=build /ctnode /usr/local/bin/ctnode
 COPY crates/node/assets/containers.conf /etc/containers/containers.conf.d/50-ctnode.conf
 COPY crates/node/recipe.example.toml /etc/ctnode/recipe.toml
 COPY deploy/v2/node-entrypoint.sh /usr/local/bin/node-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/node-entrypoint.sh
 # Standalone (no token; then `podman exec rt-nr ctnode sb ls|create|...` needs no flags):
 #   podman run -d --name rt-nr --init --privileged --device /dev/fuse --pids-limit 16384 --security-opt label=disable -v sandbox-node:/var/lib/containers <image>
 # Join a server instead: append `join --server URL --token T`.

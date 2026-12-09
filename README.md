@@ -1,21 +1,102 @@
 # ctnode
 
 ctnode is a single-binary sandbox runtime for AI agents. It runs untrusted
-workloads in rootless podman containers, with an egress filter and a package
-cache, and exposes them over MCP and a CLI.
+workloads in gVisor sandboxes under rootless podman, with an egress filter and
+a package cache, and exposes them over MCP and a CLI.
 
 Status: pre-alpha. Interfaces and on-disk formats may change without notice.
 
-## Platform
+## Quickstart (Linux)
 
-Linux only. The node needs rootless podman and cgroup v2 delegation. There is
-no macOS or Windows support.
+The supported way to run a node is inside a podman container (nested
+topology). Running `ctnode` directly on a rootless host cannot create gVisor
+sandboxes: `runsc` needs a writable cgroup, and you get systemd "Access
+denied" or `cgroup.subtree_control: permission denied`.
+
+Host requirements: Linux, cgroup v2, rootless podman, `/dev/fuse`, and cgroup
+delegation of cpu, cpuset, io, memory and pids to your user.
+
+1. Build the image (`ctnode-node`). The Containerfile downloads the pinned
+   gVisor tarball (sha512-checked, see `crates/node/gvisor.lock`) and embeds it
+   in the binary.
+
+       podman build -t ctnode-node -f Containerfile.node .
+
+2. Check cgroup delegation on the host. The controllers cpu, cpuset, io, memory
+   and pids must be delegated to your user:
+
+       cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
+
+   If the output already lists `cpu cpuset io memory pids`, skip the rest of
+   this step. Otherwise run `ctnode install` once: it writes a systemd drop-in
+   that delegates those controllers to your user, and needs sudo one time. It
+   is a subcommand of the binary, so you need a `ctnode` binary on the host.
+   Build one with `cargo build --release -p ctnode`, or copy it out of the
+   image (the destination is `ctnode-host` so it does not collide with the
+   `ctnode/` clone directory):
+
+       podman create --name ctnode-bin ctnode-node && podman cp ctnode-bin:/usr/local/bin/ctnode ./ctnode-host && podman rm ctnode-bin
+       ./ctnode-host install
+
+   Log out and in again if delegation was just added, then re-run the check.
+   `./ctnode-host uninstall` removes what `install` created.
+
+3. Start the node (container `ctnode`, volume `ctnode-data`). With no
+   credentials it runs a standalone `serve` (log line
+   `node: no creds, starting standalone serve`).
+
+       podman run -d --name ctnode --init --privileged --device /dev/fuse \
+         --pids-limit 16384 --security-opt label=disable \
+         -v ctnode-data:/var/lib/containers ctnode-node
+
+   Keep `--pids-limit` at 6000 or more: the node reserves 4096 pids, and with
+   less `sb create` fails with "not enough node capacity ... pids".
+
+4. Check and use it. No `--state` flag is needed (the image sets `CTNODE_STATE`).
+   The first `sb create` is slow because it has to pull the alpine image.
+
+       podman exec ctnode ctnode doctor              # expect: gvisor: ready
+       podman exec ctnode ctnode sb create demo
+       podman exec ctnode ctnode sb exec demo dmesg | head -3   # "Starting gVisor..."
+       podman exec ctnode ctnode sb ls
+       podman exec ctnode ctnode sb rm demo
+
+   `sb` subcommands: `ls`, `inspect`, `logs`, `exec`, `stats`, `create`,
+   `start`, `stop`, `restart`, `rm`. See `ctnode sb --help`.
+
+   Default limits per sandbox: 512 MiB RAM, 0.5 CPU, 512 pids, no swap, 2 GiB
+   disk (soft). `ctnode --version` prints the version.
+
+### Secrets
+
+Values are read from stdin only (never argv or env), and the command refuses
+to read from a terminal. Names are `[A-Z0-9_]`.
+
+    printf %s "$VAL" | podman exec -i ctnode ctnode secret set NAME
+    podman exec ctnode ctnode secret list
+    podman exec ctnode ctnode secret rm NAME
+
+Injecting secrets into sandboxes is not implemented yet.
+
+### Fail closed
+
+If gVisor is not ready the node refuses to create sandboxes
+(`isolation_below_floor: gvisor not ready (...)`). It never falls back to a
+weaker runtime.
+
+## Limitations
+
+- Linux only. Windows and macOS only through a Linux VM (untested).
+- Running the node directly on a rootless host is not supported yet; use the
+  container above.
+- The gVisor KVM platform has not been tried.
+- The disk cap is soft by default (hard XFS quota is opt-in via
+  `ctnode install --disk-quota`).
 
 ## What works today
 
 - `ctnode serve --mode cli,mcp` or `ctnode serve --mode link`: one daemon, frontends chosen by `--mode`. `link` cannot be combined with `cli`/`mcp` yet (it needs live capacity updates).
-- Rootless podman driver, CPU/RAM/disk limits, soft disk quota (hard XFS quota
-  is opt-in via `ctnode install --disk-quota`).
+- Rootless podman driver, CPU/RAM/disk limits.
 - Egress filtering (nftables) with an allowlist, and a package cache.
 - Extensions: TOML manifest in `--ext-dir`, minisign-signed, Unix socket. The signing key must be trusted by the node owner: `--ext-trusted-key <base64>` (repeatable, or `CTNODE_EXT_TRUSTED_KEYS` comma-separated); the manifest `pubkey` alone is never trusted, and with no key configured nothing loads. Every manifest must be signed (`<name>.toml.minisig`, minisign over the manifest file) by a trusted key, and `ro_mounts` sources must resolve (symlinks followed) inside `--ext-dir`. Extensions skipped at load (unsigned_manifest, untrusted_key, bad_signature, mount_outside_ext_dir) are listed by `ctnode doctor`.
 - gVisor (`runsc`) support is in the node today. Per the design it is moving
@@ -29,6 +110,7 @@ no macOS or Windows support.
 - HTTP API with OpenAPI, plus minimal Python and TypeScript SDKs.
 - `ctnode init`.
 - Structured errors when a request exceeds a limit.
+- Secret injection into sandboxes.
 
 ## Layout
 
@@ -40,11 +122,12 @@ no macOS or Windows support.
     cargo build -p ctnode
     cargo test -p ctnode
 
+A plain `cargo build` has no embedded gVisor. To embed it:
+`CT_GVISOR_TARBALL=$(scripts/fetch-gvisor.sh) cargo build -p ctnode --features embed-gvisor`.
+
 Integration tests (`crates/node/tests/it_*.rs`) need podman and runsc and are
 not part of the default test run. `scripts/cargo.sh` runs cargo in a container
 image and `scripts/it-node.sh` starts a nested podman test node.
-
-A release image is described in `Containerfile.node`.
 
 ## More
 
