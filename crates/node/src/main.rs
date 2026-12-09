@@ -958,6 +958,8 @@ mod tests {
         let token = mcp.find_subcommand("token").expect("token subcommand");
         let mut leaves: Vec<_> = token
             .get_subcommands()
+            // build() auto-adds a `help` subcommand that has no state arg
+            .filter(|c| c.get_name() != "help")
             .map(|c| (format!("token {}", c.get_name()), c))
             .collect();
         leaves.push(("stdio".into(), mcp.find_subcommand("stdio").expect("stdio")));
