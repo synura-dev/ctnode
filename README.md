@@ -119,7 +119,7 @@ already controls it.
          }
        }
 
-Tested with Claude Code headless (`claude -p --mcp-config` with the JSON
+Tested with Claude Code headless over `ctnode mcp stdio` (`claude -p --mcp-config` with the JSON
 above): the model created a sandbox, ran `uname -a && dmesg | head -2` in it
 (output showed `4.19.0-gvisor` and `Starting gVisor...`), then deleted it.
 Not tested with Cursor or Claude Desktop.
