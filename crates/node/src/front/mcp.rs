@@ -455,29 +455,55 @@ impl NodeTools {
         });
         let line = serde_json::to_string(&op).map_err(|_| "node error")?;
         let io = async {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-            let mut s = tokio::io::BufReader::new(tokio::net::UnixStream::connect(sock).await?);
-            s.get_mut()
-                .write_all(format!("{line}\n").as_bytes())
-                .await?;
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+            let mut s = tokio::net::UnixStream::connect(sock).await?;
+            s.write_all(format!("{line}\n").as_bytes()).await?;
+            // cap the reply like the daemon caps its frames
+            let mut r = tokio::io::BufReader::new(s.take(ctcommon::proto::MAX_FRAME as u64 + 1));
             let mut out = String::new();
-            s.read_line(&mut out).await?;
+            r.read_line(&mut out).await?;
             Ok::<_, std::io::Error>(out)
         };
         let out = match tokio::time::timeout(limit, io).await {
-            Ok(Ok(o)) if !o.is_empty() => o,
-            r => {
-                tracing::warn!("mcp stdio: daemon unreachable: {r:?}");
-                return Err("node not ready (is the daemon running with --mode cli?)".into());
+            Ok(Ok(o)) if o.is_empty() => {
+                return Err("connection closed by daemon (same uid as the daemon?)".into())
+            }
+            Ok(Ok(o)) if o.len() > ctcommon::proto::MAX_FRAME => {
+                return Err("daemon reply too large".into())
+            }
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                tracing::warn!("mcp stdio: daemon socket: {e}");
+                return Err(if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) {
+                    "node not ready (is the daemon running with --mode cli?)".into()
+                } else {
+                    "node error".into()
+                });
+            }
+            Err(_) => {
+                return Err("timed out waiting for the daemon; the operation may still be running (check with sandbox_list)".into())
             }
         };
         let mut v: serde_json::Value = serde_json::from_str(&out).map_err(|_| "node error")?;
         match v.get_mut("ok") {
             Some(ok) => serde_json::from_value(ok.take()).map_err(|_| "node error".into()),
-            None => Err(v
-                .get_mut("err")
-                .and_then(|e| serde_json::from_value::<RtError>(e.take()).ok())
-                .map_or("node error".into(), rt_msg)),
+            None => {
+                let e = v.get_mut("err").map(serde_json::Value::take);
+                // protocol/not-ready errors come as {"msg": ..}; runtime errors as an RtError
+                if let Some(m) = e
+                    .as_ref()
+                    .and_then(|e| e.get("msg"))
+                    .and_then(|m| m.as_str())
+                {
+                    return Err(m.chars().take(200).collect());
+                }
+                Err(e
+                    .and_then(|e| serde_json::from_value::<RtError>(e).ok())
+                    .map_or("node error".into(), rt_msg))
+            }
         }
     }
 
@@ -1688,6 +1714,31 @@ mod tests {
             "{log}"
         );
         u.stop.cancel();
+    }
+
+    /// The daemon's `{"err":{"msg":..}}` (not-ready, protocol errors) reaches the stdio client verbatim.
+    #[tokio::test]
+    async fn stdio_passes_daemon_msg_errors_through() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("cli");
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = tokio::net::UnixListener::bind(dir.join("ctnode.sock")).unwrap();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let mut s = BufReader::new(s);
+            let mut line = String::new();
+            s.read_line(&mut line).await.unwrap();
+            s.get_mut()
+                .write_all(b"{\"err\":{\"msg\":\"node not ready\"}}\n")
+                .await
+                .unwrap();
+        });
+        let t = NodeTools::remote(state.path());
+        assert_eq!(
+            t.op_sock(RpcOp::List {}).await.unwrap_err(),
+            "node not ready"
+        );
     }
 
     /// stdio mode against a fake daemon on a unix socket: initialize -> tools/list -> a call that must reach the daemon.
