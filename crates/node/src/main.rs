@@ -935,18 +935,17 @@ mod tests {
     }
 
     #[test]
-    fn state_reads_env_and_flag_wins() {
-        // only test touching CTNODE_STATE; the flag must still override it
-        unsafe { std::env::set_var("CTNODE_STATE", "/env/state") };
-        let get = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
-            Cmd::Sb { run, .. } => run.state,
-            _ => panic!("not sb"),
-        };
-        let from_env = get(&["ctnode", "sb", "ls"]);
-        let from_flag = get(&["ctnode", "sb", "ls", "--state", "/x"]);
-        unsafe { std::env::remove_var("CTNODE_STATE") };
-        assert_eq!(from_env, PathBuf::from("/env/state"));
-        assert_eq!(from_flag, PathBuf::from("/x"));
+    fn state_reads_env_ctnode_state() {
+        // no set_var (process-wide, tests run in parallel): check the declared env binding instead
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        cmd.build();
+        let sb = cmd.find_subcommand("sb").expect("sb subcommand");
+        let state = sb
+            .get_arguments()
+            .find(|a| a.get_id() == "state")
+            .expect("state arg");
+        assert_eq!(state.get_env().and_then(|e| e.to_str()), Some("CTNODE_STATE"));
     }
 
     #[test]

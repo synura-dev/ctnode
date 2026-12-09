@@ -73,7 +73,7 @@ esac
 # No args: `run` if already joined (creds), else standalone `serve`. CTNODE_STATE (set in the image) lets
 # `podman exec <ct> ctnode sb ls` find STATE without flags.
 if [ "$#" -eq 0 ]; then
-  if [ -s "$STATE/creds.json" ]; then set -- run; else set -- serve; fi
+  if [ -s "$STATE/creds.json" ]; then set -- run; else echo "node: no creds, starting standalone serve" >&2; set -- serve; fi
 fi
 cmd="$1"; shift
 if [ "$cmd" = join ] && [ -s "$STATE/creds.json" ]; then cmd=run; set --; fi
