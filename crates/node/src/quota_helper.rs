@@ -547,10 +547,10 @@ pub async fn serve(
         std::fs::create_dir_all(d)?;
     }
     let _ = std::fs::remove_file(&socket);
-    let old = unsafe { libc::umask(0o117) };
-    let l = tokio::net::UnixListener::bind(&socket);
-    unsafe { libc::umask(old) };
-    let l = l.with_context(|| format!("bind {}", socket.display()))?;
+    // No process-wide umask change (it leaks to other threads/tests): bind, then chmod at once. Between the two the
+    // socket has the umask mode, but every peer is still checked by uid (`uid_allowed`), so the window grants nothing.
+    let l = tokio::net::UnixListener::bind(&socket)
+        .with_context(|| format!("bind {}", socket.display()))?;
     std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o660))?;
     if let Some(g) = gid {
         let c = CString::new(socket.as_os_str().as_bytes())?;
@@ -869,6 +869,40 @@ mod tests {
         assert!(uid_allowed(Some(1000), 1000));
         assert!(!uid_allowed(Some(1001), 1000));
         assert!(!uid_allowed(None, 1000), "unknown peer is refused");
+    }
+
+    #[tokio::test]
+    async fn socket_is_0660_and_umask_is_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("r");
+        std::fs::create_dir(&root).unwrap();
+        let sock = t.path().join("s.sock");
+        // read via /proc: calling umask() would itself change process-wide state
+        fn umask_line() -> String {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find(|l| l.starts_with("Umask:"))
+                .unwrap()
+                .to_string()
+        }
+        let before = umask_line();
+        tokio::spawn(serve(
+            root,
+            sock.clone(),
+            None,
+            unsafe { libc::getuid() },
+            Arc::new(Fake::default()),
+        ));
+        let _c = connect(&sock).await;
+        let m = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(m, 0o660);
+        assert_eq!(
+            umask_line(),
+            before,
+            "serve must not leave the umask changed"
+        );
     }
 
     #[tokio::test]
