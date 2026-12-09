@@ -88,7 +88,11 @@ const _: () = assert!(
 
 /// `isolation_below_floor` keeps its code as prefix; when the gVisor probe failed the reason and the next step are appended.
 fn explain_floor(e: String, r: &NodeRecipe) -> String {
-    if e == "isolation_below_floor" && !r.gvisor_ready && !r.gvisor_reason.is_empty() {
+    if e == "isolation_below_floor"
+        && !r.gvisor_ready
+        && !r.gvisor_reason.is_empty()
+        && ctcommon::isolation::IsolationLevel::Gvisor >= r.min_isolation
+    {
         format!(
             "{e}: gvisor not ready ({}); run `ctnode doctor`",
             r.gvisor_reason
@@ -3150,5 +3154,44 @@ mod runtime_tests {
             .archive_put("cid", "/work", vec![1, 2, 3, 4])
             .await;
         assert!(matches!(r, Err(RtError::Other(_))), "{r:?}");
+    }
+
+    #[test]
+    fn explain_floor_with_long_reasons_fits_mcp_cap_and_keeps_doctor_tail() {
+        use crate::gvisor::probe::{reason, Refusal};
+        let long = "é".repeat(400);
+        let rs = [
+            Refusal {
+                code: "canary-image",
+                detail: long.clone(),
+            },
+            Refusal {
+                code: "hash",
+                detail: long,
+            },
+        ];
+        let r = NodeRecipe {
+            gvisor_ready: false,
+            gvisor_reason: reason(&rs),
+            ..NodeRecipe::default()
+        };
+        let m = explain_floor("isolation_below_floor".into(), &r);
+        assert!(m.chars().count() <= 200, "{}", m.chars().count());
+        assert!(m.ends_with("run `ctnode doctor`"), "{m}");
+    }
+
+    #[test]
+    fn floor_above_gvisor_has_no_gvisor_hint() {
+        use ctcommon::isolation::IsolationLevel as L;
+        let mk = |min| NodeRecipe {
+            gvisor_ready: false,
+            gvisor_reason: "hash: mismatch".into(),
+            min_isolation: min,
+            ..NodeRecipe::default()
+        };
+        let e = || "isolation_below_floor".to_string();
+        assert_eq!(explain_floor(e(), &mk(L::Microvm)), "isolation_below_floor");
+        assert!(explain_floor(e(), &mk(L::Gvisor)).contains("gvisor not ready"));
+        assert!(explain_floor(e(), &mk(L::UsernsContainer)).contains("gvisor not ready"));
     }
 }
