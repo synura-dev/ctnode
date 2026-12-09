@@ -96,6 +96,9 @@ pub struct NodeRecipe {
     pub gvisor_ready: bool,
     #[serde(skip)]
     pub probe_unsupported: Vec<String>,
+    /// Why the last gVisor probe refused (empty = ready/unknown); shown in create errors. Runtime state, not from the recipe file.
+    #[serde(skip)]
+    pub gvisor_reason: String,
     /// Host tests only: allow non-gVisor runtime. Not settable from the recipe file; main.rs sets it from env CTNODE_ALLOW_CRUN=1.
     #[serde(skip)]
     pub allow_crun_for_tests: bool,
@@ -165,6 +168,7 @@ impl Default for NodeRecipe {
             gvisor: GvisorCfg::default(),
             gvisor_ready: false,
             probe_unsupported: vec![],
+            gvisor_reason: String::new(),
             allow_crun_for_tests: false,
             ext_runtimes: vec![],
             runtime_prefs: vec![GVISOR_RUNTIME.to_string()],

@@ -52,7 +52,7 @@ fn write_marker(p: &std::path::Path, m: &crate::workshift::Mark) -> std::io::Res
     Ok(())
 }
 
-type GvGate = Option<(bool, Vec<String>)>;
+type GvGate = Option<(bool, Vec<String>, String)>;
 
 /// Podman-backed `Runtime`. Every id argument must belong to a managed container (label),
 /// otherwise the answer is `NotFound` (no oracle for foreign containers).
@@ -85,6 +85,18 @@ const _: () = assert!(
     SHIFT_TIMEOUT.as_secs() + crate::disk_quota::CREATE_TOTAL_TIMEOUT.as_secs() + 20
         < SERVER_CREATE_TIMEOUT_SECS
 );
+
+/// `isolation_below_floor` keeps its code as prefix; when the gVisor probe failed the reason and the next step are appended.
+fn explain_floor(e: String, r: &NodeRecipe) -> String {
+    if e == "isolation_below_floor" && !r.gvisor_ready && !r.gvisor_reason.is_empty() {
+        format!(
+            "{e}: gvisor not ready ({}); run `ctnode doctor`",
+            r.gvisor_reason
+        )
+    } else {
+        e
+    }
+}
 
 /// Gate error -> create error. The caller only sees the stable `gateway-guard` code, so the cause is logged here.
 fn gate_err(key: &str, e: String) -> RtError {
@@ -299,7 +311,11 @@ impl LocalPodman {
 
     /// Late probe PASS: from now on creates see the gvisor gate of `r` (shared by every clone of the Arc).
     pub fn set_gvisor(&self, r: &NodeRecipe) {
-        *self.gv.write().unwrap() = Some((r.gvisor_ready, r.probe_unsupported.clone()));
+        *self.gv.write().unwrap() = Some((
+            r.gvisor_ready,
+            r.probe_unsupported.clone(),
+            r.gvisor_reason.clone(),
+        ));
     }
 
     /// Late nft applier probe: updates `direct_egress_ready` for every clone/scoped handle of this runtime.
@@ -310,9 +326,10 @@ impl LocalPodman {
     /// The recipe with the current gvisor and direct-egress gates (base recipe until a late update).
     pub fn effective_recipe(&self) -> NodeRecipe {
         let mut r = self.recipe.clone();
-        if let Some((ready, unsup)) = self.gv.read().unwrap().clone() {
+        if let Some((ready, unsup, why)) = self.gv.read().unwrap().clone() {
             r.gvisor_ready = ready;
             r.probe_unsupported = unsup;
+            r.gvisor_reason = why;
         }
         if let Some(ready) = *self.direct_egress.read().unwrap() {
             r.direct_egress_ready = ready;
@@ -730,7 +747,11 @@ impl Runtime for LocalPodman {
         validate_egress_allow(&s.egress_allow).map_err(RtError::Rejected)?;
         // taken ONCE: check_create and the runtime selection below judge the same recipe
         let mut recipe = self.effective_recipe();
-        check_create(s, &recipe).map_err(RtError::Rejected)?;
+        check_create(s, &recipe).map_err(|e| {
+            let e = explain_floor(e, &recipe);
+            tracing::warn!("create {}: {e}", s.key);
+            RtError::Rejected(e)
+        })?;
         // held until create returns (also on error): start/restart/remove of this key answer "busy" meanwhile
         let _busy = self
             .hold(&s.key)
@@ -1795,9 +1816,10 @@ mod runtime_tests {
         // one dir per call: tests share key "k" and create/remove wipe etc_dir (sibling of pkg_cache.dir): a shared dir races
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let base = TD.get_or_init(|| tempfile::tempdir().unwrap());
-        let td = base
-            .path()
-            .join(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string());
+        let td = base.path().join(
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .to_string(),
+        );
         std::fs::create_dir_all(td.join("pkgcache-cfg")).unwrap();
         let mut r = NodeRecipe {
             gvisor_ready: true,
@@ -2351,6 +2373,17 @@ mod runtime_tests {
             matches!(lp.create(&s).await, Err(RtError::Rejected(m)) if m == "isolation_below_floor")
         );
         assert!(!has(&log, "POST /containers/create"));
+        // a known probe failure is explained in the (prefix-compatible) error
+        let mut why = r.clone();
+        why.gvisor_reason = "hash: mismatch".into();
+        lp.set_gvisor(&why);
+        match lp.create(&s).await {
+            Err(RtError::Rejected(m)) => assert_eq!(
+                m,
+                "isolation_below_floor: gvisor not ready (hash: mismatch); run `ctnode doctor`"
+            ),
+            o => panic!("{o:?}"),
+        }
         r.gvisor_ready = true;
         lp.set_gvisor(&r);
         let res = lp.create(&s).await;
