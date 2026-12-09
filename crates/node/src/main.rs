@@ -5,7 +5,7 @@ use ctnode::{join, monitor::MonitorCfg, recipe::NodeRecipe, serve::Mode};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "ctnode")]
+#[command(name = "ctnode", version)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -13,40 +13,41 @@ struct Cli {
 
 #[derive(clap::Args, Clone)]
 struct RunOpts {
-    #[arg(long, default_value_os_t = ctnode::paths::Paths::current().state)]
+    #[arg(global = true, long, default_value_os_t = ctnode::paths::Paths::current().state)]
     state: PathBuf,
-    #[arg(long, default_value_os_t = ctnode::paths::Paths::current().config.join("recipe.toml"))]
+    #[arg(global = true, long, default_value_os_t = ctnode::paths::Paths::current().config.join("recipe.toml"))]
     recipe: PathBuf,
     /// owner policy file (default <config>/policy.toml; missing default = safe defaults, bad file = refuse to start)
-    #[arg(long)]
+    #[arg(global = true, long)]
     policy: Option<PathBuf>,
     /// podman API socket (inside the node container)
-    #[arg(long, default_value_os_t = ctnode::paths::Paths::current().podman_sock)]
+    #[arg(global = true, long, default_value_os_t = ctnode::paths::Paths::current().podman_sock)]
     sock: PathBuf,
     /// connect here instead of creds.server (loopback only, path /node); identity and proof still use creds.server
     /// (env CTNODE_DIAL when the flag is absent; read by hand, only in a mode with link)
-    #[arg(long)]
+    #[arg(global = true, long)]
     dial: Option<url::Url>,
     /// Node roles (comma-separated: compute,storage,edge; default: all)
-    #[arg(long = "role", value_delimiter = ',')]
+    #[arg(global = true, long = "role", value_delimiter = ',')]
     roles: Vec<ctcommon::NodeRole>,
     /// Node capacity tier: burst | dedicated
-    #[arg(long = "tier", default_value_t = ctcommon::NodeTier::Burst)]
+    #[arg(global = true, long = "tier", default_value_t = ctcommon::NodeTier::Burst)]
     tier: ctcommon::NodeTier,
     /// Sandbox runtime driver: podman | runsc-direct
-    #[arg(long = "driver", default_value_t = ctnode::driver::DriverKind::Podman)]
+    #[arg(global = true, long = "driver", default_value_t = ctnode::driver::DriverKind::Podman)]
     driver: ctnode::driver::DriverKind,
     /// Node container topology: nested (default) | sibling (host Podman socket)
-    #[arg(long = "topology", env = "CTNODE_TOPOLOGY", default_value_t = ctnode::recipe::Topology::Nested)]
+    #[arg(global = true, long = "topology", env = "CTNODE_TOPOLOGY", default_value_t = ctnode::recipe::Topology::Nested)]
     topology: ctnode::recipe::Topology,
     /// Host path corresponding to --state when --topology sibling is used
-    #[arg(long = "host-state-dir", env = "CTNODE_HOST_STATE_DIR")]
+    #[arg(global = true, long = "host-state-dir", env = "CTNODE_HOST_STATE_DIR")]
     host_state_dir: Option<PathBuf>,
     /// Optional directory containing extension manifests (*.toml)
-    #[arg(long = "ext-dir", env = "CTNODE_EXT_DIR")]
+    #[arg(global = true, long = "ext-dir", env = "CTNODE_EXT_DIR")]
     ext_dir: Option<PathBuf>,
     /// Trusted minisign pubkey (base64) for extension binaries; repeatable. Empty = no signed extension loads.
     #[arg(
+        global = true,
         long = "ext-trusted-key",
         env = "CTNODE_EXT_TRUSTED_KEYS",
         value_delimiter = ','
@@ -827,7 +828,7 @@ async fn amain() -> Result<()> {
             );
             let rd = |f: &str| std::fs::read_to_string(f).ok();
             let (txt, bad) = ctnode::paths::doctor_lines(
-                &ctnode::paths::Paths::current(),
+                &doctor_paths(&run),
                 uid,
                 &user,
                 rd("/etc/subuid").as_deref(),
@@ -879,6 +880,14 @@ async fn amain() -> Result<()> {
     }
 }
 
+/// Paths as doctor reports them: env/layout defaults with the --state/--sock flags applied.
+fn doctor_paths(run: &RunOpts) -> ctnode::paths::Paths {
+    let mut p = ctnode::paths::Paths::current();
+    p.state = run.state.clone();
+    p.podman_sock = run.sock.clone();
+    p
+}
+
 /// Hard disk cap is real only when the recipe configures `[disk_quota].socket` AND the helper answers prjquota=true
 /// (same check the daemon uses); a stale socket file, a dead helper or no config = soft monitor only.
 async fn doctor_hard_cap(cfg: &ctnode::disk_quota::DiskQuotaCfg) -> bool {
@@ -904,6 +913,39 @@ async fn join_locked(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn version_flag_parses() {
+        let e = Cli::try_parse_from(["ctnode", "--version"]).err().unwrap();
+        assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
+    }
+
+    #[test]
+    fn sb_state_flag_either_order() {
+        for a in [
+            ["ctnode", "sb", "--state", "/x", "ls"],
+            ["ctnode", "sb", "ls", "--state", "/x"],
+        ] {
+            match Cli::try_parse_from(a).unwrap().cmd {
+                Cmd::Sb { run, .. } => assert_eq!(run.state, PathBuf::from("/x")),
+                _ => panic!("not sb"),
+            }
+        }
+    }
+
+    #[test]
+    fn doctor_paths_follow_flags() {
+        let Cmd::Doctor { run } =
+            Cli::try_parse_from(["ctnode", "doctor", "--state", "/s/x", "--sock", "/s/p.sock"])
+                .unwrap()
+                .cmd
+        else {
+            panic!("not doctor")
+        };
+        let p = doctor_paths(&run);
+        assert_eq!(p.state, PathBuf::from("/s/x"));
+        assert_eq!(p.podman_sock, PathBuf::from("/s/p.sock"));
+    }
 
     #[test]
     fn hosted_ignores_local_policy_file() {
