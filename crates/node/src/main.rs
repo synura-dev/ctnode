@@ -952,7 +952,10 @@ mod tests {
             .get_arguments()
             .find(|a| a.get_id() == "state")
             .expect("state arg");
-        assert_eq!(state.get_env().and_then(|e| e.to_str()), Some("CTNODE_STATE"));
+        assert_eq!(
+            state.get_env().and_then(|e| e.to_str()),
+            Some("CTNODE_STATE")
+        );
     }
 
     #[test]
