@@ -452,8 +452,10 @@ pub fn write_cfgs(r: &NodeRecipe, dir: &std::path::Path, generate: bool) -> std:
                 if !f.exists() {
                     std::fs::write(&f, c)?;
                 }
-                // umask 077 must not hide them (also for files that already existed)
-                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?;
+                // umask 077 must not hide them (also for files that already existed); chmod only on a diff (foreign owner -> EPERM)
+                if std::fs::metadata(&f)?.permissions().mode() & 0o777 != 0o644 {
+                    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?;
+                }
             }
         }
     }
@@ -519,7 +521,10 @@ pub fn write_etc(
         // explicit 0644: bind sources the sandbox reads must not depend on the node's umask (also heals a stale mode)
         let m644 = std::fs::Permissions::from_mode(0o644);
         if std::fs::read_to_string(&p).is_ok_and(|x| x == c) {
-            std::fs::set_permissions(&p, m644)?;
+            // only when it differs: a foreign-owned file (node once ran as root) would EPERM
+            if std::fs::metadata(&p)?.permissions().mode() & 0o777 != 0o644 {
+                std::fs::set_permissions(&p, m644)?;
+            }
             continue;
         }
         // unique tmp name: concurrent creates of one key must not share it

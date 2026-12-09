@@ -878,8 +878,16 @@ mod tests {
         let root = t.path().join("r");
         std::fs::create_dir(&root).unwrap();
         let sock = t.path().join("s.sock");
-        let before = unsafe { libc::umask(0o022) };
-        unsafe { libc::umask(before) };
+        // read via /proc: calling umask() would itself change process-wide state
+        fn umask_line() -> String {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find(|l| l.starts_with("Umask:"))
+                .unwrap()
+                .to_string()
+        }
+        let before = umask_line();
         tokio::spawn(serve(
             root,
             sock.clone(),
@@ -890,8 +898,11 @@ mod tests {
         let _c = connect(&sock).await;
         let m = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(m, 0o660);
-        let after = unsafe { libc::umask(before) };
-        assert_eq!(after, before, "serve must not leave the umask changed");
+        assert_eq!(
+            umask_line(),
+            before,
+            "serve must not leave the umask changed"
+        );
     }
 
     #[tokio::test]
