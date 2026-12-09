@@ -13,7 +13,7 @@ struct Cli {
 
 #[derive(clap::Args, Clone)]
 struct RunOpts {
-    #[arg(global = true, long, default_value_os_t = ctnode::paths::Paths::current().state)]
+    #[arg(global = true, long, env = "CTNODE_STATE", default_value_os_t = ctnode::paths::Paths::current().state)]
     state: PathBuf,
     #[arg(global = true, long, default_value_os_t = ctnode::paths::Paths::current().config.join("recipe.toml"))]
     recipe: PathBuf,
@@ -939,6 +939,23 @@ mod tests {
                 _ => panic!("not sb"),
             }
         }
+    }
+
+    #[test]
+    fn state_reads_env_ctnode_state() {
+        // no set_var (process-wide, tests run in parallel): check the declared env binding instead
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        cmd.build();
+        let sb = cmd.find_subcommand("sb").expect("sb subcommand");
+        let state = sb
+            .get_arguments()
+            .find(|a| a.get_id() == "state")
+            .expect("state arg");
+        assert_eq!(
+            state.get_env().and_then(|e| e.to_str()),
+            Some("CTNODE_STATE")
+        );
     }
 
     #[test]
