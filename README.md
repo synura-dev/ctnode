@@ -46,6 +46,10 @@ delegation of cpu, cpuset, io, memory and pids to your user.
    Log out and in again if delegation was just added, then re-run the check.
    `./ctnode-linux-x86_64 uninstall` removes what `install` created.
 
+   To pin a release, replace `latest` with `v0.1.3` in the image tag
+   (`ghcr.io/synura-dev/ctnode-node:v0.1.3`) and use
+   `releases/download/v0.1.3/...` in the URLs above.
+
 3. Start the node (container `ctnode`, volume `ctnode-data`). With no
    credentials it runs a standalone `serve` (log line
    `node: no creds, starting standalone serve`).
@@ -96,6 +100,9 @@ weaker runtime.
 - Running the node directly on a rootless host is not supported yet; use the
   container above.
 - The gVisor KVM platform has not been tried.
+- `sb exec` runs argv without a shell, so a pipe or redirect inside the sandbox
+  needs `ctnode sb exec demo -- sh -c '...'` (a pipe outside it, as in the
+  example above, runs on the host).
 - The disk cap is soft by default (hard XFS quota is opt-in via
   `ctnode install --disk-quota`).
 
