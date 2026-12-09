@@ -251,17 +251,21 @@ pub fn verdict(res: &Result<Ready, Vec<Refusal>>) -> String {
 
 /// `code: detail; code: detail` of a refusal set.
 pub fn reason(e: &[Refusal]) -> String {
-    e.iter()
-        .map(|x| {
-            // detail can be a long podman error; keep the message (and the caller's "run ctnode doctor" tail) short
-            let mut d: String = x.detail.chars().take(160).collect();
-            if x.detail.chars().count() > 160 {
-                d.push('…');
-            }
-            format!("{}: {}", x.code, d)
-        })
+    let all = e
+        .iter()
+        .map(|x| format!("{}: {}", x.code, x.detail))
         .collect::<Vec<_>>()
-        .join("; ")
+        .join("; ");
+    // details can be long podman errors: cap the whole reason so the prefix + "run `ctnode doctor`" tail still fit
+    // the 200-char cut in mcp.rs
+    const MAX: usize = 130;
+    if all.chars().count() > MAX {
+        let mut s: String = all.chars().take(MAX - 1).collect();
+        s.push('…');
+        s
+    } else {
+        all
+    }
 }
 
 pub fn gate_gvisor(r: &mut NodeRecipe, res: &Result<Ready, Vec<Refusal>>) {
@@ -1137,7 +1141,7 @@ mod tests {
             code: "canary-image",
             detail: long,
         }]);
-        assert!(out.chars().count() <= 200, "{}", out.chars().count());
+        assert!(out.chars().count() <= 130, "{}", out.chars().count());
         assert!(out.ends_with('…'));
         let short = reason(&[Refusal {
             code: "a",

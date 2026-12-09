@@ -3157,6 +3157,30 @@ mod runtime_tests {
     }
 
     #[test]
+    fn explain_floor_with_long_reasons_fits_mcp_cap_and_keeps_doctor_tail() {
+        use crate::gvisor::probe::{reason, Refusal};
+        let long = "é".repeat(400);
+        let rs = [
+            Refusal {
+                code: "canary-image",
+                detail: long.clone(),
+            },
+            Refusal {
+                code: "hash",
+                detail: long,
+            },
+        ];
+        let r = NodeRecipe {
+            gvisor_ready: false,
+            gvisor_reason: reason(&rs),
+            ..NodeRecipe::default()
+        };
+        let m = explain_floor("isolation_below_floor".into(), &r);
+        assert!(m.chars().count() <= 200, "{}", m.chars().count());
+        assert!(m.ends_with("run `ctnode doctor`"), "{m}");
+    }
+
+    #[test]
     fn floor_above_gvisor_has_no_gvisor_hint() {
         use ctcommon::isolation::IsolationLevel as L;
         let mk = |min| NodeRecipe {
