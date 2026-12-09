@@ -16,33 +16,44 @@ denied" or `cgroup.subtree_control: permission denied`.
 Host requirements: Linux, cgroup v2, rootless podman, `/dev/fuse`, and cgroup
 delegation of cpu, cpuset, io, memory and pids to your user.
 
-1. Build the image. The Containerfile downloads the pinned gVisor tarball
-   (sha512-checked, see `crates/node/gvisor.lock`) and embeds it in the binary.
+1. Build the image (`ctnode-node`). The Containerfile downloads the pinned
+   gVisor tarball (sha512-checked, see `crates/node/gvisor.lock`) and embeds it
+   in the binary.
 
-       podman build -t ctnode -f Containerfile.node .
+       podman build -t ctnode-node -f Containerfile.node .
 
-2. Delegate cgroup controllers on the host (one-time, may ask for sudo). This
-   uses the `ctnode install` subcommand, so you need a `ctnode` binary on the
-   host: build one with `cargo build --release -p ctnode`, or copy it out of
-   the image:
+2. Check cgroup delegation on the host. The controllers cpu, cpuset, io, memory
+   and pids must be delegated to your user:
 
-       podman create --name ctnode-bin ctnode && podman cp ctnode-bin:/usr/local/bin/ctnode ./ctnode && podman rm ctnode-bin
-       ./ctnode install
+       cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
 
-   Log out and in again if delegation was just added. `./ctnode uninstall`
-   removes what `install` created.
+   If the output already lists `cpu cpuset io memory pids`, skip the rest of
+   this step. Otherwise run `ctnode install` once: it writes a systemd drop-in
+   that delegates those controllers to your user, and needs sudo one time. It
+   is a subcommand of the binary, so you need a `ctnode` binary on the host.
+   Build one with `cargo build --release -p ctnode`, or copy it out of the
+   image (the destination is `ctnode-host` so it does not collide with the
+   `ctnode/` clone directory):
 
-3. Start the node. With no credentials it runs a standalone `serve` (log line
+       podman create --name ctnode-bin ctnode-node && podman cp ctnode-bin:/usr/local/bin/ctnode ./ctnode-host && podman rm ctnode-bin
+       ./ctnode-host install
+
+   Log out and in again if delegation was just added, then re-run the check.
+   `./ctnode-host uninstall` removes what `install` created.
+
+3. Start the node (container `ctnode`, volume `ctnode-data`). With no
+   credentials it runs a standalone `serve` (log line
    `node: no creds, starting standalone serve`).
 
        podman run -d --name ctnode --init --privileged --device /dev/fuse \
          --pids-limit 16384 --security-opt label=disable \
-         -v ctnode-data:/var/lib/containers ctnode
+         -v ctnode-data:/var/lib/containers ctnode-node
 
    Keep `--pids-limit` at 6000 or more: the node reserves 4096 pids, and with
    less `sb create` fails with "not enough node capacity ... pids".
 
 4. Check and use it. No `--state` flag is needed (the image sets `CTNODE_STATE`).
+   The first `sb create` is slow because it has to pull the alpine image.
 
        podman exec ctnode ctnode doctor              # expect: gvisor: ready
        podman exec ctnode ctnode sb create demo
