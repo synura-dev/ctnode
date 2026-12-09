@@ -23,8 +23,11 @@ COPY --from=build /ctnode /usr/local/bin/ctnode
 COPY crates/node/assets/containers.conf /etc/containers/containers.conf.d/50-ctnode.conf
 COPY crates/node/recipe.example.toml /etc/ctnode/recipe.toml
 COPY deploy/v2/node-entrypoint.sh /usr/local/bin/node-entrypoint.sh
-# Run: podman run -d --init --privileged --device /dev/fuse -v sandbox-node:/var/lib/containers ghcr.io/<org>/ctnode join --server URL --token T
+# Standalone (no token; then `podman exec rt-nr ctnode sb ls|create|...` needs no flags):
+#   podman run -d --name rt-nr --init --privileged --device /dev/fuse --pids-limit 16384 --security-opt label=disable -v sandbox-node:/var/lib/containers <image>
+# Join a server instead: append `join --server URL --token T`.
+# --pids-limit: podman defaults to 2048, below the node's 4096 pid reserve, so `sb create` fails with "not enough node capacity".
 # catatonit as PID 1 reaps orphaned conmon zombies even when the caller forgets --init .
+ENV CTNODE_STATE=/var/lib/containers/ctnode
 ENTRYPOINT ["/usr/libexec/podman/catatonit", "--", "/usr/local/bin/node-entrypoint.sh"]
-CMD ["run"]
 LABEL ct.system=true

@@ -13,7 +13,7 @@ struct Cli {
 
 #[derive(clap::Args, Clone)]
 struct RunOpts {
-    #[arg(global = true, long, default_value_os_t = ctnode::paths::Paths::current().state)]
+    #[arg(global = true, long, env = "CTNODE_STATE", default_value_os_t = ctnode::paths::Paths::current().state)]
     state: PathBuf,
     #[arg(global = true, long, default_value_os_t = ctnode::paths::Paths::current().config.join("recipe.toml"))]
     recipe: PathBuf,
@@ -932,6 +932,21 @@ mod tests {
                 _ => panic!("not sb"),
             }
         }
+    }
+
+    #[test]
+    fn state_reads_env_and_flag_wins() {
+        // only test touching CTNODE_STATE; the flag must still override it
+        unsafe { std::env::set_var("CTNODE_STATE", "/env/state") };
+        let get = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Sb { run, .. } => run.state,
+            _ => panic!("not sb"),
+        };
+        let from_env = get(&["ctnode", "sb", "ls"]);
+        let from_flag = get(&["ctnode", "sb", "ls", "--state", "/x"]);
+        unsafe { std::env::remove_var("CTNODE_STATE") };
+        assert_eq!(from_env, PathBuf::from("/env/state"));
+        assert_eq!(from_flag, PathBuf::from("/x"));
     }
 
     #[test]
