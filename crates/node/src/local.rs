@@ -88,7 +88,11 @@ const _: () = assert!(
 
 /// `isolation_below_floor` keeps its code as prefix; when the gVisor probe failed the reason and the next step are appended.
 fn explain_floor(e: String, r: &NodeRecipe) -> String {
-    if e == "isolation_below_floor" && !r.gvisor_ready && !r.gvisor_reason.is_empty() {
+    if e == "isolation_below_floor"
+        && !r.gvisor_ready
+        && !r.gvisor_reason.is_empty()
+        && ctcommon::isolation::IsolationLevel::Gvisor >= r.min_isolation
+    {
         format!(
             "{e}: gvisor not ready ({}); run `ctnode doctor`",
             r.gvisor_reason
@@ -3150,5 +3154,20 @@ mod runtime_tests {
             .archive_put("cid", "/work", vec![1, 2, 3, 4])
             .await;
         assert!(matches!(r, Err(RtError::Other(_))), "{r:?}");
+    }
+
+    #[test]
+    fn floor_above_gvisor_has_no_gvisor_hint() {
+        use ctcommon::isolation::IsolationLevel as L;
+        let mk = |min| NodeRecipe {
+            gvisor_ready: false,
+            gvisor_reason: "hash: mismatch".into(),
+            min_isolation: min,
+            ..NodeRecipe::default()
+        };
+        let e = || "isolation_below_floor".to_string();
+        assert_eq!(explain_floor(e(), &mk(L::Microvm)), "isolation_below_floor");
+        assert!(explain_floor(e(), &mk(L::Gvisor)).contains("gvisor not ready"));
+        assert!(explain_floor(e(), &mk(L::UsernsContainer)).contains("gvisor not ready"));
     }
 }

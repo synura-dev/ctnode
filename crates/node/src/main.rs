@@ -1188,4 +1188,10 @@ mod tests {
 
         assert!(Cli::try_parse_from(["ctnode", "run", "--topology", "bogus"]).is_err());
     }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
 }

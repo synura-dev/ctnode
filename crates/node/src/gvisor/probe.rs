@@ -252,7 +252,14 @@ pub fn verdict(res: &Result<Ready, Vec<Refusal>>) -> String {
 /// `code: detail; code: detail` of a refusal set.
 pub fn reason(e: &[Refusal]) -> String {
     e.iter()
-        .map(|x| format!("{}: {}", x.code, x.detail))
+        .map(|x| {
+            // detail can be a long podman error; keep the message (and the caller's "run ctnode doctor" tail) short
+            let mut d: String = x.detail.chars().take(160).collect();
+            if x.detail.chars().count() > 160 {
+                d.push('…');
+            }
+            format!("{}: {}", x.code, d)
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -1121,5 +1128,21 @@ mod tests {
         });
         gate_gvisor(&mut r, &ok);
         assert_eq!(r.gvisor_reason, "");
+    }
+
+    #[test]
+    fn reason_truncates_long_detail_on_char_boundary() {
+        let long = "é".repeat(400);
+        let out = reason(&[Refusal {
+            code: "canary-image",
+            detail: long,
+        }]);
+        assert!(out.chars().count() <= 200, "{}", out.chars().count());
+        assert!(out.ends_with('…'));
+        let short = reason(&[Refusal {
+            code: "a",
+            detail: "b".into(),
+        }]);
+        assert_eq!(short, "a: b");
     }
 }
