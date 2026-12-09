@@ -25,6 +25,10 @@ delegation of cpu, cpuset, io, memory and pids to your user.
 
        podman pull ghcr.io/synura-dev/ctnode-node:latest
 
+   Download size: the image is about 750 MB (measured on v0.1.2) and the
+   standalone binary in step 2 is roughly 80 MB, since gVisor is bundled. On a
+   slow connection, `curl -C -` resumes an interrupted download.
+
 2. Check cgroup delegation on the host. The controllers cpu, cpuset, io, memory
    and pids must be delegated to your user:
 
@@ -62,12 +66,16 @@ delegation of cpu, cpuset, io, memory and pids to your user.
    Keep `--pids-limit` at 6000 or more: the node reserves 4096 pids, and with
    less `sb create` fails with "not enough node capacity ... pids".
 
+   Optional: add `--device /dev/kvm` to the `podman run` command to use the
+   gVisor kvm platform (otherwise systrap is used). `ctnode doctor` prints the
+   same hint. The kvm platform has not been tried here.
+
 4. Check and use it. No `--state` flag is needed (the image sets `CTNODE_STATE`).
    The first `sb create` is slow because it has to pull the alpine image.
 
        podman exec ctnode ctnode doctor              # expect: gvisor: ready
        podman exec ctnode ctnode sb create demo
-       podman exec ctnode ctnode sb exec demo dmesg | head -3   # "Starting gVisor..."
+       podman exec ctnode ctnode sb exec demo -- sh -c 'dmesg | head -3'   # "Starting gVisor..."
        podman exec ctnode ctnode sb ls
        podman exec ctnode ctnode sb rm demo
 
@@ -110,6 +118,12 @@ already controls it.
 2. Claude Code:
 
        claude mcp add ctnode -- podman exec -i ctnode ctnode mcp stdio
+       claude mcp list
+
+   `claude mcp list` should show `ctnode` as connected. The container name in
+   the command must match your node (`ctnode` above). If it is wrong, the
+   client reports no error; the ctnode tools are just missing. Only
+   `claude mcp list` was run for this check, not against a newly added server.
 
    Other MCP clients (Cursor, Claude Desktop): add this to the client's MCP
    config:
@@ -139,9 +153,8 @@ that loopback bind, so use stdio for clients on the host.
 - Running the node directly on a rootless host is not supported yet; use the
   container above.
 - The gVisor KVM platform has not been tried.
-- `sb exec` runs argv without a shell, so a pipe or redirect inside the sandbox
-  needs `ctnode sb exec demo -- sh -c '...'` (a pipe outside it, as in the
-  example above, runs on the host).
+- `sb exec` runs argv without a shell. For a pipe or redirect inside the
+  sandbox, use `ctnode sb exec demo -- sh -c '...'`.
 - The disk cap is soft by default (hard XFS quota is opt-in via
   `ctnode install --disk-quota`).
 
