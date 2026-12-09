@@ -18,7 +18,7 @@ set -euo pipefail
 NAME="${CTNODE_IT_NODE_CT:-ctnode-it-node}"
 VOL="${CTNODE_IT_STORE:-ctnode-it-store}"
 # pinned per docs/superpowers/specs/2026-12-01-p0-spike-findings.md
-IMAGE='quay.io/podman/stable@sha256:1e122815e7e98e71f9eeddbbedb2b67d742dc5185abeceb514895907fbb4e784'
+IMAGE='quay.io/podman/stable:v6.2@sha256:6b1443fc387afc450e43a69dfec2f7f87803a8188820468ec5491534599f1fbb'
 # hard bounds of the nested node (override via env; applied at `up`, `down && up` to change)
 CPUS="${CT_IT_CPUS:-2}" MEM="${CT_IT_MEM:-4g}" PIDS="${CT_IT_PIDS:-4096}"
 TEST_IMAGES=(docker.io/library/alpine:3.22.8)

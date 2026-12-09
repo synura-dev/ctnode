@@ -17,7 +17,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && install -m 0755 target/x86_64-unknown-linux-musl/release/ctnode /ctnode
 
 # Pinned per docs/superpowers/specs/2026-12-01-p0-spike-findings.md (podman 6.2.1, crun, fuse-overlayfs, netavark).
-FROM quay.io/podman/stable@sha256:1e122815e7e98e71f9eeddbbedb2b67d742dc5185abeceb514895907fbb4e784
+FROM quay.io/podman/stable:v6.2@sha256:6b1443fc387afc450e43a69dfec2f7f87803a8188820468ec5491534599f1fbb
 COPY --from=build /ctnode /usr/local/bin/ctnode
 # netns=bridge (host AppArmor confines nested pasta), k8s-file logs (no journald), cgroups=enabled (R1/R3)
 COPY crates/node/assets/containers.conf /etc/containers/containers.conf.d/50-ctnode.conf
