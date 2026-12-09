@@ -90,6 +90,63 @@ If gVisor is not ready the node refuses to create sandboxes
 (`isolation_below_floor: gvisor not ready (...)`). It never falls back to a
 weaker runtime.
 
+## Connect an AI client
+
+The node has an MCP frontend (streamable HTTP, bearer token, tools
+`node_info`, `sandbox_create`, `sandbox_list`, `sandbox_exec`, `sandbox_logs`,
+`sandbox_delete`). It only binds `127.0.0.1` inside the container and refuses
+to start without a token. A published podman port does not reach a loopback
+bind (the connection is reset), and the node never listens on a network
+address. So clients talk to it over stdio: `podman exec -i` runs a small
+bridge inside the container that forwards each JSON-RPC line to
+`127.0.0.1:7801`. Nothing is exposed on the host.
+
+1. Start the node with the MCP frontend (same flags as Quickstart, plus
+   `-e CTNODE_MODE=cli,mcp`). Create a token, then restart so the node sees it
+   (it refuses `mcp` mode while the token store is empty). `--state` is
+   required for the token commands:
+
+       podman run -d --name ctnode --init --privileged --device /dev/fuse \
+         --pids-limit 16384 --security-opt label=disable \
+         -e CTNODE_MODE=cli,mcp -v ctnode-data:/var/lib/containers \
+         ghcr.io/synura-dev/ctnode-node:latest
+       TOKEN=$(podman exec ctnode ctnode mcp token new --state /var/lib/containers/ctnode)
+       podman restart ctnode
+
+   The token is shown once. List or revoke with `ctnode mcp token list|revoke
+   <id> --state /var/lib/containers/ctnode`.
+
+2. Claude Code:
+
+       BRIDGE='import sys,os,urllib.request as u
+       for l in sys.stdin:
+        r=u.Request("http://127.0.0.1:7801/mcp",l.encode(),{"Authorization":"Bearer "+os.environ["CTNODE_MCP_TOKEN"],"Content-Type":"application/json","Accept":"application/json, text/event-stream"})
+        b=u.urlopen(r,timeout=300).read().decode().strip()
+        if b: print(b,flush=True)'
+       claude mcp add ctnode -e CTNODE_MCP_TOKEN="$TOKEN" -- \
+         podman exec -i -e CTNODE_MCP_TOKEN ctnode python3 -c "$BRIDGE"
+
+   Other MCP clients (Cursor, Claude Desktop): put the same command in the
+   client's config, with the bridge code as the last argument:
+
+       {
+         "mcpServers": {
+           "ctnode": {
+             "command": "podman",
+             "args": ["exec", "-i", "-e", "CTNODE_MCP_TOKEN", "ctnode", "python3", "-c",
+                      "<BRIDGE code from above, as one string with \\n line breaks>"],
+             "env": { "CTNODE_MCP_TOKEN": "<token>" }
+           }
+         }
+       }
+
+   The token sits in the client's config file; keep that file private.
+
+Tested with Claude Code headless (`claude -p`, `--mcp-config` with the JSON
+above): the model created a sandbox, ran `uname -a && dmesg | head -2` in it
+(output showed `4.19.0-gvisor` and `Starting gVisor...`), then deleted it.
+Not tested with Cursor or Claude Desktop.
+
 ## Limitations
 
 - Linux only. Windows and macOS only through a Linux VM (untested).
