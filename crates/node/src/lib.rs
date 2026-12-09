@@ -29,7 +29,7 @@ pub mod runtime_ext;
 pub mod secrets;
 pub mod serve;
 pub mod spec;
-pub(crate) mod standalone;
+pub mod standalone;
 pub use standalone::{compute_auto_limits, AutoLimits};
 pub mod updater;
 pub mod wire;

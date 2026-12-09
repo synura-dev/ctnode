@@ -773,6 +773,13 @@ async fn amain() -> Result<()> {
                 run.state.clone(),
                 recipe.gvisor.clone(),
             ));
+            if let Some(w) = ctnode::standalone::doctor_pids_warning(&run.state) {
+                println!("warning: {w}");
+            }
+            if let Some(p) = ctnode::gvisor::probe::installed_runtime_problem() {
+                println!("gvisor: not ready ({p})");
+                std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
+            }
             let canary = ctnode::local::PodmanCanary::new(run.sock.clone(), &recipe);
             canary.cleanup_stale().await;
             let res = ctnode::gvisor::probe::probe(view, &canary, &recipe.gvisor).await;

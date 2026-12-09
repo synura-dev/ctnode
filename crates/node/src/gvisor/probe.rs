@@ -473,6 +473,80 @@ impl CgroupView for HostView {
     }
 }
 
+/// Path podman will run for `ct-runsc`, from a containers.conf drop-in (`[engine.runtimes] ct-runsc = ["<path>", ...]`).
+pub fn dropin_runtime(toml: &str) -> Option<std::path::PathBuf> {
+    let v: toml::Value = toml::from_str(toml).ok()?;
+    let p = v
+        .get("engine")?
+        .get("runtimes")?
+        .get(super::RUNTIME_NAME)?
+        .as_array()?
+        .first()?
+        .as_str()?;
+    Some(p.into())
+}
+
+/// Why the registered `ct-runsc` cannot run (None = fine). `version` runs `runsc --version` for the given binary.
+/// The `runsc-ct` wrapper is a multicall of ctnode that only takes podman's runtime args, so its sibling `runsc` is what gets run.
+pub fn runtime_problem(
+    path: &std::path::Path,
+    version: impl Fn(&std::path::Path) -> Result<(), String>,
+) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(md) = std::fs::metadata(path) else {
+        return Some(format!("ct-runsc missing: {}", path.display()));
+    };
+    if !md.is_file() || md.permissions().mode() & 0o111 == 0 {
+        return Some(format!("ct-runsc not executable: {}", path.display()));
+    }
+    let bin = if path.file_name().is_some_and(|n| n == "runsc-ct") {
+        path.with_file_name("runsc")
+    } else {
+        path.to_path_buf()
+    };
+    version(&bin)
+        .err()
+        .map(|e| format!("ct-runsc not runnable: {}: {e}", bin.display()))
+}
+
+/// `<bin> --version` with a 10s cap.
+pub fn run_version(bin: &std::path::Path) -> Result<(), String> {
+    let mut child = std::process::Command::new(bin)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(s)) => return Err(format!("--version exited {s}")),
+            Err(e) => return Err(e.to_string()),
+            Ok(None) if std::time::Instant::now() > end => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("--version timed out".into());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Problem with the ct-runsc runtime of the installed drop-in (user drop-in wins over the system one, as in podman).
+/// None when no drop-in is installed (dev `runsc_dir`) or it works.
+pub fn installed_runtime_problem() -> Option<String> {
+    let user = std::env::var_os("HOME").map(|h| {
+        std::path::PathBuf::from(h)
+            .join(".config/containers/containers.conf.d/60-ctnode-ct-runsc.conf")
+    });
+    let s = user
+        .into_iter()
+        .chain([super::DEFAULT_DROPIN.into()])
+        .find_map(|p| std::fs::read_to_string(p).ok())?;
+    runtime_problem(&dropin_runtime(&s)?, run_version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,5 +1195,46 @@ mod tests {
         });
         gate_gvisor(&mut r, &ok);
         assert_eq!(r.gvisor_reason, "");
+    }
+
+    #[test]
+    fn dropin_runtime_path_is_read_from_toml() {
+        let t = "[engine.runtimes]\nct-runsc = [\"/s/gvisor/1/runsc-ct\"]\n";
+        assert_eq!(
+            dropin_runtime(t),
+            Some(std::path::PathBuf::from("/s/gvisor/1/runsc-ct"))
+        );
+        assert_eq!(
+            dropin_runtime("[engine.runtimes]\nother = [\"/x\"]\n"),
+            None
+        );
+        assert_eq!(dropin_runtime("junk ["), None);
+    }
+
+    #[test]
+    fn runtime_problem_reports_missing_unexecutable_and_bad_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let ok = |_: &std::path::Path| Ok(());
+        let missing = t.path().join("nope/runsc-ct");
+        let e = runtime_problem(&missing, ok).unwrap();
+        assert_eq!(e, format!("ct-runsc missing: {}", missing.display()));
+        let f = t.path().join("runsc-ct");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let e = runtime_problem(&f, ok).unwrap();
+        assert!(e.starts_with("ct-runsc not executable:"), "{e}");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // wrapper: the sibling runsc is what must run
+        let e = runtime_problem(&f, |p| {
+            assert_eq!(p, t.path().join("runsc"));
+            Err("timeout".into())
+        })
+        .unwrap();
+        assert!(
+            e.starts_with("ct-runsc not runnable:") && e.contains("timeout"),
+            "{e}"
+        );
+        assert_eq!(runtime_problem(&f, ok), None);
     }
 }
