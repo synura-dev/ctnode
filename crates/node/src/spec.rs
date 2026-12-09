@@ -451,9 +451,9 @@ pub fn write_cfgs(r: &NodeRecipe, dir: &std::path::Path, generate: bool) -> std:
                 let f = to.join(&n);
                 if !f.exists() {
                     std::fs::write(&f, c)?;
-                    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?;
-                    // umask 077 must not hide them
                 }
+                // umask 077 must not hide them (also for files that already existed)
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?;
             }
         }
     }
@@ -489,6 +489,8 @@ pub fn place_init(dir: &std::path::Path) -> std::io::Result<Option<std::path::Pa
     mkdir_755(dir)?;
     let dst = dir.join("init");
     std::fs::copy(src, &dst)?;
+    // explicit: fs::copy keeps the source mode; the sandbox must be able to execute it
+    std::fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     Ok(Some(dst))
 }
 
@@ -505,6 +507,7 @@ pub fn write_etc(
             "bad sandbox key",
         ));
     }
+    use std::os::unix::fs::PermissionsExt;
     mkdir_755(dir)?;
     let mut files: Vec<(&str, String)> = etc_files(key, hostadd, egress)
         .into_iter()
@@ -513,7 +516,10 @@ pub fn write_etc(
     files.push((DMI_EMPTY, String::new()));
     for (n, c) in files {
         let p = dir.join(n);
+        // explicit 0644: bind sources the sandbox reads must not depend on the node's umask (also heals a stale mode)
+        let m644 = std::fs::Permissions::from_mode(0o644);
         if std::fs::read_to_string(&p).is_ok_and(|x| x == c) {
+            std::fs::set_permissions(&p, m644)?;
             continue;
         }
         // unique tmp name: concurrent creates of one key must not share it
@@ -523,7 +529,10 @@ pub fn write_etc(
             std::process::id(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        if let Err(e) = std::fs::write(&t, &c).and_then(|_| std::fs::rename(&t, &p)) {
+        if let Err(e) = std::fs::write(&t, &c)
+            .and_then(|_| std::fs::set_permissions(&t, m644))
+            .and_then(|_| std::fs::rename(&t, &p))
+        {
             let _ = std::fs::remove_file(&t);
             return Err(e);
         }
@@ -1726,6 +1735,54 @@ mod tests {
             None => assert!(!INIT_CANDIDATES
                 .iter()
                 .any(|c| std::path::Path::new(c).is_file())),
+        }
+    }
+
+    /// Mode must not depend on the node's umask. Forced without touching umask: stale 0600 files that content-equality skips.
+    #[test]
+    fn write_etc_sets_0644_even_on_unchanged_content() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("k");
+        write_etc(&d, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
+        for n in ["hosts", "hostname", "resolv.conf", DMI_EMPTY] {
+            std::fs::set_permissions(d.join(n), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        write_etc(&d, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
+        for n in ["hosts", "hostname", "resolv.conf", DMI_EMPTY] {
+            let m = std::fs::metadata(d.join(n)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m, 0o644, "{n}");
+        }
+    }
+
+    #[test]
+    fn write_cfgs_generate_sets_0644_on_existing_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut r = cached();
+        r.pkg_cache.dir = tmp.path().join("pkgcache").to_string_lossy().into();
+        let ed = etc_dir(&r, "u1-a");
+        let c = ed.join("ctcache");
+        std::fs::create_dir_all(&c).unwrap();
+        let f = c.join("cargo.toml");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_cfgs(&r, &ed, true).unwrap();
+        for (n, _) in pkgcache_cfg_files(r.pkg_cache.port) {
+            let m = std::fs::metadata(c.join(&n)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m, 0o644, "{n}");
+        }
+    }
+
+    #[test]
+    fn place_init_is_0755() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        if let Some(p) = place_init(&tmp.path().join("d")).unwrap() {
+            assert_eq!(
+                std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
         }
     }
 
