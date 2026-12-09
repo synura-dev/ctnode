@@ -777,6 +777,7 @@ async fn amain() -> Result<()> {
             let res = ctnode::gvisor::probe::probe(view, &canary, &recipe.gvisor).await;
             let (text, code) = ctnode::gvisor::probe::doctor_report(&res);
             print!("{text}");
+            println!("{}", ctnode::gvisor::probe::verdict(&res));
             let hard = doctor_hard_cap(&recipe.disk_quota).await;
             print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
             // Extensions skipped at load (unsigned/untrusted/bad signature/mount outside ext-dir) must be visible to the owner.

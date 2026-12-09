@@ -241,8 +241,28 @@ async fn run_canaries(c: &dyn Canary) -> Result<(), Vec<Refusal>> {
 }
 
 /// Apply a probe result to the recipe. Runtime stays `ct-runsc` (spec::tenant_runtime); oci_runtime is untouched.
+/// One-line conclusion shared by `ctnode doctor`, the serve log and the create error.
+pub fn verdict(res: &Result<Ready, Vec<Refusal>>) -> String {
+    match res {
+        Ok(_) => "gvisor: ready".into(),
+        Err(e) => format!("gvisor: not ready ({})", reason(e)),
+    }
+}
+
+/// `code: detail; code: detail` of a refusal set.
+pub fn reason(e: &[Refusal]) -> String {
+    e.iter()
+        .map(|x| format!("{}: {}", x.code, x.detail))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 pub fn gate_gvisor(r: &mut NodeRecipe, res: &Result<Ready, Vec<Refusal>>) {
     r.gvisor_ready = res.is_ok();
+    r.gvisor_reason = match res {
+        Ok(_) => String::new(),
+        Err(e) => reason(e),
+    };
     r.probe_unsupported = match res {
         Ok(_) => vec![],
         Err(e) => e
@@ -268,6 +288,9 @@ sudo systemctl daemon-reload\n\
 # if a controller is still missing: log out and back in (preferred); `sudo systemctl restart user@$(id -u).service` also works but kills ALL your processes\n\
 # re-run `ctnode doctor` to confirm\n\
 # undo: ./ctnode uninstall, or sudo rm /etc/systemd/system/user@$(id -u).service.d/ctnode-delegate.conf && sudo systemctl daemon-reload";
+
+/// Swap alone (controllers present) is not a delegation problem: the kernel exposes no memory.swap.max.
+pub const SWAP_HINT: &str = "memory.swap.max is missing although delegation may be fine (Delegate=cpu cpuset io memory pids); usually swap accounting is off: boot with swapaccount=1 or a kernel with CONFIG_MEMCG_SWAP, then re-run `ctnode doctor`";
 
 pub const KVM_HINT: &str = "to use the kvm platform pass `--device /dev/kvm` to the node container (otherwise systrap is used)";
 
@@ -329,9 +352,11 @@ pub fn doctor_report(res: &Result<Ready, Vec<Refusal>>) -> (String, i32) {
             for x in e {
                 s += &format!("{}: {}\n", x.code, x.detail);
             }
-            if e.iter()
-                .any(|x| x.code.starts_with("cgroup-") || x.code == "swap")
-            {
+            if e.iter().any(|x| x.code == "swap") {
+                s += &format!("hint (swap): {SWAP_HINT}\n");
+            }
+            // only a missing controller is a delegation problem; swap has its own hint
+            if e.iter().any(|x| x.code.starts_with("cgroup-")) {
                 s += &format!("\nfix cgroup delegation:\n{SUDO_HINT}\n");
             }
             for x in e {
@@ -1032,5 +1057,69 @@ mod tests {
         }]));
         assert_eq!(c, 1);
         assert!(s.contains("swap") && s.contains("Delegate=cpu cpuset io memory pids"));
+    }
+
+    #[test]
+    fn verdict_line_ready_and_not_ready_reasons() {
+        let ok: Result<Ready, Vec<Refusal>> = Ok(Ready {
+            platform: "systrap".into(),
+            warnings: vec![],
+        });
+        assert_eq!(verdict(&ok), "gvisor: ready");
+        let bad: Result<Ready, Vec<Refusal>> = Err(vec![
+            Refusal {
+                code: "hash",
+                detail: "mismatch".into(),
+            },
+            Refusal {
+                code: "swap",
+                detail: "memory.swap.max missing".into(),
+            },
+        ]);
+        assert_eq!(
+            verdict(&bad),
+            "gvisor: not ready (hash: mismatch; swap: memory.swap.max missing)"
+        );
+    }
+
+    #[test]
+    fn swap_alone_gets_own_message_not_delegation_block() {
+        let (s, c) = doctor_report(&Err(vec![Refusal {
+            code: "swap",
+            detail: "memory.swap.max missing".into(),
+        }]));
+        assert_eq!(c, 1);
+        assert!(!s.contains("fix cgroup delegation"), "{s}");
+        assert!(!s.contains("sudo tee"), "{s}");
+        assert!(s.contains("swap accounting"), "{s}");
+        // a missing controller still prints the delegation block
+        let (s, _) = doctor_report(&Err(vec![
+            Refusal {
+                code: "swap",
+                detail: "x".into(),
+            },
+            Refusal {
+                code: "cgroup-memory",
+                detail: "controller memory missing".into(),
+            },
+        ]));
+        assert!(s.contains("fix cgroup delegation"), "{s}");
+    }
+
+    #[test]
+    fn gate_records_reason_for_create_error() {
+        let mut r = NodeRecipe::default();
+        let bad: Result<Ready, Vec<Refusal>> = Err(vec![Refusal {
+            code: "hash",
+            detail: "mismatch".into(),
+        }]);
+        gate_gvisor(&mut r, &bad);
+        assert_eq!(r.gvisor_reason, "hash: mismatch");
+        let ok: Result<Ready, Vec<Refusal>> = Ok(Ready {
+            platform: "systrap".into(),
+            warnings: vec![],
+        });
+        gate_gvisor(&mut r, &ok);
+        assert_eq!(r.gvisor_reason, "");
     }
 }
