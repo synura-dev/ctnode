@@ -415,7 +415,9 @@ fn lossy(b: &[u8], cap: usize) -> String {
 #[derive(Clone)]
 pub struct NodeTools {
     guard: Arc<Guard>,
-    be: Arc<dyn Backend>,
+    /// In-process backend (HTTP frontend); `None` = stdio mode, ops go to the daemon's cli socket (`remote`).
+    be: Option<Arc<dyn Backend>>,
+    remote: Option<std::path::PathBuf>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -423,20 +425,86 @@ impl NodeTools {
     fn new(guard: Arc<Guard>, be: Arc<dyn Backend>) -> Self {
         Self {
             guard,
-            be,
+            be: Some(be),
+            remote: None,
             tool_router: Self::tool_router(),
         }
     }
 
     /// Same pipeline as the cli: ensure -> dispatch on the local runtime -> after hook. Err = client-safe text.
     async fn op(&self, op: RpcOp) -> Result<RpcOk, String> {
-        run_local(self.be.clone(), op).await.map_err(|e| match e {
+        let Some(be) = self.be.clone() else {
+            return self.op_sock(op).await;
+        };
+        run_local(be, op).await.map_err(|e| match e {
             LocalErr::NotReady(e) => {
                 tracing::warn!("mcp: node not ready: {e:#}");
                 "node not ready".into()
             }
             LocalErr::Rt(e) => rt_msg(e),
         })
+    }
+
+    /// stdio mode: one JSON line to the daemon's cli socket (it runs the same `run_local` pipeline), one line back.
+    async fn op_sock(&self, op: RpcOp) -> Result<RpcOk, String> {
+        let sock = self.remote.as_ref().ok_or("node error")?;
+        let limit = Duration::from_secs(if let RpcOp::Exec { req, .. } = &op {
+            req.timeout_secs + 30
+        } else {
+            120
+        });
+        let line = serde_json::to_string(&op).map_err(|_| "node error")?;
+        let io = async {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+            let mut s = tokio::net::UnixStream::connect(sock).await?;
+            s.write_all(format!("{line}\n").as_bytes()).await?;
+            // cap the reply like the daemon caps its frames
+            let mut r = tokio::io::BufReader::new(s.take(ctcommon::proto::MAX_FRAME as u64 + 1));
+            let mut out = String::new();
+            r.read_line(&mut out).await?;
+            Ok::<_, std::io::Error>(out)
+        };
+        let out = match tokio::time::timeout(limit, io).await {
+            Ok(Ok(o)) if o.is_empty() => {
+                return Err("connection closed by daemon (same uid as the daemon?)".into())
+            }
+            Ok(Ok(o)) if o.len() > ctcommon::proto::MAX_FRAME => {
+                return Err("daemon reply too large".into())
+            }
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                tracing::warn!("mcp stdio: daemon socket: {e}");
+                return Err(if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) {
+                    "node not ready (is the daemon running with --mode cli?)".into()
+                } else {
+                    "node error".into()
+                });
+            }
+            Err(_) => {
+                return Err("timed out waiting for the daemon; the operation may still be running (check with sandbox_list)".into())
+            }
+        };
+        let mut v: serde_json::Value = serde_json::from_str(&out).map_err(|_| "node error")?;
+        match v.get_mut("ok") {
+            Some(ok) => serde_json::from_value(ok.take()).map_err(|_| "node error".into()),
+            None => {
+                let e = v.get_mut("err").map(serde_json::Value::take);
+                // protocol/not-ready errors come as {"msg": ..}; runtime errors as an RtError
+                if let Some(m) = e
+                    .as_ref()
+                    .and_then(|e| e.get("msg"))
+                    .and_then(|m| m.as_str())
+                {
+                    return Err(m.chars().take(200).collect());
+                }
+                Err(e
+                    .and_then(|e| serde_json::from_value::<RtError>(e).ok())
+                    .map_or("node error".into(), rt_msg))
+            }
+        }
     }
 
     /// Name -> container id among local sandboxes (the scoped runtime never sees server-owned ones).
@@ -481,18 +549,17 @@ impl NodeTools {
         };
         // ceilings come from the effective standalone limits; with no readable config run_local rejects the create anyway
         // (shortcut: without a readable config the old fixed sanity ceilings stand in)
-        let (mc, mm, md) =
-            self.be
-                .standalone()
-                .ok()
-                .flatten()
-                .map_or((MAX_CPUS, MAX_MEM, MAX_DISK), |s| {
-                    (
-                        s.cfg().max_cpus,
-                        s.cfg().max_memory_bytes,
-                        s.cfg().max_disk_bytes,
-                    )
-                });
+        let (mc, mm, md) = self
+            .be
+            .as_ref()
+            .and_then(|b| b.standalone().ok().flatten())
+            .map_or((MAX_CPUS, MAX_MEM, MAX_DISK), |s| {
+                (
+                    s.cfg().max_cpus,
+                    s.cfg().max_memory_bytes,
+                    s.cfg().max_disk_bytes,
+                )
+            });
         if !(cpus.is_finite() && cpus > 0.0 && cpus <= mc)
             || !(MIN_MEM..=mm.max(MIN_MEM)).contains(&memory)
             || !(MIN_DISK..=md.max(MIN_DISK)).contains(&disk)
@@ -620,6 +687,34 @@ impl NodeTools {
 impl ServerHandler for NodeTools {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+}
+
+/// `ctnode mcp stdio`: serve the same tools on stdin/stdout, forwarding every op to the running daemon's cli socket
+/// (`<state>/cli/ctnode.sock`, same-uid only). No token, no network port; stdout carries protocol only.
+pub async fn serve_stdio(state: &std::path::Path) -> anyhow::Result<()> {
+    let (i, o) = rmcp::transport::stdio();
+    serve_rw(NodeTools::remote(state), i, o).await
+}
+
+async fn serve_rw<R, W>(tools: NodeTools, r: R, w: W) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    use rmcp::ServiceExt;
+    tools.serve((r, w)).await?.waiting().await?;
+    Ok(())
+}
+
+impl NodeTools {
+    fn remote(state: &std::path::Path) -> Self {
+        Self {
+            guard: Arc::new(Guard::new()),
+            be: None,
+            remote: Some(state.join("cli").join("ctnode.sock")),
+            tool_router: Self::tool_router(),
+        }
     }
 }
 
@@ -1619,5 +1714,84 @@ mod tests {
             "{log}"
         );
         u.stop.cancel();
+    }
+
+    /// The daemon's `{"err":{"msg":..}}` (not-ready, protocol errors) reaches the stdio client verbatim.
+    #[tokio::test]
+    async fn stdio_passes_daemon_msg_errors_through() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("cli");
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = tokio::net::UnixListener::bind(dir.join("ctnode.sock")).unwrap();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let mut s = BufReader::new(s);
+            let mut line = String::new();
+            s.read_line(&mut line).await.unwrap();
+            s.get_mut()
+                .write_all(b"{\"err\":{\"msg\":\"node not ready\"}}\n")
+                .await
+                .unwrap();
+        });
+        let t = NodeTools::remote(state.path());
+        assert_eq!(
+            t.op_sock(RpcOp::List {}).await.unwrap_err(),
+            "node not ready"
+        );
+    }
+
+    /// stdio mode against a fake daemon on a unix socket: initialize -> tools/list -> a call that must reach the daemon.
+    #[tokio::test]
+    async fn stdio_forwards_tools_to_the_daemon_socket() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("cli");
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = tokio::net::UnixListener::bind(dir.join("ctnode.sock")).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                let mut s = BufReader::new(s);
+                let mut line = String::new();
+                s.read_line(&mut line).await.unwrap();
+                assert!(line.contains("\"list\""), "{line}");
+                let reply = b"{\"ok\":{\"items\":[],\"r\":\"list\"}}\n";
+                s.get_mut().write_all(reply).await.unwrap();
+            }
+        });
+        let (cr, sw) = tokio::io::duplex(65536);
+        let (sr, mut cw) = tokio::io::duplex(65536);
+        tokio::spawn(serve_rw(NodeTools::remote(state.path()), sr, sw));
+        let mut cr = BufReader::new(cr);
+        let mut out = String::new();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        cw.write_all(format!("{init}\n").as_bytes()).await.unwrap();
+        cr.read_line(&mut out).await.unwrap();
+        assert!(out.contains("\"result\""), "{out}");
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        cw.write_all(format!("{note}\n").as_bytes()).await.unwrap();
+        let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        cw.write_all(format!("{list}\n").as_bytes()).await.unwrap();
+        out.clear();
+        cr.read_line(&mut out).await.unwrap();
+        for t in [
+            "node_info",
+            "sandbox_create",
+            "sandbox_list",
+            "sandbox_exec",
+            "sandbox_logs",
+            "sandbox_delete",
+        ] {
+            assert!(out.contains(t), "{t} missing: {out}");
+        }
+        let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_list","arguments":{}}}"#;
+        cw.write_all(format!("{call}\n").as_bytes()).await.unwrap();
+        out.clear();
+        cr.read_line(&mut out).await.unwrap();
+        assert!(
+            out.contains("items") && !out.contains("\"isError\":true"),
+            "{out}"
+        );
     }
 }

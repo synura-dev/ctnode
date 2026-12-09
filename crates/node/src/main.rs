@@ -292,6 +292,11 @@ enum SecretCmd {
 
 #[derive(Subcommand)]
 enum McpCmd {
+    /// MCP over stdin/stdout, forwarded to the running daemon (`serve --mode cli`); no token, no network port.
+    Stdio {
+        #[arg(long, env = "CTNODE_STATE", default_value_os_t = ctnode::paths::Paths::current().state)]
+        state: PathBuf,
+    },
     Token {
         #[command(subcommand)]
         cmd: TokenCmd,
@@ -302,16 +307,16 @@ enum McpCmd {
 enum TokenCmd {
     /// Create a token; printed once on stdout.
     New {
-        #[arg(long, default_value_os_t = ctnode::paths::Paths::current().state)]
+        #[arg(long, env = "CTNODE_STATE", default_value_os_t = ctnode::paths::Paths::current().state)]
         state: PathBuf,
     },
     List {
-        #[arg(long, default_value_os_t = ctnode::paths::Paths::current().state)]
+        #[arg(long, env = "CTNODE_STATE", default_value_os_t = ctnode::paths::Paths::current().state)]
         state: PathBuf,
     },
     Revoke {
         id: String,
-        #[arg(long, default_value_os_t = ctnode::paths::Paths::current().state)]
+        #[arg(long, env = "CTNODE_STATE", default_value_os_t = ctnode::paths::Paths::current().state)]
         state: PathBuf,
     },
 }
@@ -684,6 +689,9 @@ async fn amain() -> Result<()> {
             Ok(())
         }
         Cmd::Mcp {
+            cmd: McpCmd::Stdio { state },
+        } => ctnode::serve::mcp_stdio(&state).await,
+        Cmd::Mcp {
             cmd: McpCmd::Token { cmd },
         } => {
             use ctnode::mcp_token as t;
@@ -938,6 +946,31 @@ mod tests {
                 Cmd::Sb { run, .. } => assert_eq!(run.state, PathBuf::from("/x")),
                 _ => panic!("not sb"),
             }
+        }
+    }
+
+    #[test]
+    fn mcp_commands_read_env_ctnode_state() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        cmd.build();
+        let mcp = cmd.find_subcommand("mcp").expect("mcp subcommand");
+        let token = mcp.find_subcommand("token").expect("token subcommand");
+        let mut leaves: Vec<_> = token
+            .get_subcommands()
+            .map(|c| (format!("token {}", c.get_name()), c))
+            .collect();
+        leaves.push(("stdio".into(), mcp.find_subcommand("stdio").expect("stdio")));
+        for (name, c) in leaves {
+            let state = c
+                .get_arguments()
+                .find(|a| a.get_id() == "state")
+                .unwrap_or_else(|| panic!("{name}: state arg"));
+            assert_eq!(
+                state.get_env().and_then(|e| e.to_str()),
+                Some("CTNODE_STATE"),
+                "{name}"
+            );
         }
     }
 

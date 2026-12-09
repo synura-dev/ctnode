@@ -94,6 +94,45 @@ If gVisor is not ready the node refuses to create sandboxes
 (`isolation_below_floor: gvisor not ready (...)`). It never falls back to a
 weaker runtime.
 
+## Connect an AI client
+
+The node exposes the same tools to an AI client over MCP (`node_info`,
+`sandbox_create`, `sandbox_list`, `sandbox_exec`, `sandbox_logs`,
+`sandbox_delete`). `ctnode mcp stdio` speaks MCP on stdin/stdout and forwards
+each call to the running daemon over its local unix socket, so no network port
+is opened and no token is needed: anyone who can `podman exec` into the node
+already controls it.
+
+1. Start the node with the cli frontend (it is the default for a standalone
+   node; the Quickstart command is enough). Check it answers:
+   `podman exec ctnode ctnode sb ls`.
+
+2. Claude Code:
+
+       claude mcp add ctnode -- podman exec -i ctnode ctnode mcp stdio
+
+   Other MCP clients (Cursor, Claude Desktop): add this to the client's MCP
+   config:
+
+       {
+         "mcpServers": {
+           "ctnode": {
+             "command": "podman",
+             "args": ["exec", "-i", "ctnode", "ctnode", "mcp", "stdio"]
+           }
+         }
+       }
+
+Tested with Claude Code headless over `ctnode mcp stdio` (`claude -p --mcp-config` with the JSON
+above): the model created a sandbox, ran `uname -a && dmesg | head -2` in it
+(output showed `4.19.0-gvisor` and `Starting gVisor...`), then deleted it.
+Not tested with Cursor or Claude Desktop.
+
+An optional HTTP frontend (`ctnode serve --mode cli,mcp`) listens on
+`127.0.0.1:7801` inside the container with bearer tokens
+(`ctnode mcp token new|list|revoke`). A published podman port cannot reach
+that loopback bind, so use stdio for clients on the host.
+
 ## Limitations
 
 - Linux only. Windows and macOS only through a Linux VM (untested).
