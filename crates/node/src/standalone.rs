@@ -29,6 +29,22 @@ pub(crate) struct Machine {
     pub pids: u64,
 }
 
+/// pids kept for the host and the node's own processes: max(4096, 25%)
+pub(crate) fn pid_reserve(pids: u64) -> u64 {
+    4096.max(pids / 4)
+}
+
+/// Doctor warning when the node's pid space cannot hold the host reserve plus one sandbox.
+pub(crate) fn pids_warning(node_pids: u64) -> Option<String> {
+    let need = pid_reserve(node_pids) + MIN_SANDBOX_PIDS as u64;
+    (node_pids < need).then(|| format!("pids.max {node_pids} is below the reserved {} plus one sandbox ({MIN_SANDBOX_PIDS}): every sandbox create will be rejected; run the node container with --pids-limit 16384", pid_reserve(node_pids)))
+}
+
+/// `pids_warning` for this machine (tightest of kernel and cgroup pid limits).
+pub fn doctor_pids_warning(state_dir: &Path) -> Option<String> {
+    pids_warning(Machine::detect(state_dir).pids)
+}
+
 /// `memory.max`: a number, or `max` (= no limit -> None).
 pub(crate) fn parse_mem_max(s: &str) -> Option<u64> {
     s.trim().parse::<u64>().ok().filter(|n| *n > 0)
@@ -135,7 +151,7 @@ impl Machine {
             },
             disk: self.disk.saturating_sub((2 * GIB).max(self.disk / 10)),
             // pids: max(4096, 25%) stay for the host and the node's own processes
-            pids: self.pids.saturating_sub(4096.max(self.pids / 4)),
+            pids: self.pids.saturating_sub(pid_reserve(self.pids)),
         }
     }
 
@@ -281,6 +297,8 @@ pub(crate) struct StandaloneCfg {
     pub total_disk_bytes: u64,
     /// pids of all local sandboxes together (kernel pid space minus a host share)
     pub total_pids: u64,
+    /// the node's whole pid space (before the host share), for diagnostics
+    pub node_pids: u64,
     pub images: Vec<String>,
 }
 
@@ -297,6 +315,7 @@ impl Default for StandaloneCfg {
             total_memory_bytes: u64::MAX,
             total_disk_bytes: u64::MAX,
             total_pids: u64::MAX,
+            node_pids: u64::MAX,
             images: vec!["docker.io/library/*".into()],
         }
     }
@@ -345,11 +364,64 @@ impl StandaloneCfg {
             total_memory_bytes: u.mem,
             total_disk_bytes: u.disk,
             total_pids,
+            node_pids: m.pids,
             images: f
                 .images
                 .unwrap_or_else(|| vec!["docker.io/library/*".into()]),
         };
         (cfg, w)
+    }
+
+    /// None = the totals fit; else a create-rejection that names the first resource that does not (old prefix kept for clients).
+    /// Limits are the node's capacity and the owner-visible usable machine, whichever is smaller; `need_*` are all sandboxes incl. the new one (None = overflow).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capacity_shortfall(
+        &self,
+        cap_cpus: f64,
+        cap_mem: u64,
+        cap_disk: u64,
+        need_cpus: f64,
+        need_mem: Option<u64>,
+        need_disk: Option<u64>,
+        need_pids: Option<u64>,
+    ) -> Option<String> {
+        const P: &str = "not enough node capacity for another sandbox";
+        let lim_cpus = cap_cpus.min(self.total_cpus);
+        if need_cpus > lim_cpus {
+            return Some(format!(
+                "{P}: cpus (limit {lim_cpus:.1}, need {need_cpus:.1})"
+            ));
+        }
+        let mib = |v: Option<u64>| v.map_or("overflow".into(), |v| format!("{} MiB", v / MIB));
+        let lim_mem = cap_mem.min(self.total_memory_bytes);
+        if need_mem.is_none_or(|m| m > lim_mem) {
+            return Some(format!(
+                "{P}: memory (limit {} MiB, need {})",
+                lim_mem / MIB,
+                mib(need_mem)
+            ));
+        }
+        let lim_disk = cap_disk.min(self.total_disk_bytes);
+        if need_disk.is_none_or(|d| d > lim_disk) {
+            return Some(format!(
+                "{P}: disk (limit {} MiB, need {})",
+                lim_disk / MIB,
+                mib(need_disk)
+            ));
+        }
+        if need_pids.is_none_or(|p| p > self.total_pids) {
+            let need = need_pids.map_or("overflow".into(), |p| p.to_string());
+            let mut s = format!(
+                "{P}: pids (node limit {}, reserved {}, need {need})",
+                self.node_pids,
+                pid_reserve(self.node_pids)
+            );
+            if self.total_pids == 0 {
+                s += "; the node container's pid limit is too low, run it with --pids-limit 16384";
+            }
+            return Some(s);
+        }
+        None
     }
 
     pub(crate) fn load(state_dir: &Path) -> Result<Self, String> {
@@ -701,14 +773,16 @@ impl Standalone {
             );
             cpus += e.cpus;
         }
-        match tot {
-            // the node's capacity and the owner-visible usable machine: whichever is smaller
-            (Some(m), Some(d), Some(p))
-                if cpus <= cap.cpus.min(self.cfg.total_cpus)
-                    && m <= cap.memory_bytes.min(self.cfg.total_memory_bytes)
-                    && d <= cap.disk_bytes.min(self.cfg.total_disk_bytes)
-                    && p <= self.cfg.total_pids => {}
-            _ => return Err(rej("not enough node capacity for another sandbox")),
+        if let Some(e) = self.cfg.capacity_shortfall(
+            cap.cpus,
+            cap.memory_bytes,
+            cap.disk_bytes,
+            cpus,
+            tot.0,
+            tot.1,
+            tot.2,
+        ) {
+            return Err(rej(e));
         }
         g.map.insert(
             spec.key.clone(),
@@ -1142,6 +1216,88 @@ mod tests {
         }
         .usable();
         assert_eq!((tiny.mem, tiny.disk), (0, 0));
+    }
+
+    #[test]
+    fn pids_warning_only_when_reserve_plus_one_sandbox_does_not_fit() {
+        assert!(pids_warning(2048).unwrap().contains("--pids-limit 16384"));
+        assert!(pids_warning(4096 + MIN_SANDBOX_PIDS as u64 - 1).is_some());
+        assert_eq!(pids_warning(4096 + MIN_SANDBOX_PIDS as u64), None);
+        assert_eq!(pids_warning(32768), None);
+    }
+
+    #[test]
+    fn capacity_shortfall_names_the_resource_with_numbers() {
+        let m = Machine {
+            pids: 2048,
+            mem: 16 * GIB,
+            cpus: 8.0,
+            disk: 100 * GIB,
+        };
+        let (c, _) = loaded(None, m);
+        assert_eq!((c.total_pids, c.node_pids), (0, 2048));
+        let e = c
+            .capacity_shortfall(8.0, u64::MAX, u64::MAX, 1.0, Some(1), Some(1), Some(512))
+            .unwrap();
+        assert!(
+            e.starts_with("not enough node capacity for another sandbox"),
+            "{e}"
+        );
+        assert!(
+            e.contains("pids (node limit 2048, reserved 4096, need 512)"),
+            "{e}"
+        );
+        assert!(e.contains("--pids-limit 16384"), "{e}");
+        let big = Machine { pids: 100_000, ..m };
+        let (c, _) = loaded(None, big);
+        assert_eq!(
+            c.capacity_shortfall(8.0, u64::MAX, u64::MAX, 1.0, Some(1), Some(1), Some(512)),
+            None
+        );
+        let e = c
+            .capacity_shortfall(8.0, u64::MAX, u64::MAX, 1.0, Some(1), Some(1), Some(80_000))
+            .unwrap();
+        assert!(
+            e.contains("pids (node limit 100000, reserved 25000, need 80000)"),
+            "{e}"
+        );
+        assert!(!e.contains("--pids-limit"), "{e}");
+        let e = c
+            .capacity_shortfall(0.5, u64::MAX, u64::MAX, 1.0, Some(1), Some(1), Some(1))
+            .unwrap();
+        assert!(e.contains("cpus"), "{e}");
+        let e = c
+            .capacity_shortfall(
+                8.0,
+                u64::MAX,
+                u64::MAX,
+                1.0,
+                Some(u64::MAX),
+                Some(1),
+                Some(1),
+            )
+            .unwrap();
+        assert!(e.contains(": memory (limit "), "{e}");
+        let e = c
+            .capacity_shortfall(
+                8.0,
+                u64::MAX,
+                u64::MAX,
+                1.0,
+                Some(1),
+                Some(u64::MAX),
+                Some(1),
+            )
+            .unwrap();
+        assert!(e.contains(": disk (limit "), "{e}");
+        let e = c
+            .capacity_shortfall(8.0, u64::MAX, u64::MAX, 1.0, Some(1), Some(1), None)
+            .unwrap();
+        assert!(e.contains("need overflow"), "{e}");
+        let e = c
+            .capacity_shortfall(8.0, u64::MAX, u64::MAX, 1.0, None, Some(1), Some(1))
+            .unwrap();
+        assert!(e.contains("memory") && e.contains("need overflow"), "{e}");
     }
 
     fn loaded(toml: Option<&str>, m: Machine) -> (StandaloneCfg, Vec<String>) {

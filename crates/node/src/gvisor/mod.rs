@@ -126,7 +126,18 @@ pub async fn probe_node(
         state.to_path_buf(),
         recipe.gvisor.clone(),
     ));
-    startup(recipe, view, &canary).await
+    let feats = startup(recipe, view, &canary).await;
+    // a stale drop-in (runtime file gone) shows up as an opaque podman error: name it in the reason when not ready
+    if !recipe.gvisor_ready {
+        // blocking (file read + `--version` up to 10s): keep it off the async workers
+        let problem = tokio::task::spawn_blocking(probe::installed_runtime_problem)
+            .await
+            .unwrap_or_else(|_| Some("ct-runsc check failed".into()));
+        if let Some(p) = problem {
+            recipe.gvisor_reason = format!("{}; {p}", recipe.gvisor_reason);
+        }
+    }
+    feats
 }
 
 /// Retry schedule for a failed probe: 15s, 30s, 60s, then every 120s.

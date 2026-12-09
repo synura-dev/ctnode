@@ -30,7 +30,7 @@ pub mod secrets;
 pub mod serve;
 pub mod spec;
 pub(crate) mod standalone;
-pub use standalone::{compute_auto_limits, AutoLimits};
+pub use standalone::{compute_auto_limits, doctor_pids_warning, AutoLimits};
 pub mod updater;
 pub mod wire;
 pub mod workshift;
