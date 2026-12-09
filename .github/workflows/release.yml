@@ -4,25 +4,49 @@ on:
   push:
     tags: ['v*']
 
-permissions:
-  contents: write
-  packages: write
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  binary:
+  verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          fetch-depth: 0
+      - name: Tag commit must be on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # toolchain pinned below
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --lib --bins
+
+  binary:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # toolchain pinned below
+        with:
+          toolchain: 1.100.0
           targets: x86_64-unknown-linux-musl
       - name: Install musl-gcc and zstd
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools zstd
       - name: Fetch pinned gVisor (sha512-checked against crates/node/gvisor.lock)
-        run: echo "CT_GVISOR_TARBALL=$(sh scripts/fetch-gvisor.sh)" >> "$GITHUB_ENV"
+        run: |
+          p="$(bash scripts/fetch-gvisor.sh)"
+          zstd -t "$p"
+          echo "CT_GVISOR_TARBALL=$p" >> "$GITHUB_ENV"
       - name: Build
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -41,11 +65,27 @@ jobs:
             dist/ctnode-linux-x86_64
             dist/ctnode-linux-x86_64.sha256
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
 
   image:
+    needs: binary
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Image tags (pre-release tags with '-' do not get :latest)
+        id: tags
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "list<<EOF"
+            echo "ghcr.io/synura-dev/ctnode-node:$TAG"
+            case "$TAG" in *-*) ;; *) echo "ghcr.io/synura-dev/ctnode-node:latest" ;; esac
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -57,6 +97,4 @@ jobs:
           context: .
           file: Containerfile.node
           push: true
-          tags: |
-            ghcr.io/synura-dev/ctnode-node:${{ github.ref_name }}
-            ghcr.io/synura-dev/ctnode-node:latest
+          tags: ${{ steps.tags.outputs.list }}

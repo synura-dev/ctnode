@@ -13,6 +13,9 @@ topology). Running `ctnode` directly on a rootless host cannot create gVisor
 sandboxes: `runsc` needs a writable cgroup, and you get systemd "Access
 denied" or `cgroup.subtree_control: permission denied`.
 
+Released binaries and the image are Linux x86_64 only (no aarch64, Windows or
+macOS builds yet).
+
 Host requirements: Linux, cgroup v2, rootless podman, `/dev/fuse`, and cgroup
 delegation of cpu, cpuset, io, memory and pids to your user.
 
