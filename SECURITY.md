@@ -5,9 +5,8 @@ public issues for vulnerabilities.
 
 ## Reporting
 
-- Preferred: open a private security advisory on this repository on GitHub
-  (Security tab, "Report a vulnerability").
-- Or email: TODO(Q-A)
+- Open a private security advisory on this repository on GitHub (Security tab,
+  "Report a vulnerability"). This is the only reporting channel.
 
 Include the version or commit, steps to reproduce, and the impact.
 
