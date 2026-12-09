@@ -1,0 +1,62 @@
+name: release
+# shortcut: Linux x86_64 only (static musl). aarch64, Windows and macOS are not built yet.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  binary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl-gcc and zstd
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools zstd
+      - name: Fetch pinned gVisor (sha512-checked against crates/node/gvisor.lock)
+        run: echo "CT_GVISOR_TARBALL=$(sh scripts/fetch-gvisor.sh)" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked -p ctnode --bin ctnode --features embed-gvisor --target x86_64-unknown-linux-musl
+      - name: Package
+        run: |
+          mkdir dist
+          install -m 0755 target/x86_64-unknown-linux-musl/release/ctnode dist/ctnode-linux-x86_64
+          file dist/ctnode-linux-x86_64
+          dist/ctnode-linux-x86_64 --version
+          (cd dist && sha256sum ctnode-linux-x86_64 > ctnode-linux-x86_64.sha256)
+      - name: GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        with:
+          files: |
+            dist/ctnode-linux-x86_64
+            dist/ctnode-linux-x86_64.sha256
+          generate_release_notes: true
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: Containerfile.node
+          push: true
+          tags: |
+            ghcr.io/synura-dev/ctnode-node:${{ github.ref_name }}
+            ghcr.io/synura-dev/ctnode-node:latest

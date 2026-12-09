@@ -16,11 +16,11 @@ denied" or `cgroup.subtree_control: permission denied`.
 Host requirements: Linux, cgroup v2, rootless podman, `/dev/fuse`, and cgroup
 delegation of cpu, cpuset, io, memory and pids to your user.
 
-1. Build the image (`ctnode-node`). The Containerfile downloads the pinned
-   gVisor tarball (sha512-checked, see `crates/node/gvisor.lock`) and embeds it
-   in the binary.
+1. Pull the image (`ghcr.io/synura-dev/ctnode-node`). It already contains the
+   `ctnode` binary with gVisor embedded (pinned and sha512-checked, see
+   `crates/node/gvisor.lock`).
 
-       podman build -t ctnode-node -f Containerfile.node .
+       podman pull ghcr.io/synura-dev/ctnode-node:latest
 
 2. Check cgroup delegation on the host. The controllers cpu, cpuset, io, memory
    and pids must be delegated to your user:
@@ -31,15 +31,17 @@ delegation of cpu, cpuset, io, memory and pids to your user.
    this step. Otherwise run `ctnode install` once: it writes a systemd drop-in
    that delegates those controllers to your user, and needs sudo one time. It
    is a subcommand of the binary, so you need a `ctnode` binary on the host.
-   Build one with `cargo build --release -p ctnode`, or copy it out of the
-   image (the destination is `ctnode-host` so it does not collide with the
-   `ctnode/` clone directory):
+   Download the static Linux x86_64 binary from the latest
+   [Release](https://github.com/synura-dev/ctnode/releases/latest) and verify it:
 
-       podman create --name ctnode-bin ctnode-node && podman cp ctnode-bin:/usr/local/bin/ctnode ./ctnode-host && podman rm ctnode-bin
-       ./ctnode-host install
+       curl -fsSLO https://github.com/synura-dev/ctnode/releases/latest/download/ctnode-linux-x86_64
+       curl -fsSLO https://github.com/synura-dev/ctnode/releases/latest/download/ctnode-linux-x86_64.sha256
+       sha256sum -c ctnode-linux-x86_64.sha256
+       chmod +x ctnode-linux-x86_64
+       ./ctnode-linux-x86_64 install
 
    Log out and in again if delegation was just added, then re-run the check.
-   `./ctnode-host uninstall` removes what `install` created.
+   `./ctnode-linux-x86_64 uninstall` removes what `install` created.
 
 3. Start the node (container `ctnode`, volume `ctnode-data`). With no
    credentials it runs a standalone `serve` (log line
@@ -47,7 +49,8 @@ delegation of cpu, cpuset, io, memory and pids to your user.
 
        podman run -d --name ctnode --init --privileged --device /dev/fuse \
          --pids-limit 16384 --security-opt label=disable \
-         -v ctnode-data:/var/lib/containers ctnode-node
+         -v ctnode-data:/var/lib/containers \
+         ghcr.io/synura-dev/ctnode-node:latest
 
    Keep `--pids-limit` at 6000 or more: the node reserves 4096 pids, and with
    less `sb create` fails with "not enough node capacity ... pids".
@@ -116,6 +119,18 @@ weaker runtime.
 
 - `crates/common` (`ctcommon`): shared protocol, limits and runtime types.
 - `crates/node` (`ctnode`): the node binary.
+
+## Build from source
+
+Only needed if you do not want the released binary and image. Build the image
+yourself (the Containerfile downloads the pinned gVisor tarball and embeds it):
+
+    podman build -t ctnode-node -f Containerfile.node .
+
+Then use `ctnode-node` instead of `ghcr.io/synura-dev/ctnode-node:latest` in
+step 3. A host binary can be copied out of the image:
+
+    podman create --name ctnode-bin ctnode-node && podman cp ctnode-bin:/usr/local/bin/ctnode ./ctnode-host && podman rm ctnode-bin
 
 ## Build and test
 
