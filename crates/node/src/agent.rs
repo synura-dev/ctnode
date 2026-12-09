@@ -706,6 +706,16 @@ pub async fn start_pkgcache(
     table: Arc<SandboxTable>,
     host_public: Arc<RwLock<Vec<std::net::IpAddr>>>,
 ) -> Option<PkgCacheHandle> {
+    start_pkgcache_with(recipe, table, host_public, Arc::new(SystemResolver)).await
+}
+
+/// `start_pkgcache` with an injectable upstream resolver (tests must not touch real DNS/network).
+async fn start_pkgcache_with(
+    recipe: &NodeRecipe,
+    table: Arc<SandboxTable>,
+    host_public: Arc<RwLock<Vec<std::net::IpAddr>>>,
+    resolver: Arc<dyn crate::egress::proxy::Resolver>,
+) -> Option<PkgCacheHandle> {
     let pk = recipe.pkg_cache.clone();
     write_aptroot_cfg(recipe);
     if !pk.enabled {
@@ -729,7 +739,7 @@ pub async fn start_pkgcache(
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?;
             // umask 077 must not hide them
         }
-        let mut up = UpstreamCfg::new(Arc::new(SystemResolver), Arc::new(TcpConnector));
+        let mut up = UpstreamCfg::new(resolver, Arc::new(TcpConnector));
         up.host_public = host_public;
         let metrics = Arc::new(Metrics::default());
         let scfg = ServerCfg::new(std::net::SocketAddr::from(([0, 0, 0, 0], pk.port)), pk);
@@ -1157,6 +1167,15 @@ mod tests {
         assert!(matches!(dispatch(&f, bad).await, Err(RtError::Rejected(_))));
     }
 
+    /// Upstream that fails instantly: these tests check routing/policy, not a real registry fetch.
+    struct NoDns;
+    #[async_trait::async_trait]
+    impl crate::egress::proxy::Resolver for NoDns {
+        async fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::IpAddr>> {
+            Err(std::io::Error::other("no upstream in test"))
+        }
+    }
+
     fn pk_recipe(enabled: bool, port: u16, state: &std::path::Path) -> NodeRecipe {
         let mut r = NodeRecipe::default();
         r.pkg_cache.enabled = enabled;
@@ -1204,10 +1223,11 @@ mod tests {
         let table = Arc::new(SandboxTable::default());
         table.set("k", EgressPolicy::ProxyAllowlist, &[]);
         table.bind("k", "127.0.0.1".parse().unwrap());
-        let h = start_pkgcache(
+        let h = start_pkgcache_with(
             &pk_recipe(true, 0, d.path()),
             table,
             Arc::new(RwLock::new(vec![])),
+            Arc::new(NoDns),
         )
         .await
         .expect("handle");
@@ -1245,10 +1265,11 @@ mod tests {
         let table = Arc::new(SandboxTable::default());
         table.set("k", EgressPolicy::ProxyAllowlist, &[]);
         table.bind("k", "127.0.0.1".parse().unwrap());
-        let h = start_pkgcache(
+        let h = start_pkgcache_with(
             &pk_recipe(true, 0, d.path()),
             table,
             Arc::new(RwLock::new(vec![])),
+            Arc::new(NoDns),
         )
         .await
         .expect("handle");
