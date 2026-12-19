@@ -765,6 +765,15 @@ impl Runtime for LocalPodman {
         if self.find_by(&s.key, false).await?.is_some() {
             return Err(RtError::Rejected("sandbox already exists".into()));
         }
+        // Validate & resolve secrets fail-closed before creating volume/network/container.
+        let secret_names = crate::secrets::unique_names(&s.secrets);
+        if !secret_names.is_empty() {
+            let store = crate::secrets::store_dir_for(&recipe);
+            crate::secrets::resolve(&store, &secret_names).map_err(|e| {
+                tracing::warn!(key = %s.key, field = %e.field, reason = %e.reason, "create secret rejected");
+                RtError::Rejected(format!("{}: {} ({})", e.asked, e.reason, e.hint))
+            })?;
+        }
         if !p.image_exists(&s.image).await.map_err(map_err)? {
             p.pull(&s.image)
                 .await
@@ -852,6 +861,30 @@ impl Runtime for LocalPodman {
                 Some(a) => a.extend(em),
                 None => cs["mounts"] = json!(em),
             }
+            if !secret_names.is_empty() {
+                let store = crate::secrets::store_dir_for(&recipe);
+                let staged = crate::secrets::stage_for_sandbox(&store, &ed, &secret_names)
+                    .map_err(|e| {
+                        tracing::warn!(key = %s.key, field = %e.field, reason = %e.reason, "stage secret failed");
+                        RtError::Rejected(format!("{}: {} ({})", e.asked, e.reason, e.hint))
+                    })?;
+                let sm: Vec<Value> = staged
+                    .into_iter()
+                    .map(|(name, path)| {
+                        let host_p = translate_bind_path(&recipe, &path);
+                        crate::spec::ro_bind(
+                            &format!("{}/{name}", crate::secrets::SANDBOX_SECRETS_MOUNT),
+                            &host_p.to_string_lossy(),
+                        )
+                    })
+                    .collect();
+                match cs.get_mut("mounts").and_then(Value::as_array_mut) {
+                    Some(a) => a.extend(sm),
+                    None => cs["mounts"] = json!(sm),
+                }
+                // Names only; values never enter labels, env, argv, or logs.
+                cs["labels"]["ct.secrets"] = json!(secret_names.join(","));
+            }
             // reserved labels set by the node itself (user labels may not use ct.*): survive agent restarts
             cs["labels"]["ct.egress"] = json!(if s.egress == EgressPolicy::Direct { "direct" } else { "proxy" });
             cs["labels"]["ct.owner"] = json!(self.owner.unwrap_or(crate::front::Owner::Server).as_str());
@@ -884,6 +917,14 @@ impl Runtime for LocalPodman {
                 return Err(RtError::Rejected("runtime_mismatch".into()));
             }
             self.sync_work_owner(&s.key, &made, vol_new).await?;
+            if !secret_names.is_empty() {
+                if let Some(((uid, gid), _size)) = crate::workshift::new_range(&made) {
+                    crate::secrets::shift_sandbox_dir(&ed, uid, gid).map_err(|e| {
+                        tracing::warn!(key = %s.key, "shift secret owner failed: {e}");
+                        RtError::Unavailable(format!("sandbox secret owner shift: {e}"))
+                    })?;
+                }
+            }
             self.apply_disk_quota(&s.key, &made, s.disk_bytes).await?;
             if let Some(g) = &self.gate {
                 if recipe.gateway_guard {
@@ -944,7 +985,9 @@ impl Runtime for LocalPodman {
                 }
                 self.clear_disk_quota(&s.key).await;
                 // only once the container is confirmed gone (its bind sources); same derivation as create/remove
-                let _ = std::fs::remove_dir_all(etc_dir(&self.effective_recipe(), &s.key));
+                let ed = etc_dir(&self.effective_recipe(), &s.key);
+                crate::secrets::clean_sandbox_dir(&ed);
+                let _ = std::fs::remove_dir_all(ed);
                 if net_made {
                     if let Err(ne) = p.network_remove(&net).await {
                         tracing::warn!("create rollback: remove network {net}: {ne:#}");
@@ -968,6 +1011,24 @@ impl Runtime for LocalPodman {
             return Err(RtError::Rejected("runtime_mismatch".into()));
         }
         self.gate_ready(&key).await?;
+        if let Some(raw) = v.pointer("/Config/Labels/ct.secrets").and_then(Value::as_str) {
+            let names = crate::secrets::parse_label(raw);
+            if !names.is_empty() {
+                let recipe = self.effective_recipe();
+                let store = crate::secrets::store_dir_for(&recipe);
+                let ed = etc_dir(&recipe, &key);
+                crate::secrets::stage_for_sandbox(&store, &ed, &names).map_err(|e| {
+                    tracing::warn!(key = %key, reason = %e.reason, "start secret restage failed");
+                    RtError::Rejected(format!("{}: {} ({})", e.asked, e.reason, e.hint))
+                })?;
+                if let Some(((uid, gid), _size)) = crate::workshift::new_range(&v) {
+                    crate::secrets::shift_sandbox_dir(&ed, uid, gid).map_err(|e| {
+                        tracing::warn!(key = %key, "start secret owner shift failed: {e}");
+                        RtError::Unavailable(format!("sandbox secret owner shift: {e}"))
+                    })?;
+                }
+            }
+        }
         if let Some(g) = &self.gate {
             if self.effective_recipe().gateway_guard {
                 self.podman.init(&id).await.map_err(map_err)?;
@@ -1032,8 +1093,9 @@ impl Runtime for LocalPodman {
     }
 
     async fn stop(&self, id: &str, timeout_secs: u64) -> RtResult<()> {
-        let (id, _) = self.managed(id).await?;
-        match self.podman.stop(&id, timeout_secs as u32).await {
+        let (id, v) = self.managed(id).await?;
+        let key = Self::key_of(&v);
+        let res = match self.podman.stop(&id, timeout_secs as u32).await {
             // shortcut: rootless podman can report a netns-cleanup 500 although the container did stop;
             // accept only when the state proves it.
             Err(e) if format!("{e:#}").contains("rootless netns") => {
@@ -1044,7 +1106,11 @@ impl Runtime for LocalPodman {
                 }
             }
             r => r.map_err(map_err),
+        };
+        if res.is_ok() {
+            crate::secrets::clean_sandbox_dir(&etc_dir(&self.effective_recipe(), &key));
         }
+        res
     }
 
     async fn restart(&self, id: &str) -> RtResult<()> {
@@ -1055,6 +1121,24 @@ impl Runtime for LocalPodman {
             return Err(RtError::Rejected("runtime_mismatch".into()));
         }
         self.gate_ready(&key).await?;
+        if let Some(raw) = v.pointer("/Config/Labels/ct.secrets").and_then(Value::as_str) {
+            let names = crate::secrets::parse_label(raw);
+            if !names.is_empty() {
+                let recipe = self.effective_recipe();
+                let store = crate::secrets::store_dir_for(&recipe);
+                let ed = etc_dir(&recipe, &key);
+                crate::secrets::ensure_staged_for_sandbox(&store, &ed, &names).map_err(|e| {
+                    tracing::warn!(key = %key, reason = %e.reason, "restart secret restage failed");
+                    RtError::Rejected(format!("{}: {} ({})", e.asked, e.reason, e.hint))
+                })?;
+                if let Some(((uid, gid), _size)) = crate::workshift::new_range(&v) {
+                    crate::secrets::shift_sandbox_dir(&ed, uid, gid).map_err(|e| {
+                        tracing::warn!(key = %key, "restart secret owner shift failed: {e}");
+                        RtError::Unavailable(format!("sandbox secret owner shift: {e}"))
+                    })?;
+                }
+            }
+        }
         self.podman.restart(&id).await.map_err(map_err)?;
         self.gate_bind(&key, &id).await;
         Ok(())
@@ -1068,7 +1152,9 @@ impl Runtime for LocalPodman {
         self.remove_ct(&id).await.map_err(map_err)?;
         self.clear_disk_quota(&key).await;
         // regenerated on every create
-        let _ = std::fs::remove_dir_all(etc_dir(&self.effective_recipe(), &key));
+        let ed = etc_dir(&self.effective_recipe(), &key);
+        crate::secrets::clean_sandbox_dir(&ed);
+        let _ = std::fs::remove_dir_all(ed);
         if let Some(g) = &self.gate {
             if let Err(e) = g.remove(&key).await {
                 tracing::warn!("egress remove {key}: {e}");
@@ -1376,6 +1462,7 @@ pub fn canary_sandbox_spec(name: &str, image: &str, mem: u64, pids: u32) -> Sand
         io_weight: None,
         nice: None,
         gui: None,
+        secrets: vec![],
     }
 }
 
@@ -2026,6 +2113,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         }
     }
 
@@ -2441,6 +2529,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2506,6 +2595,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2590,6 +2680,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         };
         let mut r = recipe();
         r.userns = String::new();
@@ -2714,6 +2805,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2773,6 +2865,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2835,6 +2928,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -3414,5 +3508,120 @@ mod runtime_tests {
         assert_eq!(explain_floor(e(), &mk(L::Microvm)), "isolation_below_floor");
         assert!(explain_floor(e(), &mk(L::Gvisor)).contains("gvisor not ready"));
         assert!(explain_floor(e(), &mk(L::UsernsContainer)).contains("gvisor not ready"));
+    }
+
+    #[tokio::test]
+    async fn create_with_secrets_mounts_ro_never_leaks_and_cleans_lifecycle() {
+        use std::os::unix::fs::PermissionsExt;
+        let sec_td = tempfile::tempdir().unwrap();
+        let sec_store = crate::secrets::store_dir(sec_td.path());
+        crate::secrets::set(&sec_store, "API_KEY", b"super-secret-value-999").unwrap();
+        let mut r = recipe();
+        r.secrets_dir = Some(sec_store.clone());
+        let ed = etc_dir(&r, "k");
+
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let (_d, sock, log) = fake_podman(move |m, p, _lg| match (m, p) {
+            ("GET", p) if p.contains("/images/") => (200, "".into()),
+            ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
+            ("POST", "/networks/create") => (
+                200,
+                json!({"subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]})
+                    .to_string(),
+            ),
+            ("POST", "/containers/create") => (200, json!({"Id": "cid"}).to_string()),
+            ("GET", p) if p.starts_with("/containers/json") => (200, "[]".into()),
+            ("GET", p) if p.ends_with("/json") => (
+                200,
+                json!({
+                    "Id": "cid",
+                    "OCIRuntime": "ct-runsc",
+                    "Name": "/k",
+                    "Config": {"Labels": {"ct.managed": "true", "ct.key": "k", "ct.secrets": "API_KEY"}},
+                    "HostConfig": {
+                        "Runtime": "ct-runsc",
+                        "IDMappings": {
+                            "UidMap": [format!("0:{euid}:1024")],
+                            "GidMap": [format!("0:{egid}:1024")]
+                        }
+                    },
+                    "State": {"Status": "running"}
+                })
+                .to_string(),
+            ),
+            _ => (200, "{}".into()),
+        });
+        let lp = LocalPodman::new(sock, r.clone());
+        let mut s = spec_for("k");
+        s.secrets = vec!["API_KEY".into(), "API_KEY".into()];
+        let id = lp.create(&s).await.unwrap();
+        assert_eq!(id, "cid");
+
+        // Secret value never appears anywhere in the podman create request body.
+        let body = log
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|l| l.starts_with("BODY "))
+            .unwrap()
+            .clone();
+        assert!(!body.contains("super-secret-value-999"));
+        let cs: Value = serde_json::from_str(body.strip_prefix("BODY ").unwrap()).unwrap();
+        assert_eq!(cs["labels"]["ct.secrets"], json!("API_KEY"));
+        let mounts = cs["mounts"].as_array().unwrap();
+        let sm = mounts
+            .iter()
+            .find(|m| m["destination"] == "/run/secrets/API_KEY")
+            .expect("secret mount missing");
+        assert_eq!(sm["type"], "bind");
+        assert!(sm["options"].as_array().unwrap().contains(&json!("ro")));
+
+        // Staged directory is 0700 and file is 0400 with exact value.
+        let sdir = crate::secrets::sandbox_dir(&ed);
+        let sfile = sdir.join("API_KEY");
+        assert_eq!(std::fs::metadata(&sdir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&sfile).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(std::fs::read(&sfile).unwrap(), b"super-secret-value-999");
+
+        // Restart preserves existing staged secret files (no wipe before restart completes).
+        let ino_before = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&sfile).unwrap());
+        lp.restart(&id).await.unwrap();
+        let ino_after = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&sfile).unwrap());
+        assert_eq!(ino_before, ino_after);
+
+        // Stop cleans up staged secret files.
+        lp.stop(&id, 5).await.unwrap();
+        assert!(!sdir.exists());
+
+        // Start re-stages secrets from the store.
+        lp.start(&id).await.unwrap();
+        assert_eq!(std::fs::read(&sfile).unwrap(), b"super-secret-value-999");
+        assert_eq!(std::fs::metadata(&sfile).unwrap().permissions().mode() & 0o777, 0o400);
+
+        // Remove cleans up staged secret files and etc_dir.
+        lp.remove(&id, false).await.unwrap();
+        assert!(!sdir.exists());
+    }
+
+    #[tokio::test]
+    async fn create_with_missing_secret_fails_closed_before_podman() {
+        let sec_td = tempfile::tempdir().unwrap();
+        let mut r = recipe();
+        r.secrets_dir = Some(crate::secrets::store_dir(sec_td.path()));
+        let (_d, sock, log) = fake_podman(move |m, p, _lg| match (m, p) {
+            ("GET", p) if p.starts_with("/containers/json") => (200, "[]".into()),
+            _ => (500, "should not be called".into()),
+        });
+        let lp = LocalPodman::new(sock, r);
+        let mut s = spec_for("k");
+        s.secrets = vec!["MISSING_KEY".into()];
+        let err = lp.create(&s).await.unwrap_err();
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("MISSING_KEY")));
+        // Only the initial existence check ran; no image pull, volume, network, or container create.
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| l.starts_with("GET /containers/json")));
     }
 }

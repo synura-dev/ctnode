@@ -272,6 +272,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 io_weight: None,
                 nice: None,
                 gui: gui_spec,
+                secrets: vec![],
             };
             RpcOp::Create { spec }
         }

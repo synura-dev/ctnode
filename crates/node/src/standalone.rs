@@ -981,6 +981,7 @@ mod tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         };
         assert!(s.check_caps(&mut sp).is_ok());
         assert_eq!(sp.swap_bytes, 0, "swap forced to 0");

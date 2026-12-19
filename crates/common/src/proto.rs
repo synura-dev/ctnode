@@ -482,6 +482,7 @@ mod tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         }
     }
 
@@ -1051,6 +1052,7 @@ mod xfer_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         };
         let old = serde_json::to_string(&s).unwrap();
         assert!(!old.contains("\"data\""));

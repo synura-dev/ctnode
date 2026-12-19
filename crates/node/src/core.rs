@@ -33,7 +33,6 @@ pub(crate) trait Boot: Send + Sync {
     async fn gvisor(&self) -> GvState;
     fn monitor(&self);
     fn xfer(&self);
-    #[allow(dead_code)] // shortcut: used by `start_if_running`, which cli/mcp daemons will call
     /// Any managed sandbox running now (they need the proxy/nft up at once).
     async fn has_running(&self) -> Result<bool>;
 }
@@ -132,8 +131,7 @@ impl NodeCore {
     /// Builds a `DriverRegistry` for `owner`.
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
-    // reason: wired by the r1b runtime-ext task; unused in non-test builds until then.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn driver_registry(
         &self,
         owner: crate::front::Owner,
@@ -141,8 +139,7 @@ impl NodeCore {
         Self::build_driver_registry(&self.cfg, &self.lp, owner)
     }
 
-    // reason: wired by the r1b runtime-ext task; unused in non-test builds until then.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn active_driver(&self) -> Arc<dyn crate::driver::SandboxDriver> {
         self.active_driver.clone()
     }
@@ -166,8 +163,7 @@ impl NodeCore {
     }
 
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
-    // reason: wired by the r1b runtime-ext task; unused in non-test builds until then.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn assemble_with_driver(
         cfg: AgentCfg,
         lp: Arc<LocalPodman>,
@@ -200,8 +196,7 @@ impl NodeCore {
     }
 
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
-    // reason: wired by the r1b runtime-ext task; unused in non-test builds until then.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn assemble(
         cfg: AgentCfg,
         lp: Arc<LocalPodman>,
@@ -333,7 +328,6 @@ impl NodeCore {
         self.xfer.get_or_init(|| async { self.boot.xfer() }).await;
     }
 
-    #[allow(dead_code)] // shortcut: dispatch of the cli/mcp frontends will call this; link is eager
     /// Dispatch trigger: start only what `op` needs. create = net+gvisor+monitor; start/restart = net+monitor; xfer = sweeper.
     pub(crate) async fn ensure_for(&self, op: &RpcOp) -> Result<()> {
         match op {
@@ -357,7 +351,6 @@ impl NodeCore {
         Ok(())
     }
 
-    #[allow(dead_code)] // shortcut: called by the cli/mcp daemon start
     /// Daemon start: sandboxes already running need the proxy/nft now (and never an empty ruleset over them).
     pub(crate) async fn start_if_running(&self) -> Result<()> {
         match self.boot.has_running().await {
@@ -821,6 +814,7 @@ mod tests {
                 io_weight: None,
                 nice: None,
                 gui: None,
+                secrets: vec![],
             },
         }
     }
@@ -1270,6 +1264,7 @@ HELPER_ON = "1"
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         };
         assert_eq!(
             crate::spec::check_create(&s, &r),

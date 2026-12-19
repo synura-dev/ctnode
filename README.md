@@ -77,7 +77,7 @@ podman exec ctnode ctnode sb rm demo
 ```
 `sb` subcommands: `ls`, `inspect`, `logs`, `exec`, `stats`, `create`, `start`, `stop`, `restart`, `rm`.
 
-**Secrets** (read from stdin only, never argv/env; injection into sandboxes is planned):
+**Secrets** (read from stdin only, never argv/env; injected into sandboxes via read-only `0400` bind mounts at `/run/secrets/<NAME>` and cleaned on stop/remove):
 ```bash
 printf %s "$VAL" | podman exec -i ctnode ctnode secret set NAME
 podman exec ctnode ctnode secret list
@@ -153,7 +153,7 @@ podman build -t ctnode-node -f Containerfile.node .
 - Running `ctnode` directly on a rootless host is not supported yet; run inside the nested Podman container above.
 - `sb exec` runs argv directly without a shell; wrap pipes/redirects with `sh -c '...'`.
 - `link` mode (`ctnode serve --mode link`) cannot be combined with `cli`/`mcp` yet.
-- Planned (not yet implemented): Sandbox spec v1 + `plan`, HTTP OpenAPI + Python/TS SDKs, `ctnode init`, secret injection into sandboxes.
+- Planned (not yet implemented): Sandbox spec v1 + `plan`, HTTP OpenAPI + Python/TS SDKs, `ctnode init`.
 
 ## License
 
