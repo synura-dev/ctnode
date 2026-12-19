@@ -968,6 +968,12 @@ impl Runtime for LocalPodman {
             return Err(RtError::Rejected("runtime_mismatch".into()));
         }
         self.gate_ready(&key).await?;
+        if let Some(g) = &self.gate {
+            if self.effective_recipe().gateway_guard {
+                self.podman.init(&id).await.map_err(map_err)?;
+                g.verify(&key).await.map_err(|e| gate_err(&key, e))?;
+            }
+        }
         self.podman.start(&id).await.map_err(map_err)?;
         self.gate_bind(&key, &id).await;
         Ok(())
@@ -2544,11 +2550,7 @@ mod runtime_tests {
                 ),
                 ("POST", "/containers/create") => (200, json!({"Id": "cid"}).to_string()),
                 ("GET", p) if p.starts_with("/containers/json") => (200, "[]".into()),
-                ("GET", "/containers/cid/json") => (
-                    200,
-                    json!({"Id": "cid", "HostConfig": {"Runtime": "crun"}, "Config": {"Labels": {}}, "NetworkSettings": {"Networks": {}}})
-                        .to_string(),
-                ),
+                ("GET", "/containers/cid/json") => (200, inspect_body("crun")),
                 _ => (200, "{}".into()),
             }
         });
@@ -2590,7 +2592,8 @@ mod runtime_tests {
             gui: None,
         };
         let mut r = recipe();
-        r.userns = "auto".into();
+        r.userns = String::new();
+        r.allow_shared_userns_for_tests = true;
         r.allow_crun_for_tests = true;
         r.gateway_guard = true;
         let lp = LocalPodman::new(sock, r).with_gate(Arc::new(OrderGate(events.clone())));
@@ -2617,14 +2620,18 @@ mod runtime_tests {
                 200,
                 json!({
                     "Id": "cid",
-                    "Config": {"Labels": {"ct.managed": "1", "ct.key": "k1", "ct.subnet": "10.89.1.0/24", "ct.gateway": "10.89.1.1"}},
+                    "Config": {"Labels": {"ct.managed": "1", "ct.key": "k1", "ct.subnet": "10.89.1.0/24"}},
                     "NetworkSettings": {"Networks": {}}
                 })
                 .to_string(),
             ),
             ("GET", p) if p == net_path => (
                 200,
-                json!({"network_interface": "podman7"}).to_string(),
+                json!({
+                    "network_interface": "podman7",
+                    "subnets": [{"subnet": "10.89.1.0/24", "gateway": "10.89.1.1"}]
+                })
+                .to_string(),
             ),
             _ => (200, "{}".into()),
         });
@@ -2648,6 +2655,9 @@ mod runtime_tests {
             rules.lock().unwrap()
         );
         assert!(has(&log, "/networks/"), "{:?}", log.lock().unwrap());
+        // ct.gateway was also recovered from network inspect (10.89.1.1 is non-loopback, so BindGateway fails with a real IP rather than "no gateway")
+        let ve = eg.verify("k1").await.unwrap_err();
+        assert!(!ve.contains("no gateway"), "expected recovered gateway IP, got: {ve}");
     }
 
     async fn create_with_crun(vol_exists: bool) -> (RtResult<String>, Log) {

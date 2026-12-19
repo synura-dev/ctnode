@@ -419,30 +419,50 @@ impl Egress {
                 .inspect(&s.id)
                 .await
                 .with_context(|| format!("inspect {}", s.key))?;
-            if self.recipe.gateway_guard
-                && v.pointer("/Config/Labels/ct.bridge")
-                    .and_then(|x| x.as_str())
-                    .is_none_or(str::is_empty)
-            {
+            let missing_bridge = v
+                .pointer("/Config/Labels/ct.bridge")
+                .and_then(|x| x.as_str())
+                .is_none_or(str::is_empty);
+            let missing_gateway = v
+                .pointer("/Config/Labels/ct.gateway")
+                .and_then(|x| x.as_str())
+                .is_none_or(str::is_empty);
+            if self.recipe.gateway_guard && (missing_bridge || missing_gateway) {
                 let net_name = names(&s.key).0;
                 match lp.podman().network_inspect(&net_name).await {
                     Ok(nv) => {
-                        if let Some(iface) = nv
-                            .get("network_interface")
-                            .and_then(|x| x.as_str())
-                            .filter(|x| !x.is_empty())
-                        {
-                            v["Config"]["Labels"]["ct.bridge"] = serde_json::json!(iface);
-                        } else {
-                            tracing::warn!(
-                                "egress rebuild {}: missing ct.bridge and network {net_name} has no network_interface",
-                                s.key
-                            );
+                        if missing_bridge {
+                            if let Some(iface) = nv
+                                .get("network_interface")
+                                .and_then(|x| x.as_str())
+                                .filter(|x| !x.is_empty())
+                            {
+                                v["Config"]["Labels"]["ct.bridge"] = serde_json::json!(iface);
+                            } else {
+                                tracing::warn!(
+                                    "egress rebuild {}: missing ct.bridge and network {net_name} has no network_interface",
+                                    s.key
+                                );
+                            }
+                        }
+                        if missing_gateway {
+                            if let Some(gw) = nv
+                                .pointer("/subnets/0/gateway")
+                                .and_then(|x| x.as_str())
+                                .filter(|x| !x.is_empty())
+                            {
+                                v["Config"]["Labels"]["ct.gateway"] = serde_json::json!(gw);
+                            } else {
+                                tracing::warn!(
+                                    "egress rebuild {}: missing ct.gateway and network {net_name} has no gateway",
+                                    s.key
+                                );
+                            }
                         }
                     }
                     Err(e) => {
                         tracing::warn!(
-                            "egress rebuild {}: missing ct.bridge and network inspect {net_name} failed: {e:#}",
+                            "egress rebuild {}: missing ct.bridge/ct.gateway and network inspect {net_name} failed: {e:#}",
                             s.key
                         );
                     }
@@ -563,16 +583,9 @@ impl Gate for Egress {
         if !st.subnets.contains_key(key) {
             return Err(format!("no egress state for {key} (no ct.subnet label: container predates egress labels, recreate it)"));
         }
-        self.push(&mut st, true).await.map_err(|e| format!("{e:#}"))?;
-        if self.recipe.gateway_guard {
-            let Some(net) = st.nets.get(key) else {
-                return Err("gateway-guard: no network state for the sandbox".into());
-            };
-            self.check
-                .check(net)
-                .map_err(|e| format!("gateway-guard: {e:#}"))?;
-        }
-        Ok(())
+        // Only push rules here: the bridge/gateway may not exist while the container is stopped.
+        // Callers (LocalPodman::start) run podman init -> verify() -> podman start when gateway_guard is on.
+        self.push(&mut st, true).await.map_err(|e| format!("{e:#}"))
     }
     async fn bind(&self, key: &str, ip: IpAddr) {
         self.table.bind(key, ip);
@@ -1017,19 +1030,20 @@ mod tests {
             .unwrap()
             .join("")
             .contains("iifname \"podman9\" drop"));
-        // Thấp-2: rebuild_from restores ct.gateway and ready() re-verifies gateway locality
+        // Thấp-2: rebuild_from restores ct.gateway; ready() only pushes rules (safe while stopped), verify() checks locality
         let mut v2 = labelled("10.89.1.0/24");
         v2["Config"]["Labels"]["ct.bridge"] = serde_json::json!("podman9");
         v2["Config"]["Labels"]["ct.gateway"] = serde_json::json!("10.89.1.1");
         let eg_bad = Egress::new(guarded(), Default::default(), Some(rec.clone()))
             .with_check(Arc::new(Chk(false)));
         eg_bad.rebuild_from(vec![("k1".into(), v2.clone())]).await.unwrap();
-        let e = eg_bad.ready("k1").await.unwrap_err();
+        eg_bad.ready("k1").await.expect("ready pushes rules before bridge exists");
+        let e = eg_bad.verify("k1").await.unwrap_err();
         assert!(e.starts_with("gateway-guard"), "{e}");
         let eg_ok = Egress::new(guarded(), Default::default(), Some(rec.clone()))
             .with_check(Arc::new(Chk(true)));
         eg_ok.rebuild_from(vec![("k1".into(), v2)]).await.unwrap();
-        eg_ok.ready("k1").await.expect("ready passes when gateway check succeeds");
+        eg_ok.verify("k1").await.expect("verify passes when gateway check succeeds");
         // Thấp-3: missing ct.bridge gives a clear hint mentioning ct.bridge and network inspect
         let eg_nob = Egress::new(guarded(), Default::default(), Some(rec));
         let e = eg_nob
