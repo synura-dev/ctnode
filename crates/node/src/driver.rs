@@ -5,9 +5,13 @@ use ctcommon::limits::SandboxSpec;
 use ctcommon::runtime::{
     ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState,
 };
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
+
+/// Reserved runtime names that extension runtimes may never override.
+pub const RESERVED_RUNTIME_NAMES: &[&str] = &["podman", "gvisor", "ct-runsc", "runsc-direct"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DriverKind {
@@ -192,6 +196,7 @@ impl SandboxDriver for PodmanDriver {
 pub struct DriverRegistry {
     default: Arc<dyn SandboxDriver>,
     fast_lane: Option<Arc<dyn SandboxDriver>>,
+    extensions: BTreeMap<String, Arc<dyn SandboxDriver>>,
 }
 
 impl DriverRegistry {
@@ -199,6 +204,7 @@ impl DriverRegistry {
         Self {
             default,
             fast_lane: None,
+            extensions: BTreeMap::new(),
         }
     }
 
@@ -207,8 +213,32 @@ impl DriverRegistry {
         self
     }
 
+    /// Register an extension runtime driver in parallel without ever overriding default or fast-lane drivers.
+    pub fn register_extension(
+        &mut self,
+        name: impl Into<String>,
+        driver: Arc<dyn SandboxDriver>,
+    ) -> RtResult<()> {
+        let name = name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(RtError::Rejected("extension runtime name is empty".into()));
+        }
+        if RESERVED_RUNTIME_NAMES.contains(&trimmed) {
+            return Err(RtError::Rejected(format!(
+                "extension runtime cannot override reserved name: {trimmed}"
+            )));
+        }
+        self.extensions.insert(trimmed.to_string(), driver);
+        Ok(())
+    }
+
     pub fn default_driver(&self) -> Arc<dyn SandboxDriver> {
         self.default.clone()
+    }
+
+    pub fn extension_names(&self) -> Vec<&str> {
+        self.extensions.keys().map(String::as_str).collect()
     }
 
     /// Fail-closed: requesting `RunscDirect` when no fast-lane driver is registered returns `Err`,
@@ -220,6 +250,20 @@ impl DriverRegistry {
                 .fast_lane
                 .clone()
                 .ok_or_else(|| RtError::Rejected("unsupported driver: runsc-direct".into())),
+        }
+    }
+
+    /// Resolve a runtime by explicit name. Fail-closed: unknown/unavailable names return `Err`,
+    /// never falling back to `runc`, `crun`, or the default runtime.
+    pub fn for_name(&self, name: &str) -> RtResult<Arc<dyn SandboxDriver>> {
+        match name {
+            "podman" | "gvisor" | "ct-runsc" => Ok(self.default.clone()),
+            "runsc-direct" => self.for_kind(DriverKind::RunscDirect),
+            other => self
+                .extensions
+                .get(other)
+                .cloned()
+                .ok_or_else(|| RtError::Rejected(format!("unsupported runtime: {other}"))),
         }
     }
 }
@@ -350,5 +394,43 @@ mod tests {
         assert_eq!(d.kind(), DriverKind::RunscDirect);
         assert_eq!(d.name(), "runsc-direct");
         assert!(d.supports_fast_lane());
+    }
+
+    #[test]
+    fn registry_extension_does_not_override_default_and_unknown_fails_closed() {
+        let podman: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::Podman,
+            name: "podman",
+            fast: false,
+        });
+        let kvm: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::Podman,
+            name: "kvm",
+            fast: false,
+        });
+        let mut reg = DriverRegistry::new(podman);
+        reg.register_extension("kvm", kvm.clone())
+            .expect("register kvm extension");
+
+        assert_eq!(reg.extension_names(), vec!["kvm"]);
+        assert_eq!(reg.default_driver().name(), "podman");
+        assert_eq!(reg.for_name("gvisor").unwrap().name(), "podman");
+        assert_eq!(reg.for_name("ct-runsc").unwrap().name(), "podman");
+        assert_eq!(reg.for_name("kvm").unwrap().name(), "kvm");
+
+        // Extension must not overwrite reserved default/fast-lane names
+        for reserved in RESERVED_RUNTIME_NAMES {
+            let err = reg
+                .register_extension(*reserved, kvm.clone())
+                .expect_err("reserved name must be rejected");
+            assert!(matches!(err, RtError::Rejected(ref m) if m.contains("reserved")));
+        }
+
+        // Unknown runtime must fail closed (never fall back to runc/podman/gvisor)
+        let err = reg
+            .for_name("missing-runtime")
+            .err()
+            .expect("unknown runtime must fail closed");
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("unsupported runtime")));
     }
 }

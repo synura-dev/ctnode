@@ -46,8 +46,6 @@ pub(crate) struct NodeCore {
     pub(crate) outbox: Outbox,
     pub pty: Arc<dyn PtyBackend>,
     pub(crate) ext_features: Vec<String>,
-    // reason: r1b-wire lands the reader; field is populated now, consumed in a later task.
-    #[allow(dead_code)]
     pub(crate) runtimes: crate::runtime_ext::RuntimeRegistry,
     boot: Arc<dyn Boot>,
     net: OnceCell<NetState>,
@@ -78,12 +76,14 @@ impl NodeCore {
         Arc::new(self.lp.scoped(owner))
     }
 
-    /// Builds a `DriverRegistry` for `owner`.
+    /// Builds a `DriverRegistry` for `owner`, attaching verified extension runtimes in parallel
+    /// without overriding the default `gvisor`/Podman driver.
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
     fn build_driver_registry(
         cfg: &AgentCfg,
         lp: &Arc<LocalPodman>,
+        runtimes: &crate::runtime_ext::RuntimeRegistry,
         owner: crate::front::Owner,
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
         let podman: Arc<dyn crate::driver::SandboxDriver> =
@@ -125,18 +125,119 @@ impl NodeCore {
             }
             reg = reg.with_fast_lane(Arc::new(crate::runsc_direct::RunscDirectDriver::new(rcfg)));
         }
+        // Register verified extension runtimes alongside the default driver (never overriding default).
+        for rt in runtimes.runtimes() {
+            if crate::driver::RESERVED_RUNTIME_NAMES.contains(&rt.name.as_str()) {
+                tracing::warn!(
+                    "extension runtime {} skipped: collides with reserved runtime name",
+                    rt.name
+                );
+                continue;
+            }
+            let mut ext_recipe = cfg.recipe.clone();
+            ext_recipe.ext_runtimes = vec![rt.clone()];
+            ext_recipe.runtime_prefs = vec![rt.name.clone()];
+            ext_recipe.allow_unsafe_crun = false;
+            let ext_lp = Arc::new(LocalPodman::new(cfg.sock.clone(), ext_recipe).scoped(owner));
+            let ext_driver: Arc<dyn crate::driver::SandboxDriver> =
+                Arc::new(crate::driver::PodmanDriver::new(ext_lp));
+            if let Err(e) = reg.register_extension(rt.name.clone(), ext_driver) {
+                tracing::warn!("extension runtime {} not registered: {e}", rt.name);
+            }
+        }
         Ok(reg)
     }
 
     /// Builds a `DriverRegistry` for `owner`.
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
-    #[cfg(test)]
     pub(crate) fn driver_registry(
         &self,
         owner: crate::front::Owner,
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
-        Self::build_driver_registry(&self.cfg, &self.lp, owner)
+        Self::build_driver_registry(&self.cfg, &self.lp, &self.runtimes, owner)
+    }
+
+    /// Resolve a runtime choice against `RuntimeRegistry`.
+    /// - `None`, `Some("gvisor")`, or `Some("ct-runsc")` selects default `gvisor` (fail-closed if not ready).
+    /// - Any other explicit name must exist in `self.runtimes` (verified, no args, meets `min_isolation`);
+    ///   otherwise returns `Err(RtError::Rejected(..))` without falling back to `runc` or any other runtime.
+    pub(crate) fn select_registered_runtime(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<crate::spec::SelectedRuntime, ctcommon::RtError> {
+        use ctcommon::isolation::IsolationLevel as L;
+        let recipe = self.lp.effective_recipe();
+        match requested {
+            None | Some("gvisor") | Some(crate::gvisor::RUNTIME_NAME) => {
+                if !recipe.gvisor_ready || L::Gvisor < recipe.min_isolation {
+                    return Err(ctcommon::RtError::Rejected(
+                        "runtime unavailable: gvisor".into(),
+                    ));
+                }
+                Ok(crate::spec::SelectedRuntime {
+                    name: crate::gvisor::RUNTIME_NAME.into(),
+                    oci: Some(crate::gvisor::RUNTIME_NAME.into()),
+                    level: L::Gvisor,
+                })
+            }
+            Some(name) => {
+                let Some(ext) = self.runtimes.runtimes().iter().find(|r| r.name == name) else {
+                    if let Some((_, code)) =
+                        self.runtimes.rejected().iter().find(|(n, _)| n == name)
+                    {
+                        return Err(ctcommon::RtError::Rejected(format!(
+                            "runtime unavailable: {name} (rejected: {code})"
+                        )));
+                    }
+                    return Err(ctcommon::RtError::Rejected(format!(
+                        "runtime unavailable: {name} (not registered)"
+                    )));
+                };
+                if !ext.args.is_empty() {
+                    return Err(ctcommon::RtError::Rejected(format!(
+                        "runtime unavailable: {name} (args not supported)"
+                    )));
+                }
+                if ext.verified < recipe.min_isolation {
+                    return Err(ctcommon::RtError::Rejected(format!(
+                        "runtime unavailable: {name} (isolation_below_floor)"
+                    )));
+                }
+                Ok(crate::spec::SelectedRuntime {
+                    name: ext.name.clone(),
+                    oci: Some(ext.path.to_string_lossy().into_owned()),
+                    level: ext.verified,
+                })
+            }
+        }
+    }
+
+    /// Resolve a runtime driver for `owner` and an optional explicit runtime name.
+    /// Defaults to `active_runtime_for(owner)` (`gvisor`/Podman or `runsc-direct`);
+    /// explicit unknown/rejected names fail closed with a clear error.
+    pub(crate) fn runtime_for(
+        &self,
+        owner: crate::front::Owner,
+        requested: Option<&str>,
+    ) -> Result<Arc<dyn ctcommon::runtime::Runtime + Send + Sync>, ctcommon::RtError> {
+        let Some(name) = requested else {
+            return Ok(self.active_runtime_for(owner));
+        };
+        let reg = self.driver_registry(owner)?;
+        reg.for_name(name)
+            .map(|d| d as Arc<dyn ctcommon::runtime::Runtime + Send + Sync>)
+            .map_err(|_| {
+            if let Some((_, code)) = self.runtimes.rejected().iter().find(|(n, _)| n == name) {
+                ctcommon::RtError::Rejected(format!(
+                    "runtime unavailable: {name} (rejected: {code})"
+                ))
+            } else {
+                ctcommon::RtError::Rejected(format!(
+                    "runtime unavailable: {name} (not registered)"
+                ))
+            }
+        })
     }
 
     #[cfg(test)]
@@ -272,9 +373,14 @@ impl NodeCore {
             real.outbox.clone(),
             real.gv_changed.clone(),
         );
-        let active_driver = Self::build_driver_registry(&cfg, &lp, crate::front::Owner::Server)
-            .and_then(|reg| reg.for_kind(cfg.driver))
-            .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
+        let active_driver = Self::build_driver_registry(
+            &cfg,
+            &lp,
+            &runtime_reg,
+            crate::front::Owner::Server,
+        )
+        .and_then(|reg| reg.for_kind(cfg.driver))
+        .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
         real.active_rt = Some(active_driver.clone());
         let pty: Arc<dyn PtyBackend> = Arc::new(PodmanBackend(Arc::new(
             lp.scoped(crate::front::Owner::Server),
@@ -1354,6 +1460,79 @@ HELPER_ON = "1"
         boot.confirm_direct_egress().await;
         assert!(boot.lp.effective_recipe().direct_egress_ready);
         assert!(scoped.effective_recipe().direct_egress_ready);
+    }
+
+    #[tokio::test]
+    async fn runtime_registry_defaults_to_gvisor_and_fails_closed_for_unknown() {
+        let d = tempfile::tempdir().unwrap();
+        let ext = d.path().join("ext.d");
+        std::fs::create_dir_all(&ext).unwrap();
+        write_rt_ext(&ext, "ct-kvm", true);
+        write_rt_ext(&ext, "ct-badsha", false);
+
+        let mut cfg = ext_cfg(d.path(), ext);
+        cfg.recipe.gvisor_ready = false;
+        let core = NodeCore::start_with_probe(cfg, &FixedProbe).await.unwrap();
+
+        // Default when gvisor is not ready must fail closed (never fall back to runc/crun/ct-kvm).
+        let err = core
+            .select_registered_runtime(None)
+            .expect_err("gvisor unavailable must fail closed");
+        assert!(
+            matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("gvisor")),
+            "{err}"
+        );
+
+        // Once gvisor is ready, default is gvisor (ct-runsc), never overridden by registered ct-kvm.
+        let mut ready_recipe = core.cfg.recipe.clone();
+        ready_recipe.gvisor_ready = true;
+        core.lp.set_gvisor(&ready_recipe);
+        let default_rt = core.select_registered_runtime(None).unwrap();
+        assert_eq!(default_rt.name, crate::gvisor::RUNTIME_NAME);
+        assert_eq!(
+            default_rt.oci.as_deref(),
+            Some(crate::gvisor::RUNTIME_NAME)
+        );
+
+        // Extension runtime is registered in parallel and only selected when explicitly requested.
+        let reg = core.driver_registry(crate::front::Owner::Server).unwrap();
+        assert_eq!(reg.extension_names(), vec!["ct-kvm"]);
+        assert_eq!(reg.default_driver().name(), "podman");
+        assert!(core.runtime_for(crate::front::Owner::Server, Some("ct-kvm")).is_ok());
+
+        // Unknown runtime fails closed with clear message.
+        let err = core
+            .select_registered_runtime(Some("no-such-rt"))
+            .expect_err("unknown runtime must fail closed");
+        assert!(
+            matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("not registered")),
+            "{err}"
+        );
+        let err = core
+            .runtime_for(crate::front::Owner::Server, Some("no-such-rt"))
+            .err()
+            .expect("unknown driver runtime must fail closed");
+        assert!(
+            matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("not registered")),
+            "{err}"
+        );
+
+        // Rejected runtime fails closed with its rejection code.
+        let err = core
+            .select_registered_runtime(Some("ct-badsha"))
+            .expect_err("rejected runtime must fail closed");
+        assert!(
+            matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("runtime_sha_mismatch")),
+            "{err}"
+        );
+        let err = core
+            .runtime_for(crate::front::Owner::Server, Some("ct-badsha"))
+            .err()
+            .expect("rejected driver runtime must fail closed");
+        assert!(
+            matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("runtime_sha_mismatch")),
+            "{err}"
+        );
     }
 
     #[test]
