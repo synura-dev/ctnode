@@ -186,6 +186,9 @@ enum Cmd {
         #[command(flatten)]
         run: RunOpts,
     },
+    /// External extension subcommand (`ctnode <ext> [args...]` -> `ctnode-<ext>`).
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 /// What a daemon invocation (`serve`, `run`, `join`) resolves to.
@@ -892,6 +895,9 @@ async fn amain() -> Result<()> {
             });
             std::process::exit(code);
         }
+        Cmd::External(args) => {
+            std::process::exit(ctnode::ext_host::run_cli_extension(&args));
+        }
         Cmd::Join { .. } | Cmd::Run { .. } | Cmd::Serve { .. } => unreachable!("handled above"),
     }
 }
@@ -1246,6 +1252,15 @@ mod tests {
         assert_eq!(run.ext_dir, Some(PathBuf::from("/etc/ctnode/ext.d")));
 
         assert!(Cli::try_parse_from(["ctnode", "run", "--topology", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn external_subcommand_parses_extension_and_args() {
+        let cli = Cli::try_parse_from(["ctnode", "app", "run", "--eco", "demo"]).unwrap();
+        match cli.cmd {
+            Cmd::External(args) => assert_eq!(args, vec!["app", "run", "--eco", "demo"]),
+            _ => panic!("expected External"),
+        }
     }
 
     #[test]
