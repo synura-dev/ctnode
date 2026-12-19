@@ -61,6 +61,157 @@ pub fn store_dir(data: &Path) -> PathBuf {
     data.join("secrets")
 }
 
+/// Directory name inside the per-sandbox `etc_dir` where staged secrets live.
+pub const SANDBOX_SECRETS_DIR: &str = "secrets";
+/// Mount point inside the sandbox where each secret is bound read-only.
+pub const SANDBOX_SECRETS_MOUNT: &str = "/run/secrets";
+
+/// Effective secret store directory: recipe override (tests) or `<paths.data>/secrets`.
+pub fn store_dir_for(recipe: &crate::recipe::NodeRecipe) -> PathBuf {
+    recipe
+        .secrets_dir
+        .clone()
+        .unwrap_or_else(|| store_dir(&crate::paths::Paths::current().data))
+}
+
+/// Per-sandbox staging directory for materialized secret files (`0700` dir, `0400` files).
+pub fn sandbox_dir(ed: &Path) -> PathBuf {
+    ed.join(SANDBOX_SECRETS_DIR)
+}
+
+/// Parse the `ct.secrets` label (comma-separated names only; never values).
+pub fn parse_label(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Deduplicate secret names while preserving order.
+pub fn unique_names(names: &[String]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(names.len());
+    for n in names {
+        if seen.insert(n.as_str()) {
+            out.push(n.clone());
+        }
+    }
+    out
+}
+
+/// Materialize resolved secrets into `<ed>/secrets/<NAME>` (`0700` dir, `0400` read-only files).
+/// Never follows symlinks, never exposes values in errors/logs, and cleans up on any failure.
+// reason: LayerError is the public error type.
+#[allow(clippy::result_large_err)]
+pub fn stage_for_sandbox(
+    store: &Path,
+    ed: &Path,
+    names: &[String],
+) -> Result<Vec<(String, PathBuf)>, LayerError> {
+    let unique = unique_names(names);
+    if unique.is_empty() {
+        return Ok(vec![]);
+    }
+    let resolved = resolve(store, &unique)?;
+    let dst_dir = sandbox_dir(ed);
+    if let Ok(meta) = std::fs::symlink_metadata(&dst_dir) {
+        if !meta.is_dir() {
+            return Err(node_err(
+                "",
+                "sandbox secrets path is not a directory",
+                format!("remove {}", dst_dir.display()),
+            ));
+        }
+        clean_sandbox_dir(ed);
+    }
+    if let Err(e) = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dst_dir)
+    {
+        return Err(node_err(
+            "",
+            "cannot create sandbox secrets dir",
+            e.to_string(),
+        ));
+    }
+    if let Err(e) = check_mode(&dst_dir, true) {
+        clean_sandbox_dir(ed);
+        return Err(node_err(
+            "",
+            "sandbox secrets dir permissions too open",
+            e.to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(resolved.len());
+    for (name, secret) in resolved {
+        let path = dst_dir.join(&name);
+        let res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .and_then(|mut f| {
+                f.write_all(secret.expose().as_bytes())?;
+                f.sync_all()
+            });
+        if let Err(e) = res {
+            clean_sandbox_dir(ed);
+            return Err(node_err(
+                &name,
+                "cannot stage secret for sandbox",
+                e.kind().to_string(),
+            ));
+        }
+        out.push((name, path));
+    }
+    if let Ok(d) = std::fs::File::open(&dst_dir) {
+        let _ = d.sync_all();
+    }
+    Ok(out)
+}
+
+/// Zero and remove all staged secret files under `<ed>/secrets/`, then remove the directory.
+/// Safe to call when absent; never follows symlinks.
+pub fn clean_sandbox_dir(ed: &Path) {
+    let dst_dir = sandbox_dir(ed);
+    let Ok(meta) = std::fs::symlink_metadata(&dst_dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    if let Ok(rd) = std::fs::read_dir(&dst_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(m) = std::fs::symlink_metadata(&p) {
+                if m.file_type().is_file() {
+                    let len = m.len().min(MAX_VALUE) as usize;
+                    if len > 0 {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .write(true)
+                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                            .open(&p)
+                        {
+                            let zeros = vec![0u8; len];
+                            let _ = f.write_all(&zeros);
+                            let _ = f.sync_all();
+                        }
+                    }
+                    let _ = std::fs::remove_file(&p);
+                } else if m.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&dst_dir);
+}
+
 /// `[A-Z0-9_]{1,64}`: no separators, dots or traversal possible.
 pub fn valid_name(n: &str) -> bool {
     (1..=64).contains(&n.len())
@@ -538,5 +689,58 @@ mod tests {
         std::os::unix::fs::symlink(&real, &d).unwrap();
         assert!(rm(&d, "A").is_err());
         assert!(real.join("A").exists());
+    }
+
+    #[test]
+    fn stage_for_sandbox_creates_0700_dir_0400_files_and_cleans() {
+        let t = tempfile::tempdir().unwrap();
+        let store = store_dir(t.path());
+        let ed = t.path().join("etc-k");
+        set(&store, "API_KEY", b"sk-test-1234").unwrap();
+        set(&store, "DB_PASS", b"pw-5678").unwrap();
+        let names = vec!["API_KEY".into(), "DB_PASS".into(), "API_KEY".into()];
+        let staged = stage_for_sandbox(&store, &ed, &names).unwrap();
+        assert_eq!(staged.len(), 2);
+        assert_eq!(mode(&sandbox_dir(&ed)), 0o700);
+        for (n, p) in &staged {
+            assert_eq!(mode(p), 0o400, "secret {n} must be 0400");
+        }
+        assert_eq!(std::fs::read(&staged[0].1).unwrap(), b"sk-test-1234");
+        assert_eq!(std::fs::read(&staged[1].1).unwrap(), b"pw-5678");
+        clean_sandbox_dir(&ed);
+        assert!(!sandbox_dir(&ed).exists());
+        // Calling again when absent is a no-op.
+        clean_sandbox_dir(&ed);
+    }
+
+    #[test]
+    fn stage_for_sandbox_fails_closed_and_cleans_on_error() {
+        let t = tempfile::tempdir().unwrap();
+        let store = store_dir(t.path());
+        let ed = t.path().join("etc-k");
+        set(&store, "GOOD", b"val").unwrap();
+        let e = stage_for_sandbox(&store, &ed, &["GOOD".into(), "MISSING".into()]).unwrap_err();
+        assert_eq!(e.asked, "MISSING");
+        assert_eq!(e.reason, "secret not found");
+        assert!(!sandbox_dir(&ed).exists());
+    }
+
+    #[test]
+    fn stage_for_sandbox_refuses_symlink_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let store = store_dir(t.path());
+        let ed = t.path().join("etc-k");
+        let target = t.path().join("target");
+        std::fs::create_dir_all(&ed).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, sandbox_dir(&ed)).unwrap();
+        set(&store, "A", b"x").unwrap();
+        assert!(stage_for_sandbox(&store, &ed, &["A".into()]).is_err());
+    }
+
+    #[test]
+    fn parse_label_roundtrip() {
+        assert!(parse_label("").is_empty());
+        assert_eq!(parse_label("API_KEY, DB_PASS, "), vec!["API_KEY", "DB_PASS"]);
     }
 }

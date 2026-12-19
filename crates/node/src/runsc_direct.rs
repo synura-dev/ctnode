@@ -871,6 +871,7 @@ mod tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         }
     }
 

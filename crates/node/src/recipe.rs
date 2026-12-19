@@ -158,6 +158,9 @@ pub struct NodeRecipe {
     /// Runtime-only: extra env vars `(key, value)` registered by extensions.
     #[serde(skip)]
     pub ext_env: Vec<(String, String)>,
+    /// Runtime-only: override secret store directory (defaults to `<paths.data>/secrets`).
+    #[serde(skip)]
+    pub secrets_dir: Option<PathBuf>,
 }
 
 impl Default for NodeRecipe {
@@ -194,6 +197,7 @@ impl Default for NodeRecipe {
             host_state_dir: None,
             ext_ro_mounts: vec![],
             ext_env: vec![],
+            secrets_dir: None,
         }
     }
 }

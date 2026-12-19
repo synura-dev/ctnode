@@ -822,6 +822,7 @@ mod tests {
             io_weight: None,
             nice: None,
             gui: None,
+            secrets: vec![],
         }
     }
     async fn mk(be: &Arc<LimBe>, key: &str) -> Result<RpcOk, LocalErr> {

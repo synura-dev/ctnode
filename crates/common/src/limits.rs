@@ -412,6 +412,9 @@ pub struct SandboxSpec {
     /// Optional opt-in desktop GUI capability (refused on gVisor).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gui: Option<GuiSpec>,
+    /// Secret names resolved from the node secret store and mounted read-only at `/run/secrets/<NAME>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
 }
 
 impl SandboxSpec {
@@ -618,6 +621,7 @@ mod tests {
             io_weight: Some(500),
             nice: Some(5),
             gui: None,
+            secrets: vec![],
         };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<SandboxSpec>(&j).unwrap(), s);

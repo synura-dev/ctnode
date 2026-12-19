@@ -365,7 +365,7 @@ pub fn tenant_runtime(r: &NodeRecipe) -> Option<String> {
     select_runtime(r).ok().and_then(|s| s.oci)
 }
 
-fn ro_bind(dest: &str, src: &str) -> Value {
+pub(crate) fn ro_bind(dest: &str, src: &str) -> Value {
     json!({"destination": dest, "source": src, "type": "bind", "options": ["ro", "nosuid", "nodev"]})
 }
 
