@@ -198,6 +198,18 @@ impl LocalPodman {
         }
     }
 
+    /// Same as `scoped(owner)` (preserving all guards: gate, quota, work, staging, local_use, busy, gv, direct_egress)
+    /// with a replaced `NodeRecipe` (e.g. pinned to one verified extension runtime).
+    pub(crate) fn scoped_with_recipe(
+        &self,
+        owner: crate::front::Owner,
+        recipe: NodeRecipe,
+    ) -> LocalPodman {
+        let mut lp = self.scoped(owner);
+        lp.recipe = recipe;
+        lp
+    }
+
     /// Registers the local-sandbox counter once (first one wins).
     pub(crate) fn set_local_use(&self, sa: Arc<crate::standalone::Standalone>) {
         let _ = self.local_use.set(sa);

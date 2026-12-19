@@ -5,9 +5,20 @@ use ctcommon::limits::SandboxSpec;
 use ctcommon::runtime::{
     ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState,
 };
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
+
+/// Reserved runtime names that extension runtimes may never override.
+pub const RESERVED_RUNTIME_NAMES: &[&str] = &[
+    "podman",
+    "gvisor",
+    "ct-runsc",
+    "runsc-direct",
+    "crun",
+    "runc",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DriverKind {
@@ -192,6 +203,7 @@ impl SandboxDriver for PodmanDriver {
 pub struct DriverRegistry {
     default: Arc<dyn SandboxDriver>,
     fast_lane: Option<Arc<dyn SandboxDriver>>,
+    extensions: BTreeMap<String, Arc<dyn SandboxDriver>>,
 }
 
 impl DriverRegistry {
@@ -199,6 +211,7 @@ impl DriverRegistry {
         Self {
             default,
             fast_lane: None,
+            extensions: BTreeMap::new(),
         }
     }
 
@@ -207,8 +220,32 @@ impl DriverRegistry {
         self
     }
 
+    /// Register an extension runtime driver in parallel without ever overriding default or fast-lane drivers.
+    pub fn register_extension(
+        &mut self,
+        name: impl Into<String>,
+        driver: Arc<dyn SandboxDriver>,
+    ) -> RtResult<()> {
+        let name = name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(RtError::Rejected("extension runtime name is empty".into()));
+        }
+        if RESERVED_RUNTIME_NAMES.contains(&trimmed) {
+            return Err(RtError::Rejected(format!(
+                "extension runtime cannot override reserved name: {trimmed}"
+            )));
+        }
+        self.extensions.insert(trimmed.to_string(), driver);
+        Ok(())
+    }
+
     pub fn default_driver(&self) -> Arc<dyn SandboxDriver> {
         self.default.clone()
+    }
+
+    pub fn extension_names(&self) -> Vec<&str> {
+        self.extensions.keys().map(String::as_str).collect()
     }
 
     /// Fail-closed: requesting `RunscDirect` when no fast-lane driver is registered returns `Err`,
@@ -220,6 +257,30 @@ impl DriverRegistry {
                 .fast_lane
                 .clone()
                 .ok_or_else(|| RtError::Rejected("unsupported driver: runsc-direct".into())),
+        }
+    }
+
+    /// Resolve a runtime by explicit name. Fail-closed: unknown/unavailable names return `Err`,
+    /// never falling back to `runc`, `crun`, or the default runtime.
+    pub fn for_name(&self, name: &str) -> RtResult<Arc<dyn SandboxDriver>> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(RtError::Rejected("runtime name is empty".into()));
+        }
+        match name {
+            "podman" => Ok(self.default.clone()),
+            "gvisor" | "ct-runsc" => {
+                if !self.default.isolated_ready() {
+                    return Err(RtError::Rejected("runtime unavailable: gvisor".into()));
+                }
+                Ok(self.default.clone())
+            }
+            "runsc-direct" => self.for_kind(DriverKind::RunscDirect),
+            other => self
+                .extensions
+                .get(other)
+                .cloned()
+                .ok_or_else(|| RtError::Rejected(format!("unsupported runtime: {other}"))),
         }
     }
 }
@@ -350,5 +411,123 @@ mod tests {
         assert_eq!(d.kind(), DriverKind::RunscDirect);
         assert_eq!(d.name(), "runsc-direct");
         assert!(d.supports_fast_lane());
+    }
+
+    #[test]
+    fn registry_extension_does_not_override_default_and_unknown_fails_closed() {
+        let podman: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::Podman,
+            name: "podman",
+            fast: false,
+        });
+        let kvm: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::Podman,
+            name: "kvm",
+            fast: false,
+        });
+        let mut reg = DriverRegistry::new(podman);
+        reg.register_extension("kvm", kvm.clone())
+            .expect("register kvm extension");
+
+        assert_eq!(reg.extension_names(), vec!["kvm"]);
+        assert_eq!(reg.default_driver().name(), "podman");
+        assert_eq!(reg.for_name("gvisor").unwrap().name(), "podman");
+        assert_eq!(reg.for_name(" gvisor ").unwrap().name(), "podman");
+        assert_eq!(reg.for_name("ct-runsc").unwrap().name(), "podman");
+        assert_eq!(reg.for_name("kvm").unwrap().name(), "kvm");
+        assert_eq!(reg.for_name(" kvm ").unwrap().name(), "kvm");
+
+        // Extension must not overwrite reserved default/fast-lane/unsafe names
+        for reserved in RESERVED_RUNTIME_NAMES {
+            let err = reg
+                .register_extension(*reserved, kvm.clone())
+                .expect_err("reserved name must be rejected");
+            assert!(matches!(err, RtError::Rejected(ref m) if m.contains("reserved")));
+        }
+
+        // Empty/whitespace name must fail closed
+        assert!(matches!(
+            reg.for_name("   ").err().unwrap(),
+            RtError::Rejected(ref m) if m.contains("empty")
+        ));
+
+        // Unknown runtime must fail closed (never fall back to runc/podman/gvisor)
+        let err = reg
+            .for_name("missing-runtime")
+            .err()
+            .expect("unknown runtime must fail closed");
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("unsupported runtime")));
+    }
+
+    #[test]
+    fn registry_gvisor_fails_closed_when_not_isolated_ready() {
+        struct UnisolatedDriver;
+        #[async_trait::async_trait]
+        impl Runtime for UnisolatedDriver {
+            fn isolated_ready(&self) -> bool {
+                false
+            }
+            async fn create(&self, _spec: &SandboxSpec) -> RtResult<String> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn start(&self, _id: &str) -> RtResult<()> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn stop(&self, _id: &str, _timeout_secs: u64) -> RtResult<()> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn restart(&self, _id: &str) -> RtResult<()> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn remove(&self, _id: &str, _purge_work: bool) -> RtResult<()> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn find(&self, _key: &str) -> RtResult<Option<String>> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn list(&self) -> RtResult<Vec<SandboxState>> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn inspect(&self, _id: &str) -> RtResult<SandboxInfo> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn logs(&self, _id: &str, _tail: u32) -> RtResult<Vec<u8>> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn stats(&self, _id: &str) -> RtResult<serde_json::Value> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn disk_used(&self, _id: &str) -> RtResult<Option<u64>> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn exec(&self, _id: &str, _req: ExecReq) -> RtResult<ExecOut> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn archive_put(&self, _id: &str, _dir: &str, _tar: Vec<u8>) -> RtResult<()> {
+                Err(RtError::Other("stub".into()))
+            }
+            async fn capacity(&self) -> RtResult<NodeCapacity> {
+                Err(RtError::Other("stub".into()))
+            }
+        }
+        impl SandboxDriver for UnisolatedDriver {
+            fn kind(&self) -> DriverKind {
+                DriverKind::Podman
+            }
+            fn name(&self) -> &'static str {
+                "podman"
+            }
+        }
+        let reg = DriverRegistry::new(Arc::new(UnisolatedDriver));
+        let err = reg
+            .for_name("gvisor")
+            .err()
+            .expect("gvisor must fail closed when isolated_ready is false");
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("gvisor")));
+        let err = reg
+            .for_name("ct-runsc")
+            .err()
+            .expect("ct-runsc must fail closed when isolated_ready is false");
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("gvisor")));
     }
 }
