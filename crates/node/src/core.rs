@@ -138,7 +138,8 @@ impl NodeCore {
             ext_recipe.ext_runtimes = vec![rt.clone()];
             ext_recipe.runtime_prefs = vec![rt.name.clone()];
             ext_recipe.allow_unsafe_crun = false;
-            let ext_lp = Arc::new(LocalPodman::new(cfg.sock.clone(), ext_recipe).scoped(owner));
+            // Inherit all guards (egress gate, quota state, work meter, staging, local_use, busy, gv, direct_egress).
+            let ext_lp = Arc::new(lp.scoped_with_recipe(owner, ext_recipe));
             let ext_driver: Arc<dyn crate::driver::SandboxDriver> =
                 Arc::new(crate::driver::PodmanDriver::new(ext_lp));
             if let Err(e) = reg.register_extension(rt.name.clone(), ext_driver) {
@@ -224,20 +225,24 @@ impl NodeCore {
         let Some(name) = requested else {
             return Ok(self.active_runtime_for(owner));
         };
+        let trimmed = name.trim();
+        if matches!(trimmed, "gvisor" | crate::gvisor::RUNTIME_NAME) {
+            self.select_registered_runtime(Some(trimmed))?;
+        }
         let reg = self.driver_registry(owner)?;
-        reg.for_name(name)
+        reg.for_name(trimmed)
             .map(|d| d as Arc<dyn ctcommon::runtime::Runtime + Send + Sync>)
-            .map_err(|_| {
-            if let Some((_, code)) = self.runtimes.rejected().iter().find(|(n, _)| n == name) {
-                ctcommon::RtError::Rejected(format!(
-                    "runtime unavailable: {name} (rejected: {code})"
-                ))
-            } else {
-                ctcommon::RtError::Rejected(format!(
-                    "runtime unavailable: {name} (not registered)"
-                ))
-            }
-        })
+            .map_err(|orig| {
+                if let Some((_, code)) =
+                    self.runtimes.rejected().iter().find(|(n, _)| n == trimmed)
+                {
+                    ctcommon::RtError::Rejected(format!(
+                        "runtime unavailable: {trimmed} (rejected: {code})"
+                    ))
+                } else {
+                    orig
+                }
+            })
     }
 
     #[cfg(test)]
@@ -1482,6 +1487,14 @@ HELPER_ON = "1"
             matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("gvisor")),
             "{err}"
         );
+        let err = core
+            .runtime_for(crate::front::Owner::Server, Some("gvisor"))
+            .err()
+            .expect("explicit gvisor when not ready must fail closed");
+        assert!(
+            matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("gvisor")),
+            "{err}"
+        );
 
         // Once gvisor is ready, default is gvisor (ct-runsc), never overridden by registered ct-kvm.
         let mut ready_recipe = core.cfg.recipe.clone();
@@ -1493,14 +1506,27 @@ HELPER_ON = "1"
             default_rt.oci.as_deref(),
             Some(crate::gvisor::RUNTIME_NAME)
         );
+        assert!(core
+            .runtime_for(crate::front::Owner::Server, Some("gvisor"))
+            .is_ok());
 
         // Extension runtime is registered in parallel and only selected when explicitly requested.
         let reg = core.driver_registry(crate::front::Owner::Server).unwrap();
         assert_eq!(reg.extension_names(), vec!["ct-kvm"]);
         assert_eq!(reg.default_driver().name(), "podman");
-        assert!(core.runtime_for(crate::front::Owner::Server, Some("ct-kvm")).is_ok());
+        assert!(core
+            .runtime_for(crate::front::Owner::Server, Some("ct-kvm"))
+            .is_ok());
 
-        // Unknown runtime fails closed with clear message.
+        // Extension driver must inherit direct_egress guard state from core.lp.
+        core.lp.set_direct_egress(true);
+        let ext_lp = core
+            .lp
+            .scoped_with_recipe(crate::front::Owner::Server, core.cfg.recipe.clone());
+        assert!(ext_lp.effective_recipe().direct_egress_ready);
+        assert!(ext_lp.effective_recipe().gvisor_ready);
+
+        // Unknown runtime fails closed with clear message (preserving DriverRegistry error).
         let err = core
             .select_registered_runtime(Some("no-such-rt"))
             .expect_err("unknown runtime must fail closed");
@@ -1513,7 +1539,7 @@ HELPER_ON = "1"
             .err()
             .expect("unknown driver runtime must fail closed");
         assert!(
-            matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("not registered")),
+            matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("unsupported runtime")),
             "{err}"
         );
 
