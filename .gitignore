@@ -5,5 +5,6 @@ target/
 logs/
 schema/*.new
 
-# Private local extensions (never push to public ctnode core)
-private-exts/
+# Local/private extensions (never push to public ctnode core)
+exts/*
+!exts/ext-example/

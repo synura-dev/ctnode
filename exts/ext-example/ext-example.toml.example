@@ -1,0 +1,17 @@
+# ctnode ext v1 manifest example
+# Sign both the binary and this manifest with minisign before loading via `ctnode --ext-dir <dir>`:
+#   minisign -Sm /path/to/ctnode-ext-example -s ~/.minisign/ctnode-ext.key
+#   minisign -Sm ext-example.toml -s ~/.minisign/ctnode-ext.key
+
+name = "example"
+api = 1
+binary = "/path/to/ctnode-ext-example"
+sig = "/path/to/ctnode-ext-example.minisig"
+pubkey = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+startup_timeout_ms = 2000
+
+[limits]
+mem_mb = 64
+cpu_secs = 15
+max_body_bytes = 1048576
+timeout_ms = 5000
