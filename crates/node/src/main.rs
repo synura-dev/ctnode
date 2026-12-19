@@ -801,6 +801,8 @@ async fn amain() -> Result<()> {
             println!("{}", ctnode::gvisor::probe::verdict(&res));
             let hard = doctor_hard_cap(&recipe.disk_quota).await;
             print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
+            let kvm = ctnode::kvm::probe_system();
+            println!("{}", kvm.doctor_line());
             // Extensions skipped at load (unsigned/untrusted/bad signature/mount outside ext-dir) must be visible to the owner.
             if let Some(dir) = &run.ext_dir {
                 match ctnode::ext_host::ExtensionRegistry::load_dir(dir, &run.ext_trusted_keys) {

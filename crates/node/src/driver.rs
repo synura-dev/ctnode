@@ -48,8 +48,41 @@ impl FromStr for DriverKind {
     }
 }
 
+/// Distinguishes OCI container runtimes (`gvisor`, `crun-krun`, `kata`) from VM runtimes
+/// running custom images, kernels, or OSes (`qemu`, `firecracker`, `cloud-hypervisor` via ext v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuntimeKind {
+    #[default]
+    Oci,
+    Vm,
+}
+
+impl fmt::Display for RuntimeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RuntimeKind::Oci => f.write_str("oci"),
+            RuntimeKind::Vm => f.write_str("vm"),
+        }
+    }
+}
+
+impl FromStr for RuntimeKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "oci" => Ok(RuntimeKind::Oci),
+            "vm" => Ok(RuntimeKind::Vm),
+            other => Err(format!("unknown runtime kind: {other}")),
+        }
+    }
+}
+
 pub trait SandboxDriver: Runtime + Send + Sync {
     fn kind(&self) -> DriverKind;
+    fn runtime_kind(&self) -> RuntimeKind {
+        RuntimeKind::Oci
+    }
     fn name(&self) -> &'static str;
     fn supports_fast_lane(&self) -> bool {
         false
@@ -203,7 +236,7 @@ impl SandboxDriver for PodmanDriver {
 pub struct DriverRegistry {
     default: Arc<dyn SandboxDriver>,
     fast_lane: Option<Arc<dyn SandboxDriver>>,
-    extensions: BTreeMap<String, Arc<dyn SandboxDriver>>,
+    extensions: BTreeMap<String, (Arc<dyn SandboxDriver>, RuntimeKind)>,
 }
 
 impl DriverRegistry {
@@ -226,6 +259,17 @@ impl DriverRegistry {
         name: impl Into<String>,
         driver: Arc<dyn SandboxDriver>,
     ) -> RtResult<()> {
+        let kind = driver.runtime_kind();
+        self.register_extension_with_kind(name, kind, driver)
+    }
+
+    /// Register an extension runtime driver with an explicit [`RuntimeKind`] (`Oci` or `Vm`).
+    pub fn register_extension_with_kind(
+        &mut self,
+        name: impl Into<String>,
+        kind: RuntimeKind,
+        driver: Arc<dyn SandboxDriver>,
+    ) -> RtResult<()> {
         let name = name.into();
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -236,7 +280,7 @@ impl DriverRegistry {
                 "extension runtime cannot override reserved name: {trimmed}"
             )));
         }
-        self.extensions.insert(trimmed.to_string(), driver);
+        self.extensions.insert(trimmed.to_string(), (driver, kind));
         Ok(())
     }
 
@@ -246,6 +290,24 @@ impl DriverRegistry {
 
     pub fn extension_names(&self) -> Vec<&str> {
         self.extensions.keys().map(String::as_str).collect()
+    }
+
+    /// Extension runtime names matching the requested [`RuntimeKind`].
+    pub fn extensions_of_kind(&self, kind: RuntimeKind) -> Vec<&str> {
+        self.extensions
+            .iter()
+            .filter_map(|(name, (_, k))| (*k == kind).then_some(name.as_str()))
+            .collect()
+    }
+
+    /// Returns the [`RuntimeKind`] (`Oci` or `Vm`) of a known runtime name.
+    pub fn runtime_kind_of(&self, name: &str) -> Option<RuntimeKind> {
+        let name = name.trim();
+        match name {
+            "podman" | "gvisor" | "ct-runsc" => Some(self.default.runtime_kind()),
+            "runsc-direct" => self.fast_lane.as_ref().map(|d| d.runtime_kind()),
+            other => self.extensions.get(other).map(|(_, kind)| *kind),
+        }
     }
 
     /// Fail-closed: requesting `RunscDirect` when no fast-lane driver is registered returns `Err`,
@@ -279,7 +341,7 @@ impl DriverRegistry {
             other => self
                 .extensions
                 .get(other)
-                .cloned()
+                .map(|(d, _)| d.clone())
                 .ok_or_else(|| RtError::Rejected(format!("unsupported runtime: {other}"))),
         }
     }
@@ -529,5 +591,43 @@ mod tests {
             .err()
             .expect("ct-runsc must fail closed when isolated_ready is false");
         assert!(matches!(err, RtError::Rejected(ref m) if m.contains("gvisor")));
+    }
+
+    #[test]
+    fn runtime_kind_parse_display_and_registry_tracking() {
+        assert_eq!(RuntimeKind::default(), RuntimeKind::Oci);
+        assert_eq!(RuntimeKind::Oci.to_string(), "oci");
+        assert_eq!(RuntimeKind::Vm.to_string(), "vm");
+        assert_eq!("oci".parse::<RuntimeKind>(), Ok(RuntimeKind::Oci));
+        assert_eq!("vm".parse::<RuntimeKind>(), Ok(RuntimeKind::Vm));
+        assert!("wasm".parse::<RuntimeKind>().is_err());
+
+        let podman: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::Podman,
+            name: "podman",
+            fast: false,
+        });
+        let kata: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::Podman,
+            name: "kata",
+            fast: false,
+        });
+        let fc: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::Podman,
+            name: "firecracker",
+            fast: false,
+        });
+        let mut reg = DriverRegistry::new(podman);
+        reg.register_extension_with_kind("kata", RuntimeKind::Oci, kata)
+            .unwrap();
+        reg.register_extension_with_kind("firecracker", RuntimeKind::Vm, fc)
+            .unwrap();
+
+        assert_eq!(reg.runtime_kind_of("gvisor"), Some(RuntimeKind::Oci));
+        assert_eq!(reg.runtime_kind_of("kata"), Some(RuntimeKind::Oci));
+        assert_eq!(reg.runtime_kind_of("firecracker"), Some(RuntimeKind::Vm));
+        assert_eq!(reg.runtime_kind_of("missing"), None);
+        assert_eq!(reg.extensions_of_kind(RuntimeKind::Oci), vec!["kata"]);
+        assert_eq!(reg.extensions_of_kind(RuntimeKind::Vm), vec!["firecracker"]);
     }
 }
