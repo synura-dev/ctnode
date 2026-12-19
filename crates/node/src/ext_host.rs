@@ -1605,12 +1605,27 @@ pubkey = "{WRONG_PK}"
             std::fs::set_permissions(p, perm).unwrap();
         };
 
-        // Invalid extension name is rejected.
+        // Invalid extension names are rejected.
+        for bad in ["", "a/b", "..", "-x", "../evil"] {
+            assert!(
+                resolve_cli_extension(
+                    bad,
+                    Some(&fake_exe),
+                    Some(&ext_dir),
+                    Some(path_dir.as_os_str()),
+                )
+                .is_none(),
+                "expected None for {bad:?}"
+            );
+        }
+
+        // Empty PATH segment (`::`) is skipped and still resolves valid entries.
+        let path_with_empty = std::ffi::OsString::from(format!("::{}", path_dir.display()));
         assert!(resolve_cli_extension(
-            "../evil",
+            "app",
             Some(&fake_exe),
             Some(&ext_dir),
-            Some(path_dir.as_os_str()),
+            Some(path_with_empty.as_os_str()),
         )
         .is_none());
 
@@ -1721,6 +1736,9 @@ pub fn resolve_cli_extension(
     }
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
             let candidate = dir.join(&bin_name);
             if is_executable_file(&candidate) {
                 return Some(candidate);
