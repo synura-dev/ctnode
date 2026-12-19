@@ -393,6 +393,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctnode-ext-desktop-gui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
