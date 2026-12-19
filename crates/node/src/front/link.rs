@@ -32,11 +32,12 @@ impl Frontend for Link {
         let rt = c.active_runtime();
         let live_cap = LiveCapacity::new(c.gv_changed.clone());
         let cap_stop = stop.child_token();
+        let cap_stop_task = cap_stop.clone();
         let cap_task = tokio::spawn(watch_capacity(
             rt.clone(),
             live_cap,
             CAPACITY_REFRESH_INTERVAL,
-            cap_stop,
+            cap_stop_task,
         ));
         let fut = run_loop_with(
             c.cfg.creds.clone(),
@@ -48,7 +49,7 @@ impl Frontend for Link {
             c.cfg.dial.clone(),
         );
         tokio::select! { _ = fut => {}, _ = stop.cancelled() => {} }
-        cap_task.abort();
+        cap_stop.cancel();
         let _ = cap_task.await;
         Ok(())
     }

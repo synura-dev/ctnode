@@ -185,6 +185,11 @@ pub trait Hooks: Send + Sync {
 pub struct NoHooks;
 impl Hooks for NoHooks {}
 
+/// Minimum disk delta required before `LiveCapacity::update` triggers a reconnect.
+/// When hard disk quotas are unavailable (`quota_ready=false`), advertised disk tracks free host
+/// space which fluctuates continuously; ignoring deltas below 256 MiB avoids reconnect churn.
+pub const DISK_CHANGE_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Tracks the last advertised `NodeCapacity` and notifies waiters when schedulable capacity changes
 /// (used so `--mode link` re-advertises headroom cleanly after local `cli`/`mcp` creates or removes).
 #[derive(Clone)]
@@ -208,20 +213,22 @@ impl LiveCapacity {
         *self.last.lock().unwrap() = Some(cap);
     }
 
-    /// Update the live capacity snapshot. Returns `true` and notifies waiters only when
-    /// `cpus`, `memory_bytes`, or `disk_bytes` changed (ignoring volatile `ram_used_pct` jitter).
+    /// Update the live capacity snapshot. Returns `true` and notifies active waiters only when
+    /// `cpus`, `memory_bytes` changed or `disk_bytes` shifted by at least
+    /// `DISK_CHANGE_THRESHOLD_BYTES` (ignoring volatile `ram_used_pct` and small free-disk jitter).
+    /// Uses `notify_waiters()` so updates during an active reconnect never leave a stale permit.
     pub fn update(&self, cap: NodeCapacity) -> bool {
         let mut g = self.last.lock().unwrap();
         let changed = match g.as_ref() {
             None => true,
             Some(prev) => !capacity_eq(prev, &cap),
         };
-        *g = Some(cap);
-        drop(g);
         if changed {
+            *g = Some(cap);
+            drop(g);
             self.version
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
-            self.changed.notify_one();
+            self.changed.notify_waiters();
         }
         changed
     }
@@ -239,11 +246,12 @@ impl LiveCapacity {
     }
 }
 
-/// Compare schedulable capacity fields, ignoring volatile `ram_used_pct` jitter.
+/// Compare schedulable capacity fields, ignoring volatile `ram_used_pct` jitter and small
+/// free-disk fluctuations (< `DISK_CHANGE_THRESHOLD_BYTES`).
 pub fn capacity_eq(a: &NodeCapacity, b: &NodeCapacity) -> bool {
     a.cpus.to_bits() == b.cpus.to_bits()
         && a.memory_bytes == b.memory_bytes
-        && a.disk_bytes == b.disk_bytes
+        && a.disk_bytes.abs_diff(b.disk_bytes) < DISK_CHANGE_THRESHOLD_BYTES
 }
 
 /// Periodically polls `rt.capacity()` and notifies `live` whenever schedulable capacity shifts.
@@ -717,10 +725,10 @@ impl Hooks for NodeHooks {
                     spec.egress == EgressPolicy::ProxyAllowlist,
                 );
                 if spec.key.starts_with("l-") {
-                    self.gv_changed.notify_one();
+                    self.gv_changed.notify_waiters();
                 }
             }
-            (RpcOp::Remove { .. }, Ok(_)) => {
+            (RpcOp::Remove { id, .. }, Ok(_)) => {
                 let listed = match &self.rt {
                     Some(rt) => rt.list().await,
                     None => self.lp.list().await,
@@ -728,15 +736,12 @@ impl Hooks for NodeHooks {
                 match listed {
                     Ok(l) => {
                         let live: Vec<_> = l.iter().map(|s| s.key.clone()).collect();
-                        let mut local_removed = false;
                         for k in self.limits.snapshot().keys().filter(|k| !live.contains(k)) {
-                            if k.starts_with("l-") {
-                                local_removed = true;
-                            }
                             self.limits.remove(k);
                         }
-                        if local_removed {
-                            self.gv_changed.notify_one();
+                        // Only notify on local removals (do not diff shared `limits` against a server-scoped list).
+                        if id.starts_with("l-") {
+                            self.gv_changed.notify_waiters();
                         }
                     }
                     Err(e) => tracing::warn!("limits cleanup after remove: {e}"),
@@ -1727,11 +1732,14 @@ mod tests {
             stop.clone(),
         ));
 
-        // Wait for initial seed, then change capacity
+        // Wait for initial seed, then register waiter before changing capacity
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(live.version(), 0);
+        let wait_cap = notify.notified();
+        tokio::pin!(wait_cap);
+        wait_cap.as_mut().enable();
         mem.store(6_000, Ordering::Relaxed);
-        tokio::time::timeout(Duration::from_secs(1), notify.notified())
+        tokio::time::timeout(Duration::from_secs(1), wait_cap)
             .await
             .expect("watch_capacity must notify on capacity drop");
         assert_eq!(live.version(), 1);
@@ -1739,7 +1747,7 @@ mod tests {
         stop.cancel();
         let _ = task.await;
 
-        // NodeHooks::after notifies on local (l-*) create/remove, not server create
+        // NodeHooks::after notifies on local (l-*) create/remove, not server create/remove
         let d = tempfile::tempdir().unwrap();
         let gv_changed = Arc::new(Notify::new());
         let hooks = NodeHooks {
@@ -1774,6 +1782,9 @@ mod tests {
             gui: None,
             secrets: vec![],
         };
+        let wait_srv = gv_changed.notified();
+        tokio::pin!(wait_srv);
+        wait_srv.as_mut().enable();
         hooks
             .after(
                 &RpcOp::Create {
@@ -1784,11 +1795,14 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), gv_changed.notified())
+            tokio::time::timeout(Duration::from_millis(30), wait_srv)
                 .await
                 .is_err(),
             "server create must not trigger local capacity reconnect"
         );
+        let wait_local_create = gv_changed.notified();
+        tokio::pin!(wait_local_create);
+        wait_local_create.as_mut().enable();
         hooks
             .after(
                 &RpcOp::Create {
@@ -1798,20 +1812,46 @@ mod tests {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), gv_changed.notified())
+        tokio::time::timeout(Duration::from_secs(1), wait_local_create)
             .await
             .expect("local create must notify gv_changed");
+
+        // Server remove when shared `limits` holds `l-one` and server-scoped `rt.list()` is empty
+        // must NOT trigger a false-positive local capacity reconnect.
+        let wait_srv_rm = gv_changed.notified();
+        tokio::pin!(wait_srv_rm);
+        wait_srv_rm.as_mut().enable();
         hooks
             .after(
                 &RpcOp::Remove {
-                    id: "c2".into(),
+                    id: "srv-c1".into(),
                     purge_work: false,
                 },
                 Ok(RpcOk::Unit {}),
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), gv_changed.notified())
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), wait_srv_rm)
+                .await
+                .is_err(),
+            "server remove must not trigger false-positive local capacity reconnect"
+        );
+
+        let wait_local_rm = gv_changed.notified();
+        tokio::pin!(wait_local_rm);
+        wait_local_rm.as_mut().enable();
+        hooks
+            .after(
+                &RpcOp::Remove {
+                    id: "l-one".into(),
+                    purge_work: false,
+                },
+                Ok(RpcOk::Unit {}),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), wait_local_rm)
             .await
             .expect("local remove must notify gv_changed");
     }

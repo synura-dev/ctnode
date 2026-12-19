@@ -182,13 +182,30 @@ mod tests {
         assert!(!live.update(jitter));
         assert_eq!(live.version(), 0);
 
+        // small free-disk fluctuation (< 256 MiB) does not bump version
+        let small_disk = ctcommon::NodeCapacity {
+            disk_bytes: base.disk_bytes - 10 * 1024 * 1024,
+            ..base.clone()
+        };
+        assert!(!live.update(small_disk));
+        assert_eq!(live.version(), 0);
+
+        // large disk drop (>= 256 MiB) triggers live update
+        let big_disk = ctcommon::NodeCapacity {
+            disk_bytes: base.disk_bytes - crate::agent::DISK_CHANGE_THRESHOLD_BYTES,
+            ..base.clone()
+        };
+        assert!(live.update(big_disk.clone()));
+        assert_eq!(live.version(), 1);
+        assert_eq!(live.current(), Some(big_disk.clone()));
+
         // reducing memory (e.g., local cli/mcp create) triggers live update
         let reduced = ctcommon::NodeCapacity {
             memory_bytes: 6 * 1024 * 1024 * 1024,
-            ..base
+            ..big_disk
         };
         assert!(live.update(reduced.clone()));
-        assert_eq!(live.version(), 1);
+        assert_eq!(live.version(), 2);
         assert_eq!(live.current(), Some(reduced));
     }
 }
