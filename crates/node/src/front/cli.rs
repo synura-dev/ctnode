@@ -69,10 +69,11 @@ pub(crate) enum LocalErr {
 pub(crate) async fn run_local(be: Arc<dyn Backend>, op: RpcOp) -> Result<RpcOk, LocalErr> {
     let mut op = localize(op).map_err(LocalErr::Rt)?;
     let is_create = matches!(op, RpcOp::Create { .. });
-    // an unreadable config blocks Create only (fail closed); List/Remove/Stop keep working
+    let is_update = matches!(op, RpcOp::Update { .. });
+    // an unreadable config blocks Create/Update (fail closed); List/Remove/Stop keep working
     let sa = match be.standalone() {
         Ok(s) => s,
-        Err(e) if is_create => {
+        Err(e) if is_create || is_update => {
             return Err(LocalErr::Rt(RtError::Rejected(format!(
                 "standalone config: {e}"
             ))))
@@ -85,6 +86,23 @@ pub(crate) async fn run_local(be: Arc<dyn Backend>, op: RpcOp) -> Result<RpcOk, 
     if let (Some(sa), RpcOp::Create { spec }) = (&sa, &mut op) {
         spec.image = sa.check_image(&spec.image).map_err(LocalErr::Rt)?;
         sa.check_caps(spec).map_err(LocalErr::Rt)?;
+    }
+    if let (Some(sa), RpcOp::Update { patch, .. }) = (&sa, &op) {
+        if let Some(c) = patch.cpus {
+            if !(c.is_finite() && c > 0.0 && c <= sa.cfg().max_cpus) {
+                return Err(LocalErr::Rt(RtError::Rejected(
+                    "cpus out of standalone cap".into(),
+                )));
+            }
+        }
+        if let Some(m) = patch.memory_bytes {
+            let max_m = sa.cfg().max_memory_bytes.max(crate::standalone::MIN_MEM);
+            if !(crate::standalone::MIN_MEM..=max_m).contains(&m) {
+                return Err(LocalErr::Rt(RtError::Rejected(
+                    "memory_bytes out of standalone cap".into(),
+                )));
+            }
+        }
     }
     be.ensure(&op).await.map_err(LocalErr::NotReady)?;
     let rt = be.rt(Owner::Local);

@@ -975,11 +975,17 @@ impl Runtime for LocalPodman {
             return Err(RtError::Rejected("empty resource update".into()));
         }
         patch.validate().map_err(RtError::Rejected)?;
-        let (id, _) = self.managed(id).await?;
+        let (id, v) = self.managed(id).await?;
+        if !self.runtime_ok(&v) {
+            return Err(RtError::Rejected("runtime_mismatch".into()));
+        }
         let mut body = serde_json::Map::new();
         let mut cpu = serde_json::Map::new();
         if let Some(c) = patch.cpus {
-            cpu.insert("quota".into(), json!((c * 100_000.0).round() as i64));
+            cpu.insert(
+                "quota".into(),
+                json!((c * 100_000.0).round().max(1.0) as i64),
+            );
             cpu.insert("period".into(), json!(100_000));
         }
         if let Some(w) = patch.cpu_weight {
@@ -992,7 +998,7 @@ impl Runtime for LocalPodman {
             body.insert("cpu".into(), Value::Object(cpu));
         }
         if let Some(m) = patch.memory_bytes {
-            body.insert("memory".into(), json!({"limit": m}));
+            body.insert("memory".into(), json!({"limit": m, "swap": m}));
         }
         if let Some(w) = patch.io_weight {
             body.insert("blockIO".into(), json!({"weight": w}));

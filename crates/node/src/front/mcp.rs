@@ -740,6 +740,24 @@ impl NodeTools {
         if let Err(e) = patch.validate() {
             return Ok(text(false, e));
         }
+        let (mc, mm) = self
+            .be
+            .as_ref()
+            .and_then(|b| b.standalone().ok().flatten())
+            .map_or((MAX_CPUS, MAX_MEM), |s| {
+                (s.cfg().max_cpus, s.cfg().max_memory_bytes)
+            });
+        if patch.cpus.is_some_and(|c| c > mc)
+            || patch
+                .memory_bytes
+                .is_some_and(|m| !(MIN_MEM..=mm.max(MIN_MEM)).contains(&m))
+        {
+            return Ok(text(false, "cpus/memory out of range".into()));
+        }
+        let _p = match self.busy() {
+            Ok(p) => p,
+            Err(r) => return Ok(r),
+        };
         let id = match self.id_of(&a.name).await {
             Ok(i) => i,
             Err(m) => return Ok(text(false, m)),

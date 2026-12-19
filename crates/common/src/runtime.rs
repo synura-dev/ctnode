@@ -249,4 +249,50 @@ mod tests {
     fn rterror_notfound_display() {
         assert_eq!(RtError::NotFound.to_string(), "container not found");
     }
+
+    #[test]
+    fn resource_update_validate_cases() {
+        assert!(ResourceUpdate::default().is_empty());
+        let ok = ResourceUpdate {
+            cpus: Some(1.0),
+            cpuset_cpus: Some("0-1,3".into()),
+            cpu_weight: Some(100),
+            io_weight: Some(500),
+            memory_bytes: Some(64 << 20),
+        };
+        assert!(!ok.is_empty());
+        assert!(ok.validate().is_ok());
+        for bad in [
+            ResourceUpdate {
+                cpus: Some(0.0),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                cpus: Some(f64::NAN),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                cpuset_cpus: Some("5-2".into()),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                cpu_weight: Some(0),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                cpu_weight: Some(10001),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                io_weight: Some(0),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                memory_bytes: Some(0),
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+    }
 }

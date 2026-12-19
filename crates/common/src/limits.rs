@@ -246,16 +246,31 @@ pub fn seed_default() -> PlanLimits {
     }
 }
 
-/// Validate `cpuset_cpus`: non-empty and only `[0-9,-]`.
+/// Validate `cpuset_cpus`: non-empty, <= 128 chars, comma-separated `a` or `a-b` (`a <= b`).
 pub fn validate_cpuset_cpus(s: &str) -> Result<(), String> {
-    if s.is_empty()
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b',' || b == b'-')
-    {
+    if s.is_empty() || s.len() > 128 {
         return Err(format!(
-            "invalid cpuset_cpus {s:?}: must be non-empty [0-9,-]"
+            "invalid cpuset_cpus {s:?}: must be 1..=128 chars of [0-9,-]"
         ));
+    }
+    let parse_cpu = |p: &str| -> Option<u32> {
+        (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse::<u32>().ok())
+            .flatten()
+    };
+    for part in s.split(',') {
+        let ok = match part.split_once('-') {
+            Some((a, b)) => match (parse_cpu(a), parse_cpu(b)) {
+                (Some(lo), Some(hi)) => lo <= hi,
+                _ => false,
+            },
+            None => parse_cpu(part).is_some(),
+        };
+        if !ok {
+            return Err(format!(
+                "invalid cpuset_cpus {s:?}: expected comma-separated CPU ids or ranges a-b (a <= b)"
+            ));
+        }
     }
     Ok(())
 }
@@ -520,9 +535,14 @@ mod tests {
     fn extra_resource_validators() {
         assert!(validate_cpuset_cpus("0").is_ok());
         assert!(validate_cpuset_cpus("0-3,5,7-8").is_ok());
-        for bad in ["", "0 1", "a", "0:1", "0;1"] {
+        assert!(validate_cpuset_cpus("2-2").is_ok());
+        for bad in [
+            "", "0 1", "a", "0:1", "0;1", ",", "-", "0-", "-1", "0,,1", "5-2", "0-1-2", "+0",
+        ] {
             assert!(validate_cpuset_cpus(bad).is_err(), "{bad}");
         }
+        let too_long = "0,".repeat(65);
+        assert!(validate_cpuset_cpus(&too_long).is_err());
         assert!(validate_io_weight(1).is_ok());
         assert!(validate_io_weight(10000).is_ok());
         assert!(validate_io_weight(0).is_err());
