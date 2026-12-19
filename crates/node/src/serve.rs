@@ -28,8 +28,10 @@ pub async fn mcp_stdio(_: &Path) -> Result<()> {
     anyhow::bail!("mode mcp not in this build")
 }
 
-/// Refuse what must not start: a mode missing from this build, and link together with cli/mcp.
+/// Refuse what must not start: a mode missing from this build.
 /// Cheap and side-effect free, so callers run it before anything is joined or locked.
+/// `link` may run alongside `cli`/`mcp`: local creates/removes and periodic polling trigger a live
+/// capacity refresh via `LiveCapacity` + `NodeCore::gv_changed` so the server sees updated headroom.
 pub fn check_modes(modes: &[Mode]) -> Result<()> {
     for m in modes {
         let (name, built) = match m {
@@ -40,11 +42,6 @@ pub fn check_modes(modes: &[Mode]) -> Result<()> {
         if !built {
             anyhow::bail!("mode {name} not in this build");
         }
-    }
-    // shortcut: the capacity subtraction exists (LocalPodman::capacity) but the server reads capacity only at Hello, so a local
-    // create while linked could over-commit it. Remove this block once there is a NodeEvent capacity + nodehub applies it.
-    if modes.contains(&Mode::Link) && modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp)) {
-        anyhow::bail!("link with cli/mcp needs live capacity updates (not yet)");
     }
     Ok(())
 }
@@ -156,10 +153,59 @@ mod tests {
     }
 
     #[test]
-    fn link_together_with_cli_or_mcp_is_refused_until_live_capacity_updates() {
-        assert!(check_modes(&[Mode::Cli, Mode::Link]).is_err());
-        assert!(check_modes(&[Mode::Mcp, Mode::Link]).is_err());
-        assert!(check_modes(&[Mode::Cli, Mode::Mcp, Mode::Link]).is_err());
+    fn link_together_with_cli_or_mcp_is_allowed_with_live_capacity_updates() {
+        assert!(check_modes(&[Mode::Cli, Mode::Link]).is_ok());
+        assert!(check_modes(&[Mode::Mcp, Mode::Link]).is_ok());
+        assert!(check_modes(&[Mode::Cli, Mode::Mcp, Mode::Link]).is_ok());
         assert!(check_modes(&[Mode::Cli, Mode::Mcp]).is_ok() && check_modes(&[Mode::Link]).is_ok());
+    }
+
+    #[test]
+    fn live_capacity_updates_only_on_schedulable_change() {
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let live = crate::agent::LiveCapacity::new(notify);
+        let base = ctcommon::NodeCapacity {
+            cpus: 4.0,
+            memory_bytes: 8 * 1024 * 1024 * 1024,
+            disk_bytes: 40 * 1024 * 1024 * 1024,
+            ram_used_pct: Some(25),
+        };
+        live.record(base.clone());
+        assert_eq!(live.version(), 0);
+        assert_eq!(live.current(), Some(base.clone()));
+
+        // ram_used_pct jitter alone does not bump version
+        let jitter = ctcommon::NodeCapacity {
+            ram_used_pct: Some(30),
+            ..base.clone()
+        };
+        assert!(!live.update(jitter));
+        assert_eq!(live.version(), 0);
+
+        // small free-disk fluctuation (< 256 MiB) does not bump version
+        let small_disk = ctcommon::NodeCapacity {
+            disk_bytes: base.disk_bytes - 10 * 1024 * 1024,
+            ..base.clone()
+        };
+        assert!(!live.update(small_disk));
+        assert_eq!(live.version(), 0);
+
+        // large disk drop (>= 256 MiB) triggers live update
+        let big_disk = ctcommon::NodeCapacity {
+            disk_bytes: base.disk_bytes - crate::agent::DISK_CHANGE_THRESHOLD_BYTES,
+            ..base.clone()
+        };
+        assert!(live.update(big_disk.clone()));
+        assert_eq!(live.version(), 1);
+        assert_eq!(live.current(), Some(big_disk.clone()));
+
+        // reducing memory (e.g., local cli/mcp create) triggers live update
+        let reduced = ctcommon::NodeCapacity {
+            memory_bytes: 6 * 1024 * 1024 * 1024,
+            ..big_disk
+        };
+        assert!(live.update(reduced.clone()));
+        assert_eq!(live.version(), 2);
+        assert_eq!(live.current(), Some(reduced));
     }
 }
