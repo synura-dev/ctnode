@@ -133,6 +133,7 @@ pub enum NodeMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(tag = "t", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ServerMsg {
     /// Hex HMAC-SHA256(server_secret, nonce).
     Proof {
@@ -480,6 +481,7 @@ mod tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         }
     }
 
@@ -1048,6 +1050,7 @@ mod xfer_tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         };
         let old = serde_json::to_string(&s).unwrap();
         assert!(!old.contains("\"data\""));

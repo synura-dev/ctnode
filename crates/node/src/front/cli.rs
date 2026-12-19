@@ -821,6 +821,7 @@ mod tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         }
     }
     async fn mk(be: &Arc<LimBe>, key: &str) -> Result<RpcOk, LocalErr> {

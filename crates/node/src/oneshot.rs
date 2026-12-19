@@ -56,6 +56,9 @@ pub enum SbCmd {
         name: String,
         #[arg(long, default_value = "docker.io/library/alpine:latest")]
         image: String,
+        /// Opt-in desktop GUI capability (Wayland/PipeWire/DRM/fonts; requires non-gVisor local profile).
+        #[arg(long)]
+        gui: bool,
     },
     /// Needs a daemon (`ctnode serve`).
     Start {
@@ -211,13 +214,39 @@ fn json_out(ok: &RpcOk) -> Outcome {
     }
 }
 
+fn detect_gui_spec() -> std::result::Result<ctcommon::GuiSpec, String> {
+    let xdg = std::env::var("XDG_RUNTIME_DIR")
+        .map_err(|_| "XDG_RUNTIME_DIR is not set; cannot enable --gui".to_string())?;
+    let wd = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
+    let wayland_socket = Some(format!("{xdg}/{wd}"));
+    let pw = format!("{xdg}/pipewire-0");
+    let pipewire_socket = Path::new(&pw).exists().then_some(pw);
+    let spec = ctcommon::GuiSpec {
+        wayland_socket,
+        pipewire_socket,
+        dri_render: Path::new("/dev/dri/renderD128").exists(),
+        fonts_ro: Path::new("/usr/share/fonts").is_dir(),
+        shm_size_bytes: Some(64 << 20),
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
 async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
     // create has no id yet; everything else resolves the name first
     let op = match cmd {
         SbCmd::Ls => RpcOp::List {},
-        SbCmd::Create { name, image } => {
+        SbCmd::Create { name, image, gui } => {
             let Some(key) = local_key(name) else {
                 return Ok(fail(2, "invalid name"));
+            };
+            let gui_spec = if *gui {
+                match detect_gui_spec() {
+                    Ok(g) => Some(g),
+                    Err(e) => return Ok(fail(2, e)),
+                }
+            } else {
+                None
             };
             // shortcut: same defaults as the mcp frontend's sandbox_create (0.5 cpu, 512 MiB, 2 GiB); no flags for them yet
             let spec = SandboxSpec {
@@ -237,6 +266,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 cpuset_cpus: None,
                 io_weight: None,
                 nice: None,
+                gui: gui_spec,
             };
             RpcOp::Create { spec }
         }
@@ -597,6 +627,7 @@ mod tests {
             SbCmd::Create {
                 name: "a".into(),
                 image: "i".into(),
+                gui: false,
             },
             SbCmd::Start { name: "a".into() },
             SbCmd::Restart { name: "a".into() },

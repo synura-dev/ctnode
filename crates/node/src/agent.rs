@@ -1061,6 +1061,7 @@ mod tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         }
     }
 

@@ -980,6 +980,7 @@ mod tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         };
         assert!(s.check_caps(&mut sp).is_ok());
         assert_eq!(sp.swap_bytes, 0, "swap forced to 0");

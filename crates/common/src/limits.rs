@@ -291,6 +291,61 @@ pub fn validate_nice(n: i8) -> Result<(), String> {
     Ok(())
 }
 
+const MIN_GUI_SHM: u64 = 16 * MIB;
+const MAX_GUI_SHM: u64 = 2 * GIB;
+
+fn validate_gui_socket(name: &str, path: &str) -> Result<(), String> {
+    if path.len() > 256 {
+        return Err(format!("{name}: path length must be <= 256"));
+    }
+    if !path.starts_with("/run/user/") || path.len() <= "/run/user/".len() {
+        return Err(format!(
+            "{name}: socket path must be an absolute path under /run/user/"
+        ));
+    }
+    if path.contains("..") || path.contains('\0') || path.contains(':') {
+        return Err(format!(
+            "{name}: socket path must not contain '..', NUL, or ':'"
+        ));
+    }
+    Ok(())
+}
+
+/// Opt-in desktop GUI capability (local non-gVisor profiles only).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GuiSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wayland_socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipewire_socket: Option<String>,
+    #[serde(default)]
+    pub dri_render: bool,
+    #[serde(default)]
+    pub fonts_ro: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_size_bytes: Option<u64>,
+}
+
+impl GuiSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref p) = self.wayland_socket {
+            validate_gui_socket("wayland_socket", p)?;
+        }
+        if let Some(ref p) = self.pipewire_socket {
+            validate_gui_socket("pipewire_socket", p)?;
+        }
+        if let Some(sz) = self.shm_size_bytes {
+            if !(MIN_GUI_SHM..=MAX_GUI_SHM).contains(&sz) {
+                return Err(format!(
+                    "shm_size_bytes must be within 16 MiB..=2 GiB (got {sz})"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxSpec {
@@ -324,6 +379,9 @@ pub struct SandboxSpec {
     /// Optional process nice value (-20..=19).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nice: Option<i8>,
+    /// Optional opt-in desktop GUI capability (refused on gVisor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gui: Option<GuiSpec>,
 }
 
 #[cfg(test)]
@@ -512,6 +570,7 @@ mod tests {
             cpuset_cpus: Some("0-1".into()),
             io_weight: Some(500),
             nice: Some(5),
+            gui: None,
         };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<SandboxSpec>(&j).unwrap(), s);
@@ -529,6 +588,77 @@ mod tests {
         assert_eq!(s.cpuset_cpus, None);
         assert_eq!(s.io_weight, None);
         assert_eq!(s.nice, None);
+        assert_eq!(s.gui, None);
+    }
+
+    #[test]
+    fn gui_spec_serde_and_validation() {
+        let g = GuiSpec {
+            wayland_socket: Some("/run/user/1000/wayland-0".into()),
+            pipewire_socket: Some("/run/user/1000/pipewire-0".into()),
+            dri_render: true,
+            fonts_ro: true,
+            shm_size_bytes: Some(64 * MIB),
+        };
+        g.validate().unwrap();
+        let j = serde_json::to_string(&g).unwrap();
+        assert_eq!(serde_json::from_str::<GuiSpec>(&j).unwrap(), g);
+
+        // backward-compat: empty object deserializes to default
+        assert_eq!(
+            serde_json::from_str::<GuiSpec>("{}").unwrap(),
+            GuiSpec::default()
+        );
+        // deny_unknown_fields
+        assert!(serde_json::from_str::<GuiSpec>(r#"{"unknown":1}"#).is_err());
+
+        // invalid socket paths
+        for bad in [
+            "/tmp/wayland-0",
+            "/run/user/",
+            "run/user/1000/wayland-0",
+            "/run/user/1000/../etc/passwd",
+            "/run/user/1000/way\0land",
+            "/run/user/1000/way:land",
+            &format!("/run/user/1000/{}", "a".repeat(250)),
+        ] {
+            let x = GuiSpec {
+                wayland_socket: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(x.validate().is_err(), "wayland_socket should fail: {bad}");
+            let y = GuiSpec {
+                pipewire_socket: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(y.validate().is_err(), "pipewire_socket should fail: {bad}");
+        }
+
+        // shm_size_bytes bounds
+        assert!(GuiSpec {
+            shm_size_bytes: Some(16 * MIB),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(GuiSpec {
+            shm_size_bytes: Some(2 * GIB),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(GuiSpec {
+            shm_size_bytes: Some(16 * MIB - 1),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(GuiSpec {
+            shm_size_bytes: Some(2 * GIB + 1),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
