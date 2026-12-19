@@ -142,7 +142,12 @@ impl NodeCore {
             let ext_lp = Arc::new(lp.scoped_with_recipe(owner, ext_recipe));
             let ext_driver: Arc<dyn crate::driver::SandboxDriver> =
                 Arc::new(crate::driver::PodmanDriver::new(ext_lp));
-            if let Err(e) = reg.register_extension(rt.name.clone(), ext_driver) {
+            let ext_kind = if crate::kvm::is_vm_runtime_name(&rt.name) {
+                crate::driver::RuntimeKind::Vm
+            } else {
+                crate::driver::RuntimeKind::Oci
+            };
+            if let Err(e) = reg.register_extension_with_kind(rt.name.clone(), ext_kind, ext_driver) {
                 tracing::warn!("extension runtime {} not registered: {e}", rt.name);
             }
         }
@@ -216,11 +221,24 @@ impl NodeCore {
 
     /// Resolve a runtime driver for `owner` and an optional explicit runtime name.
     /// Defaults to `active_runtime_for(owner)` (`gvisor`/Podman or `runsc-direct`);
-    /// explicit unknown/rejected names fail closed with a clear error.
+    /// explicit unknown/rejected names or unavailable KVM runtimes fail closed with a clear error.
     pub(crate) fn runtime_for(
         &self,
         owner: crate::front::Owner,
         requested: Option<&str>,
+    ) -> Result<Arc<dyn ctcommon::runtime::Runtime + Send + Sync>, ctcommon::RtError> {
+        self.runtime_for_with_kvm_device(
+            owner,
+            requested,
+            std::path::Path::new(crate::kvm::DEFAULT_KVM_DEVICE),
+        )
+    }
+
+    pub(crate) fn runtime_for_with_kvm_device(
+        &self,
+        owner: crate::front::Owner,
+        requested: Option<&str>,
+        kvm_device: &std::path::Path,
     ) -> Result<Arc<dyn ctcommon::runtime::Runtime + Send + Sync>, ctcommon::RtError> {
         let Some(name) = requested else {
             return Ok(self.active_runtime_for(owner));
@@ -228,6 +246,9 @@ impl NodeCore {
         let trimmed = name.trim();
         if matches!(trimmed, "gvisor" | crate::gvisor::RUNTIME_NAME) {
             self.select_registered_runtime(Some(trimmed))?;
+        }
+        if crate::kvm::is_kvm_runtime_name(trimmed) {
+            crate::kvm::ensure_kvm_ready(kvm_device, trimmed)?;
         }
         let reg = self.driver_registry(owner)?;
         reg.for_name(trimmed)
@@ -1511,11 +1532,17 @@ HELPER_ON = "1"
             .is_ok());
 
         // Extension runtime is registered in parallel and only selected when explicitly requested.
+        let fake_kvm = d.path().join("fake-kvm");
+        std::fs::write(&fake_kvm, b"").unwrap();
         let reg = core.driver_registry(crate::front::Owner::Server).unwrap();
         assert_eq!(reg.extension_names(), vec!["ct-kvm"]);
         assert_eq!(reg.default_driver().name(), "podman");
         assert!(core
-            .runtime_for(crate::front::Owner::Server, Some("ct-kvm"))
+            .runtime_for_with_kvm_device(
+                crate::front::Owner::Server,
+                Some("ct-kvm"),
+                &fake_kvm,
+            )
             .is_ok());
 
         // Extension driver must inherit direct_egress guard state from core.lp.
@@ -1540,6 +1567,35 @@ HELPER_ON = "1"
             .expect("unknown driver runtime must fail closed");
         assert!(
             matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("unsupported runtime")),
+            "{err}"
+        );
+
+        // Explicit KVM runtime must fail closed when /dev/kvm is unavailable (never downgrade to gvisor/runc).
+        let missing_kvm = d.path().join("no-kvm");
+        let err = core
+            .runtime_for_with_kvm_device(
+                crate::front::Owner::Server,
+                Some("ct-kvm"),
+                &missing_kvm,
+            )
+            .err()
+            .expect("ct-kvm without /dev/kvm must fail closed");
+        assert!(
+            matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("kvm runtime unavailable: ct-kvm")),
+            "{err}"
+        );
+
+        // Explicit unregistered VM runtime must also fail closed even when /dev/kvm is accessible.
+        let err = core
+            .runtime_for_with_kvm_device(
+                crate::front::Owner::Server,
+                Some("firecracker"),
+                &fake_kvm,
+            )
+            .err()
+            .expect("unregistered firecracker must fail closed");
+        assert!(
+            matches!(err, ctcommon::RtError::Rejected(ref m) if m.contains("unsupported runtime: firecracker")),
             "{err}"
         );
 

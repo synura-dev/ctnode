@@ -11,6 +11,7 @@ pub mod gvisor;
 pub mod hostmem;
 pub mod install;
 pub mod join;
+pub mod kvm;
 pub mod local;
 pub mod lock;
 pub mod mcp_token;
