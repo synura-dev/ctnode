@@ -13,6 +13,7 @@
 use ctcommon::app_runner::{AppError, AppLimits, AppRequest, AppResponse, AppRunner};
 use minisign_verify::{PublicKey, Signature};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -1582,5 +1583,213 @@ pubkey = "{WRONG_PK}"
             .invalid_reason("01-a")
             .unwrap()
             .contains("must start with"));
+    }
+
+    #[test]
+    fn cli_extension_resolver_priority_and_validation() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let sibling_dir = d.path().join("bin");
+        let ext_dir = d.path().join("extensions");
+        let path_dir = d.path().join("path_bin");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let fake_exe = sibling_dir.join("ctnode");
+        std::fs::write(&fake_exe, b"").unwrap();
+
+        let make_exec = |p: &Path| {
+            std::fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
+            let mut perm = std::fs::metadata(p).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(p, perm).unwrap();
+        };
+
+        // Invalid extension names are rejected.
+        for bad in ["", "a/b", "..", "-x", "../evil"] {
+            assert!(
+                resolve_cli_extension(
+                    bad,
+                    Some(&fake_exe),
+                    Some(&ext_dir),
+                    Some(path_dir.as_os_str()),
+                )
+                .is_none(),
+                "expected None for {bad:?}"
+            );
+        }
+
+        // Empty PATH segment (`::`) is skipped and still resolves valid entries.
+        let path_with_empty = std::ffi::OsString::from(format!("::{}", path_dir.display()));
+        assert!(resolve_cli_extension(
+            "app",
+            Some(&fake_exe),
+            Some(&ext_dir),
+            Some(path_with_empty.as_os_str()),
+        )
+        .is_none());
+
+        // Missing extension returns None.
+        assert!(resolve_cli_extension(
+            "app",
+            Some(&fake_exe),
+            Some(&ext_dir),
+            Some(path_dir.as_os_str()),
+        )
+        .is_none());
+
+        // Non-executable file is ignored.
+        let p_path = path_dir.join("ctnode-app");
+        std::fs::write(&p_path, b"not exec").unwrap();
+        assert!(resolve_cli_extension(
+            "app",
+            Some(&fake_exe),
+            Some(&ext_dir),
+            Some(path_dir.as_os_str()),
+        )
+        .is_none());
+
+        // 3rd priority: $PATH.
+        make_exec(&p_path);
+        assert_eq!(
+            resolve_cli_extension(
+                "app",
+                Some(&fake_exe),
+                Some(&ext_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            Some(p_path)
+        );
+
+        // 2nd priority: ~/.local/share/ctnode/extensions beats $PATH.
+        let p_ext = ext_dir.join("ctnode-app");
+        make_exec(&p_ext);
+        assert_eq!(
+            resolve_cli_extension(
+                "app",
+                Some(&fake_exe),
+                Some(&ext_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            Some(p_ext)
+        );
+
+        // 1st priority: sibling of ctnode beats extensions dir and $PATH.
+        let p_sib = sibling_dir.join("ctnode-app");
+        make_exec(&p_sib);
+        assert_eq!(
+            resolve_cli_extension(
+                "app",
+                Some(&fake_exe),
+                Some(&ext_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            Some(p_sib)
+        );
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(m) => m.is_file() && (m.permissions().mode() & 0o111 != 0),
+        Err(_) => false,
+    }
+}
+
+/// Default user directory for CLI extensions: `~/.local/share/ctnode/extensions`.
+pub fn default_cli_extensions_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("ctnode").join("extensions"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/share/ctnode/extensions"))
+}
+
+/// Resolve CLI extension binary `ctnode-<name>` in priority order:
+/// 1. Sibling of `current_exe`
+/// 2. `extensions_dir` (`~/.local/share/ctnode/extensions`)
+/// 3. `$PATH`
+pub fn resolve_cli_extension(
+    name: &str,
+    current_exe: Option<&Path>,
+    extensions_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if validate_extension_name(name).is_err() {
+        return None;
+    }
+    let bin_name = format!("ctnode-{name}");
+    if let Some(sibling) = current_exe
+        .and_then(|p| p.parent())
+        .map(|d| d.join(&bin_name))
+    {
+        if is_executable_file(&sibling) {
+            return Some(sibling);
+        }
+    }
+    if let Some(candidate) = extensions_dir.map(|d| d.join(&bin_name)) {
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(&bin_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Execute an external CLI extension `ctnode <ext> [args...]`, inheriting stdio,
+/// setting `CTNODE_BIN`, and returning the extension's exit code.
+pub fn run_cli_extension(args: &[String]) -> i32 {
+    let Some((ext, rest)) = args.split_first() else {
+        eprintln!("error: missing subcommand");
+        return 2;
+    };
+    if let Err(e) = validate_extension_name(ext) {
+        eprintln!("error: invalid subcommand '{ext}': {e}");
+        return 2;
+    }
+    let current_exe = std::env::current_exe().ok();
+    let ext_dir = default_cli_extensions_dir();
+    let path_env = std::env::var_os("PATH");
+    let Some(bin) = resolve_cli_extension(
+        ext,
+        current_exe.as_deref(),
+        ext_dir.as_deref(),
+        path_env.as_deref(),
+    ) else {
+        let hint_dir = ext_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.local/share/ctnode/extensions".to_string());
+        eprintln!(
+            "error: unknown subcommand '{ext}' (extension binary 'ctnode-{ext}' not found)\nhint: install 'ctnode-{ext}' next to ctnode, in {hint_dir}, or in $PATH"
+        );
+        return 127;
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.args(rest)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if let Some(exe) = &current_exe {
+        cmd.env("CTNODE_BIN", exe);
+    }
+    match cmd.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("error: failed to run {}: {e}", bin.display());
+            127
+        }
     }
 }
