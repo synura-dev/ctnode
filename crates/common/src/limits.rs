@@ -294,18 +294,48 @@ pub fn validate_nice(n: i8) -> Result<(), String> {
 const MIN_GUI_SHM: u64 = 16 * MIB;
 const MAX_GUI_SHM: u64 = 2 * GIB;
 
-fn validate_gui_socket(name: &str, path: &str) -> Result<(), String> {
+fn validate_gui_socket(name: &str, prefix: &str, path: &str) -> Result<(), String> {
     if path.len() > 256 {
         return Err(format!("{name}: path length must be <= 256"));
     }
-    if !path.starts_with("/run/user/") || path.len() <= "/run/user/".len() {
+    if path.contains("..")
+        || path.contains('\0')
+        || path.contains('\n')
+        || path.contains('\r')
+        || path.contains(':')
+    {
+        return Err(format!("{name}: socket path contains forbidden characters"));
+    }
+    let Some(rest) = path.strip_prefix("/run/user/") else {
         return Err(format!(
-            "{name}: socket path must be an absolute path under /run/user/"
+            "{name}: socket path must be under /run/user/<uid>/{prefix}*"
+        ));
+    };
+    let Some((uid, sock)) = rest.split_once('/') else {
+        return Err(format!(
+            "{name}: socket path must be under /run/user/<uid>/{prefix}*"
+        ));
+    };
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{name}: invalid numeric uid in socket path"));
+    }
+    if sock.contains('/') {
+        return Err(format!(
+            "{name}: socket must be directly under /run/user/<uid>/"
         ));
     }
-    if path.contains("..") || path.contains('\0') || path.contains(':') {
+    let Some(suffix) = sock.strip_prefix(prefix) else {
         return Err(format!(
-            "{name}: socket path must not contain '..', NUL, or ':'"
+            "{name}: socket filename must start with {prefix:?}"
+        ));
+    };
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(format!(
+            "{name}: socket suffix must be non-empty [A-Za-z0-9-]"
         ));
     }
     Ok(())
@@ -330,10 +360,10 @@ pub struct GuiSpec {
 impl GuiSpec {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref p) = self.wayland_socket {
-            validate_gui_socket("wayland_socket", p)?;
+            validate_gui_socket("wayland_socket", "wayland-", p)?;
         }
         if let Some(ref p) = self.pipewire_socket {
-            validate_gui_socket("pipewire_socket", p)?;
+            validate_gui_socket("pipewire_socket", "pipewire-", p)?;
         }
         if let Some(sz) = self.shm_size_bytes {
             if !(MIN_GUI_SHM..=MAX_GUI_SHM).contains(&sz) {
@@ -382,6 +412,23 @@ pub struct SandboxSpec {
     /// Optional opt-in desktop GUI capability (refused on gVisor).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gui: Option<GuiSpec>,
+}
+
+impl SandboxSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref gui) = self.gui {
+            gui.validate()?;
+            if let Some(shm) = gui.shm_size_bytes {
+                if shm > self.memory_bytes {
+                    return Err(format!(
+                        "gui.shm_size_bytes ({shm}) must be <= memory_bytes ({})",
+                        self.memory_bytes
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -620,19 +667,50 @@ mod tests {
             "/run/user/1000/../etc/passwd",
             "/run/user/1000/way\0land",
             "/run/user/1000/way:land",
-            &format!("/run/user/1000/{}", "a".repeat(250)),
+            "/run/user/1000/wayland-0\n",
+            "/run/user/1000/wayland-0\r",
+            "/run/user/1000/podman/podman.sock",
+            "/run/user/1000/bus",
+            "/run/user/abc/wayland-0",
+            "/run/user/1000/wayland-",
+            "/run/user/1000/pipewire-0",
+            &format!("/run/user/1000/wayland-{}", "a".repeat(250)),
         ] {
             let x = GuiSpec {
                 wayland_socket: Some(bad.into()),
                 ..Default::default()
             };
             assert!(x.validate().is_err(), "wayland_socket should fail: {bad}");
+        }
+        for bad in [
+            "/tmp/pipewire-0",
+            "/run/user/1000/podman/podman.sock",
+            "/run/user/1000/bus",
+            "/run/user/1000/wayland-0",
+            "/run/user/1000/pipewire-",
+            "/run/user/1000/pipewire-0\n",
+        ] {
             let y = GuiSpec {
                 pipewire_socket: Some(bad.into()),
                 ..Default::default()
             };
             assert!(y.validate().is_err(), "pipewire_socket should fail: {bad}");
         }
+
+        // SandboxSpec::validate checks shm_size_bytes <= memory_bytes
+        let mut s: SandboxSpec = serde_json::from_value(serde_json::json!({
+            "key": "l-gui", "image": "i", "cpus": 0.5, "cpu_weight": 1,
+            "memory_bytes": 64 * MIB, "swap_bytes": 0, "pids": 1, "nofile": 1,
+            "disk_bytes": 1, "egress": "direct", "labels": {}
+        }))
+        .unwrap();
+        s.gui = Some(GuiSpec {
+            shm_size_bytes: Some(64 * MIB),
+            ..Default::default()
+        });
+        assert!(s.validate().is_ok());
+        s.gui.as_mut().unwrap().shm_size_bytes = Some(128 * MIB);
+        assert!(s.validate().is_err());
 
         // shm_size_bytes bounds
         assert!(GuiSpec {

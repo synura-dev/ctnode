@@ -218,9 +218,14 @@ fn detect_gui_spec() -> std::result::Result<ctcommon::GuiSpec, String> {
     let xdg = std::env::var("XDG_RUNTIME_DIR")
         .map_err(|_| "XDG_RUNTIME_DIR is not set; cannot enable --gui".to_string())?;
     let wd = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
-    let wayland_socket = Some(format!("{xdg}/{wd}"));
-    let pw = format!("{xdg}/pipewire-0");
-    let pipewire_socket = Path::new(&pw).exists().then_some(pw);
+    let wayland_path = Path::new(&xdg).join(&wd);
+    let wayland_socket = wayland_path
+        .exists()
+        .then(|| wayland_path.to_string_lossy().into_owned());
+    let pw_path = Path::new(&xdg).join("pipewire-0");
+    let pipewire_socket = pw_path
+        .exists()
+        .then(|| pw_path.to_string_lossy().into_owned());
     let spec = ctcommon::GuiSpec {
         wayland_socket,
         pipewire_socket,

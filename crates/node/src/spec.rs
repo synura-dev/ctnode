@@ -208,10 +208,12 @@ pub fn create_spec_with(
         env.entry(k.clone()).or_insert_with(|| json!(v));
     }
     if let Some(ref gui) = s.gui {
-        if sel.level != ctcommon::isolation::IsolationLevel::Gvisor && sel.name != GVISOR_RUNTIME {
+        if sel.name == "crun" && s.key.starts_with("l-") {
+            if gui.wayland_socket.is_some() || gui.pipewire_socket.is_some() {
+                env.insert("XDG_RUNTIME_DIR".into(), json!("/run/ctnode-gui"));
+            }
             if let Some(ref sock) = gui.wayland_socket {
                 mounts.push(rw_bind("/run/ctnode-gui/wayland-0", sock));
-                env.insert("XDG_RUNTIME_DIR".into(), json!("/run/ctnode-gui"));
                 env.insert("WAYLAND_DISPLAY".into(), json!("wayland-0"));
             }
             if let Some(ref sock) = gui.pipewire_socket {
@@ -662,13 +664,16 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
         return Err("direct egress not enabled on this node".into());
     }
     let sel = select_runtime(r)?;
-    if let Some(ref gui) = s.gui {
-        gui.validate()?;
-        if sel.level == ctcommon::isolation::IsolationLevel::Gvisor || sel.name == GVISOR_RUNTIME {
-            return Err(
-                "gui capability is not supported under gVisor; use a local crun profile (allow_unsafe)"
-                    .into(),
-            );
+    if s.gui.is_some() {
+        s.validate()?;
+        if !s.key.starts_with("l-") {
+            return Err("gui capability is only allowed for local sandboxes (l-*)".into());
+        }
+        if sel.name != "crun" {
+            return Err(format!(
+                "gui capability requires crun runtime (got {}); gVisor and other runtimes are not supported",
+                sel.name
+            ));
         }
     }
     if r.userns.is_empty() && !r.allow_shared_userns_for_tests {
@@ -714,6 +719,7 @@ mod tests {
     #[test]
     fn gui_rejected_on_gvisor_fail_closed() {
         let mut s = sp(EgressPolicy::ProxyAllowlist);
+        s.key = "l-gui".into();
         s.gui = Some(ctcommon::GuiSpec {
             wayland_socket: Some("/run/user/1000/wayland-0".into()),
             pipewire_socket: None,
@@ -731,14 +737,27 @@ mod tests {
             "unexpected err: {err}"
         );
 
+        // Server-owned sandbox (non l-*) rejected even on crun
+        let mut server_s = s.clone();
+        server_s.key = "u1-gui".into();
+        assert!(check_create(&server_s, &ready())
+            .unwrap_err()
+            .contains("local sandboxes"));
+
+        // shm_size_bytes > memory_bytes rejected
+        let mut big_shm = s.clone();
+        big_shm.gui.as_mut().unwrap().shm_size_bytes = Some(1 << 30); // > 512 MiB
+        assert!(check_create(&big_shm, &ready()).is_err());
+
         // Invalid GuiSpec also rejected on crun
-        s.gui.as_mut().unwrap().wayland_socket = Some("/tmp/wayland-0".into());
+        s.gui.as_mut().unwrap().wayland_socket = Some("/run/user/1000/podman/podman.sock".into());
         assert!(check_create(&s, &ready()).is_err());
     }
 
     #[test]
     fn gui_spec_generator_mounts_env_devices_on_crun() {
         let mut s = sp(EgressPolicy::ProxyAllowlist);
+        s.key = "l-gui".into();
         s.gui = Some(ctcommon::GuiSpec {
             wayland_socket: Some("/run/user/1000/wayland-0".into()),
             pipewire_socket: Some("/run/user/1000/pipewire-0".into()),
@@ -771,6 +790,12 @@ mod tests {
         assert_eq!(spec["env"]["WAYLAND_DISPLAY"], json!("wayland-0"));
         assert_eq!(spec["devices"], json!([{"path": "/dev/dri/renderD128"}]));
         assert_eq!(spec["shm_size"], json!(128u64 << 20));
+
+        // pipewire-only still sets XDG_RUNTIME_DIR without WAYLAND_DISPLAY
+        s.gui.as_mut().unwrap().wayland_socket = None;
+        let pw_spec = create_spec_with(&s, &r, "net0", "vol0", &sel);
+        assert_eq!(pw_spec["env"]["XDG_RUNTIME_DIR"], json!("/run/ctnode-gui"));
+        assert!(pw_spec["env"].get("WAYLAND_DISPLAY").is_none());
     }
 
     #[test]
