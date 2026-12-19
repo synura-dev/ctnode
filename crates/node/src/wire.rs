@@ -1036,14 +1036,23 @@ mod tests {
         v2["Config"]["Labels"]["ct.gateway"] = serde_json::json!("10.89.1.1");
         let eg_bad = Egress::new(guarded(), Default::default(), Some(rec.clone()))
             .with_check(Arc::new(Chk(false)));
-        eg_bad.rebuild_from(vec![("k1".into(), v2.clone())]).await.unwrap();
-        eg_bad.ready("k1").await.expect("ready pushes rules before bridge exists");
+        eg_bad
+            .rebuild_from(vec![("k1".into(), v2.clone())])
+            .await
+            .unwrap();
+        eg_bad
+            .ready("k1")
+            .await
+            .expect("ready pushes rules before bridge exists");
         let e = eg_bad.verify("k1").await.unwrap_err();
         assert!(e.starts_with("gateway-guard"), "{e}");
         let eg_ok = Egress::new(guarded(), Default::default(), Some(rec.clone()))
             .with_check(Arc::new(Chk(true)));
         eg_ok.rebuild_from(vec![("k1".into(), v2)]).await.unwrap();
-        eg_ok.verify("k1").await.expect("verify passes when gateway check succeeds");
+        eg_ok
+            .verify("k1")
+            .await
+            .expect("verify passes when gateway check succeeds");
         // Thấp-3: missing ct.bridge gives a clear hint mentioning ct.bridge and network inspect
         let eg_nob = Egress::new(guarded(), Default::default(), Some(rec));
         let e = eg_nob
@@ -1051,7 +1060,10 @@ mod tests {
             .await
             .unwrap_err();
         let msg = format!("{e:#}");
-        assert!(msg.contains("ct.bridge") && msg.contains("network inspect"), "{msg}");
+        assert!(
+            msg.contains("ct.bridge") && msg.contains("network inspect"),
+            "{msg}"
+        );
     }
 
     #[tokio::test]

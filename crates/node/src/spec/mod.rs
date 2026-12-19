@@ -12,13 +12,13 @@ pub use mounts::{
     aptroot_cfg_dir, aptroot_cfg_files, etc_dir, etc_files, etc_mounts, etc_mounts_for_recipe,
     mkdir_755, pkgcache_cfg_dir, pkgcache_cfg_files, place_init, write_cfgs, write_etc, DMI_EMPTY,
 };
-pub use runtime::{
-    allowed_runtimes, mark_unsafe, select_runtime, tenant_runtime, SelectedRuntime,
-};
+pub use runtime::{allowed_runtimes, mark_unsafe, select_runtime, tenant_runtime, SelectedRuntime};
 pub use validate::{check_cgroups, check_create, effective_pids, resources, shares, MIN_PIDS};
 
 use crate::net::labels;
-use crate::recipe::{NodeRecipe, Topology, GVISOR_RUNTIME};
+#[cfg(test)]
+use crate::recipe::GVISOR_RUNTIME;
+use crate::recipe::{NodeRecipe, Topology};
 use ctcommon::{EgressPolicy, SandboxSpec};
 use serde_json::{json, Value};
 
@@ -277,8 +277,6 @@ fn sandbox_hostname(key: &str) -> String {
         s.into()
     }
 }
-
-/// Result of runtime selection: the runtime and the level verified for exactly that runtime.
 
 pub(crate) fn ro_bind(dest: &str, src: &str) -> Value {
     json!({"destination": dest, "source": src, "type": "bind", "options": ["ro", "nosuid", "nodev"]})

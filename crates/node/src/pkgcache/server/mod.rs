@@ -552,11 +552,9 @@ fn empty_body() -> RespBody {
         .boxed_unsync()
 }
 
-
 fn fail_status(f: Fail) -> u16 {
     match f {
         Fail::Upstream | Fail::Integrity | Fail::Pass | Fail::NotFound => 502,
         Fail::NoRoom | Fail::Busy => 503,
     }
 }
-

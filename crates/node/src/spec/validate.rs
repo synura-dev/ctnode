@@ -119,4 +119,3 @@ pub fn check_cgroups(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
     }
     Ok(())
 }
-

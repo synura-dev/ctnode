@@ -127,9 +127,14 @@ pub(super) fn bytes_resp(ct: &str, body: Vec<u8>, head: bool) -> Resp {
         .unwrap_or_else(|_| status_only(502))
 }
 
-
 impl Shared {
-    pub(super) fn ram_resp(&self, ct: &'static str, body: Vec<u8>, head: bool, ram: RamPermit) -> Resp {
+    pub(super) fn ram_resp(
+        &self,
+        ct: &'static str,
+        body: Vec<u8>,
+        head: bool,
+        ram: RamPermit,
+    ) -> Resp {
         if head {
             return bytes_resp(ct, body, true);
         }
@@ -165,7 +170,6 @@ impl Shared {
     }
 
     /// `None` = nguồn hash trả 404/410: blob vẫn phục vụ, verified=false. Lỗi khác (5xx, 429, 403, set-cookie, mạng) => Err.
-
     pub(super) async fn file_resp(
         self: &Arc<Self>,
         r: &Route,
@@ -356,7 +360,11 @@ impl Shared {
     }
 }
 
-pub(super) async fn handle(sh: Arc<Shared>, admit: Arc<Admit>, req: Request<hyper::body::Incoming>) -> Resp {
+pub(super) async fn handle(
+    sh: Arc<Shared>,
+    admit: Arc<Admit>,
+    req: Request<hyper::body::Incoming>,
+) -> Resp {
     match &*admit {
         Admit::Forbidden => return status_only(403),
         Admit::Busy => return status_only(503),
@@ -428,4 +436,3 @@ pub(super) async fn handle(sh: Arc<Shared>, admit: Arc<Admit>, req: Request<hype
         }
     }
 }
-

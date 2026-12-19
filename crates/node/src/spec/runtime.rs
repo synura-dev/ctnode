@@ -104,4 +104,3 @@ pub fn allowed_runtimes(r: &NodeRecipe) -> Vec<String> {
 pub fn tenant_runtime(r: &NodeRecipe) -> Option<String> {
     select_runtime(r).ok().and_then(|s| s.oci)
 }
-

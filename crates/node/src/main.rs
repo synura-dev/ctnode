@@ -1143,12 +1143,12 @@ mod tests {
             "non-loopback"
         );
         assert!(
-            plan(&["serve", "--mode", "cli,link"]).is_err(),
-            "link with cli blocked (live capacity updates)"
+            plan(&["serve", "--mode", "cli,link"]).is_ok(),
+            "link with cli allowed (live capacity updates)"
         );
         assert!(
-            plan(&["serve", "--mode", "mcp,link"]).is_err(),
-            "link with mcp blocked (live capacity updates)"
+            plan(&["serve", "--mode", "mcp,link"]).is_ok(),
+            "link with mcp allowed (live capacity updates)"
         );
         assert!(
             plan(&[

@@ -607,7 +607,6 @@ impl Shared {
 
     /// Gửi body RAM theo khúc qua `chan`; permit RAM nhả khi gửi xong, client im quá `client_idle`, hoặc quá
     /// hạn tổng (`ram_send_base` + size / `ram_send_min_bps`) để trickle reader không giữ ngân sách mãi.
-
     async fn cached_body<T: Send + 'static>(
         self: &Arc<Self>,
         r: &Route,
@@ -695,6 +694,4 @@ impl Shared {
             }
         }
     }
-
-
 }
