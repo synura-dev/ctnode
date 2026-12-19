@@ -173,6 +173,139 @@ pub fn stage_for_sandbox(
     Ok(out)
 }
 
+/// Like `stage_for_sandbox`, but preserves existing regular secret files instead of wiping them first.
+/// Used by `restart()` so live processes are not disrupted if `podman.restart` has not run yet or fails.
+// reason: LayerError is the public error type.
+#[allow(clippy::result_large_err)]
+pub fn ensure_staged_for_sandbox(
+    store: &Path,
+    ed: &Path,
+    names: &[String],
+) -> Result<Vec<(String, PathBuf)>, LayerError> {
+    let unique = unique_names(names);
+    if unique.is_empty() {
+        return Ok(vec![]);
+    }
+    let resolved = resolve(store, &unique)?;
+    let dst_dir = sandbox_dir(ed);
+    match std::fs::symlink_metadata(&dst_dir) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(node_err(
+                "",
+                "sandbox secrets path is not a directory",
+                format!("remove {}", dst_dir.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(ce) = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dst_dir)
+            {
+                return Err(node_err(
+                    "",
+                    "cannot create sandbox secrets dir",
+                    ce.to_string(),
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(node_err(
+                "",
+                "cannot inspect sandbox secrets dir",
+                e.to_string(),
+            ));
+        }
+    }
+    let mut created = Vec::new();
+    let mut out = Vec::with_capacity(resolved.len());
+    for (name, secret) in resolved {
+        let path = dst_dir.join(&name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_file() => {
+                out.push((name, path));
+                continue;
+            }
+            Ok(_) => {
+                return Err(node_err(
+                    &name,
+                    "sandbox secret path is not a regular file",
+                    "must be a regular file, not a symlink".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(node_err(
+                    &name,
+                    "cannot inspect staged secret",
+                    e.kind().to_string(),
+                ));
+            }
+        }
+        let res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .and_then(|mut f| {
+                f.write_all(secret.expose().as_bytes())?;
+                f.sync_all()
+            });
+        if let Err(e) = res {
+            for p in created {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(node_err(
+                &name,
+                "cannot stage secret for sandbox",
+                e.kind().to_string(),
+            ));
+        }
+        created.push(path.clone());
+        out.push((name, path));
+    }
+    if !created.is_empty() {
+        if let Ok(d) = std::fs::File::open(&dst_dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(out)
+}
+
+/// Shift ownership of `<ed>/secrets/` and its regular files to `(uid, gid)` (the sandbox's userns root)
+/// while keeping restrictive `0700` dir / `0400` file modes so other host users cannot read them.
+/// Skips syscalls when a path already has `(uid, gid)`.
+pub fn shift_sandbox_dir(ed: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
+    let dst_dir = sandbox_dir(ed);
+    let Ok(meta) = std::fs::symlink_metadata(&dst_dir) else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sandbox secrets path is not a directory",
+        ));
+    }
+    let lchown_if_needed = |p: &Path, m: &std::fs::Metadata| -> std::io::Result<()> {
+        if m.uid() == uid && m.gid() == gid {
+            return Ok(());
+        }
+        crate::workshift::lchown(p, uid, gid)
+    };
+    for entry in std::fs::read_dir(&dst_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let m = std::fs::symlink_metadata(&p)?;
+        if m.file_type().is_file() {
+            lchown_if_needed(&p, &m)?;
+        }
+    }
+    lchown_if_needed(&dst_dir, &meta)?;
+    Ok(())
+}
+
 /// Zero and remove all staged secret files under `<ed>/secrets/`, then remove the directory.
 /// Safe to call when absent; never follows symlinks.
 pub fn clean_sandbox_dir(ed: &Path) {

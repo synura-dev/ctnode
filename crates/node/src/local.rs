@@ -910,6 +910,14 @@ impl Runtime for LocalPodman {
                 return Err(RtError::Rejected("runtime_mismatch".into()));
             }
             self.sync_work_owner(&s.key, &made, vol_new).await?;
+            if !secret_names.is_empty() {
+                if let Some(((uid, gid), _size)) = crate::workshift::new_range(&made) {
+                    crate::secrets::shift_sandbox_dir(&ed, uid, gid).map_err(|e| {
+                        tracing::warn!(key = %s.key, "shift secret owner failed: {e}");
+                        RtError::Unavailable(format!("sandbox secret owner shift: {e}"))
+                    })?;
+                }
+            }
             self.apply_disk_quota(&s.key, &made, s.disk_bytes).await?;
             p.start(&id).await.map_err(map_err)?;
             if let Some(g) = &self.gate {
@@ -997,6 +1005,12 @@ impl Runtime for LocalPodman {
                     tracing::warn!(key = %key, reason = %e.reason, "start secret restage failed");
                     RtError::Rejected(format!("{}: {} ({})", e.asked, e.reason, e.hint))
                 })?;
+                if let Some(((uid, gid), _size)) = crate::workshift::new_range(&v) {
+                    crate::secrets::shift_sandbox_dir(&ed, uid, gid).map_err(|e| {
+                        tracing::warn!(key = %key, "start secret owner shift failed: {e}");
+                        RtError::Unavailable(format!("sandbox secret owner shift: {e}"))
+                    })?;
+                }
             }
         }
         self.podman.start(&id).await.map_err(map_err)?;
@@ -1091,10 +1105,16 @@ impl Runtime for LocalPodman {
                 let recipe = self.effective_recipe();
                 let store = crate::secrets::store_dir_for(&recipe);
                 let ed = etc_dir(&recipe, &key);
-                crate::secrets::stage_for_sandbox(&store, &ed, &names).map_err(|e| {
+                crate::secrets::ensure_staged_for_sandbox(&store, &ed, &names).map_err(|e| {
                     tracing::warn!(key = %key, reason = %e.reason, "restart secret restage failed");
                     RtError::Rejected(format!("{}: {} ({})", e.asked, e.reason, e.hint))
                 })?;
+                if let Some(((uid, gid), _size)) = crate::workshift::new_range(&v) {
+                    crate::secrets::shift_sandbox_dir(&ed, uid, gid).map_err(|e| {
+                        tracing::warn!(key = %key, "restart secret owner shift failed: {e}");
+                        RtError::Unavailable(format!("sandbox secret owner shift: {e}"))
+                    })?;
+                }
             }
         }
         self.podman.restart(&id).await.map_err(map_err)?;
@@ -3345,6 +3365,7 @@ mod runtime_tests {
         r.secrets_dir = Some(sec_store.clone());
         let ed = etc_dir(&r, "k");
 
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let (_d, sock, log) = fake_podman(move |m, p, _lg| match (m, p) {
             ("GET", p) if p.contains("/images/") => (200, "".into()),
             ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
@@ -3359,9 +3380,16 @@ mod runtime_tests {
                 200,
                 json!({
                     "Id": "cid",
+                    "OCIRuntime": "ct-runsc",
                     "Name": "/k",
                     "Config": {"Labels": {"ct.managed": "true", "ct.key": "k", "ct.secrets": "API_KEY"}},
-                    "HostConfig": {"Runtime": "ct-runsc"},
+                    "HostConfig": {
+                        "Runtime": "ct-runsc",
+                        "IDMappings": {
+                            "UidMap": [format!("0:{euid}:1024")],
+                            "GidMap": [format!("0:{egid}:1024")]
+                        }
+                    },
                     "State": {"Status": "running"}
                 })
                 .to_string(),
@@ -3399,6 +3427,12 @@ mod runtime_tests {
         assert_eq!(std::fs::metadata(&sdir).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(std::fs::metadata(&sfile).unwrap().permissions().mode() & 0o777, 0o400);
         assert_eq!(std::fs::read(&sfile).unwrap(), b"super-secret-value-999");
+
+        // Restart preserves existing staged secret files (no wipe before restart completes).
+        let ino_before = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&sfile).unwrap());
+        lp.restart(&id).await.unwrap();
+        let ino_after = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&sfile).unwrap());
+        assert_eq!(ino_before, ino_after);
 
         // Stop cleans up staged secret files.
         lp.stop(&id, 5).await.unwrap();
