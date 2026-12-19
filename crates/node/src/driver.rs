@@ -82,6 +82,9 @@ impl Runtime for PodmanDriver {
     async fn unpause(&self, id: &str) -> RtResult<()> {
         self.inner.unpause(id).await
     }
+    async fn update(&self, id: &str, patch: ctcommon::ResourceUpdate) -> RtResult<()> {
+        self.inner.update(id, patch).await
+    }
     async fn restart(&self, id: &str) -> RtResult<()> {
         self.inner.restart(id).await
     }

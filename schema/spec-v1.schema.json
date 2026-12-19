@@ -160,17 +160,41 @@
           ],
           "format": "double"
         },
+        "cpuset_cpus": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "disk": {
           "type": [
             "string",
             "null"
           ]
         },
+        "io_weight": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
         "memory": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "nice": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int8",
+          "maximum": 127,
+          "minimum": -128
         }
       },
       "additionalProperties": false

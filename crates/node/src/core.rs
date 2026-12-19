@@ -817,6 +817,9 @@ mod tests {
                 egress_allow: vec![],
                 labels: Default::default(),
                 data: None,
+                cpuset_cpus: None,
+                io_weight: None,
+                nice: None,
             },
         }
     }
@@ -1262,6 +1265,9 @@ HELPER_ON = "1"
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         };
         assert_eq!(
             crate::spec::check_create(&s, &r),

@@ -65,6 +65,7 @@ pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {
         RpcOp::Stop { id, timeout_secs } => unit(rt.stop(&id, timeout_secs).await)?,
         RpcOp::Pause { id } => unit(rt.pause(&id).await)?,
         RpcOp::Unpause { id } => unit(rt.unpause(&id).await)?,
+        RpcOp::Update { id, patch } => unit(rt.update(&id, patch).await)?,
         RpcOp::Restart { id } => unit(rt.restart(&id).await)?,
         RpcOp::Remove { id, purge_work } => unit(rt.remove(&id, purge_work).await)?,
         RpcOp::Find { key } => RpcOk::MaybeId {
@@ -1057,6 +1058,9 @@ mod tests {
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         }
     }
 

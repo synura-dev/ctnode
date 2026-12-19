@@ -8,6 +8,7 @@ fn res(cpus: f64, memory: &str, disk: &str) -> Resources {
         cpus: Some(cpus),
         memory: Some(memory.into()),
         disk: Some(disk.into()),
+        ..Default::default()
     }
 }
 

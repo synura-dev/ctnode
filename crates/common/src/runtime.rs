@@ -97,6 +97,56 @@ pub struct NodeCapacity {
     pub ram_used_pct: Option<u8>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpuset_cpus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_weight: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+}
+
+impl ResourceUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.cpus.is_none()
+            && self.cpuset_cpus.is_none()
+            && self.cpu_weight.is_none()
+            && self.io_weight.is_none()
+            && self.memory_bytes.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(c) = self.cpus {
+            if !(c.is_finite() && c > 0.0) {
+                return Err("cpus must be finite and > 0".into());
+            }
+        }
+        if let Some(ref cs) = self.cpuset_cpus {
+            crate::limits::validate_cpuset_cpus(cs)?;
+        }
+        if let Some(w) = self.cpu_weight {
+            if !(1..=10000).contains(&w) {
+                return Err("cpu_weight must be 1..=10000".into());
+            }
+        }
+        if let Some(w) = self.io_weight {
+            crate::limits::validate_io_weight(w)?;
+        }
+        if let Some(m) = self.memory_bytes {
+            if m == 0 {
+                return Err("memory_bytes must be > 0".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Runtime: Send + Sync {
     /// The node currently serves the isolated (gVisor) runtime. Default true (local/test runtimes);
@@ -117,6 +167,10 @@ pub trait Runtime: Send + Sync {
         Err(RtError::Rejected("unsupported".into()))
     }
     async fn unpause(&self, _id: &str) -> RtResult<()> {
+        Err(RtError::Rejected("unsupported".into()))
+    }
+    /// Live-update cgroup resource limits on a running sandbox. Default: unsupported.
+    async fn update(&self, _id: &str, _patch: ResourceUpdate) -> RtResult<()> {
         Err(RtError::Rejected("unsupported".into()))
     }
     async fn restart(&self, id: &str) -> RtResult<()>;
@@ -194,5 +248,51 @@ mod tests {
     #[test]
     fn rterror_notfound_display() {
         assert_eq!(RtError::NotFound.to_string(), "container not found");
+    }
+
+    #[test]
+    fn resource_update_validate_cases() {
+        assert!(ResourceUpdate::default().is_empty());
+        let ok = ResourceUpdate {
+            cpus: Some(1.0),
+            cpuset_cpus: Some("0-1,3".into()),
+            cpu_weight: Some(100),
+            io_weight: Some(500),
+            memory_bytes: Some(64 << 20),
+        };
+        assert!(!ok.is_empty());
+        assert!(ok.validate().is_ok());
+        for bad in [
+            ResourceUpdate {
+                cpus: Some(0.0),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                cpus: Some(f64::NAN),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                cpuset_cpus: Some("5-2".into()),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                cpu_weight: Some(0),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                cpu_weight: Some(10001),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                io_weight: Some(0),
+                ..Default::default()
+            },
+            ResourceUpdate {
+                memory_bytes: Some(0),
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
     }
 }
