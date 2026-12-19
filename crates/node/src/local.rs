@@ -970,6 +970,39 @@ impl Runtime for LocalPodman {
         self.podman.unpause(&id).await.map_err(map_err)
     }
 
+    async fn update(&self, id: &str, patch: ResourceUpdate) -> RtResult<()> {
+        if patch.is_empty() {
+            return Err(RtError::Rejected("empty resource update".into()));
+        }
+        patch.validate().map_err(RtError::Rejected)?;
+        let (id, _) = self.managed(id).await?;
+        let mut body = serde_json::Map::new();
+        let mut cpu = serde_json::Map::new();
+        if let Some(c) = patch.cpus {
+            cpu.insert("quota".into(), json!((c * 100_000.0).round() as i64));
+            cpu.insert("period".into(), json!(100_000));
+        }
+        if let Some(w) = patch.cpu_weight {
+            cpu.insert("shares".into(), json!(crate::spec::shares(w)));
+        }
+        if let Some(ref cs) = patch.cpuset_cpus {
+            cpu.insert("cpus".into(), json!(cs));
+        }
+        if !cpu.is_empty() {
+            body.insert("cpu".into(), Value::Object(cpu));
+        }
+        if let Some(m) = patch.memory_bytes {
+            body.insert("memory".into(), json!({"limit": m}));
+        }
+        if let Some(w) = patch.io_weight {
+            body.insert("blockIO".into(), json!({"weight": w}));
+        }
+        self.podman
+            .update(&id, &Value::Object(body))
+            .await
+            .map_err(map_err)
+    }
+
     async fn stop(&self, id: &str, timeout_secs: u64) -> RtResult<()> {
         let (id, _) = self.managed(id).await?;
         match self.podman.stop(&id, timeout_secs as u32).await {
@@ -1311,6 +1344,9 @@ pub fn canary_sandbox_spec(name: &str, image: &str, mem: u64, pids: u32) -> Sand
         egress_allow: vec![],
         labels: Default::default(),
         data: None,
+        cpuset_cpus: None,
+        io_weight: None,
+        nice: None,
     }
 }
 
@@ -1957,6 +1993,9 @@ mod runtime_tests {
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         }
     }
 
@@ -2368,6 +2407,9 @@ mod runtime_tests {
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2429,6 +2471,9 @@ mod runtime_tests {
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2501,6 +2546,9 @@ mod runtime_tests {
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2556,6 +2604,9 @@ mod runtime_tests {
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2614,6 +2665,9 @@ mod runtime_tests {
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();

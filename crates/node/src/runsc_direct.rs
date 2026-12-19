@@ -154,6 +154,15 @@ pub fn build_oci_spec(spec: &SandboxSpec, rootfs: &Path, workdir: &Path) -> RtRe
             "runsc-direct: cpus must be finite and > 0".into(),
         ));
     }
+    if let Some(ref cs) = spec.cpuset_cpus {
+        ctcommon::validate_cpuset_cpus(cs).map_err(RtError::Rejected)?;
+    }
+    if let Some(w) = spec.io_weight {
+        ctcommon::validate_io_weight(w).map_err(RtError::Rejected)?;
+    }
+    if let Some(n) = spec.nice {
+        ctcommon::validate_nice(n).map_err(RtError::Rejected)?;
+    }
     if spec.data.is_some() {
         return Err(RtError::Rejected(
             "runsc-direct: persistent /data mount is not supported yet".into(),
@@ -189,7 +198,11 @@ pub fn build_oci_spec(spec: &SandboxSpec, rootfs: &Path, workdir: &Path) -> RtRe
     );
     let period: u64 = 100_000;
     let quota = (spec.cpus * period as f64).round().max(1.0) as i64;
-    resources.insert("cpu".into(), json!({ "period": period, "quota": quota }));
+    let mut cpu = json!({ "period": period, "quota": quota });
+    if let Some(ref cpus) = spec.cpuset_cpus {
+        cpu["cpus"] = json!(cpus);
+    }
+    resources.insert("cpu".into(), cpu);
 
     Ok(json!({
         "ociVersion": "1.0.2",
@@ -527,6 +540,10 @@ impl Runtime for RunscDirectDriver {
         Ok(())
     }
 
+    async fn update(&self, _id: &str, _patch: ctcommon::ResourceUpdate) -> RtResult<()> {
+        Err(RtError::Rejected("runsc-direct: unsupported update".into()))
+    }
+
     async fn restart(&self, _id: &str) -> RtResult<()> {
         Err(RtError::Rejected(
             "runsc-direct: unsupported restart".into(),
@@ -850,6 +867,9 @@ mod tests {
             egress_allow: vec![],
             labels: BTreeMap::new(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         }
     }
 

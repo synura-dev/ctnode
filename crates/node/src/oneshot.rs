@@ -65,6 +65,29 @@ pub enum SbCmd {
     Restart {
         name: String,
     },
+    /// Freeze sandbox processes; needs a daemon (`ctnode serve`).
+    Pause {
+        name: String,
+    },
+    /// Thaw a paused sandbox; needs a daemon (`ctnode serve`).
+    Unpause {
+        name: String,
+    },
+    /// Live-update sandbox resource limits; needs a daemon (`ctnode serve`).
+    Update {
+        name: String,
+        #[arg(long)]
+        cpus: Option<f64>,
+        #[arg(long)]
+        cpuset: Option<String>,
+        #[arg(long)]
+        cpu_weight: Option<u32>,
+        #[arg(long)]
+        io_weight: Option<u16>,
+        /// Memory limit (e.g. 512MiB, 2GiB, or bytes).
+        #[arg(long)]
+        memory: Option<String>,
+    },
 }
 
 impl SbCmd {
@@ -85,7 +108,10 @@ impl SbCmd {
             | SbCmd::Stop { name, .. }
             | SbCmd::Create { name, .. }
             | SbCmd::Start { name }
-            | SbCmd::Restart { name } => Some(name),
+            | SbCmd::Restart { name }
+            | SbCmd::Pause { name }
+            | SbCmd::Unpause { name }
+            | SbCmd::Update { name, .. } => Some(name),
         }
     }
 }
@@ -208,6 +234,9 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 egress_allow: vec![],
                 labels: Default::default(),
                 data: None,
+                cpuset_cpus: None,
+                io_weight: None,
+                nice: None,
             };
             RpcOp::Create { spec }
         }
@@ -240,6 +269,38 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 },
                 SbCmd::Start { .. } => RpcOp::Start { id },
                 SbCmd::Restart { .. } => RpcOp::Restart { id },
+                SbCmd::Pause { .. } => RpcOp::Pause { id },
+                SbCmd::Unpause { .. } => RpcOp::Unpause { id },
+                SbCmd::Update {
+                    cpus,
+                    cpuset,
+                    cpu_weight,
+                    io_weight,
+                    memory,
+                    ..
+                } => {
+                    let memory_bytes = match memory {
+                        Some(m) => match ctcommon::sbspec::parse_size(m) {
+                            Some(b) if b >= 1.0 => Some(b as u64),
+                            _ => return Ok(fail(2, format!("invalid --memory {m:?}"))),
+                        },
+                        None => None,
+                    };
+                    let patch = ctcommon::ResourceUpdate {
+                        cpus: *cpus,
+                        cpuset_cpus: cpuset.clone(),
+                        cpu_weight: *cpu_weight,
+                        io_weight: *io_weight,
+                        memory_bytes,
+                    };
+                    if patch.is_empty() {
+                        return Ok(fail(2, "update requires at least one resource flag"));
+                    }
+                    if let Err(e) = patch.validate() {
+                        return Ok(fail(2, e));
+                    }
+                    RpcOp::Update { id, patch }
+                }
                 SbCmd::Ls | SbCmd::Create { .. } => unreachable!(),
             }
         }
@@ -616,5 +677,34 @@ mod tests {
         assert_eq!(local_key("A"), None);
         assert_eq!(local_key("-a"), None);
         assert_eq!(local_key(""), None);
+    }
+
+    #[tokio::test]
+    async fn pause_unpause_update_via_daemon() {
+        let d = tempfile::tempdir().unwrap();
+        let seen = daemon(d.path(), r#"{"ok":{"r":"unit"}}"#);
+        for cmd in [
+            SbCmd::Pause { name: "box".into() },
+            SbCmd::Unpause { name: "box".into() },
+            SbCmd::Update {
+                name: "box".into(),
+                cpus: Some(1.5),
+                cpuset: Some("0-1".into()),
+                cpu_weight: Some(200),
+                io_weight: Some(500),
+                memory: Some("512MiB".into()),
+            },
+        ] {
+            let o = run_with(d.path(), &cmd, || async { bail!("no") })
+                .await
+                .unwrap();
+            assert_eq!(o.code, 0, "{:?}", String::from_utf8_lossy(&o.stderr));
+        }
+        let log = seen.lock().unwrap();
+        assert!(log.iter().any(|l| l.contains("\"pause\"")));
+        assert!(log.iter().any(|l| l.contains("\"unpause\"")));
+        assert!(log
+            .iter()
+            .any(|l| l.contains("\"update\"") && l.contains("\"cpuset_cpus\":\"0-1\"")));
     }
 }

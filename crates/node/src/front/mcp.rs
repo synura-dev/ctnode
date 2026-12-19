@@ -387,6 +387,22 @@ pub struct LogsArg {
     pub tail: Option<u32>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateArg {
+    pub name: String,
+    /// vCPU, > 0.
+    pub cpus: Option<f64>,
+    /// CPU set (e.g. "0-1,4").
+    pub cpuset_cpus: Option<String>,
+    /// CPU weight, 1..=10000.
+    pub cpu_weight: Option<u32>,
+    /// Block IO weight, 1..=10000.
+    pub io_weight: Option<u16>,
+    /// Memory limit in bytes (> 0).
+    pub memory_bytes: Option<u64>,
+}
+
 fn text(ok: bool, s: String) -> CallToolResult {
     let c = vec![ContentBlock::text(s)];
     if ok {
@@ -585,6 +601,9 @@ impl NodeTools {
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         };
         Ok(match self.op(RpcOp::Create { spec }).await {
             Ok(RpcOk::Id { id }) => text(true, serde_json::json!({"id": id}).to_string()),
@@ -680,6 +699,68 @@ impl NodeTools {
                 Err(m) => text(false, m),
             },
         )
+    }
+
+    #[tool(description = "Freeze a running sandbox (cgroup freezer).")]
+    async fn sandbox_pause(&self, Parameters(a): Parameters<NameArg>) -> Res {
+        let id = match self.id_of(&a.name).await {
+            Ok(i) => i,
+            Err(m) => return Ok(text(false, m)),
+        };
+        Ok(match self.op(RpcOp::Pause { id }).await {
+            Ok(_) => text(true, "paused".into()),
+            Err(m) => text(false, m),
+        })
+    }
+
+    #[tool(description = "Thaw a paused sandbox.")]
+    async fn sandbox_unpause(&self, Parameters(a): Parameters<NameArg>) -> Res {
+        let id = match self.id_of(&a.name).await {
+            Ok(i) => i,
+            Err(m) => return Ok(text(false, m)),
+        };
+        Ok(match self.op(RpcOp::Unpause { id }).await {
+            Ok(_) => text(true, "unpaused".into()),
+            Err(m) => text(false, m),
+        })
+    }
+
+    #[tool(description = "Live-update cgroup resource limits on a sandbox.")]
+    async fn sandbox_update(&self, Parameters(a): Parameters<UpdateArg>) -> Res {
+        let patch = ctcommon::ResourceUpdate {
+            cpus: a.cpus,
+            cpuset_cpus: a.cpuset_cpus,
+            cpu_weight: a.cpu_weight,
+            io_weight: a.io_weight,
+            memory_bytes: a.memory_bytes,
+        };
+        if patch.is_empty() {
+            return Ok(text(false, "empty resource update".into()));
+        }
+        if let Err(e) = patch.validate() {
+            return Ok(text(false, e));
+        }
+        let id = match self.id_of(&a.name).await {
+            Ok(i) => i,
+            Err(m) => return Ok(text(false, m)),
+        };
+        Ok(match self.op(RpcOp::Update { id, patch }).await {
+            Ok(_) => text(true, "updated".into()),
+            Err(m) => text(false, m),
+        })
+    }
+
+    #[tool(description = "Live resource usage stats of a sandbox.")]
+    async fn sandbox_stats(&self, Parameters(a): Parameters<NameArg>) -> Res {
+        let id = match self.id_of(&a.name).await {
+            Ok(i) => i,
+            Err(m) => return Ok(text(false, m)),
+        };
+        Ok(match self.op(RpcOp::Stats { id }).await {
+            Ok(RpcOk::Json { v }) => text(true, v.to_string()),
+            Ok(_) => text(false, "node error".into()),
+            Err(m) => text(false, m),
+        })
     }
 }
 

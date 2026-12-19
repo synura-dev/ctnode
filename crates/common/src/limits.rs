@@ -246,6 +246,36 @@ pub fn seed_default() -> PlanLimits {
     }
 }
 
+/// Validate `cpuset_cpus`: non-empty and only `[0-9,-]`.
+pub fn validate_cpuset_cpus(s: &str) -> Result<(), String> {
+    if s.is_empty()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b',' || b == b'-')
+    {
+        return Err(format!(
+            "invalid cpuset_cpus {s:?}: must be non-empty [0-9,-]"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `io_weight`: 1..=10000.
+pub fn validate_io_weight(w: u16) -> Result<(), String> {
+    if !(1..=10000).contains(&w) {
+        return Err(format!("io_weight must be 1..=10000 (got {w})"));
+    }
+    Ok(())
+}
+
+/// Validate `nice`: -20..=19.
+pub fn validate_nice(n: i8) -> Result<(), String> {
+    if !(-20..=19).contains(&n) {
+        return Err(format!("nice must be -20..=19 (got {n})"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxSpec {
@@ -270,6 +300,15 @@ pub struct SandboxSpec {
     /// Persistent `/data` volume (node with "data1" only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<crate::storage::DataMount>,
+    /// Optional cgroup cpuset.cpus (e.g. "0-1,4").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpuset_cpus: Option<String>,
+    /// Optional cgroup io.weight / blkio weight (1..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_weight: Option<u16>,
+    /// Optional process nice value (-20..=19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nice: Option<i8>,
 }
 
 #[cfg(test)]
@@ -455,6 +494,9 @@ mod tests {
             egress_allow: vec!["example.com".into()],
             labels: [("ct.test.run".to_string(), "x".to_string())].into(),
             data: None,
+            cpuset_cpus: Some("0-1".into()),
+            io_weight: Some(500),
+            nice: Some(5),
         };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<SandboxSpec>(&j).unwrap(), s);
@@ -469,6 +511,27 @@ mod tests {
             "memory_bytes": 1, "swap_bytes": 0, "pids": 1, "nofile": 1, "disk_bytes": 1, "egress": "direct", "labels": {}}))
         .unwrap();
         assert!(s.egress_allow.is_empty());
+        assert_eq!(s.cpuset_cpus, None);
+        assert_eq!(s.io_weight, None);
+        assert_eq!(s.nice, None);
+    }
+
+    #[test]
+    fn extra_resource_validators() {
+        assert!(validate_cpuset_cpus("0").is_ok());
+        assert!(validate_cpuset_cpus("0-3,5,7-8").is_ok());
+        for bad in ["", "0 1", "a", "0:1", "0;1"] {
+            assert!(validate_cpuset_cpus(bad).is_err(), "{bad}");
+        }
+        assert!(validate_io_weight(1).is_ok());
+        assert!(validate_io_weight(10000).is_ok());
+        assert!(validate_io_weight(0).is_err());
+        assert!(validate_io_weight(10001).is_err());
+        assert!(validate_nice(-20).is_ok());
+        assert!(validate_nice(0).is_ok());
+        assert!(validate_nice(19).is_ok());
+        assert!(validate_nice(-21).is_err());
+        assert!(validate_nice(20).is_err());
     }
 
     #[test]

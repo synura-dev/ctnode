@@ -599,11 +599,23 @@ fn swap_allowed(s: &SandboxSpec) -> u64 {
 /// (oom_kill 0, exec hangs >3 min); without it the sandbox is OOM-killed in ~15 s and page cache (dd 800M) is fine.
 /// See docs/superpowers/specs/2026-12-08-gvisor-memory-high-results.md.
 pub fn resources(s: &SandboxSpec) -> Value {
-    json!({
-        "cpu": {"quota": (s.cpus * 100_000.0).round() as i64, "period": 100_000, "shares": shares(s.cpu_weight)},
+    let mut cpu = json!({
+        "quota": (s.cpus * 100_000.0).round() as i64,
+        "period": 100_000,
+        "shares": shares(s.cpu_weight),
+    });
+    if let Some(ref cpus) = s.cpuset_cpus {
+        cpu["cpus"] = json!(cpus);
+    }
+    let mut out = json!({
+        "cpu": cpu,
         "memory": {"limit": s.memory_bytes, "swap": s.memory_bytes + swap_allowed(s)},
         "pids": {"limit": effective_pids(s.pids)},
-    })
+    });
+    if let Some(w) = s.io_weight {
+        out["blockIO"] = json!({"weight": w});
+    }
+    out
 }
 
 /// Everything `create` verifies before touching podman (fail-closed).
@@ -611,6 +623,15 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
     validate_labels(&s.labels)?;
     if !(s.cpus.is_finite() && s.cpus > 0.0) || s.memory_bytes == 0 || s.pids == 0 {
         return Err("cpus, memory and pids must be > 0".into());
+    }
+    if let Some(ref cs) = s.cpuset_cpus {
+        ctcommon::validate_cpuset_cpus(cs)?;
+    }
+    if let Some(w) = s.io_weight {
+        ctcommon::validate_io_weight(w)?;
+    }
+    if let Some(n) = s.nice {
+        ctcommon::validate_nice(n)?;
     }
     if s.egress == EgressPolicy::Direct && !r.direct_egress_ready {
         return Err("direct egress not enabled on this node".into());
@@ -656,6 +677,28 @@ pub fn check_cgroups(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resources_maps_cpuset_and_io_weight() {
+        let mut s = sp(EgressPolicy::ProxyAllowlist);
+        let r0 = resources(&s);
+        assert!(r0["cpu"].get("cpus").is_none());
+        assert!(r0.get("blockIO").is_none());
+        s.cpuset_cpus = Some("0-1,3".into());
+        s.io_weight = Some(500);
+        let r1 = resources(&s);
+        assert_eq!(r1["cpu"]["cpus"], json!("0-1,3"));
+        assert_eq!(r1["blockIO"]["weight"], json!(500));
+        assert!(check_create(&s, &ready()).is_ok());
+        s.cpuset_cpus = Some("bad!".into());
+        assert!(check_create(&s, &ready()).is_err());
+        s.cpuset_cpus = None;
+        s.io_weight = Some(0);
+        assert!(check_create(&s, &ready()).is_err());
+        s.io_weight = None;
+        s.nice = Some(20);
+        assert!(check_create(&s, &ready()).is_err());
+    }
+
     #[test]
     fn pids_floor_boundaries() {
         use super::{effective_pids, MIN_PIDS};

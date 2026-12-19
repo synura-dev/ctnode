@@ -1,5 +1,7 @@
 use crate::limits::SandboxSpec;
-use crate::runtime::{ExecOut, ExecReq, NodeCapacity, RtError, SandboxInfo, SandboxState};
+use crate::runtime::{
+    ExecOut, ExecReq, NodeCapacity, ResourceUpdate, RtError, SandboxInfo, SandboxState,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// One JSON text frame per message; max frame 4 MiB.
@@ -223,6 +225,10 @@ pub enum RpcOp {
     },
     Unpause {
         id: String,
+    },
+    Update {
+        id: String,
+        patch: ResourceUpdate,
     },
     Restart {
         id: String,
@@ -471,6 +477,9 @@ mod tests {
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         }
     }
 
@@ -553,6 +562,16 @@ mod tests {
                 timeout_secs: 3,
             },
             RpcOp::Restart { id: "i".into() },
+            RpcOp::Update {
+                id: "i".into(),
+                patch: ResourceUpdate {
+                    cpus: Some(1.5),
+                    cpuset_cpus: Some("0-1".into()),
+                    cpu_weight: Some(200),
+                    io_weight: Some(500),
+                    memory_bytes: Some(512 << 20),
+                },
+            },
             RpcOp::Remove {
                 id: "i".into(),
                 purge_work: true,
@@ -1026,6 +1045,9 @@ mod xfer_tests {
             egress_allow: vec![],
             labels: Default::default(),
             data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
         };
         let old = serde_json::to_string(&s).unwrap();
         assert!(!old.contains("\"data\""));

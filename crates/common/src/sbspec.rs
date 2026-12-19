@@ -54,6 +54,12 @@ pub struct Resources {
     pub cpus: Option<f64>,
     pub memory: Option<String>,
     pub disk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpuset_cpus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_weight: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nice: Option<i8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -421,6 +427,42 @@ pub fn resolve(
             ));
         }
     }
+    if let Some(ref cs) = asked.cpuset_cpus {
+        if crate::limits::validate_cpuset_cpus(cs).is_err() {
+            errs.push(rej(
+                Layer::Spec,
+                "resources.cpuset_cpus",
+                cs.clone(),
+                "[0-9,-]+".into(),
+                "spec.bad_cpuset",
+                "cpuset_cpus must be non-empty and contain only digits, commas, and hyphens",
+            ));
+        }
+    }
+    if let Some(w) = asked.io_weight {
+        if crate::limits::validate_io_weight(w).is_err() {
+            errs.push(rej(
+                Layer::Spec,
+                "resources.io_weight",
+                w.to_string(),
+                "1..=10000".into(),
+                "spec.bad_io_weight",
+                "io_weight must be between 1 and 10000",
+            ));
+        }
+    }
+    if let Some(n) = asked.nice {
+        if crate::limits::validate_nice(n).is_err() {
+            errs.push(rej(
+                Layer::Spec,
+                "resources.nice",
+                n.to_string(),
+                "-20..=19".into(),
+                "spec.bad_nice",
+                "nice must be between -20 and 19",
+            ));
+        }
+    }
     if spec.volumes.iter().any(|v| !volume_name_ok(&v.name)) {
         let bad: Vec<&str> = spec
             .volumes
@@ -643,6 +685,9 @@ pub fn resolve(
             cpus: eff[0],
             memory: bytes(eff[1]),
             disk: bytes(eff[2]),
+            cpuset_cpus: asked.cpuset_cpus,
+            io_weight: asked.io_weight,
+            nice: asked.nice,
         },
         egress,
         runtime: rt.name.clone(),
@@ -744,6 +789,7 @@ mod tests {
             cpus: Some(cpus),
             memory: Some(mem.into()),
             disk: None,
+            ..Default::default()
         }
     }
     fn prof() -> Profile {
@@ -1082,6 +1128,7 @@ mod tests {
                 cpus: None,
                 memory: None,
                 disk: Some("0B".into()),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1095,6 +1142,7 @@ mod tests {
                 cpus: None,
                 memory: None,
                 disk: Some("0B".into()),
+                ..Default::default()
             },
             ..node()
         };
@@ -1114,6 +1162,7 @@ mod tests {
                 cpus: None,
                 memory: None,
                 disk: Some("1GiB".into()),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1129,6 +1178,7 @@ mod tests {
             cpus: None,
             memory: Some(m.into()),
             disk: None,
+            ..Default::default()
         };
         for m in ["4G", "4g", "8 GiB"] {
             let mut p = prof();
