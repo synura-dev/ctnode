@@ -783,6 +783,7 @@ impl Runtime for LocalPodman {
         let mut net_made = false;
         let mut gate_added = false;
         let mut bridge_label: Option<String> = None;
+        let mut gateway_label: Option<IpAddr> = None;
         let r: RtResult<String> = async {
             let nspec = network_spec(&s.key, s.egress, &s.labels, &recipe);
             // An internal network with an auto-allocated subnet gets NO gateway through the API (the bridge has
@@ -814,7 +815,9 @@ impl Runtime for LocalPodman {
                 }
             };
             // the sandbox reaches the egress proxy at its network gateway (P0 R4)
-            recipe.proxy_host = n.pointer("/subnets/0/gateway").and_then(Value::as_str).map(str::to_string);
+            let gw_str = n.pointer("/subnets/0/gateway").and_then(Value::as_str);
+            recipe.proxy_host = gw_str.map(str::to_string);
+            gateway_label = gw_str.and_then(|g| g.parse().ok());
             // host filter first: subnet comes from the managed network, the container does not exist yet
             let subnet = n.pointer("/subnets/0/subnet").and_then(Value::as_str).and_then(crate::wire::parse_subnet);
             if let Some(g) = &self.gate {
@@ -866,6 +869,10 @@ impl Runtime for LocalPodman {
             if let Some(b) = &bridge_label {
                 cs["labels"]["ct.bridge"] = json!(b);
             }
+            // read back by Egress::rebuild_from so ready() can re-verify gateway locality after restart
+            if let Some(gw) = gateway_label {
+                cs["labels"]["ct.gateway"] = json!(gw.to_string());
+            }
             // runtime below gVisor (allow_unsafe crun/hostinet, ext runtime with a lower level): marked + audited
             if crate::spec::mark_unsafe(&mut cs, &sel) {
                 tracing::warn!(target: "audit", key = %s.key, runtime = %sel.name, "sandbox_unsafe_runtime");
@@ -878,9 +885,18 @@ impl Runtime for LocalPodman {
             }
             self.sync_work_owner(&s.key, &made, vol_new).await?;
             self.apply_disk_quota(&s.key, &made, s.disk_bytes).await?;
-            p.start(&id).await.map_err(map_err)?;
             if let Some(g) = &self.gate {
-                g.verify(&s.key).await.map_err(|e| gate_err(&s.key, e))?; // Err = rollback removes the started container
+                if recipe.gateway_guard {
+                    // create network/bridge first without running tenant code; verify the guard acts on this netns
+                    p.init(&id).await.map_err(map_err)?;
+                    g.verify(&s.key).await.map_err(|e| gate_err(&s.key, e))?; // Err = rollback removes the initialized container
+                    p.start(&id).await.map_err(map_err)?;
+                } else {
+                    p.start(&id).await.map_err(map_err)?;
+                    g.verify(&s.key).await.map_err(|e| gate_err(&s.key, e))?; // Err = rollback removes the started container
+                }
+            } else {
+                p.start(&id).await.map_err(map_err)?;
             }
             self.gate_bind(&s.key, &id).await;
             Ok(id)
@@ -952,6 +968,12 @@ impl Runtime for LocalPodman {
             return Err(RtError::Rejected("runtime_mismatch".into()));
         }
         self.gate_ready(&key).await?;
+        if let Some(g) = &self.gate {
+            if self.effective_recipe().gateway_guard {
+                self.podman.init(&id).await.map_err(map_err)?;
+                g.verify(&key).await.map_err(|e| gate_err(&key, e))?;
+            }
+        }
         self.podman.start(&id).await.map_err(map_err)?;
         self.gate_bind(&key, &id).await;
         Ok(())
@@ -2504,6 +2526,138 @@ mod runtime_tests {
             "{:?}",
             log.lock().unwrap()
         );
+    }
+
+    /// Thấp-1 & Thấp-2: gateway_guard runs podman init -> verify -> start and stores ct.gateway.
+    #[tokio::test]
+    async fn create_gateway_guard_init_verify_start_and_saves_gateway_label() {
+        let events: Arc<Mutex<Vec<String>>> = Default::default();
+        let ev_http = events.clone();
+        let (_d, sock, _log) = fake_podman(move |m, p, _| {
+            if p == "/containers/cid/init" || p == "/containers/cid/start" {
+                ev_http.lock().unwrap().push(format!("{m} {p}"));
+            }
+            match (m, p) {
+                ("GET", p) if p.contains("/images/") => (200, "".into()),
+                ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
+                ("POST", "/networks/create") => (
+                    200,
+                    json!({
+                        "network_interface": "podman9",
+                        "subnets": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1"}]
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/containers/create") => (200, json!({"Id": "cid"}).to_string()),
+                ("GET", p) if p.starts_with("/containers/json") => (200, "[]".into()),
+                ("GET", "/containers/cid/json") => (200, inspect_body("crun")),
+                _ => (200, "{}".into()),
+            }
+        });
+        struct OrderGate(Arc<Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl Gate for OrderGate {
+            async fn add(&self, _: &str, _: NetRef, _: EgressPolicy, _: &[String]) -> Result<(), String> {
+                Ok(())
+            }
+            async fn verify(&self, _: &str) -> Result<(), String> {
+                self.0.lock().unwrap().push("verify".into());
+                Ok(())
+            }
+            async fn ready(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn bind(&self, _: &str, _: IpAddr) {}
+            async fn remove(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let s = SandboxSpec {
+            key: "k".into(),
+            image: "img".into(),
+            cpus: 1.0,
+            cpu_weight: 100,
+            memory_bytes: 64 << 20,
+            swap_bytes: 0,
+            pids: 32,
+            nofile: 1024,
+            disk_bytes: 0,
+            egress: EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
+            gui: None,
+        };
+        let mut r = recipe();
+        r.userns = String::new();
+        r.allow_shared_userns_for_tests = true;
+        r.allow_crun_for_tests = true;
+        r.gateway_guard = true;
+        let lp = LocalPodman::new(sock, r).with_gate(Arc::new(OrderGate(events.clone())));
+        let _id = lp.create(&s).await.expect("create with init->verify->start");
+        let seq = events.lock().unwrap().clone();
+        assert_eq!(
+            seq,
+            vec!["POST /containers/cid/init", "verify", "POST /containers/cid/start"],
+            "unexpected order: {seq:?}"
+        );
+    }
+
+    /// Thấp-3: missing ct.bridge label falls back to podman network inspect during Egress::rebuild.
+    #[tokio::test]
+    async fn egress_rebuild_missing_bridge_uses_network_inspect() {
+        let net_name = names("k1").0;
+        let net_path = format!("/networks/{net_name}/json");
+        let (_d, sock, log) = fake_podman(move |m, p, _| match (m, p) {
+            ("GET", p) if p.starts_with("/containers/json") => (
+                200,
+                json!([{"Id": "cid", "Names": ["k1"], "State": "running", "Labels": {"ct.managed": "1", "ct.key": "k1"}}]).to_string(),
+            ),
+            ("GET", "/containers/cid/json") => (
+                200,
+                json!({
+                    "Id": "cid",
+                    "Config": {"Labels": {"ct.managed": "1", "ct.key": "k1", "ct.subnet": "10.89.1.0/24"}},
+                    "NetworkSettings": {"Networks": {}}
+                })
+                .to_string(),
+            ),
+            ("GET", p) if p == net_path => (
+                200,
+                json!({
+                    "network_interface": "podman7",
+                    "subnets": [{"subnet": "10.89.1.0/24", "gateway": "10.89.1.1"}]
+                })
+                .to_string(),
+            ),
+            _ => (200, "{}".into()),
+        });
+        struct CapApplier(Arc<Mutex<String>>);
+        #[async_trait::async_trait]
+        impl crate::wire::Applier for CapApplier {
+            async fn apply(&self, ruleset: &str) -> anyhow::Result<()> {
+                *self.0.lock().unwrap() = ruleset.to_string();
+                Ok(())
+            }
+        }
+        let mut r = recipe();
+        r.gateway_guard = true;
+        let rules = Arc::new(Mutex::new(String::new()));
+        let eg = crate::wire::Egress::new(r.clone(), Default::default(), Some(Arc::new(CapApplier(rules.clone()))));
+        let lp = LocalPodman::new(sock, r);
+        eg.rebuild(&lp).await.expect("rebuild via network inspect");
+        assert!(
+            rules.lock().unwrap().contains("iifname \"podman7\" drop"),
+            "expected iifname podman7 drop in ruleset: {}",
+            rules.lock().unwrap()
+        );
+        assert!(has(&log, "/networks/"), "{:?}", log.lock().unwrap());
+        // ct.gateway was also recovered from network inspect (10.89.1.1 is non-loopback, so BindGateway fails with a real IP rather than "no gateway")
+        let ve = eg.verify("k1").await.unwrap_err();
+        assert!(!ve.contains("no gateway"), "expected recovered gateway IP, got: {ve}");
     }
 
     async fn create_with_crun(vol_exists: bool) -> (RtResult<String>, Log) {

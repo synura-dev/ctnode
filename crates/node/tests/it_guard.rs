@@ -281,6 +281,8 @@ async fn guard_applied_blocks_other_gateway_listeners_but_not_proxy_or_pkgcache(
             r, "rc=0",
             "sandbox reached a gateway [::] listener over fe80"
         );
+    } else if common::it_env("CTNODE_IT_REQUIRE").as_deref() == Ok("1") {
+        panic!("CTNODE_IT_REQUIRE=1 (or CTMGR_IT_REQUIRE=1) requires IPv6 link-local probe (sandbox fe80={sb6:?}, gateway fe80={gw6:?})");
     } else {
         // no IPv6 on one side: assert exactly that, so a silent v6 path cannot hide behind this branch
         println!("no ipv6 in sandbox (sandbox fe80={sb6:?}, gateway fe80={gw6:?})");

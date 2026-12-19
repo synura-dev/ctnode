@@ -285,6 +285,11 @@ impl Podman {
         Ok(())
     }
 
+    pub async fn network_inspect(&self, name: &str) -> Result<Value> {
+        self.json(Method::GET, &format!("/networks/{}/json", idp(name)?), None)
+            .await
+    }
+
     pub async fn network_exists(&self, name: &str) -> Result<bool> {
         self.exists(&format!("/networks/{}/exists", idp(name)?))
             .await
@@ -395,6 +400,20 @@ impl Podman {
             .as_str()
             .map(str::to_string)
             .ok_or_else(|| anyhow!("create: no Id in response"))
+    }
+
+    /// Initializes a created container (creates its network/bridge/mount state) without starting tenant code.
+    pub async fn init(&self, id: &str) -> Result<()> {
+        // 304 = already initialized
+        self.send(
+            Method::POST,
+            &format!("/containers/{}/init", idp(id)?),
+            None,
+            vec![],
+            &[304],
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn start(&self, id: &str) -> Result<()> {
