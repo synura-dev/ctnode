@@ -185,6 +185,96 @@ pub trait Hooks: Send + Sync {
 pub struct NoHooks;
 impl Hooks for NoHooks {}
 
+/// Tracks the last advertised `NodeCapacity` and notifies waiters when schedulable capacity changes
+/// (used so `--mode link` re-advertises headroom cleanly after local `cli`/`mcp` creates or removes).
+#[derive(Clone)]
+pub struct LiveCapacity {
+    last: Arc<Mutex<Option<NodeCapacity>>>,
+    version: Arc<std::sync::atomic::AtomicU64>,
+    changed: Arc<Notify>,
+}
+
+impl LiveCapacity {
+    pub fn new(changed: Arc<Notify>) -> Self {
+        Self {
+            last: Arc::new(Mutex::new(None)),
+            version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            changed,
+        }
+    }
+
+    /// Record the initial capacity without incrementing version or notifying waiters.
+    pub fn record(&self, cap: NodeCapacity) {
+        *self.last.lock().unwrap() = Some(cap);
+    }
+
+    /// Update the live capacity snapshot. Returns `true` and notifies waiters only when
+    /// `cpus`, `memory_bytes`, or `disk_bytes` changed (ignoring volatile `ram_used_pct` jitter).
+    pub fn update(&self, cap: NodeCapacity) -> bool {
+        let mut g = self.last.lock().unwrap();
+        let changed = match g.as_ref() {
+            None => true,
+            Some(prev) => !capacity_eq(prev, &cap),
+        };
+        *g = Some(cap);
+        drop(g);
+        if changed {
+            self.version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.changed.notify_one();
+        }
+        changed
+    }
+
+    pub fn current(&self) -> Option<NodeCapacity> {
+        self.last.lock().unwrap().clone()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn changed(&self) -> Arc<Notify> {
+        self.changed.clone()
+    }
+}
+
+/// Compare schedulable capacity fields, ignoring volatile `ram_used_pct` jitter.
+pub fn capacity_eq(a: &NodeCapacity, b: &NodeCapacity) -> bool {
+    a.cpus.to_bits() == b.cpus.to_bits()
+        && a.memory_bytes == b.memory_bytes
+        && a.disk_bytes == b.disk_bytes
+}
+
+/// Periodically polls `rt.capacity()` and notifies `live` whenever schedulable capacity shifts.
+pub async fn watch_capacity(
+    rt: Arc<dyn Runtime>,
+    live: LiveCapacity,
+    interval: Duration,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    if live.current().is_none() {
+        if let Ok(cap) = rt.capacity().await {
+            live.record(cap);
+        }
+    }
+    let mut tick = tokio::time::interval(interval);
+    // first tick fires immediately; skip it because we just seeded (or Hello reads initial capacity on connect)
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tick.tick() => {
+                if let Ok(cap) = rt.capacity().await {
+                    if live.update(cap) {
+                        tracing::debug!(version = live.version(), "live capacity changed; scheduling link refresh");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Events from the monitor, kept across reconnects (bounded, drop-oldest) and flushed by the live session.
 #[derive(Default)]
 pub struct EventQueue {
@@ -620,11 +710,16 @@ impl Hooks for NodeHooks {
     }
     async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
         match (op, &res) {
-            (RpcOp::Create { spec }, Ok(_)) => self.limits.set(
-                &spec.key,
-                spec.disk_bytes,
-                spec.egress == EgressPolicy::ProxyAllowlist,
-            ),
+            (RpcOp::Create { spec }, Ok(_)) => {
+                self.limits.set(
+                    &spec.key,
+                    spec.disk_bytes,
+                    spec.egress == EgressPolicy::ProxyAllowlist,
+                );
+                if spec.key.starts_with("l-") {
+                    self.gv_changed.notify_one();
+                }
+            }
             (RpcOp::Remove { .. }, Ok(_)) => {
                 let listed = match &self.rt {
                     Some(rt) => rt.list().await,
@@ -633,8 +728,15 @@ impl Hooks for NodeHooks {
                 match listed {
                     Ok(l) => {
                         let live: Vec<_> = l.iter().map(|s| s.key.clone()).collect();
+                        let mut local_removed = false;
                         for k in self.limits.snapshot().keys().filter(|k| !live.contains(k)) {
+                            if k.starts_with("l-") {
+                                local_removed = true;
+                            }
                             self.limits.remove(k);
+                        }
+                        if local_removed {
+                            self.gv_changed.notify_one();
                         }
                     }
                     Err(e) => tracing::warn!("limits cleanup after remove: {e}"),
@@ -1555,5 +1657,162 @@ mod tests {
             "non-ext: feature must be filtered: {f:?}"
         );
         assert!(f.contains(&"gvisor".to_string()), "{f:?}");
+    }
+
+    #[tokio::test]
+    async fn live_capacity_watcher_and_local_hooks_notify_on_change() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct DynamicCapRt(Arc<AtomicU64>);
+        #[async_trait::async_trait]
+        impl Runtime for DynamicCapRt {
+            async fn create(&self, _: &SandboxSpec) -> Result<String, RtError> {
+                unimplemented!()
+            }
+            async fn start(&self, _: &str) -> Result<(), RtError> {
+                unimplemented!()
+            }
+            async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> {
+                unimplemented!()
+            }
+            async fn restart(&self, _: &str) -> Result<(), RtError> {
+                unimplemented!()
+            }
+            async fn remove(&self, _: &str, _: bool) -> Result<(), RtError> {
+                unimplemented!()
+            }
+            async fn find(&self, _: &str) -> Result<Option<String>, RtError> {
+                unimplemented!()
+            }
+            async fn list(&self) -> Result<Vec<SandboxState>, RtError> {
+                Ok(vec![])
+            }
+            async fn inspect(&self, _: &str) -> Result<SandboxInfo, RtError> {
+                unimplemented!()
+            }
+            async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> {
+                unimplemented!()
+            }
+            async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> {
+                unimplemented!()
+            }
+            async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> {
+                unimplemented!()
+            }
+            async fn exec(&self, _: &str, _: ExecReq) -> Result<ExecOut, RtError> {
+                unimplemented!()
+            }
+            async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> {
+                unimplemented!()
+            }
+            async fn capacity(&self) -> Result<NodeCapacity, RtError> {
+                Ok(NodeCapacity {
+                    cpus: 4.0,
+                    memory_bytes: self.0.load(Ordering::Relaxed),
+                    disk_bytes: 20_000,
+                    ram_used_pct: Some(10),
+                })
+            }
+        }
+
+        let mem = Arc::new(AtomicU64::new(8_000));
+        let rt: Arc<dyn Runtime> = Arc::new(DynamicCapRt(mem.clone()));
+        let notify = Arc::new(Notify::new());
+        let live = LiveCapacity::new(notify.clone());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(watch_capacity(
+            rt.clone(),
+            live.clone(),
+            Duration::from_millis(15),
+            stop.clone(),
+        ));
+
+        // Wait for initial seed, then change capacity
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(live.version(), 0);
+        mem.store(6_000, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(1), notify.notified())
+            .await
+            .expect("watch_capacity must notify on capacity drop");
+        assert_eq!(live.version(), 1);
+        assert_eq!(live.current().unwrap().memory_bytes, 6_000);
+        stop.cancel();
+        let _ = task.await;
+
+        // NodeHooks::after notifies on local (l-*) create/remove, not server create
+        let d = tempfile::tempdir().unwrap();
+        let gv_changed = Arc::new(Notify::new());
+        let hooks = NodeHooks {
+            lp: Arc::new(LocalPodman::new("/x".into(), NodeRecipe::default())),
+            rt: Some(rt),
+            limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
+            pk: None,
+            gv: Default::default(),
+            gv_changed: gv_changed.clone(),
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            topology: crate::recipe::Topology::Nested,
+            ext_features: vec![],
+        };
+        let mk_spec = |key: &str| SandboxSpec {
+            key: key.into(),
+            image: "img".into(),
+            cpus: 1.0,
+            cpu_weight: 100,
+            memory_bytes: 1_000,
+            swap_bytes: 0,
+            pids: 64,
+            nofile: 1024,
+            disk_bytes: 1_000,
+            egress: EgressPolicy::Direct,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
+            gui: None,
+            secrets: vec![],
+        };
+        hooks
+            .after(
+                &RpcOp::Create {
+                    spec: mk_spec("srv-1"),
+                },
+                Ok(RpcOk::Id { id: "c1".into() }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), gv_changed.notified())
+                .await
+                .is_err(),
+            "server create must not trigger local capacity reconnect"
+        );
+        hooks
+            .after(
+                &RpcOp::Create {
+                    spec: mk_spec("l-one"),
+                },
+                Ok(RpcOk::Id { id: "c2".into() }),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), gv_changed.notified())
+            .await
+            .expect("local create must notify gv_changed");
+        hooks
+            .after(
+                &RpcOp::Remove {
+                    id: "c2".into(),
+                    purge_work: false,
+                },
+                Ok(RpcOk::Unit {}),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), gv_changed.notified())
+            .await
+            .expect("local remove must notify gv_changed");
     }
 }
