@@ -4,3 +4,6 @@ target/
 .worktrees/
 logs/
 schema/*.new
+
+# Private local extensions (never push to public ctnode core)
+private-exts/
