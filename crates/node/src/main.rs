@@ -789,6 +789,8 @@ async fn amain() -> Result<()> {
             }
             if let Some(p) = ctnode::gvisor::probe::installed_runtime_problem() {
                 println!("gvisor: not ready ({p})");
+                let (txt, _) = print_doctor_paths(&run, &recipe);
+                print!("{txt}");
                 std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
             }
             let canary = ctnode::local::PodmanCanary::new(run.sock.clone(), &recipe);
@@ -841,20 +843,7 @@ async fn amain() -> Result<()> {
                     }
                 }
             }
-            let (uid, user) = (
-                unsafe { libc::geteuid() },
-                std::env::var("USER").unwrap_or_default(),
-            );
-            let rd = |f: &str| std::fs::read_to_string(f).ok();
-            let (txt, bad) = ctnode::paths::doctor_lines(
-                &doctor_paths(&run),
-                uid,
-                &user,
-                rd("/etc/subuid").as_deref(),
-                rd("/etc/subgid").as_deref(),
-                ctnode::paths::subid_need(&recipe.userns),
-                recipe.disk_quota.socket.is_some(),
-            );
+            let (txt, bad) = print_doctor_paths(&run, &recipe);
             print!("{txt}");
             std::process::exit(if bad && code == 0 { 1 } else { code });
         }
@@ -900,6 +889,26 @@ async fn amain() -> Result<()> {
         }
         Cmd::Join { .. } | Cmd::Run { .. } | Cmd::Serve { .. } => unreachable!("handled above"),
     }
+}
+
+/// Collect path and subuid/subgid diagnostics for `ctnode doctor`.
+fn print_doctor_paths(run: &RunOpts, recipe: &NodeRecipe) -> (String, bool) {
+    let uid = unsafe { libc::geteuid() };
+    let user = ctnode::paths::resolve_user(
+        std::env::var("USER").ok().as_deref(),
+        std::env::var("LOGNAME").ok().as_deref(),
+        uid,
+    );
+    let rd = |f: &str| std::fs::read_to_string(f).ok();
+    ctnode::paths::doctor_lines(
+        &doctor_paths(run),
+        uid,
+        &user,
+        rd("/etc/subuid").as_deref(),
+        rd("/etc/subgid").as_deref(),
+        ctnode::paths::subid_need(&recipe.userns),
+        recipe.disk_quota.socket.is_some(),
+    )
 }
 
 /// Paths as doctor reports them: env/layout defaults with the --state/--sock flags applied.

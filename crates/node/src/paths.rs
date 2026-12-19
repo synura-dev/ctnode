@@ -156,6 +156,14 @@ pub fn subid_need(userns: &str) -> u64 {
     n.max(65536)
 }
 
+/// Resolve the username for sub-id lookups and fix hints: USER -> LOGNAME -> numeric uid.
+pub fn resolve_user(user: Option<&str>, logname: Option<&str>, uid: u32) -> String {
+    user.filter(|s| !s.is_empty())
+        .or_else(|| logname.filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .unwrap_or_else(|| uid.to_string())
+}
+
 /// (subuid total, subgid total, hints) for a non-root user (pure: file contents injected). Empty hints = fine.
 pub fn subid_problems(
     subuid: Option<&str>,
@@ -390,14 +398,27 @@ mod tests {
         let mut r = NodeRecipe::default();
         r.pkg_cache.dir = "/custom/pc".into();
         r.volumes_dir = "/custom/v".into();
+        r.disk_quota.root_in_node = PathBuf::from("/custom/dq");
         p.fill(&mut r);
         assert_eq!(
-            (r.pkg_cache.dir.as_str(), r.volumes_dir.as_path()),
-            ("/custom/pc", Path::new("/custom/v"))
+            (
+                r.pkg_cache.dir.as_str(),
+                r.volumes_dir.as_path(),
+                r.disk_quota.root_in_node.as_path()
+            ),
+            ("/custom/pc", Path::new("/custom/v"), Path::new("/custom/dq"))
         );
         let mut r = NodeRecipe::default();
         Paths::legacy().fill(&mut r);
         assert_eq!(r, NodeRecipe::default());
+    }
+
+    #[test]
+    fn resolve_user_falls_back_to_logname_then_uid() {
+        assert_eq!(resolve_user(Some("alice"), Some("bob"), 1000), "alice");
+        assert_eq!(resolve_user(Some(""), Some("bob"), 1000), "bob");
+        assert_eq!(resolve_user(None, Some(""), 1000), "1000");
+        assert_eq!(resolve_user(None, None, 1001), "1001");
     }
     #[test]
     fn subid_hints_sum_ranges_and_need() {
