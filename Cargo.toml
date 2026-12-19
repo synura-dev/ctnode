@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/common", "crates/node", "crates/ext-app", "crates/ext-desktop-gui"]
+members = ["crates/common", "crates/node", "crates/ext-app", "crates/ext-desktop-gui", "crates/ext-power-governor"]
 
 [workspace.dependencies]
 anyhow = "1.0.105"
