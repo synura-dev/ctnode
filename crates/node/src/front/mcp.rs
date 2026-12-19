@@ -604,6 +604,7 @@ impl NodeTools {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         };
         Ok(match self.op(RpcOp::Create { spec }).await {
             Ok(RpcOk::Id { id }) => text(true, serde_json::json!({"id": id}).to_string()),

@@ -1353,6 +1353,7 @@ pub fn canary_sandbox_spec(name: &str, image: &str, mem: u64, pids: u32) -> Sand
         cpuset_cpus: None,
         io_weight: None,
         nice: None,
+        gui: None,
     }
 }
 
@@ -2002,6 +2003,7 @@ mod runtime_tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         }
     }
 
@@ -2416,6 +2418,7 @@ mod runtime_tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2480,6 +2483,7 @@ mod runtime_tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2555,6 +2559,7 @@ mod runtime_tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2613,6 +2618,7 @@ mod runtime_tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2674,6 +2680,7 @@ mod runtime_tests {
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();

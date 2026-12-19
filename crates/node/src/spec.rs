@@ -207,6 +207,29 @@ pub fn create_spec_with(
     for (k, v) in &r.ext_env {
         env.entry(k.clone()).or_insert_with(|| json!(v));
     }
+    if let Some(ref gui) = s.gui {
+        if sel.name == "crun" && s.key.starts_with("l-") {
+            if gui.wayland_socket.is_some() || gui.pipewire_socket.is_some() {
+                env.insert("XDG_RUNTIME_DIR".into(), json!("/run/ctnode-gui"));
+            }
+            if let Some(ref sock) = gui.wayland_socket {
+                mounts.push(rw_bind("/run/ctnode-gui/wayland-0", sock));
+                env.insert("WAYLAND_DISPLAY".into(), json!("wayland-0"));
+            }
+            if let Some(ref sock) = gui.pipewire_socket {
+                mounts.push(rw_bind("/run/ctnode-gui/pipewire-0", sock));
+            }
+            if gui.fonts_ro {
+                mounts.push(ro_bind("/usr/share/fonts", "/usr/share/fonts"));
+            }
+            if gui.dri_render {
+                out["devices"] = json!([{"path": "/dev/dri/renderD128"}]);
+            }
+            if let Some(shm) = gui.shm_size_bytes {
+                out["shm_size"] = json!(shm);
+            }
+        }
+    }
     if !mounts.is_empty() {
         out["mounts"] = json!(mounts);
     }
@@ -344,6 +367,10 @@ pub fn tenant_runtime(r: &NodeRecipe) -> Option<String> {
 
 fn ro_bind(dest: &str, src: &str) -> Value {
     json!({"destination": dest, "source": src, "type": "bind", "options": ["ro", "nosuid", "nodev"]})
+}
+
+fn rw_bind(dest: &str, src: &str) -> Value {
+    json!({"destination": dest, "source": src, "type": "bind", "options": ["rw", "nosuid", "nodev"]})
 }
 
 /// Per-sandbox /etc files the node owns (sibling of the pkg cache dir, on node storage). Podman's own copies live in the
@@ -636,7 +663,19 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
     if s.egress == EgressPolicy::Direct && !r.direct_egress_ready {
         return Err("direct egress not enabled on this node".into());
     }
-    select_runtime(r)?;
+    let sel = select_runtime(r)?;
+    if s.gui.is_some() {
+        s.validate()?;
+        if !s.key.starts_with("l-") {
+            return Err("gui capability is only allowed for local sandboxes (l-*)".into());
+        }
+        if sel.name != "crun" {
+            return Err(format!(
+                "gui capability requires crun runtime (got {}); gVisor and other runtimes are not supported",
+                sel.name
+            ));
+        }
+    }
     if r.userns.is_empty() && !r.allow_shared_userns_for_tests {
         return Err("node userns not configured".into());
     }
@@ -677,6 +716,88 @@ pub fn check_cgroups(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gui_rejected_on_gvisor_fail_closed() {
+        let mut s = sp(EgressPolicy::ProxyAllowlist);
+        s.key = "l-gui".into();
+        s.gui = Some(ctcommon::GuiSpec {
+            wayland_socket: Some("/run/user/1000/wayland-0".into()),
+            pipewire_socket: None,
+            dri_render: false,
+            fonts_ro: true,
+            shm_size_bytes: Some(64 << 20),
+        });
+        let gvisor_recipe = NodeRecipe {
+            gvisor_ready: true,
+            ..NodeRecipe::default()
+        };
+        let err = check_create(&s, &gvisor_recipe).unwrap_err();
+        assert!(
+            err.contains("gVisor") && err.contains("crun"),
+            "unexpected err: {err}"
+        );
+
+        // Server-owned sandbox (non l-*) rejected even on crun
+        let mut server_s = s.clone();
+        server_s.key = "u1-gui".into();
+        assert!(check_create(&server_s, &ready())
+            .unwrap_err()
+            .contains("local sandboxes"));
+
+        // shm_size_bytes > memory_bytes rejected
+        let mut big_shm = s.clone();
+        big_shm.gui.as_mut().unwrap().shm_size_bytes = Some(1 << 30); // > 512 MiB
+        assert!(check_create(&big_shm, &ready()).is_err());
+
+        // Invalid GuiSpec also rejected on crun
+        s.gui.as_mut().unwrap().wayland_socket = Some("/run/user/1000/podman/podman.sock".into());
+        assert!(check_create(&s, &ready()).is_err());
+    }
+
+    #[test]
+    fn gui_spec_generator_mounts_env_devices_on_crun() {
+        let mut s = sp(EgressPolicy::ProxyAllowlist);
+        s.key = "l-gui".into();
+        s.gui = Some(ctcommon::GuiSpec {
+            wayland_socket: Some("/run/user/1000/wayland-0".into()),
+            pipewire_socket: Some("/run/user/1000/pipewire-0".into()),
+            dri_render: true,
+            fonts_ro: true,
+            shm_size_bytes: Some(128 << 20),
+        });
+        let r = ready();
+        check_create(&s, &r).unwrap();
+        let sel = select_runtime(&r).unwrap();
+        let spec = create_spec_with(&s, &r, "net0", "vol0", &sel);
+
+        let mounts = spec["mounts"].as_array().unwrap();
+        assert!(mounts.iter().any(|m| {
+            m["destination"] == "/run/ctnode-gui/wayland-0"
+                && m["source"] == "/run/user/1000/wayland-0"
+                && m["options"].as_array().unwrap().contains(&json!("rw"))
+        }));
+        assert!(mounts.iter().any(|m| {
+            m["destination"] == "/run/ctnode-gui/pipewire-0"
+                && m["source"] == "/run/user/1000/pipewire-0"
+                && m["options"].as_array().unwrap().contains(&json!("rw"))
+        }));
+        assert!(mounts.iter().any(|m| {
+            m["destination"] == "/usr/share/fonts"
+                && m["source"] == "/usr/share/fonts"
+                && m["options"].as_array().unwrap().contains(&json!("ro"))
+        }));
+        assert_eq!(spec["env"]["XDG_RUNTIME_DIR"], json!("/run/ctnode-gui"));
+        assert_eq!(spec["env"]["WAYLAND_DISPLAY"], json!("wayland-0"));
+        assert_eq!(spec["devices"], json!([{"path": "/dev/dri/renderD128"}]));
+        assert_eq!(spec["shm_size"], json!(128u64 << 20));
+
+        // pipewire-only still sets XDG_RUNTIME_DIR without WAYLAND_DISPLAY
+        s.gui.as_mut().unwrap().wayland_socket = None;
+        let pw_spec = create_spec_with(&s, &r, "net0", "vol0", &sel);
+        assert_eq!(pw_spec["env"]["XDG_RUNTIME_DIR"], json!("/run/ctnode-gui"));
+        assert!(pw_spec["env"].get("WAYLAND_DISPLAY").is_none());
+    }
+
     #[test]
     fn resources_maps_cpuset_and_io_weight() {
         let mut s = sp(EgressPolicy::ProxyAllowlist);

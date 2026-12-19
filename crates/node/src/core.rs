@@ -820,6 +820,7 @@ mod tests {
                 cpuset_cpus: None,
                 io_weight: None,
                 nice: None,
+                gui: None,
             },
         }
     }
@@ -1268,6 +1269,7 @@ HELPER_ON = "1"
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
+            gui: None,
         };
         assert_eq!(
             crate::spec::check_create(&s, &r),
