@@ -324,7 +324,8 @@ pub fn clean_sandbox_dir(ed: &Path) {
                     let len = m.len().min(MAX_VALUE) as usize;
                     if len > 0 {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                        let _ =
+                            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
                         if let Ok(mut f) = std::fs::OpenOptions::new()
                             .write(true)
                             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -874,6 +875,9 @@ mod tests {
     #[test]
     fn parse_label_roundtrip() {
         assert!(parse_label("").is_empty());
-        assert_eq!(parse_label("API_KEY, DB_PASS, "), vec!["API_KEY", "DB_PASS"]);
+        assert_eq!(
+            parse_label("API_KEY, DB_PASS, "),
+            vec!["API_KEY", "DB_PASS"]
+        );
     }
 }

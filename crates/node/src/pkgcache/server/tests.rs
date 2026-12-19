@@ -406,10 +406,7 @@ fn packument(integ: &str) -> Vec<u8> {
     )
     .into_bytes()
 }
-fn npm_up(
-    integ: String,
-    tgz: &'static [u8],
-) -> impl Fn(&str) -> Vec<u8> + Send + Sync + 'static {
+fn npm_up(integ: String, tgz: &'static [u8]) -> impl Fn(&str) -> Vec<u8> + Send + Sync + 'static {
     move |r: &str| match path_of(r) {
         "/x" => http(
             "200 OK",
@@ -1083,7 +1080,14 @@ async fn idle_client_aborts_chunked_body() {
     )
     .await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
-    s.write_all(format!("GET {DEB} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    s.write_all(
+        format!(
+            "GET {DEB} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
     // Dưới tải, upstream (1ms/khúc 64KiB) + đệm socket có thể chưa nghẽn sau 1.5s cố định => client đọc kịp
     // dữ liệu đang tới và nhận đủ body (flaky). Chờ tiến độ upstream đứng yên >= 1s (> 3x client_idle):
     // abort đã xảy ra (upstream bị drop), rồi mới đọc.

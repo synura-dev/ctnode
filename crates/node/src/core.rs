@@ -46,6 +46,7 @@ pub(crate) struct NodeCore {
     pub(crate) outbox: Outbox,
     pub pty: Arc<dyn PtyBackend>,
     pub(crate) ext_features: Vec<String>,
+    #[allow(dead_code)]
     pub(crate) runtimes: crate::runtime_ext::RuntimeRegistry,
     boot: Arc<dyn Boot>,
     net: OnceCell<NetState>,
@@ -147,7 +148,8 @@ impl NodeCore {
             } else {
                 crate::driver::RuntimeKind::Oci
             };
-            if let Err(e) = reg.register_extension_with_kind(rt.name.clone(), ext_kind, ext_driver) {
+            if let Err(e) = reg.register_extension_with_kind(rt.name.clone(), ext_kind, ext_driver)
+            {
                 tracing::warn!("extension runtime {} not registered: {e}", rt.name);
             }
         }
@@ -157,6 +159,7 @@ impl NodeCore {
     /// Builds a `DriverRegistry` for `owner`.
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
+    #[allow(dead_code)]
     pub(crate) fn driver_registry(
         &self,
         owner: crate::front::Owner,
@@ -168,6 +171,7 @@ impl NodeCore {
     /// - `None`, `Some("gvisor")`, or `Some("ct-runsc")` selects default `gvisor` (fail-closed if not ready).
     /// - Any other explicit name must exist in `self.runtimes` (verified, no args, meets `min_isolation`);
     ///   otherwise returns `Err(RtError::Rejected(..))` without falling back to `runc` or any other runtime.
+    #[allow(dead_code)]
     pub(crate) fn select_registered_runtime(
         &self,
         requested: Option<&str>,
@@ -222,6 +226,7 @@ impl NodeCore {
     /// Resolve a runtime driver for `owner` and an optional explicit runtime name.
     /// Defaults to `active_runtime_for(owner)` (`gvisor`/Podman or `runsc-direct`);
     /// explicit unknown/rejected names or unavailable KVM runtimes fail closed with a clear error.
+    #[allow(dead_code)]
     pub(crate) fn runtime_for(
         &self,
         owner: crate::front::Owner,
@@ -234,6 +239,7 @@ impl NodeCore {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn runtime_for_with_kvm_device(
         &self,
         owner: crate::front::Owner,
@@ -254,8 +260,7 @@ impl NodeCore {
         reg.for_name(trimmed)
             .map(|d| d as Arc<dyn ctcommon::runtime::Runtime + Send + Sync>)
             .map_err(|orig| {
-                if let Some((_, code)) =
-                    self.runtimes.rejected().iter().find(|(n, _)| n == trimmed)
+                if let Some((_, code)) = self.runtimes.rejected().iter().find(|(n, _)| n == trimmed)
                 {
                     ctcommon::RtError::Rejected(format!(
                         "runtime unavailable: {trimmed} (rejected: {code})"
@@ -399,14 +404,10 @@ impl NodeCore {
             real.outbox.clone(),
             real.gv_changed.clone(),
         );
-        let active_driver = Self::build_driver_registry(
-            &cfg,
-            &lp,
-            &runtime_reg,
-            crate::front::Owner::Server,
-        )
-        .and_then(|reg| reg.for_kind(cfg.driver))
-        .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
+        let active_driver =
+            Self::build_driver_registry(&cfg, &lp, &runtime_reg, crate::front::Owner::Server)
+                .and_then(|reg| reg.for_kind(cfg.driver))
+                .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
         real.active_rt = Some(active_driver.clone());
         let pty: Arc<dyn PtyBackend> = Arc::new(PodmanBackend(Arc::new(
             lp.scoped(crate::front::Owner::Server),
@@ -1523,10 +1524,7 @@ HELPER_ON = "1"
         core.lp.set_gvisor(&ready_recipe);
         let default_rt = core.select_registered_runtime(None).unwrap();
         assert_eq!(default_rt.name, crate::gvisor::RUNTIME_NAME);
-        assert_eq!(
-            default_rt.oci.as_deref(),
-            Some(crate::gvisor::RUNTIME_NAME)
-        );
+        assert_eq!(default_rt.oci.as_deref(), Some(crate::gvisor::RUNTIME_NAME));
         assert!(core
             .runtime_for(crate::front::Owner::Server, Some("gvisor"))
             .is_ok());
@@ -1538,11 +1536,7 @@ HELPER_ON = "1"
         assert_eq!(reg.extension_names(), vec!["ct-kvm"]);
         assert_eq!(reg.default_driver().name(), "podman");
         assert!(core
-            .runtime_for_with_kvm_device(
-                crate::front::Owner::Server,
-                Some("ct-kvm"),
-                &fake_kvm,
-            )
+            .runtime_for_with_kvm_device(crate::front::Owner::Server, Some("ct-kvm"), &fake_kvm,)
             .is_ok());
 
         // Extension driver must inherit direct_egress guard state from core.lp.
@@ -1573,11 +1567,7 @@ HELPER_ON = "1"
         // Explicit KVM runtime must fail closed when /dev/kvm is unavailable (never downgrade to gvisor/runc).
         let missing_kvm = d.path().join("no-kvm");
         let err = core
-            .runtime_for_with_kvm_device(
-                crate::front::Owner::Server,
-                Some("ct-kvm"),
-                &missing_kvm,
-            )
+            .runtime_for_with_kvm_device(crate::front::Owner::Server, Some("ct-kvm"), &missing_kvm)
             .err()
             .expect("ct-kvm without /dev/kvm must fail closed");
         assert!(

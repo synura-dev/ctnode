@@ -1023,7 +1023,10 @@ impl Runtime for LocalPodman {
             return Err(RtError::Rejected("runtime_mismatch".into()));
         }
         self.gate_ready(&key).await?;
-        if let Some(raw) = v.pointer("/Config/Labels/ct.secrets").and_then(Value::as_str) {
+        if let Some(raw) = v
+            .pointer("/Config/Labels/ct.secrets")
+            .and_then(Value::as_str)
+        {
             let names = crate::secrets::parse_label(raw);
             if !names.is_empty() {
                 let recipe = self.effective_recipe();
@@ -1133,7 +1136,10 @@ impl Runtime for LocalPodman {
             return Err(RtError::Rejected("runtime_mismatch".into()));
         }
         self.gate_ready(&key).await?;
-        if let Some(raw) = v.pointer("/Config/Labels/ct.secrets").and_then(Value::as_str) {
+        if let Some(raw) = v
+            .pointer("/Config/Labels/ct.secrets")
+            .and_then(Value::as_str)
+        {
             let names = crate::secrets::parse_label(raw);
             if !names.is_empty() {
                 let recipe = self.effective_recipe();
@@ -2659,7 +2665,13 @@ mod runtime_tests {
         struct OrderGate(Arc<Mutex<Vec<String>>>);
         #[async_trait::async_trait]
         impl Gate for OrderGate {
-            async fn add(&self, _: &str, _: NetRef, _: EgressPolicy, _: &[String]) -> Result<(), String> {
+            async fn add(
+                &self,
+                _: &str,
+                _: NetRef,
+                _: EgressPolicy,
+                _: &[String],
+            ) -> Result<(), String> {
                 Ok(())
             }
             async fn verify(&self, _: &str) -> Result<(), String> {
@@ -2700,11 +2712,18 @@ mod runtime_tests {
         r.allow_crun_for_tests = true;
         r.gateway_guard = true;
         let lp = LocalPodman::new(sock, r).with_gate(Arc::new(OrderGate(events.clone())));
-        let _id = lp.create(&s).await.expect("create with init->verify->start");
+        let _id = lp
+            .create(&s)
+            .await
+            .expect("create with init->verify->start");
         let seq = events.lock().unwrap().clone();
         assert_eq!(
             seq,
-            vec!["POST /containers/cid/init", "verify", "POST /containers/cid/start"],
+            vec![
+                "POST /containers/cid/init",
+                "verify",
+                "POST /containers/cid/start"
+            ],
             "unexpected order: {seq:?}"
         );
     }
@@ -2714,7 +2733,8 @@ mod runtime_tests {
     async fn egress_rebuild_missing_bridge_uses_network_inspect() {
         let net_name = names("k1").0;
         let net_path = format!("/networks/{net_name}/json");
-        let (_d, sock, log) = fake_podman(move |m, p, _| match (m, p) {
+        let (_d, sock, log) = fake_podman(move |m, p, _| {
+            match (m, p) {
             ("GET", p) if p.starts_with("/containers/json") => (
                 200,
                 json!([{"Id": "cid", "Names": ["k1"], "State": "running", "Labels": {"ct.managed": "1", "ct.key": "k1"}}]).to_string(),
@@ -2737,6 +2757,7 @@ mod runtime_tests {
                 .to_string(),
             ),
             _ => (200, "{}".into()),
+        }
         });
         struct CapApplier(Arc<Mutex<String>>);
         #[async_trait::async_trait]
@@ -2749,7 +2770,11 @@ mod runtime_tests {
         let mut r = recipe();
         r.gateway_guard = true;
         let rules = Arc::new(Mutex::new(String::new()));
-        let eg = crate::wire::Egress::new(r.clone(), Default::default(), Some(Arc::new(CapApplier(rules.clone()))));
+        let eg = crate::wire::Egress::new(
+            r.clone(),
+            Default::default(),
+            Some(Arc::new(CapApplier(rules.clone()))),
+        );
         let lp = LocalPodman::new(sock, r);
         eg.rebuild(&lp).await.expect("rebuild via network inspect");
         assert!(
@@ -2760,7 +2785,10 @@ mod runtime_tests {
         assert!(has(&log, "/networks/"), "{:?}", log.lock().unwrap());
         // ct.gateway was also recovered from network inspect (10.89.1.1 is non-loopback, so BindGateway fails with a real IP rather than "no gateway")
         let ve = eg.verify("k1").await.unwrap_err();
-        assert!(!ve.contains("no gateway"), "expected recovered gateway IP, got: {ve}");
+        assert!(
+            !ve.contains("no gateway"),
+            "expected recovered gateway IP, got: {ve}"
+        );
     }
 
     async fn create_with_crun(vol_exists: bool) -> (RtResult<String>, Log) {
@@ -3533,7 +3561,8 @@ mod runtime_tests {
         let ed = etc_dir(&r, "k");
 
         let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        let (_d, sock, log) = fake_podman(move |m, p, _lg| match (m, p) {
+        let (_d, sock, log) = fake_podman(move |m, p, _lg| {
+            match (m, p) {
             ("GET", p) if p.contains("/images/") => (200, "".into()),
             ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
             ("POST", "/networks/create") => (
@@ -3562,6 +3591,7 @@ mod runtime_tests {
                 .to_string(),
             ),
             _ => (200, "{}".into()),
+        }
         });
         let lp = LocalPodman::new(sock, r.clone());
         let mut s = spec_for("k");
@@ -3591,8 +3621,14 @@ mod runtime_tests {
         // Staged directory is 0700 and file is 0400 with exact value.
         let sdir = crate::secrets::sandbox_dir(&ed);
         let sfile = sdir.join("API_KEY");
-        assert_eq!(std::fs::metadata(&sdir).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(std::fs::metadata(&sfile).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(
+            std::fs::metadata(&sdir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&sfile).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
         assert_eq!(std::fs::read(&sfile).unwrap(), b"super-secret-value-999");
 
         // Restart preserves existing staged secret files (no wipe before restart completes).
@@ -3608,7 +3644,10 @@ mod runtime_tests {
         // Start re-stages secrets from the store.
         lp.start(&id).await.unwrap();
         assert_eq!(std::fs::read(&sfile).unwrap(), b"super-secret-value-999");
-        assert_eq!(std::fs::metadata(&sfile).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(
+            std::fs::metadata(&sfile).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
 
         // Remove cleans up staged secret files and etc_dir.
         lp.remove(&id, false).await.unwrap();

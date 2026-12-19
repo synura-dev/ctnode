@@ -415,9 +415,7 @@ fn spec_pkg_cache_disabled_route_has_no_env() {
     let mut r = cached();
     r.pkg_cache.routes = vec!["npm".into(), "apt".into()];
     let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
-    assert!(
-        s["env"].get("npm_config_registry").is_some() && s["env"].get("APT_CONFIG").is_some()
-    );
+    assert!(s["env"].get("npm_config_registry").is_some() && s["env"].get("APT_CONFIG").is_some());
     for k in [
         "PIP_INDEX_URL",
         "UV_DEFAULT_INDEX",
@@ -542,8 +540,7 @@ fn spec_cache_off_missing_aptroot_file_adds_nothing() {
             .map(|m| m["destination"].clone())
             .collect();
         assert!(
-            !dests.contains(&json!("/etc/ctcache"))
-                && !dests.contains(&json!("/etc/ctaptroot"))
+            !dests.contains(&json!("/etc/ctcache")) && !dests.contains(&json!("/etc/ctaptroot"))
         );
     }
 }
@@ -1038,8 +1035,7 @@ fn every_spec_bind_source_exists_after_write_cfgs() {
         }
         if shared_apt {
             std::fs::create_dir_all(aptroot_cfg_dir(&r)).unwrap();
-            std::fs::write(aptroot_cfg_dir(&r).join("apt.conf"), aptroot_cfg_files().1)
-                .unwrap();
+            std::fs::write(aptroot_cfg_dir(&r).join("apt.conf"), aptroot_cfg_files().1).unwrap();
         }
         for routes in [vec!["npm", "apt", "crates"], vec!["npm", "crates"]] {
             r.pkg_cache.routes = routes.iter().map(|x| x.to_string()).collect();
@@ -1135,8 +1131,7 @@ fn write_cfgs_and_etc_populate_the_sources() {
     );
     assert!(ed.join("ctcache/apt.conf").is_file());
     assert!(
-        ed.join(DMI_EMPTY).is_file()
-            && std::fs::metadata(ed.join(DMI_EMPTY)).unwrap().len() == 0
+        ed.join(DMI_EMPTY).is_file() && std::fs::metadata(ed.join(DMI_EMPTY)).unwrap().len() == 0
     );
     // cache off + no aptroot cfg: nothing copied
     let off = NodeRecipe {
@@ -1164,8 +1159,7 @@ fn per_sandbox_dirs_are_0755_regardless_of_umask() {
     // restrictive dirs already there (as a 077-umask create would leave them) must be widened
     std::fs::create_dir_all(ed.join("ctcache")).unwrap();
     std::fs::set_permissions(&ed, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::set_permissions(ed.join("ctcache"), std::fs::Permissions::from_mode(0o700))
-        .unwrap();
+    std::fs::set_permissions(ed.join("ctcache"), std::fs::Permissions::from_mode(0o700)).unwrap();
     write_etc(&ed, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
     write_cfgs(&r, &ed, false).unwrap();
     for d in [ed.clone(), ed.join("ctcache")] {

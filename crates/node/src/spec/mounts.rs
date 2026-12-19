@@ -227,4 +227,3 @@ pub fn pkgcache_cfg_files(port: u16) -> Vec<(String, String)> {
     let apt = format!("APT::Sandbox::User \"root\";\nAcquire::http::Proxy::deb.debian.org \"http://ctcache:{port}/\";\nAcquire::http::Proxy::security.debian.org \"http://ctcache:{port}/\";\n");
     vec![("cargo.toml".into(), cargo), ("apt.conf".into(), apt)]
 }
-

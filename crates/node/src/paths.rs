@@ -406,7 +406,11 @@ mod tests {
                 r.volumes_dir.as_path(),
                 r.disk_quota.root_in_node.as_path()
             ),
-            ("/custom/pc", Path::new("/custom/v"), Path::new("/custom/dq"))
+            (
+                "/custom/pc",
+                Path::new("/custom/v"),
+                Path::new("/custom/dq")
+            )
         );
         let mut r = NodeRecipe::default();
         Paths::legacy().fill(&mut r);

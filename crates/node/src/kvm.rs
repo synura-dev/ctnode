@@ -86,11 +86,9 @@ pub fn is_vm_runtime_name(name: &str) -> bool {
 pub fn probe_device(path: &Path) -> (bool, bool, Option<String>) {
     match OpenOptions::new().read(true).write(true).open(path) {
         Ok(_) => (true, true, None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-            false,
-            false,
-            Some(format!("{} not found", path.display())),
-        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (false, false, Some(format!("{} not found", path.display())))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
             true,
             false,
@@ -228,7 +226,9 @@ mod tests {
         assert!(!rw);
         assert!(reason.is_some());
         let err = ensure_kvm_ready(dir.path(), "firecracker").unwrap_err();
-        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("kvm runtime unavailable: firecracker")));
+        assert!(
+            matches!(err, RtError::Rejected(ref m) if m.contains("kvm runtime unavailable: firecracker"))
+        );
     }
 
     #[test]
@@ -248,11 +248,23 @@ mod tests {
             assert!(is_kvm_runtime_name(name), "{name}");
             assert!(!is_vm_runtime_name(name), "{name}");
         }
-        for name in ["firecracker", "cloud-hypervisor", "qemu", "qemu-system-x86_64"] {
+        for name in [
+            "firecracker",
+            "cloud-hypervisor",
+            "qemu",
+            "qemu-system-x86_64",
+        ] {
             assert!(is_kvm_runtime_name(name), "{name}");
             assert!(is_vm_runtime_name(name), "{name}");
         }
-        for name in ["gvisor", "ct-runsc", "podman", "runsc-direct", "runc", "crun"] {
+        for name in [
+            "gvisor",
+            "ct-runsc",
+            "podman",
+            "runsc-direct",
+            "runc",
+            "crun",
+        ] {
             assert!(!is_kvm_runtime_name(name), "{name}");
             assert!(!is_vm_runtime_name(name), "{name}");
         }
