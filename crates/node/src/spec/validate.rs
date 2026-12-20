@@ -83,7 +83,7 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
         }
     }
     if let Some(ref g) = s.gpu {
-        check_gpu(s, g, r, &sel.name)?;
+        check_gpu(s, g, r)?;
     }
     if r.userns.is_empty() && !r.allow_shared_userns_for_tests {
         return Err("node userns not configured".into());
@@ -98,31 +98,43 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
 
 const MAX_GPU_MEM_MB: u32 = 65_536;
 
-/// GPU request gate (fail closed): local key, crun, policy and extension both enabled,
-/// device in their intersection, sane VRAM.
-fn check_gpu(
-    s: &SandboxSpec,
-    g: &ctcommon::GpuSpec,
-    r: &NodeRecipe,
-    runtime: &str,
-) -> Result<(), String> {
+/// Runtime a sandbox must use instead of the node runtime: GPU sandboxes get crun (per sandbox;
+/// the node and non-GPU sandboxes keep their runtime, e.g. gVisor).
+pub fn sandbox_runtime_override(s: &SandboxSpec) -> Option<&'static str> {
+    s.gpu.as_ref().map(|_| crate::gpu::GPU_RUNTIME)
+}
+
+/// Device a GPU sandbox gets: the requested one, else the first policy device the ext also lists.
+/// Only `nvidia.com/gpu=<index>` qualifies (never `all`). The string is the `ct.gpu` label value.
+pub fn resolve_gpu_device(g: &ctcommon::GpuSpec, r: &NodeRecipe) -> Option<String> {
+    use crate::gpu::gpu_device_ok;
+    let ext = r.gpu.ext.as_ref()?;
+    let mut both = r
+        .gpu
+        .devices
+        .iter()
+        .filter(|d| gpu_device_ok(d) && ext.cdi_devices.contains(d));
+    match &g.device {
+        Some(d) => both.find(|x| *x == d).cloned(),
+        None => both.next().cloned(),
+    }
+}
+
+/// GPU request gate (fail closed): local key, policy `allow_unsafe` crun (the sandbox then runs
+/// crun, see `sandbox_runtime_override`), policy and extension both enabled, device in their
+/// intersection, sane VRAM.
+fn check_gpu(s: &SandboxSpec, g: &ctcommon::GpuSpec, r: &NodeRecipe) -> Result<(), String> {
     use crate::gpu::*;
     if !s.key.starts_with("l-") {
         return Err(E_GPU_REQUIRES_LOCAL.into());
     }
-    if runtime != "crun" {
+    if !(r.allow_unsafe_crun || r.allow_crun_for_tests) {
         return Err(E_GPU_REQUIRES_CRUN.into());
     }
-    let ext = match (&r.gpu.ext, r.gpu.devices.is_empty()) {
-        (Some(e), false) => e,
-        _ => return Err(E_GPU_NOT_ENABLED.into()),
-    };
-    let mut both = r.gpu.devices.iter().filter(|d| ext.cdi_devices.contains(d));
-    let ok = match &g.device {
-        Some(d) => both.any(|x| x == d),
-        None => both.next().is_some(),
-    };
-    if !ok {
+    if r.gpu.ext.is_none() || r.gpu.devices.is_empty() {
+        return Err(E_GPU_NOT_ENABLED.into());
+    }
+    if resolve_gpu_device(g, r).is_none() {
         return Err(E_GPU_DEVICE_NOT_ALLOWED.into());
     }
     if g.gpu_mem_mb == 0 || g.gpu_mem_mb > MAX_GPU_MEM_MB {

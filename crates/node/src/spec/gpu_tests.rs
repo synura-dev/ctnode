@@ -75,15 +75,56 @@ fn gpu_rejects_non_local_key() {
 }
 
 #[test]
-fn gpu_rejects_gvisor() {
-    let r = NodeRecipe {
+fn gpu_needs_allow_unsafe_crun_but_node_runtime_stays_gvisor() {
+    let mut r = NodeRecipe {
         allow_crun_for_tests: false,
         gvisor_ready: true,
         direct_egress_ready: true,
         gpu: rec().gpu,
         ..NodeRecipe::default()
     };
+    // gvisor node without allow_unsafe crun: gpu refused
     assert_eq!(err(&spec("l-a", g(512, None)), &r), E_GPU_REQUIRES_CRUN);
+    // non-gpu sandbox keeps the node runtime
+    assert!(check_create(&spec("l-a", None), &r).is_ok());
+    // allow_unsafe crun: gpu sandbox ok while the node stays on gvisor
+    r.allow_unsafe_crun = true;
+    assert!(check_create(&spec("l-a", g(512, None)), &r).is_ok());
+}
+
+#[test]
+fn gpu_all_is_not_a_device() {
+    let all = "nvidia.com/gpu=all";
+    let mut r = rec();
+    r.gpu.devices = vec![all.into()];
+    r.gpu.ext = Some(GpuExtDecl {
+        cdi_devices: vec![all.into()],
+        ..Default::default()
+    });
+    assert_eq!(err(&spec("l-a", g(512, Some(all))), &r), E_GPU_DEVICE_NOT_ALLOWED);
+    assert_eq!(err(&spec("l-a", g(512, None)), &r), E_GPU_DEVICE_NOT_ALLOWED);
+}
+
+#[test]
+fn gpu_default_device_is_first_of_intersection() {
+    use super::validate::resolve_gpu_device as res;
+    let mut r = rec();
+    r.gpu.devices = vec![D1.into(), D0.into()];
+    r.gpu.ext = Some(GpuExtDecl {
+        cdi_devices: vec![D0.into(), D1.into()],
+        ..Default::default()
+    });
+    let gs = |d: Option<&str>| GpuSpec { gpu_mem_mb: 1, device: d.map(String::from) };
+    assert_eq!(res(&gs(None), &r).as_deref(), Some(D1));
+    assert_eq!(res(&gs(Some(D0)), &r).as_deref(), Some(D0));
+    assert_eq!(res(&gs(Some("nvidia.com/gpu=9")), &r), None);
+}
+
+#[test]
+fn gpu_sandbox_runtime_override_is_crun_only_with_gpu() {
+    use super::validate::sandbox_runtime_override as ov;
+    assert_eq!(ov(&spec("l-a", g(512, None))), Some("crun"));
+    assert_eq!(ov(&spec("l-a", None)), None);
 }
 
 #[test]

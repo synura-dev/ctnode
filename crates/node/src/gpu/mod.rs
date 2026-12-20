@@ -25,6 +25,28 @@ pub const ENV_ALLOWLIST: [&str; 4] = [
     "CUDA_DEVICE_MAX_CONNECTIONS",
 ];
 
+/// Runtime a GPU sandbox gets (per sandbox; the node runtime stays as is).
+pub const GPU_RUNTIME: &str = "crun";
+
+/// v1 CDI device form shared by policy, ext manifest and create: `nvidia.com/gpu=<index>`.
+/// `all`, paths, separators, `..`, leading `-` are all rejected. The same string is the `ct.gpu` label.
+pub fn gpu_device_ok(d: &str) -> bool {
+    d.strip_prefix("nvidia.com/gpu=")
+        .is_some_and(|i| !i.is_empty() && i.len() <= 4 && i.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Ext `[gpu.env]` value check: printable ASCII, <= 256 bytes, plus per-key format.
+pub fn gpu_env_value_ok(k: &str, v: &str) -> bool {
+    if v.is_empty() || v.len() > 256 || !v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return false;
+    }
+    match k {
+        "CUDA_CACHE_MAXSIZE" => v.bytes().all(|b| b.is_ascii_digit()),
+        "CUDA_MODULE_LOADING" => matches!(v, "LAZY" | "EAGER"),
+        _ => true,
+    }
+}
+
 /// Optimizations the owner can switch on in `[gpu] optimizations`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GpuOpt {

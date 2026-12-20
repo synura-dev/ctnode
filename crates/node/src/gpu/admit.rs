@@ -6,7 +6,10 @@ pub const LABEL_GPU: &str = "ct.gpu";
 pub const LABEL_GPU_MEM: &str = "ct.gpu.mem";
 
 pub fn admit(req_mb: u32, r: &VramReading, reserved_mb: u32, reserve_mb: u32) -> Admit {
-    let avail = r.free_mb.saturating_sub(reserve_mb).saturating_sub(reserved_mb);
+    // free already shows running sandboxes' use; total - reserved bounds a stale/high free
+    let by_free = r.free_mb.saturating_sub(reserve_mb);
+    let by_total = r.total_mb.saturating_sub(reserve_mb).saturating_sub(reserved_mb);
+    let avail = by_free.min(by_total);
     if avail >= req_mb {
         Admit::Ok
     } else {
@@ -15,7 +18,7 @@ pub fn admit(req_mb: u32, r: &VramReading, reserved_mb: u32, reserve_mb: u32) ->
 }
 
 /// Sum `ct.gpu.mem` over labels of running containers on `device`.
-/// Caller passes only running containers; bad labels are skipped with a warn.
+/// Caller passes only running containers; a bad/missing mem label counts as the whole device (fail closed).
 pub fn reserved_mb<'a>(
     labels: impl IntoIterator<Item = &'a BTreeMap<String, String>>,
     device: &str,
@@ -27,7 +30,10 @@ pub fn reserved_mb<'a>(
         }
         match l.get(LABEL_GPU_MEM).and_then(|v| v.parse::<u32>().ok()) {
             Some(mb) => sum = sum.saturating_add(mb),
-            None => tracing::warn!(device, "gpu_label_mem_invalid"),
+            None => {
+                tracing::warn!(device, "gpu_label_mem_invalid");
+                sum = u32::MAX;
+            }
         }
     }
     sum
@@ -50,9 +56,23 @@ mod tests {
     }
     #[test]
     fn exact_boundary_ok_one_short_rejects() {
-        // 1000 - 256 - 100 = 644
-        assert_eq!(admit(644, &rd(1000), 100, 256), Admit::Ok);
-        assert_eq!(admit(645, &rd(1000), 100, 256), Admit::Reject(E_GPU_VRAM_INSUFFICIENT));
+        // min(1000 - 256, 3072 - 256 - 100) = 744: free is the binding term
+        assert_eq!(admit(744, &rd(1000), 100, 256), Admit::Ok);
+        assert_eq!(admit(745, &rd(1000), 100, 256), Admit::Reject(E_GPU_VRAM_INSUFFICIENT));
+    }
+    #[test]
+    fn free_already_reduced_by_running_sandboxes_is_not_counted_twice() {
+        // total 3072, free 2007 (driver already shows the 1000 in use), reserved 1000, reserve 256
+        // free term 1751, total term 1816
+        assert_eq!(admit(1000, &rd(2007), 1000, 256), Admit::Ok);
+        assert_eq!(admit(1751, &rd(2007), 1000, 256), Admit::Ok);
+        assert_eq!(admit(1800, &rd(2007), 1000, 256), Admit::Reject(E_GPU_VRAM_INSUFFICIENT));
+    }
+    #[test]
+    fn total_term_binds_when_free_is_stale_high() {
+        // free 3007 (stale), reserved 2000: total term 3072-256-2000 = 816
+        assert_eq!(admit(816, &rd(3007), 2000, 256), Admit::Ok);
+        assert_eq!(admit(817, &rd(3007), 2000, 256), Admit::Reject(E_GPU_VRAM_INSUFFICIENT));
     }
     #[test]
     fn reserve_counts() {
@@ -62,7 +82,8 @@ mod tests {
     #[test]
     fn overflow_does_not_panic() {
         assert_eq!(admit(1, &rd(10), u32::MAX, u32::MAX), Admit::Reject(E_GPU_VRAM_INSUFFICIENT));
-        assert_eq!(admit(u32::MAX, &rd(u32::MAX), 0, 0), Admit::Ok);
+        let big = VramReading { total_mb: u32::MAX, ..rd(u32::MAX) };
+        assert_eq!(admit(u32::MAX, &big, 0, 0), Admit::Ok);
     }
     #[test]
     fn reserved_sums_same_device_only() {
@@ -71,10 +92,16 @@ mod tests {
         assert_eq!(reserved_mb(ls.iter(), "nvidia.com/gpu=2"), 0);
     }
     #[test]
-    fn reserved_skips_bad_labels() {
+    fn bad_mem_label_fails_closed() {
         let mut nomem = lab("nvidia.com/gpu=0", "1");
         nomem.remove(LABEL_GPU_MEM);
-        let ls = [lab("nvidia.com/gpu=0", "abc"), lab("nvidia.com/gpu=0", "-5"), nomem, lab("nvidia.com/gpu=0", "100")];
+        for bad in [lab("nvidia.com/gpu=0", "abc"), lab("nvidia.com/gpu=0", "-5"), nomem] {
+            let ls = [bad, lab("nvidia.com/gpu=0", "100")];
+            assert_eq!(reserved_mb(ls.iter(), "nvidia.com/gpu=0"), u32::MAX);
+            assert_eq!(admit(1, &rd(3000), u32::MAX, 0), Admit::Reject(E_GPU_VRAM_INSUFFICIENT));
+        }
+        // other device's bad label is irrelevant
+        let ls = [lab("nvidia.com/gpu=1", "abc"), lab("nvidia.com/gpu=0", "100")];
         assert_eq!(reserved_mb(ls.iter(), "nvidia.com/gpu=0"), 100);
     }
     #[test]
@@ -86,7 +113,8 @@ mod tests {
     fn many_sandboxes_reduce_room() {
         let ls = [lab("d", "1000"), lab("d", "1000")];
         let r = reserved_mb(ls.iter(), "d");
-        assert_eq!(admit(752, &rd(3007), r, 256), Admit::Reject(E_GPU_VRAM_INSUFFICIENT));
-        assert_eq!(admit(751, &rd(3007), r, 256), Admit::Ok);
+        // free 1007 after 2000 in use: min(1007 - 256, 3072 - 256 - 2000) = 751
+        assert_eq!(admit(752, &rd(1007), r, 256), Admit::Reject(E_GPU_VRAM_INSUFFICIENT));
+        assert_eq!(admit(751, &rd(1007), r, 256), Admit::Ok);
     }
 }
