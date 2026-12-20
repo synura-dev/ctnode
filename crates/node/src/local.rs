@@ -459,23 +459,40 @@ impl LocalPodman {
         &self.quota
     }
 
-    /// Hard cap (XFS prjquota via the root helper): the /work volume `_data` and the container's overlay dir
-    /// (`overlay/<id>` = parent of UpperDir, holding `diff` AND `work`) share one project, so `/` and `/work` count against
-    /// one `disk_bytes`. The PARENT is tagged, not `diff`: overlayfs renames work -> diff (copy-up, whiteouts) and XFS
-    /// refuses a rename between directories with different project ids when PROJINHERIT is set (EXDEV). For the volume,
-    /// `_data` is enough: podman bind-mounts it and every rename the container does stays inside it.
-    /// Feature off -> no-op; `bytes == 0` (no disk limit) -> nothing is set; configured but any helper failure -> error
-    /// (create fails closed). The project is recorded only after both sets succeeded.
-    /// GPU admission under `<state>/gpu-<idx>.lock` (flock, polled up to 30 s). Returns the held lock (drop = release);
-    /// None when the `admission` opt is off. Counts only RUNNING containers' `ct.gpu*` labels (bad label = fail closed).
+    /// GPU admission for create (see `gpu_lock_admit`).
     async fn gpu_admit(&self, s: &SandboxSpec, r: &NodeRecipe) -> RtResult<Option<std::fs::File>> {
-        use crate::gpu::{admit::admit, admit::reserved_mb, Admit, GpuOpt};
-        use std::os::fd::AsRawFd;
-        let (Some(g), true) = (&s.gpu, r.gpu.opts.contains(&GpuOpt::Admission)) else {
+        let (Some(g), true) = (&s.gpu, r.gpu.opts.contains(&crate::gpu::GpuOpt::Admission)) else {
             return Ok(None);
         };
+        let dev = g.device.clone().ok_or_else(|| RtError::Rejected(crate::gpu::E_GPU_INVENTORY_UNAVAILABLE.into()))?;
+        self.gpu_lock_admit(&dev, g.gpu_mem_mb, r, true).await
+    }
+
+    /// Start/restart of an existing container labelled `ct.gpu`: same lock + admission as create, with the container's own
+    /// `ct.gpu.mem` promise (bad/missing label = whole device, fail closed). `check` false (restart of a container that is
+    /// running now: its VRAM is already its own) only takes the lock. Not a GPU container -> None.
+    async fn gpu_admit_existing(&self, v: &Value, r: &NodeRecipe, check: bool) -> RtResult<Option<std::fs::File>> {
+        let Some(dev) = v.pointer("/Config/Labels/ct.gpu").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let mem = v
+            .pointer("/Config/Labels/ct.gpu.mem")
+            .and_then(Value::as_str)
+            .and_then(|m| m.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        self.gpu_lock_admit(dev, mem, r, check).await
+    }
+
+    /// GPU admission under `<state>/gpu-<idx>.lock` (flock, polled up to 30 s). Returns the held lock (drop = release);
+    /// None when the `admission` opt is off. Counts only RUNNING containers' `ct.gpu*` labels (bad label = fail closed).
+    /// `check` false: lock only, no inventory read.
+    async fn gpu_lock_admit(&self, dev: &str, req_mb: u32, r: &NodeRecipe, check: bool) -> RtResult<Option<std::fs::File>> {
+        use crate::gpu::{admit::admit, admit::reserved_mb, Admit, GpuOpt};
+        use std::os::fd::AsRawFd;
+        if !r.gpu.opts.contains(&GpuOpt::Admission) {
+            return Ok(None);
+        }
         let unavailable = || RtError::Rejected(crate::gpu::E_GPU_INVENTORY_UNAVAILABLE.into());
-        let dev = g.device.clone().ok_or_else(unavailable)?;
         let idx: u32 = dev.rsplit('=').next().and_then(|i| i.parse().ok()).ok_or_else(unavailable)?;
         let dir = r.state_dir.clone().ok_or_else(unavailable)?;
         let f = std::fs::OpenOptions::new()
@@ -495,17 +512,20 @@ impl LocalPodman {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        if !check {
+            return Ok(Some(f));
+        }
         let reading = self.gpu_inv.read(idx).await.map_err(|e| {
             tracing::warn!("gpu inventory: {e}");
             unavailable()
         })?;
         let running = self
             .podman
-            .list(&[(self.recipe.managed_label.as_str(), "true"), ("ct.gpu", dev.as_str())], false)
+            .list(&[(self.recipe.managed_label.as_str(), "true"), ("ct.gpu", dev)], false)
             .await
             .map_err(map_err)?;
-        let reserved = reserved_mb(running.iter().map(|c| &c.labels), &dev);
-        match admit(g.gpu_mem_mb, &reading, reserved, r.gpu.vram_reserve_mb) {
+        let reserved = reserved_mb(running.iter().map(|c| &c.labels), dev);
+        match admit(req_mb, &reading, reserved, r.gpu.vram_reserve_mb) {
             Admit::Ok => Ok(Some(f)),
             Admit::Reject(code) => Err(RtError::Rejected(code.into())),
         }
@@ -517,11 +537,15 @@ impl LocalPodman {
         let id = self.podman.image_id(image).await.map_err(map_err)?;
         let owner = self.owner.unwrap_or(crate::front::Owner::Server).as_str();
         let name = crate::gpu::spec::jit_volume_name(owner, &id);
-        let lab: std::collections::BTreeMap<String, String> =
-            [("ct.gpu.jit".to_string(), "1".to_string())].into();
+        // managed label: uninstall cleanup finds it like every other ctnode volume
+        let lab: std::collections::BTreeMap<String, String> = [
+            ("ct.gpu.jit".to_string(), "1".to_string()),
+            (self.recipe.managed_label.clone(), "true".to_string()),
+        ]
+        .into();
         self.podman.volume_create(&name, &lab).await.map_err(map_err)?;
         // shortcut: without a disk-quota helper the volume driver cannot enforce a cap here, so the JIT
-        // volume is uncapped on such nodes (applies to every sandbox of this owner+image); doctor does not flag it yet
+        // volume is uncapped on such nodes (applies to every sandbox of this owner+image); `ctnode doctor` flags it
         if let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) {
             let data = self.recipe.volumes_dir.join(&name).join("_data");
             let pid = self.quota.alloc(&name);
@@ -540,12 +564,20 @@ impl LocalPodman {
     fn gpu_device_still_allowed(&self, v: &Value) -> bool {
         let Some(d) = v.pointer("/Config/Labels/ct.gpu").and_then(Value::as_str) else {
             return true;
-        };        let r = self.effective_recipe();
+        };
+        let r = self.effective_recipe();
         crate::gpu::gpu_device_ok(d)
             && r.gpu.devices.iter().any(|x| x == d)
             && r.gpu.ext.as_ref().is_some_and(|e| e.cdi_devices.iter().any(|x| x == d))
     }
 
+    /// Hard cap (XFS prjquota via the root helper): the /work volume `_data` and the container's overlay dir
+    /// (`overlay/<id>` = parent of UpperDir, holding `diff` AND `work`) share one project, so `/` and `/work` count against
+    /// one `disk_bytes`. The PARENT is tagged, not `diff`: overlayfs renames work -> diff (copy-up, whiteouts) and XFS
+    /// refuses a rename between directories with different project ids when PROJINHERIT is set (EXDEV). For the volume,
+    /// `_data` is enough: podman bind-mounts it and every rename the container does stays inside it.
+    /// Feature off -> no-op; `bytes == 0` (no disk limit) -> nothing is set; configured but any helper failure -> error
+    /// (create fails closed). The project is recorded only after both sets succeeded.
     async fn apply_disk_quota(&self, key: &str, made: &Value, bytes: u64) -> RtResult<()> {
         let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) else {
             return Ok(());
@@ -901,7 +933,7 @@ impl Runtime for LocalPodman {
         // selected ONCE: the spec and the post-create runtime check use this same value
         let sel = match crate::spec::sandbox_runtime_override(s) {
             // GPU sandbox: crun for this one only (check_create ensured policy allows it); host tests keep their runtime
-            Some(rt) if !recipe.allow_crun_for_tests =>crate::spec::SelectedRuntime {
+            Some(rt) if !recipe.allow_crun_for_tests => crate::spec::SelectedRuntime {
                 name: rt.into(),
                 oci: Some(rt.into()),
                 level: ctcommon::isolation::IsolationLevel::None,
@@ -1148,6 +1180,8 @@ impl Runtime for LocalPodman {
         if !self.gpu_device_still_allowed(&v) {
             return Err(RtError::Rejected(crate::gpu::E_GPU_DEVICE_NOT_ALLOWED.into()));
         }
+        // flock held until this fn returns (podman start done): a concurrent GPU create/start sees this container's VRAM
+        let _gpu_lock = self.gpu_admit_existing(&v, &self.effective_recipe(), true).await?;
         self.gate_ready(&key).await?;
         if let Some(raw) = v
             .pointer("/Config/Labels/ct.secrets")
@@ -1264,6 +1298,8 @@ impl Runtime for LocalPodman {
         if !self.gpu_device_still_allowed(&v) {
             return Err(RtError::Rejected(crate::gpu::E_GPU_DEVICE_NOT_ALLOWED.into()));
         }
+        let running = v.pointer("/State/Running").and_then(Value::as_bool).unwrap_or(false);
+        let _gpu_lock = self.gpu_admit_existing(&v, &self.effective_recipe(), !running).await?;
         self.gate_ready(&key).await?;
         if let Some(raw) = v
             .pointer("/Config/Labels/ct.secrets")
@@ -2099,6 +2135,12 @@ mod runtime_tests {
                     let m = it.next().unwrap_or_default().to_string();
                     let p = it.next().unwrap_or_default().replace("/v5.0.0/libpod", "");
                     lg.lock().unwrap().push(format!("{m} {p}"));
+                    if p == "/volumes/create" {
+                        lg.lock().unwrap().push(format!(
+                            "VBODY {}",
+                            String::from_utf8_lossy(&buf[head_end..])
+                        ));
+                    }
                     if p == "/containers/create" {
                         lg.lock().unwrap().push(format!(
                             "BODY {}",
@@ -3888,7 +3930,13 @@ mod runtime_tests {
                         "[]".into()
                     },
                 ),
-                ("GET", p) if p.ends_with("/json") => (200, inspect_body("crun")),
+                ("GET", p) if p.ends_with("/json") => {
+                    // userns=auto: the /work owner shift needs a single uid/gid range (our own ids: chown is a no-op)
+                    let mut v: Value = serde_json::from_str(&inspect_body("crun")).unwrap();
+                    let (u, g) = unsafe { (libc::geteuid(), libc::getegid()) };
+                    v["HostConfig"] = json!({"IDMappings": {"UidMap": [format!("0:{u}:1024")], "GidMap": [format!("0:{g}:1024")]}});
+                    (200, v.to_string())
+                }
                 _ => (200, "{}".into()),
             }
         })
@@ -3903,8 +3951,12 @@ mod runtime_tests {
         let st = tempfile::tempdir().unwrap();
         let (_d, sock, log) = gpu_podman(vec![], false);
         let lp = LocalPodman::new(sock, gpu_recipe(st.path())).with_gpu_inventory(Arc::new(FakeInv(vram(3000))));
-        let _ = lp.create(&gpu_spec(true)).await;
+        let r = lp.create(&gpu_spec(true)).await;
+        assert!(r.is_ok(), "{r:?}");
         let b = body(&log);
+        assert!(b.contains("\"ct.isolation.reduced\":\"gpu\"") && b.contains("\"ct.unsafe\""), "{b}");
+        let jv = log.lock().unwrap().iter().find(|l| l.starts_with("VBODY ") && l.contains("ct.gpu.jit")).cloned().unwrap_or_default();
+        assert!(jv.contains("ct.managed"), "jit volume must carry the managed label: {jv}");
         assert!(b.contains("\"oci_runtime\":\"crun\""), "{b}");
         assert!(b.contains("\"path\":\"nvidia.com/gpu=0\""), "{b}");
         assert!(b.contains("\"ct.gpu\":\"nvidia.com/gpu=0\"") && b.contains("\"ct.gpu.mem\":\"512\""), "{b}");
@@ -3993,5 +4045,113 @@ mod runtime_tests {
                 assert!(!has(&log, "/start") && !has(&log, "/restart"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn start_refuses_gpu_container_when_device_left_the_ext() {
+        let st = tempfile::tempdir().unwrap();
+        let (_d, sock, log) = gpu_start_podman(false, vec![]);
+        let mut r = gpu_recipe(st.path());
+        r.gpu.ext.as_mut().unwrap().cdi_devices.clear();
+        let lp = LocalPodman::new(sock, r).with_gpu_inventory(Arc::new(FakeInv(vram(3000))));
+        let (s, rs) = (lp.start("cid").await, lp.restart("cid").await);
+        let denied = |x: &RtResult<()>| matches!(x, Err(RtError::Rejected(c)) if c == "gpu_device_not_allowed");
+        assert!(denied(&s) && denied(&rs), "{s:?} {rs:?}");
+        assert!(!has(&log, "/start") && !has(&log, "/restart"));
+    }
+
+    /// Stopped GPU container whose own promise is `mem` MB; `others` = running GPU containers.
+    fn gpu_start_podman(running_self: bool, others: Vec<Value>) -> (tempfile::TempDir, PathBuf, Log) {
+        let l = NodeRecipe::default().managed_label;
+        let body = json!({"Id": "cid", "OCIRuntime": "crun", "Name": "/k", "State": {"Running": running_self},
+            "Config": {"Labels": {l: "true", "ct.key": "l-g", "ct.gpu": "nvidia.com/gpu=0", "ct.gpu.mem": "2900"}}})
+        .to_string();
+        fake_podman(move |_, p, _| {
+            if p.starts_with("/containers/json") && p.contains("all=false") {
+                (200, Value::Array(others.clone()).to_string())
+            } else if p.ends_with("/json") && p.starts_with("/containers/") {
+                (200, body.clone())
+            } else {
+                (200, "{}".into())
+            }
+        })
+    }
+
+    fn other_gpu_running() -> Value {
+        let l = NodeRecipe::default().managed_label;
+        json!({"Id": "b", "Names": ["b"], "State": "running",
+            "Labels": {l: "true", "ct.gpu": "nvidia.com/gpu=0", "ct.gpu.mem": "2900"}})
+    }
+
+    #[tokio::test]
+    async fn start_gpu_container_runs_admission_and_refuses_when_vram_taken() {
+        let st = tempfile::tempdir().unwrap();
+        let (_d, sock, log) = gpu_start_podman(false, vec![other_gpu_running()]);
+        let lp = LocalPodman::new(sock, gpu_recipe(st.path())).with_gpu_inventory(Arc::new(FakeInv(vram(172))));
+        let (s, rs) = (lp.start("cid").await, lp.restart("cid").await);
+        let no = |x: &RtResult<()>| matches!(x, Err(RtError::Rejected(c)) if c == "gpu_vram_insufficient");
+        assert!(no(&s) && no(&rs), "{s:?} {rs:?}");
+        assert!(!has(&log, "POST /containers/cid/start") && !has(&log, "/restart"), "{:?}", log.lock().unwrap());
+        assert!(st.path().join("gpu-0.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn start_gpu_container_ok_when_vram_free() {
+        let st = tempfile::tempdir().unwrap();
+        let (_d, sock, log) = gpu_start_podman(false, vec![]);
+        let lp = LocalPodman::new(sock, gpu_recipe(st.path())).with_gpu_inventory(Arc::new(FakeInv(vram(3000))));
+        let s = lp.start("cid").await;
+        assert!(s.is_ok(), "{s:?}");
+        assert!(has(&log, "POST /containers/cid/start"), "{:?}", log.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn restart_of_running_gpu_container_does_not_count_itself() {
+        let st = tempfile::tempdir().unwrap();
+        // its own 2900 MB is already in use (free 172) and listed as running: must not block its own restart
+        let mut me = other_gpu_running();
+        me["Id"] = json!("cid");
+        let (_d, sock, log) = gpu_start_podman(true, vec![me]);
+        let lp = LocalPodman::new(sock, gpu_recipe(st.path())).with_gpu_inventory(Arc::new(FakeInv(vram(172))));
+        let r = lp.restart("cid").await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(has(&log, "/restart"));
+    }
+
+    #[tokio::test]
+    async fn volume_create_409_is_success() {
+        let (_d, sock, _log) = fake_podman(|m, p, _| match (m, p) {
+            ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
+            ("POST", "/volumes/create") => (409, json!({"message": "volume already exists"}).to_string()),
+            _ => (200, "{}".into()),
+        });
+        let lp = LocalPodman::new(sock, recipe());
+        let r = lp.podman.volume_create("v", &Default::default()).await;
+        assert!(matches!(r, Ok(false)), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn gpu_create_fails_closed_when_jit_quota_fails() {
+        let st = tempfile::tempdir().unwrap();
+        let (_d, sock, log) = gpu_podman(vec![], false);
+        let mut r = gpu_recipe(st.path());
+        r.disk_quota.socket = Some(st.path().join("no-such-helper.sock"));
+        let lp = LocalPodman::new(sock, r).with_gpu_inventory(Arc::new(FakeInv(vram(3000))));
+        let e = lp.create(&gpu_spec(true)).await;
+        assert!(matches!(&e, Err(RtError::Unavailable(m)) if m.contains("gpu jit volume quota")), "{e:?}");
+        assert!(!has(&log, "POST /containers/create"), "{:?}", log.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn gpu_create_without_admission_opt_never_reads_inventory() {
+        let st = tempfile::tempdir().unwrap();
+        let (_d, sock, log) = gpu_podman(vec![], false);
+        let mut r = gpu_recipe(st.path());
+        r.gpu.opts = [crate::gpu::GpuOpt::JitCache].into();
+        // an inventory that would fail closed if it were read
+        let lp = LocalPodman::new(sock, r).with_gpu_inventory(Arc::new(FakeInv(Err("must not be read".into()))));
+        let e = lp.create(&gpu_spec(true)).await;
+        assert!(e.is_ok(), "{e:?}");
+        assert!(has(&log, "POST /containers/create"));
     }
 }

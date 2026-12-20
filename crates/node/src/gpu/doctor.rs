@@ -13,6 +13,7 @@ pub fn doctor_lines(
     ext_decl: bool,
     reading: Result<VramReading, String>,
     cdi_present: bool,
+    disk_quota: bool,
 ) -> Vec<String> {
     if !policy_gpu {
         return vec!["gpu: disabled (policy)".into()];
@@ -44,6 +45,9 @@ pub fn doctor_lines(
     } else {
         v.push("gpu: CDI spec missing (/etc/cdi/nvidia.yaml or /var/run/cdi/*); run `nvidia-ctk cdi generate`".into());
     }
+    if !disk_quota {
+        v.push("warning: gpu: no disk-quota helper, so the shared JIT-cache volumes have no size cap (configure [disk_quota].socket)".into());
+    }
     v.push("warning: GPU sandboxes run on crun (reduced isolation)".into());
     v
 }
@@ -60,12 +64,19 @@ mod tests {
 
     #[test]
     fn disabled() {
-        let v = doctor_lines(false, false, Err("x".into()), false);
+        let v = doctor_lines(false, false, Err("x".into()), false, false);
         assert_eq!(v, ["gpu: disabled (policy)"]);
     }
     #[test]
+    fn warns_when_jit_volumes_are_uncapped() {
+        let v = doctor_lines(true, true, Ok(r(true, (8, 9))), true, false);
+        assert!(has(&v, "no disk-quota helper") && has(&v, "JIT-cache"));
+        let v = doctor_lines(true, true, Ok(r(true, (8, 9))), true, true);
+        assert!(!has(&v, "no disk-quota helper"));
+    }
+    #[test]
     fn missing_ext_and_cdi() {
-        let v = doctor_lines(true, false, Ok(r(true, (8, 9))), false);
+        let v = doctor_lines(true, false, Ok(r(true, (8, 9))), false, true);
         assert!(has(&v, "ext-gpu is not loaded"));
         assert!(has(&v, "CDI spec missing"));
         assert!(has(&v, "warning: GPU sandboxes run on crun (reduced isolation)"));
@@ -73,7 +84,7 @@ mod tests {
     }
     #[test]
     fn pascal_persistence_disabled() {
-        let v = doctor_lines(true, true, Ok(r(false, (6, 1))), true);
+        let v = doctor_lines(true, true, Ok(r(false, (6, 1))), true, true);
         assert!(has(&v, "CUDA 12.x") && has(&v, "nvproxy"));
         assert!(has(&v, "-pm 1") && has(&v, "keeper"));
         assert!(has(&v, "CDI spec present"));
@@ -81,11 +92,11 @@ mod tests {
     }
     #[test]
     fn modern_enabled_and_unknown() {
-        let v = doctor_lines(true, true, Ok(r(true, (8, 9))), true);
+        let v = doctor_lines(true, true, Ok(r(true, (8, 9))), true, true);
         assert!(has(&v, "persistence mode Enabled") && has(&v, "capability 8.9") && !has(&v, "CUDA 12.x"));
-        let v = doctor_lines(true, true, Ok(r(true, (0, 0))), true);
+        let v = doctor_lines(true, true, Ok(r(true, (0, 0))), true, true);
         assert!(has(&v, "capability unknown"));
-        let v = doctor_lines(true, true, Err("timeout".into()), true);
+        let v = doctor_lines(true, true, Err("timeout".into()), true, true);
         assert!(has(&v, "unknown (inventory unavailable: timeout)"));
         assert!(has(&v, "reduced isolation"));
     }
