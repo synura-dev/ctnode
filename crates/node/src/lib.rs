@@ -7,6 +7,7 @@ pub mod egress;
 pub mod export;
 pub mod ext_host;
 pub(crate) mod front;
+pub mod gpu;
 pub mod gvisor;
 pub mod hostmem;
 pub mod install;

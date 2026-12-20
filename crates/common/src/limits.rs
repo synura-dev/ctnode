@@ -376,6 +376,16 @@ impl GuiSpec {
     }
 }
 
+/// Opt-in NVIDIA GPU capability (local crun profile only; off unless requested).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GpuSpec {
+    /// VRAM the sandbox asks for (MB); the node checks the range and free VRAM.
+    pub gpu_mem_mb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxSpec {
@@ -412,6 +422,9 @@ pub struct SandboxSpec {
     /// Optional opt-in desktop GUI capability (refused on gVisor).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gui: Option<GuiSpec>,
+    /// Optional opt-in NVIDIA GPU capability (refused unless node policy + signed ext allow it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<GpuSpec>,
     /// Secret names resolved from the node secret store and mounted read-only at `/run/secrets/<NAME>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
@@ -621,6 +634,7 @@ mod tests {
             io_weight: Some(500),
             nice: Some(5),
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         let j = serde_json::to_string(&s).unwrap();
@@ -640,6 +654,39 @@ mod tests {
         assert_eq!(s.io_weight, None);
         assert_eq!(s.nice, None);
         assert_eq!(s.gui, None);
+    }
+
+    fn base_json() -> serde_json::Value {
+        serde_json::json!({"key": "k", "image": "i", "cpus": 0.5, "cpu_weight": 1,
+            "memory_bytes": 1, "swap_bytes": 0, "pids": 1, "nofile": 1, "disk_bytes": 1, "egress": "direct", "labels": {}})
+    }
+
+    #[test]
+    fn gpu_spec_absent_parses_as_none() {
+        let s: SandboxSpec = serde_json::from_value(base_json()).unwrap();
+        assert_eq!(s.gpu, None);
+        assert!(!serde_json::to_string(&s).unwrap().contains("gpu"));
+    }
+
+    #[test]
+    fn gpu_spec_parses_and_roundtrips() {
+        let mut v = base_json();
+        v["gpu"] = serde_json::json!({"gpu_mem_mb": 512});
+        let s: SandboxSpec = serde_json::from_value(v).unwrap();
+        let g = GpuSpec {
+            gpu_mem_mb: 512,
+            device: None,
+        };
+        assert_eq!(s.gpu, Some(g));
+        let j = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<SandboxSpec>(&j).unwrap(), s);
+    }
+
+    #[test]
+    fn gpu_spec_rejects_unknown_field() {
+        let mut v = base_json();
+        v["gpu"] = serde_json::json!({"gpu_mem_mb": 512, "bogus": 1});
+        assert!(serde_json::from_value::<SandboxSpec>(v).is_err());
     }
 
     #[test]

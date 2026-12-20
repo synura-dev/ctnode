@@ -1480,6 +1480,7 @@ pub fn canary_sandbox_spec(name: &str, image: &str, mem: u64, pids: u32) -> Sand
         io_weight: None,
         nice: None,
         gui: None,
+        gpu: None,
         secrets: vec![],
     }
 }
@@ -2131,6 +2132,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         }
     }
@@ -2547,6 +2549,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         let mut r = recipe();
@@ -2613,6 +2616,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         let mut r = recipe();
@@ -2704,6 +2708,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         let mut r = recipe();
@@ -2845,6 +2850,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         let mut r = recipe();
@@ -2905,6 +2911,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         let mut r = recipe();
@@ -2968,6 +2975,7 @@ mod runtime_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         let mut r = recipe();

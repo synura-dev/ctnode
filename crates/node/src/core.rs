@@ -947,6 +947,7 @@ mod tests {
                 io_weight: None,
                 nice: None,
                 gui: None,
+                gpu: None,
                 secrets: vec![],
             },
         }
@@ -1397,6 +1398,7 @@ HELPER_ON = "1"
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         assert_eq!(

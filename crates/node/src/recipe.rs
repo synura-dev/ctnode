@@ -161,6 +161,9 @@ pub struct NodeRecipe {
     /// Runtime-only: override secret store directory (defaults to `<paths.data>/secrets`).
     #[serde(skip)]
     pub secrets_dir: Option<PathBuf>,
+    /// Runtime-only: GPU policy + signed extension declaration (default = GPU off).
+    #[serde(skip)]
+    pub gpu: crate::gpu::GpuRecipe,
 }
 
 impl Default for NodeRecipe {
@@ -198,6 +201,7 @@ impl Default for NodeRecipe {
             ext_ro_mounts: vec![],
             ext_env: vec![],
             secrets_dir: None,
+            gpu: Default::default(),
         }
     }
 }

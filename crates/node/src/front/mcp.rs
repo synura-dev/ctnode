@@ -605,6 +605,7 @@ impl NodeTools {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         Ok(match self.op(RpcOp::Create { spec }).await {

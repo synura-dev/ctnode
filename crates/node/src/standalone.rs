@@ -981,6 +981,7 @@ mod tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         assert!(s.check_caps(&mut sp).is_ok());

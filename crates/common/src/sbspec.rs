@@ -137,6 +137,31 @@ pub struct Policy {
     /// Floor for tenant code.
     // shortcut: default `gvisor` is provisional (open question Q-C).
     pub min_isolation: IsolationLevel,
+    /// GPU allowlist (empty `devices` = GPU off, fail closed).
+    pub gpu: GpuPolicy,
+}
+
+/// Machine-owner GPU policy (`[gpu]` in `policy.toml`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GpuPolicy {
+    /// CDI device names allowed, e.g. `nvidia.com/gpu=0`.
+    pub devices: Vec<String>,
+    pub vram_reserve_mb: u32,
+    /// Subset of `jit_cache, lazy, keeper, admission`.
+    pub optimizations: Vec<String>,
+}
+
+impl Default for GpuPolicy {
+    fn default() -> Self {
+        Self {
+            devices: vec![],
+            vram_reserve_mb: 256,
+            optimizations: ["jit_cache", "lazy", "keeper", "admission"]
+                .map(String::from)
+                .to_vec(),
+        }
+    }
 }
 
 impl Default for Policy {
@@ -149,6 +174,7 @@ impl Default for Policy {
             extension_keys: vec![],
             trust: Trust::default(),
             min_isolation: IsolationLevel::Gvisor,
+            gpu: GpuPolicy::default(),
         }
     }
 }
@@ -754,6 +780,26 @@ pub fn unsupported_kind(k: RuntimeKind) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_policy_defaults_off_with_reserve_256() {
+        let p: super::Policy = serde_json::from_str("{}").unwrap();
+        assert!(p.gpu.devices.is_empty());
+        assert_eq!(p.gpu.vram_reserve_mb, 256);
+        assert_eq!(
+            p.gpu.optimizations,
+            ["jit_cache", "lazy", "keeper", "admission"]
+        );
+    }
+
+    #[test]
+    fn gpu_policy_parses_and_rejects_unknown() {
+        let p: super::Policy =
+            serde_json::from_str(r#"{"gpu":{"devices":["nvidia.com/gpu=0"]}}"#).unwrap();
+        assert_eq!(p.gpu.devices, ["nvidia.com/gpu=0"]);
+        assert_eq!(p.gpu.vram_reserve_mb, 256);
+        assert!(serde_json::from_str::<super::Policy>(r#"{"gpu":{"x":1}}"#).is_err());
+    }
+
     use super::*;
 
     #[test]

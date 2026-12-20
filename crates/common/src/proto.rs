@@ -482,6 +482,7 @@ mod tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         }
     }
@@ -1052,6 +1053,7 @@ mod xfer_tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         let old = serde_json::to_string(&s).unwrap();

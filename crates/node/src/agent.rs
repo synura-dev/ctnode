@@ -1169,6 +1169,7 @@ mod tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         }
     }
@@ -1780,6 +1781,7 @@ mod tests {
             io_weight: None,
             nice: None,
             gui: None,
+            gpu: None,
             secrets: vec![],
         };
         let wait_srv = gv_changed.notified();
