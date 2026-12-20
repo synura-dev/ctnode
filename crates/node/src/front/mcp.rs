@@ -360,6 +360,18 @@ pub struct CreateArg {
     pub memory: Option<u64>,
     /// Disk bytes, 256 MiB..=64 GiB; absent = 2 GiB.
     pub disk: Option<u64>,
+    /// Request an NVIDIA GPU with this much VRAM (MB). Reduces isolation (the sandbox runs on crun with GPU devices); needs the node policy to enable GPU. Absent = no GPU. The node validates the value and returns an `E_GPU_*` error code if refused.
+    pub gpu_mem_mb: Option<u32>,
+    /// GPU device id; only with GPU; must be allowed by the node policy.
+    pub gpu_device: Option<String>,
+}
+
+/// Any GPU field requests one; `gpu_mem_mb` 0/missing goes to the node untouched so `check_create` refuses it.
+fn gpu_from_args(mem: Option<u32>, device: Option<String>) -> Option<ctcommon::GpuSpec> {
+    (mem.is_some() || device.is_some()).then(|| ctcommon::GpuSpec {
+        gpu_mem_mb: mem.unwrap_or(0),
+        device,
+    })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -605,7 +617,7 @@ impl NodeTools {
             io_weight: None,
             nice: None,
             gui: None,
-            gpu: None,
+            gpu: gpu_from_args(a.gpu_mem_mb, a.gpu_device),
             secrets: vec![],
         };
         Ok(match self.op(RpcOp::Create { spec }).await {
@@ -1410,6 +1422,23 @@ mod tests {
             .unwrap();
         assert!(err && t == "node error", "{t}");
         u.stop.cancel();
+    }
+
+    #[test]
+    fn create_gpu_args_map_to_spec_and_schema_lists_them() {
+        assert_eq!(gpu_from_args(None, None), None);
+        assert_eq!(
+            gpu_from_args(Some(512), None),
+            Some(ctcommon::GpuSpec { gpu_mem_mb: 512, device: None })
+        );
+        // 0 and device-only go to the node untouched; check_create rejects them
+        assert_eq!(gpu_from_args(Some(0), None).unwrap().gpu_mem_mb, 0);
+        assert_eq!(gpu_from_args(None, Some("GPU-1".into())).unwrap().gpu_mem_mb, 0);
+        let s = serde_json::to_value(schemars::schema_for!(CreateArg)).unwrap();
+        let p = &s["properties"];
+        assert!(p.get("gpu_mem_mb").is_some() && p.get("gpu_device").is_some(), "{s}");
+        assert!(p["gpu_mem_mb"]["description"].as_str().unwrap().contains("isolation"));
+        assert!(s["required"].as_array().unwrap().iter().all(|r| r == "name"));
     }
 
     #[test]
