@@ -44,19 +44,24 @@ bench() {
 }
 now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
 
+wait_load
+step() { echo "step=$1 run=$2 t=$(date +%T)" >&2; }
 : > "$T/main"; : > "$T/wall"; : > "$T/relaunch"
-for i in $(seq 1 "$RUNS"); do wait_load
+for i in $(seq 1 "$RUNS"); do
+  step init_wall_main "$i"
   s=$(now_ms); bench --init-only > /dev/null; e=$(now_ms); echo $((e - s)) >> "$T/wall"
   bench >> "$T/main"
 done
 # jit_relaunch: two consecutive fresh processes/containers on the same fixed PTX; keep the 2nd.
-for i in $(seq 1 "$RUNS"); do wait_load
+for i in $(seq 1 "$RUNS"); do
+  step jit_relaunch "$i"
   bench --jit-only > /dev/null
   bench --jit-only >> "$T/relaunch"
 done
 # multi-tenant: K concurrent processes/containers, each holds LOAD_MEM MB and loops SGEMM.
-for r in $(seq 1 "$MULTI_RUNS"); do wait_load
+for r in $(seq 1 "$MULTI_RUNS"); do
   for k in 1 2 4; do
+    step multi_k"$k" "$r"
     pids=()
     for j in $(seq 1 "$k"); do
       bench --load "$LOAD_SEC" --mem "$LOAD_MEM" > "$T/multi_${k}_${r}_${j}" 2>/dev/null &
