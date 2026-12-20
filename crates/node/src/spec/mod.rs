@@ -15,7 +15,9 @@ pub use mounts::{
     mkdir_755, pkgcache_cfg_dir, pkgcache_cfg_files, place_init, write_cfgs, write_etc, DMI_EMPTY,
 };
 pub use runtime::{allowed_runtimes, mark_unsafe, select_runtime, tenant_runtime, SelectedRuntime};
-pub use validate::{check_cgroups, check_create, effective_pids, resources, shares, MIN_PIDS};
+pub use validate::{
+    check_cgroups, check_create, effective_pids, resolve_gpu_device, resources, sandbox_runtime_override, shares, MIN_PIDS,
+};
 
 use crate::net::labels;
 #[cfg(test)]
