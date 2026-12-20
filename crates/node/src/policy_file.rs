@@ -149,6 +149,7 @@ pub fn load(path: &Path, explicit: bool) -> Result<Loaded, PolicyError> {
                 .into(),
         ));
     }
+    validate_gpu(&policy, crun).map_err(|m| err("policy_invalid", None, m))?;
     Ok(Loaded {
         policy,
         source: Some(path.to_path_buf()),
@@ -202,6 +203,44 @@ pub(crate) fn load_effective_with(
 pub fn apply(p: &Policy, r: &mut NodeRecipe) {
     r.min_isolation = p.min_isolation;
     r.allow_unsafe_crun = p.allow_unsafe.iter().any(|v| v == "crun");
+    r.gpu.devices = p.gpu.devices.clone();
+    r.gpu.vram_reserve_mb = p.gpu.vram_reserve_mb;
+    r.gpu.opts = p.gpu.optimizations.iter().filter_map(|o| gpu_opt(o)).collect();
+}
+
+fn gpu_opt(s: &str) -> Option<crate::gpu::GpuOpt> {
+    use crate::gpu::GpuOpt as O;
+    match s {
+        "jit_cache" => Some(O::JitCache),
+        "lazy" => Some(O::Lazy),
+        "keeper" => Some(O::Keeper),
+        "admission" => Some(O::Admission),
+        _ => None,
+    }
+}
+
+/// CDI device allowlist form: `nvidia.com/gpu=<digits>` or `=all` (no paths, no separators).
+fn gpu_device_ok(d: &str) -> bool {
+    d.strip_prefix("nvidia.com/gpu=").is_some_and(|i| {
+        i == "all" || (!i.is_empty() && i.len() <= 4 && i.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn validate_gpu(p: &Policy, crun: bool) -> Result<(), String> {
+    if let Some(bad) = p.gpu.devices.iter().find(|d| !gpu_device_ok(d)) {
+        return Err(format!(
+            "gpu.devices: invalid CDI device {bad:?} (want nvidia.com/gpu=<n|all>)"
+        ));
+    }
+    if let Some(bad) = p.gpu.optimizations.iter().find(|o| gpu_opt(o).is_none()) {
+        return Err(format!(
+            "gpu.optimizations: unknown value {bad:?} (known: jit_cache, lazy, keeper, admission)"
+        ));
+    }
+    if !p.gpu.devices.is_empty() && !crun {
+        return Err("gpu.devices requires allow_unsafe to contain \"crun\"".into());
+    }
+    Ok(())
 }
 
 pub fn summary(l: &Loaded) -> String {
@@ -449,5 +488,74 @@ mod tests {
         );
         assert_eq!(r.min_isolation, before.min_isolation);
         assert_eq!(r.allow_unsafe_crun, before.allow_unsafe_crun);
+    }
+}
+
+#[cfg(test)]
+mod gpu_policy_tests {
+    use super::*;
+    use crate::gpu::GpuOpt;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn load_str(body: &str) -> Result<Loaded, PolicyError> {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("policy.toml");
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        load(&p, false)
+    }
+
+    const CRUN: &str = "allow_unsafe = [\"crun\"]\n";
+
+    #[test]
+    fn devices_require_crun() {
+        let e = load_str("[gpu]\ndevices = [\"nvidia.com/gpu=0\"]\n").unwrap_err();
+        assert_eq!(e.code, "policy_invalid");
+        let ok = format!("{CRUN}[gpu]\ndevices = [\"nvidia.com/gpu=0\", \"nvidia.com/gpu=all\"]\n");
+        assert!(load_str(&ok).is_ok());
+        // empty devices need nothing
+        assert!(load_str("[gpu]\nvram_reserve_mb = 100\n").is_ok());
+    }
+
+    #[test]
+    fn bad_device_names_rejected() {
+        for d in [
+            "/dev/nvidia0",
+            "nvidia.com/gpu=0;x",
+            "nvidia.com/gpu=",
+            "nvidia.com/gpu=-1",
+            "x/y=0",
+            "",
+        ] {
+            let e = load_str(&format!("{CRUN}[gpu]\ndevices = [{d:?}]\n")).unwrap_err();
+            assert_eq!(e.code, "policy_invalid", "{d}");
+        }
+    }
+
+    #[test]
+    fn unknown_optimization_rejected() {
+        let e = load_str("[gpu]\noptimizations = [\"lazy\", \"turbo\"]\n").unwrap_err();
+        assert_eq!(e.code, "policy_invalid");
+    }
+
+    #[test]
+    fn apply_copies_gpu_to_recipe() {
+        let body = format!("{CRUN}[gpu]\ndevices = [\"nvidia.com/gpu=0\"]\nvram_reserve_mb = 512\noptimizations = [\"lazy\", \"admission\"]\n");
+        let l = load_str(&body).unwrap();
+        let mut r = NodeRecipe::default();
+        apply(&l.policy, &mut r);
+        assert_eq!(r.gpu.devices, vec!["nvidia.com/gpu=0".to_string()]);
+        assert_eq!(r.gpu.vram_reserve_mb, 512);
+        let want: std::collections::BTreeSet<GpuOpt> =
+            [GpuOpt::Lazy, GpuOpt::Admission].into_iter().collect();
+        assert_eq!(r.gpu.opts, want);
+        assert!(r.gpu.ext.is_none());
+    }
+
+    #[test]
+    fn default_policy_gpu_off() {
+        let mut r = NodeRecipe::default();
+        apply(&Policy::default(), &mut r);
+        assert!(r.gpu.devices.is_empty());
     }
 }

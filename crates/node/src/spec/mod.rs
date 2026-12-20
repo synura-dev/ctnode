@@ -3,6 +3,8 @@ mod runtime;
 mod validate;
 
 #[cfg(test)]
+mod gpu_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
