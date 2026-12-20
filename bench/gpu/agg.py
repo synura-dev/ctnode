@@ -66,10 +66,19 @@ for k in (1, 2, 4):
         v = [max(m["p95_iter_ms"] for m in agg[x]) for x in agg if isinstance(x, tuple) and x[0] == 4]
         add("multi4_p95_iter_ms", v, "ms", "lower")
 add("oom_failures", [float(v) for v in oom.values()], "count", "lower")
+rj = os.path.join(d, "rejects")
+if os.path.exists(rj):  # admission rejects per multi run (modes with admission only)
+    cnt = {}
+    for x in open(rj).read().split():
+        cnt[x] = cnt.get(x, 0) + 1
+    runs_seen = {r for r in oom} or {1}
+    add("admission_rejects", [float(cnt.get(str(r), 0)) for r in runs_seen], "count", "higher")
 
 g = [x.strip() for x in gpu.split(",")]
+note = sys.argv[5] if len(sys.argv) > 5 else ""
 print(json.dumps({
     "mode": mode,
+    **({"note": note} if note else {}),
     "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     "host": {"gpu": g[0] if g else "", "driver": g[1] if len(g) > 1 else "", "persistence": g[2] if len(g) > 2 else ""},
     "runs": runs,
