@@ -1,15 +1,17 @@
-# GPU micro-benchmark. CUDA 12.4 supports Pascal (sm_61); CUDA 13 dropped it.
-# The same image is the runtime for `run.sh --mode podman`; the binary is also
-# copied to bench/gpu/bin/ for `--mode bare` (statically linked cudart + cuBLAS,
-# only libcuda.so.1 from the host driver is needed).
-FROM docker.io/nvidia/cuda:12.4.1-devel-ubuntu22.04
+# GPU micro-benchmark. CUDA 12.6 supports Pascal (sm_61); CUDA 13 dropped it.
+# Build stage uses localhost/cuda-mini:12.6 (see Containerfile.cudamini). The binary links cudart and
+# cuBLAS statically; only libcuda.so.1 from the host driver is needed at runtime.
+FROM localhost/cuda-mini:12.6 AS build
 WORKDIR /src
 COPY kernels.cu gpubench.cu ./
 # PTX for compute_52 only => driver JIT on sm_61. Embedded as a raw string.
 RUN nvcc -ptx -arch=compute_52 kernels.cu -o kernels.ptx \
  && (echo 'static const char *PTX_SRC = R"PTX('; cat kernels.ptx; echo ')PTX";') > ptx.h \
  && nvcc -O2 -arch=sm_61 -cudart static -Xcompiler -static-libstdc++,-static-libgcc \
-      -o /usr/local/bin/gpubench gpubench.cu \
-      -L/usr/local/cuda/lib64/stubs -lcuda -lcublas_static -lcublasLt_static -lculibos \
- && ldd /usr/local/bin/gpubench
+      -o /gpubench gpubench.cu \
+      -L/usr/local/cuda-12.6/lib64/stubs -lcuda -lcublas_static -lcublasLt_static -lculibos \
+ && ldd /gpubench
+
+FROM docker.io/library/ubuntu:22.04
+COPY --from=build /gpubench /usr/local/bin/gpubench
 ENTRYPOINT ["/usr/local/bin/gpubench"]

@@ -1,0 +1,15 @@
+# Minimal CUDA 12.6 toolchain on ubuntu:22.04 (avoids the 4GB nvidia/cuda devel image).
+# Tag must stay localhost/cuda-mini:12.6 (reused by the llama builder).
+FROM docker.io/library/ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -o Acquire::Retries=10 \
+ && apt-get install -y -o Acquire::Retries=10 --no-install-recommends ca-certificates wget gnupg \
+ && wget -q --tries=10 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb \
+ && dpkg -i cuda-keyring_1.1-1_all.deb && rm cuda-keyring_1.1-1_all.deb \
+ && apt-get update -o Acquire::Retries=10 \
+ && apt-get install -y -o Acquire::Retries=10 --no-install-recommends \
+      cuda-nvcc-12-6 cuda-cudart-dev-12-6 libcublas-dev-12-6 cuda-nvrtc-dev-12-6 \
+      build-essential cmake git \
+ && rm -rf /var/lib/apt/lists/*
+ENV PATH=/usr/local/cuda-12.6/bin:$PATH
+ENV LIBRARY_PATH=/usr/local/cuda-12.6/lib64/stubs
