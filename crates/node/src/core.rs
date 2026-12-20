@@ -430,6 +430,9 @@ impl NodeCore {
             xfer: OnceCell::new(),
             sa: Default::default(),
         });
+        if core.cfg.recipe.gpu.opts.contains(&crate::gpu::GpuOpt::Keeper) {
+            tokio::spawn(crate::gpu::keeper::run(core.cfg.state_dir.clone(), "/dev".into(), core.cfg.recipe.gpu.clone(), Box::new(crate::gpu::inventory::NvidiaSmi::default())));
+        }
         Ok(core)
     }
 
