@@ -71,6 +71,22 @@ pub fn validate_extension_name(name: &str) -> Result<(), AppError> {
 
 /// Validate resource limits fail-closed: `mem_mb` and `cpu_secs` must be non-zero
 /// and strictly below `RLIM_INFINITY`.
+/// CDI device name `vendor.tld/class=name` (podman `--device` form); no whitespace or path tricks.
+fn valid_cdi_device(d: &str) -> bool {
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    match d.split_once('/') {
+        Some((vendor, rest)) => match rest.split_once('=') {
+            Some((class, name)) => ok(vendor) && ok(class) && ok(name),
+            None => false,
+        },
+        None => false,
+    }
+}
+
 fn validate_rlimits(limits: &AppLimits) -> Result<(libc::rlim_t, libc::rlim_t), AppError> {
     if limits.mem_mb == 0 {
         return Err(AppError::ResourceLimit("mem_mb must be > 0".into()));
@@ -255,6 +271,8 @@ pub struct ExtensionManifest {
     pub api: Option<u32>,
     /// Optional OCI/driver runtime declaration (loaded by Task R1).
     pub runtime: Option<ctcommon::isolation::RuntimeDecl>,
+    /// Optional GPU declaration (CDI devices + allowlisted env); never merged into `ext_env`.
+    pub gpu: Option<crate::gpu::GpuExtDecl>,
 }
 
 /// Validated extension metadata loaded from `--ext-dir`.
@@ -271,6 +289,7 @@ pub struct LoadedExtension {
     pub startup_timeout_ms: u64,
     /// Optional runtime declaration, registered at node start by `runtime_ext`.
     pub runtime: Option<ctcommon::isolation::RuntimeDecl>,
+    pub gpu: Option<crate::gpu::GpuExtDecl>,
 }
 
 impl LoadedExtension {
@@ -424,6 +443,7 @@ impl ExtensionRegistry {
         let mut seen_names = HashSet::new();
         let mut seen_dests = HashSet::new();
         let mut seen_runtime_names = HashSet::new();
+        let mut seen_gpu = false;
         for path in paths {
             let raw_bytes = std::fs::read(&path)
                 .map_err(|e| AppError::Io(format!("read manifest {}: {e}", path.display())))?;
@@ -473,6 +493,32 @@ impl ExtensionRegistry {
                         return Err(AppError::Protocol(format!(
                             "extension {}: duplicate runtime name: {}",
                             m.name, rt.name
+                        )));
+                    }
+                }
+                if let Some(g) = &m.gpu {
+                    if seen_gpu {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: duplicate gpu section",
+                            m.name
+                        )));
+                    }
+                    for d in &g.cdi_devices {
+                        if !valid_cdi_device(d) {
+                            return Err(AppError::Protocol(format!(
+                                "extension {}: gpu: invalid cdi device {:?}",
+                                m.name, d
+                            )));
+                        }
+                    }
+                    if let Some(k) = g
+                        .env
+                        .keys()
+                        .find(|k| !crate::gpu::ENV_ALLOWLIST.contains(&k.as_str()))
+                    {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: gpu: env key {k} not allowed",
+                            m.name
                         )));
                     }
                 }
@@ -581,6 +627,7 @@ impl ExtensionRegistry {
 
                 Ok(Some(LoadedExtension {
                     runtime: m.runtime,
+                    gpu: m.gpu,
                     name: m.name,
                     features: m.features,
                     ro_mounts,
@@ -596,6 +643,7 @@ impl ExtensionRegistry {
                 Ok(Some(e)) => {
                     // names/dests are reserved only by an extension that really loads (a broken one holds no slot)
                     seen_names.insert(e.name.clone());
+                    seen_gpu |= e.gpu.is_some();
                     if let Some(rt) = &e.runtime {
                         seen_runtime_names.insert(rt.name.clone());
                     }
@@ -648,6 +696,11 @@ impl ExtensionRegistry {
                     .map(|m| (m.destination.clone(), m.source.clone()))
             })
             .collect()
+    }
+
+    /// The (single) `[gpu]` declaration of a loaded extension, if any.
+    pub fn gpu_decl(&self) -> Option<crate::gpu::GpuExtDecl> {
+        self.extensions.iter().find_map(|e| e.gpu.clone())
     }
 
     /// Environment variables `(key, value)` from all loaded extensions.
@@ -1557,6 +1610,61 @@ pubkey = "{WRONG_PK}"
             std::fs::write(d.path().join("01.toml"), rt(k, i)).unwrap();
             assert_skipped_invalid(d.path(), "01", want);
         }
+    }
+
+    #[test]
+    fn gpu_section_valid_loads_and_stays_out_of_ext_env() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("01.toml"),
+            "name = \"g\"\n[gpu]\ncdi_devices = [\"nvidia.com/gpu=0\"]\n[gpu.env]\nCUDA_CACHE_MAXSIZE = \"1\"\n",
+        )
+        .unwrap();
+        let reg = load_signed(d.path(), &[]).unwrap();
+        assert_eq!(names(&reg), vec!["g"], "{:?}", reg.rejected());
+        let g = reg.gpu_decl().expect("gpu decl");
+        assert_eq!(g.cdi_devices, vec!["nvidia.com/gpu=0"]);
+        assert_eq!(g.env.get("CUDA_CACHE_MAXSIZE").map(String::as_str), Some("1"));
+        assert!(reg.sandbox_env().is_empty());
+    }
+
+    #[test]
+    fn gpu_section_bad_env_or_device_or_second_is_invalid() {
+        let gm = |name: &str, devs: &str, env: &str| {
+            format!("name = \"{name}\"\n[gpu]\ncdi_devices = [{devs}]\n[gpu.env]\n{env}")
+        };
+        for (devs, env, want) in [
+            ("", "LD_PRELOAD = \"/x\"\n", "LD_PRELOAD"),
+            ("\"/dev/nvidia0\"", "", "cdi"),
+            ("\"nvidia.com/gpu\"", "", "cdi"),
+            ("\"a b/gpu=0\"", "", "cdi"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join("01.toml"), gm("g", devs, env)).unwrap();
+            assert_skipped_invalid(d.path(), "01", want);
+            let reg = load_signed(d.path(), &[]).unwrap();
+            assert!(reg.gpu_decl().is_none());
+        }
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("01.toml"), gm("g1", "\"nvidia.com/gpu=0\"", "")).unwrap();
+        std::fs::write(d.path().join("02.toml"), gm("g2", "\"nvidia.com/gpu=1\"", "")).unwrap();
+        assert_skipped_invalid(d.path(), "02", "gpu");
+        let reg = load_signed(d.path(), &[]).unwrap();
+        assert_eq!(names(&reg), vec!["g1"]);
+    }
+
+    #[test]
+    fn gpu_section_in_unsigned_manifest_is_unsigned_manifest() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("01.toml"),
+            "name = \"g\"\n[gpu]\ncdi_devices = [\"nvidia.com/gpu=0\"]\n",
+        )
+        .unwrap();
+        let reg = ExtensionRegistry::load_dir(d.path(), &[]).unwrap();
+        assert!(reg.extensions().is_empty());
+        assert!(reg.rejected().iter().any(|(_, c)| *c == E_UNSIGNED_MANIFEST));
+        assert!(reg.gpu_decl().is_none());
     }
 
     #[test]

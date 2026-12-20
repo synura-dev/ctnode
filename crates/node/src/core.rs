@@ -396,6 +396,7 @@ impl NodeCore {
         let ext_features = ext_reg.feature_tags();
         cfg.recipe.ext_ro_mounts = ext_reg.sandbox_ro_mounts();
         cfg.recipe.ext_env = ext_reg.sandbox_env();
+        cfg.recipe.gpu.ext = ext_reg.gpu_decl();
 
         let mut real = RealBoot::new(&cfg);
         let (lp, limits, outbox, gvc) = (
@@ -1250,6 +1251,7 @@ HELPER_ON = "1"
             vec![("HELPER_ON".into(), "1".into())]
         );
         assert_eq!(core.cfg.recipe.ext_ro_mounts.len(), 1);
+        assert_eq!(core.cfg.recipe.gpu.ext, None);
     }
 
     struct FixedProbe;
