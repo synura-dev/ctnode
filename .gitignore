@@ -8,3 +8,4 @@ schema/*.new
 # Local/private extensions (never push to public ctnode core)
 exts/*
 !exts/ext-example/
+!exts/ext-hw-accel/

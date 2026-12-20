@@ -1,0 +1,17 @@
+# ctnode ext v1 manifest example for ctnode-ext-hw-accel
+# Sign both the binary and this manifest with minisign before loading via `ctnode --ext-dir <dir>`:
+#   minisign -Sm /path/to/ctnode-ext-hw-accel -s ~/.minisign/ctnode-ext.key
+#   minisign -Sm ext-hw-accel.toml -s ~/.minisign/ctnode-ext.key
+
+name = "hw-accel"
+api = 1
+binary = "/path/to/ctnode-ext-hw-accel/target/release/ctnode-ext-hw-accel"
+sig = "/path/to/ctnode-ext-hw-accel/target/release/ctnode-ext-hw-accel.minisig"
+pubkey = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+startup_timeout_ms = 2000
+
+[limits]
+mem_mb = 64
+cpu_secs = 30
+max_body_bytes = 1048576
+timeout_ms = 30000
