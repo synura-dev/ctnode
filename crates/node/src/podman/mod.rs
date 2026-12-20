@@ -334,6 +334,17 @@ impl Podman {
         self.exists(&format!("/images/{}/exists", enc(image))).await
     }
 
+    /// Image id (`sha256:..`) from libpod image inspect.
+    pub async fn image_id(&self, image: &str) -> Result<String> {
+        let v = self
+            .json(Method::GET, &format!("/images/{}/json", enc(image)), None)
+            .await?;
+        v["Id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("image inspect: no Id"))
+    }
+
     async fn exists(&self, path: &str) -> Result<bool> {
         let r = self.send(Method::GET, path, None, vec![], &[404]).await?;
         Ok(r.status().is_success())
