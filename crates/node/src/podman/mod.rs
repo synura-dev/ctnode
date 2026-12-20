@@ -304,13 +304,12 @@ impl Podman {
         if self.volume_exists(name).await? {
             return Ok(false);
         }
-        self.json(
-            Method::POST,
-            "/volumes/create",
-            Some(&json!({"Name": name, "Label": labels})),
-        )
-        .await?;
-        Ok(true)
+        let body = serde_json::to_vec(&json!({"Name": name, "Label": labels}))?;
+        // 409 = created by a concurrent caller between the exists check and here: same outcome
+        let r = self
+            .send(Method::POST, "/volumes/create", Some("application/json"), body, &[409])
+            .await?;
+        Ok(r.status().as_u16() != 409)
     }
 
     pub async fn volume_remove(&self, name: &str) -> Result<()> {

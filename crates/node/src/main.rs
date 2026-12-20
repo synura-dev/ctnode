@@ -812,7 +812,7 @@ async fn amain() -> Result<()> {
                 });
                 let idx = recipe.gpu.devices.iter().find_map(|d| ctnode::gpu::keeper::device_index(d)).unwrap_or(0);
                 let reading = if on { ctnode::gpu::inventory::NvidiaSmi::default().read(idx).await } else { Err(String::new()) };
-                for l in ctnode::gpu::doctor::doctor_lines(on, ext_decl, reading, ctnode::gpu::doctor::cdi_present()) {
+                for l in ctnode::gpu::doctor::doctor_lines(on, ext_decl, reading, ctnode::gpu::doctor::cdi_present(), hard) {
                     println!("{l}");
                 }
             }
