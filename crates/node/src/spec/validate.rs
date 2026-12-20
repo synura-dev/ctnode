@@ -82,6 +82,9 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
             ));
         }
     }
+    if let Some(ref g) = s.gpu {
+        check_gpu(s, g, r, &sel.name)?;
+    }
     if r.userns.is_empty() && !r.allow_shared_userns_for_tests {
         return Err("node userns not configured".into());
     }
@@ -91,6 +94,41 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
         }
     }
     check_cgroups(s, r)
+}
+
+const MAX_GPU_MEM_MB: u32 = 65_536;
+
+/// GPU request gate (fail closed): local key, crun, policy and extension both enabled,
+/// device in their intersection, sane VRAM.
+fn check_gpu(
+    s: &SandboxSpec,
+    g: &ctcommon::GpuSpec,
+    r: &NodeRecipe,
+    runtime: &str,
+) -> Result<(), String> {
+    use crate::gpu::*;
+    if !s.key.starts_with("l-") {
+        return Err(E_GPU_REQUIRES_LOCAL.into());
+    }
+    if runtime != "crun" {
+        return Err(E_GPU_REQUIRES_CRUN.into());
+    }
+    let ext = match (&r.gpu.ext, r.gpu.devices.is_empty()) {
+        (Some(e), false) => e,
+        _ => return Err(E_GPU_NOT_ENABLED.into()),
+    };
+    let mut both = r.gpu.devices.iter().filter(|d| ext.cdi_devices.contains(d));
+    let ok = match &g.device {
+        Some(d) => both.any(|x| x == d),
+        None => both.next().is_some(),
+    };
+    if !ok {
+        return Err(E_GPU_DEVICE_NOT_ALLOWED.into());
+    }
+    if g.gpu_mem_mb == 0 || g.gpu_mem_mb > MAX_GPU_MEM_MB {
+        return Err(E_GPU_MEM_INVALID.into());
+    }
+    Ok(())
 }
 
 /// cgroup files a spec needs that this node cannot enforce -> refuse instead of running unlimited.
