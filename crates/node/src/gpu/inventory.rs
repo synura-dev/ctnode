@@ -6,22 +6,33 @@ use tokio::io::AsyncReadExt;
 const MAX_OUT: u64 = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Parse `--query-gpu=index,uuid,memory.total,memory.free --format=csv,noheader,nounits`.
-/// Strict: every line must have 4 fields, numbers only, non-empty uuid; no GPU = Err.
+fn parse_cap(s: &str) -> Option<(u32, u32)> {
+    let (a, b) = s.split_once('.')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// Parse `--query-gpu=index,uuid,memory.total,memory.free[,persistence_mode,compute_cap] --format=csv,noheader,nounits`.
+/// Strict: every line must have 4 or 6 fields, numbers only, non-empty uuid; no GPU = Err.
 /// UUID is validated but dropped (never logged/audited).
-// shortcut: persistence_enabled/compute_cap are not queried here (T9 doctor/T8 keeper
-// may extend the query); filled with false/(0,0).
+// shortcut: 4-field lines (no persistence/cap columns) fill false/(0,0). In 6-field lines
+// persistence "Enabled" -> true, anything else (Disabled, [N/A]) -> false; compute_cap that
+// is not "M.m" -> (0,0) = unknown (doctor prints "unknown").
 pub fn parse_smi(out: &str) -> Result<Vec<(u32, VramReading)>, String> {
     let mut v = Vec::new();
     for line in out.trim_end_matches('\n').split('\n') {
         let f: Vec<&str> = line.trim_end_matches('\r').split(',').map(str::trim).collect();
-        if f.len() != 4 || f[1].is_empty() {
+        if !(f.len() == 4 || f.len() == 6) || f[1].is_empty() {
             return Err(format!("bad nvidia-smi line: {line:?}"));
         }
         let n = |s: &str| s.parse::<u32>().map_err(|_| format!("bad number {s:?}"));
         v.push((
             n(f[0])?,
-            VramReading { total_mb: n(f[2])?, free_mb: n(f[3])?, persistence_enabled: false, compute_cap: (0, 0) },
+            VramReading {
+                total_mb: n(f[2])?,
+                free_mb: n(f[3])?,
+                persistence_enabled: f.get(4).is_some_and(|s| s.eq_ignore_ascii_case("enabled")),
+                compute_cap: f.get(5).and_then(|s| parse_cap(s)).unwrap_or((0, 0)),
+            },
         ));
     }
     if v.is_empty() || out.trim().is_empty() {
@@ -43,7 +54,7 @@ impl Default for NvidiaSmi {
 impl NvidiaSmi {
     async fn run(&self) -> Result<String, String> {
         let mut child = tokio::process::Command::new(&self.bin)
-            .args(["--query-gpu=index,uuid,memory.total,memory.free", "--format=csv,noheader,nounits"])
+            .args(["--query-gpu=index,uuid,memory.total,memory.free,persistence_mode,compute_cap", "--format=csv,noheader,nounits"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -84,6 +95,15 @@ mod tests {
         let v = parse_smi("0, GPU-202ce82d-5ba7-979a-0dcc-26633f73a254, 3072, 3007\n").unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!((v[0].0, v[0].1.total_mb, v[0].1.free_mb), (0, 3072, 3007));
+    }
+    #[test]
+    fn six_field_real_sample() {
+        let v = parse_smi("0, GPU-a, 3072, 3007, Disabled, 6.1\n1, GPU-b, 8000, 10, Enabled, 8.9\n").unwrap();
+        assert_eq!((v[0].1.persistence_enabled, v[0].1.compute_cap), (false, (6, 1)));
+        assert_eq!((v[1].1.persistence_enabled, v[1].1.compute_cap), (true, (8, 9)));
+        let v = parse_smi("0, GPU-a, 10, 5, [N/A], [N/A]\n").unwrap();
+        assert_eq!((v[0].1.persistence_enabled, v[0].1.compute_cap), (false, (0, 0)));
+        assert!(parse_smi("0, GPU-a, 10, 5, Enabled\n").is_err());
     }
     #[test]
     fn many_gpus() {

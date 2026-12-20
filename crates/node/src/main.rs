@@ -803,6 +803,18 @@ async fn amain() -> Result<()> {
             print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
             let kvm = ctnode::kvm::probe_system();
             println!("{}", kvm.doctor_line());
+            {
+                use ctnode::gpu::GpuInventory;
+                let on = !recipe.gpu.devices.is_empty();
+                let ext_decl = run.ext_dir.as_ref().is_some_and(|d| {
+                    ctnode::ext_host::ExtensionRegistry::load_dir(d, &run.ext_trusted_keys)
+                        .is_ok_and(|r| r.gpu_decl().is_some())
+                });
+                let reading = if on { ctnode::gpu::inventory::NvidiaSmi::default().read(0).await } else { Err(String::new()) };
+                for l in ctnode::gpu::doctor::doctor_lines(on, ext_decl, reading, ctnode::gpu::doctor::cdi_present()) {
+                    println!("{l}");
+                }
+            }
             // Extensions skipped at load (unsigned/untrusted/bad signature/mount outside ext-dir) must be visible to the owner.
             if let Some(dir) = &run.ext_dir {
                 match ctnode::ext_host::ExtensionRegistry::load_dir(dir, &run.ext_trusted_keys) {
