@@ -148,6 +148,10 @@ pub struct GpuPolicy {
     /// CDI device names allowed, e.g. `nvidia.com/gpu=0`.
     pub devices: Vec<String>,
     pub vram_reserve_mb: u32,
+    /// VRAM each running GPU sandbox holds beyond its `gpu_mem_mb` (CUDA/torch context); admission adds it per sandbox.
+    /// Default 192 = measured 130 MiB (1030 MiB used for --mem 900, torch, GTX 1050 3 GB, 2026-12-20) rounded up to a multiple of 64.
+    /// Clamped to 0..=4096 when applied.
+    pub ctx_overhead_mb: u32,
     /// Subset of `jit_cache, lazy, keeper, admission`.
     pub optimizations: Vec<String>,
 }
@@ -157,6 +161,7 @@ impl Default for GpuPolicy {
         Self {
             devices: vec![],
             vram_reserve_mb: 256,
+            ctx_overhead_mb: 192,
             optimizations: ["jit_cache", "lazy", "keeper", "admission"]
                 .map(String::from)
                 .to_vec(),
@@ -785,6 +790,7 @@ mod tests {
         let p: super::Policy = serde_json::from_str("{}").unwrap();
         assert!(p.gpu.devices.is_empty());
         assert_eq!(p.gpu.vram_reserve_mb, 256);
+        assert_eq!(p.gpu.ctx_overhead_mb, 192);
         assert_eq!(
             p.gpu.optimizations,
             ["jit_cache", "lazy", "keeper", "admission"]
@@ -797,6 +803,7 @@ mod tests {
             serde_json::from_str(r#"{"gpu":{"devices":["nvidia.com/gpu=0"]}}"#).unwrap();
         assert_eq!(p.gpu.devices, ["nvidia.com/gpu=0"]);
         assert_eq!(p.gpu.vram_reserve_mb, 256);
+        assert_eq!(p.gpu.ctx_overhead_mb, 192);
         assert!(serde_json::from_str::<super::Policy>(r#"{"gpu":{"x":1}}"#).is_err());
     }
 

@@ -524,8 +524,8 @@ impl LocalPodman {
             .list(&[(self.recipe.managed_label.as_str(), "true"), ("ct.gpu", dev)], false)
             .await
             .map_err(map_err)?;
-        let reserved = reserved_mb(running.iter().map(|c| &c.labels), dev);
-        match admit(req_mb, &reading, reserved, r.gpu.vram_reserve_mb) {
+        let reserved = reserved_mb(running.iter().map(|c| &c.labels), dev, r.gpu.ctx_overhead_mb);
+        match admit(req_mb, &reading, reserved, r.gpu.vram_reserve_mb, r.gpu.ctx_overhead_mb) {
             Admit::Ok => Ok(Some(f)),
             Admit::Reject(code) => Err(RtError::Rejected(code.into())),
         }
@@ -3883,6 +3883,7 @@ mod runtime_tests {
         r.gpu = GpuRecipe {
             devices: vec!["nvidia.com/gpu=0".into()],
             vram_reserve_mb: 0,
+            ctx_overhead_mb: 0,
             opts: [GpuOpt::Admission, GpuOpt::JitCache].into(),
             ext: Some(GpuExtDecl {
                 cdi_devices: vec!["nvidia.com/gpu=0".into()],

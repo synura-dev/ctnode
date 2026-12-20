@@ -44,6 +44,7 @@ Repo CHƯA có: module `gpu`, trường GPU trong `SandboxSpec`/`Policy`/`NodeRe
    [gpu]
    devices = ["nvidia.com/gpu=0"]   # allowlist tên CDI; rỗng = tắt GPU
    vram_reserve_mb = 256            # chừa cho desktop/driver
+   ctx_overhead_mb = 192            # context CUDA mỗi sandbox ngoài gpu_mem_mb (đo 130 MiB làm tròn 64; kẹp 0..=4096); admit: mỗi sandbox chạy chiếm mem+overhead, yêu cầu mới cần req+overhead
    optimizations = ["jit_cache", "lazy", "keeper", "admission"]  # công tắc A/B
    ```
    `devices` khác rỗng mà thiếu `crun` trong `allow_unsafe` -> `policy_invalid` (như luật `min_isolation=none` ở `policy_file.rs:137-143`). Tên device phải khớp `nvidia.com/gpu=<số>` (v1 không cho `all`; khóa nhãn `ct.gpu` = đúng chuỗi này, admission cộng dồn theo index); khác -> `policy_invalid`.

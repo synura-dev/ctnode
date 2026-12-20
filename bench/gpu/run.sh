@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Usage: run.sh --mode bare|podman --runs N --out file.json
+# Usage: run.sh --mode bare|podman --runs N --out file.json [--only multi]  (--only multi: skip all but the multi-tenant phase)
 # Wrap the whole call in the shared GPU lock yourself: flock <lockfile> bash run.sh ...
 # Env: MULTI_RUNS (default min(N,3)) repetitions of the 1/2/4-process load test; LOAD_SEC (10); LOAD_MEM (900);
 #      GPUBENCH_IMAGE (localhost/gpubench:1).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODE=bare RUNS=10 OUT=""
+MODE=bare RUNS=10 OUT="" ONLY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --mode) MODE="$2"; shift 2;;
     --runs) RUNS="$2"; shift 2;;
     --out) OUT="$2"; shift 2;;
+    --only) ONLY="$2"; shift 2;;
     *) echo "unknown arg $1" >&2; exit 64;;
   esac
 done
@@ -52,12 +53,15 @@ opt_flags() {
   fi
   return 0
 }
-# admit <mem_mb> <reserved_mb>: ctnode rule, refuse when min(free-256, total-256-reserved) < mem
+# admit <mem_mb> <reserved_mb>: ctnode rule, refuse when min(free-256, total-256-reserved) < mem + CTX_OVERHEAD.
+# <reserved_mb> already includes CTX_OVERHEAD per running sandbox (caller adds mem + overhead). CTX_OVERHEAD = policy
+# ctx_overhead_mb default (192, measured 130 MiB rounded up to 64).
+CTX_OVERHEAD="${CTX_OVERHEAD:-192}"
 admit() {
   local total free
   IFS=', ' read -r total free < <(nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits)
   local a=$((free - 256)) b=$((total - 256 - $2))
-  [ $((a < b ? a : b)) -ge "$1" ]
+  [ $((a < b ? a : b)) -ge $(($1 + CTX_OVERHEAD)) ]
 }
 
 # bench <args...>: run the benchmark once in the selected environment.
@@ -89,17 +93,17 @@ now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
 
 wait_load
 # real cache miss on first measurement: drop only this script's own JIT volume
-[ "$OPT_JIT" = 1 ] && podman volume rm -f "$JIT_VOL" > /dev/null 2>&1 || true
+[ "$OPT_JIT" = 1 ] && [ "$ONLY" != multi ] && podman volume rm -f "$JIT_VOL" > /dev/null 2>&1 || true
 : > "$T/rejects"
 step() { echo "step=$1 run=$2 t=$(date +%T)" >&2; }
 : > "$T/main"; : > "$T/wall"; : > "$T/relaunch"
-for i in $(seq 1 "$RUNS"); do
+for i in $(seq 1 "$([ "$ONLY" = multi ] && echo 0 || echo "$RUNS")"); do
   step init_wall_main "$i"
   s=$(now_ms); bench --init-only > /dev/null; e=$(now_ms); echo $((e - s)) >> "$T/wall"
   bench >> "$T/main"
 done
 # jit_relaunch: two consecutive fresh processes/containers on the same fixed PTX; keep the 2nd.
-for i in $(seq 1 "$RUNS"); do
+for i in $(seq 1 "$([ "$ONLY" = multi ] && echo 0 || echo "$RUNS")"); do
   step jit_relaunch "$i"
   bench --jit-only > /dev/null
   bench --jit-only >> "$T/relaunch"
@@ -113,7 +117,7 @@ for r in $(seq 1 "$MULTI_RUNS"); do
       if [ "$OPT_ADM" = 1 ] && ! admit "$LOAD_MEM" "$reserved"; then
         echo "$r" >> "$T/rejects"; continue
       fi
-      reserved=$((reserved + LOAD_MEM))
+      reserved=$((reserved + LOAD_MEM + CTX_OVERHEAD))
       bench --load "$LOAD_SEC" --mem "$LOAD_MEM" > "$T/multi_${k}_${r}_${j}" 2>/dev/null &
       pids+=($!)
     done

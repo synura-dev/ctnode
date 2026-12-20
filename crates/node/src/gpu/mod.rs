@@ -71,6 +71,7 @@ pub struct GpuExtDecl {
 pub struct GpuRecipe {
     pub devices: Vec<String>,
     pub vram_reserve_mb: u32,
+    pub ctx_overhead_mb: u32,
     pub opts: BTreeSet<GpuOpt>,
     pub ext: Option<GpuExtDecl>,
 }
