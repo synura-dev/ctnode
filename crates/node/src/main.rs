@@ -810,7 +810,8 @@ async fn amain() -> Result<()> {
                     ctnode::ext_host::ExtensionRegistry::load_dir(d, &run.ext_trusted_keys)
                         .is_ok_and(|r| r.gpu_decl().is_some())
                 });
-                let reading = if on { ctnode::gpu::inventory::NvidiaSmi::default().read(0).await } else { Err(String::new()) };
+                let idx = recipe.gpu.devices.iter().find_map(|d| ctnode::gpu::keeper::device_index(d)).unwrap_or(0);
+                let reading = if on { ctnode::gpu::inventory::NvidiaSmi::default().read(idx).await } else { Err(String::new()) };
                 for l in ctnode::gpu::doctor::doctor_lines(on, ext_decl, reading, ctnode::gpu::doctor::cdi_present()) {
                     println!("{l}");
                 }

@@ -52,9 +52,17 @@ impl Default for NvidiaSmi {
 }
 
 impl NvidiaSmi {
+    /// 6-column query; older drivers reject `compute_cap`/`persistence_mode` (exit != 0): retry with 4 columns.
     async fn run(&self) -> Result<String, String> {
+        match self.run_query("index,uuid,memory.total,memory.free,persistence_mode,compute_cap").await {
+            Ok(s) => Ok(s),
+            Err(_) => self.run_query("index,uuid,memory.total,memory.free").await,
+        }
+    }
+
+    async fn run_query(&self, cols: &str) -> Result<String, String> {
         let mut child = tokio::process::Command::new(&self.bin)
-            .args(["--query-gpu=index,uuid,memory.total,memory.free,persistence_mode,compute_cap", "--format=csv,noheader,nounits"])
+            .args([&format!("--query-gpu={cols}"), "--format=csv,noheader,nounits"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -145,6 +153,12 @@ mod tests {
         assert!(s.read(0).await.is_err());
         let (_d, s) = script("echo junk");
         assert!(s.read(0).await.is_err());
+    }
+    #[tokio::test]
+    async fn six_column_failure_falls_back_to_four() {
+        let (_d, s) = script("case \"$1\" in *compute_cap*) exit 2;; esac\necho '0, GPU-a, 3072, 3007'");
+        let r = s.read(0).await.unwrap();
+        assert_eq!((r.free_mb, r.persistence_enabled, r.compute_cap), (3007, false, (0, 0)));
     }
     #[tokio::test]
     async fn timeout_fails_closed() {
