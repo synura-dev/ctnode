@@ -59,6 +59,15 @@ pub enum SbCmd {
         /// Opt-in desktop GUI capability (Wayland/PipeWire/DRM/fonts; requires non-gVisor local profile).
         #[arg(long)]
         gui: bool,
+        /// Opt-in NVIDIA GPU (reduced isolation: runs on crun; the node policy must enable it). Needs --gpu-mem.
+        #[arg(long, requires = "gpu_mem")]
+        gpu: bool,
+        /// VRAM to request in MB (the node checks range and free VRAM).
+        #[arg(long, requires = "gpu")]
+        gpu_mem: Option<u32>,
+        /// GPU device id (must be allowed by the node policy).
+        #[arg(long, requires = "gpu")]
+        gpu_device: Option<String>,
     },
     /// Needs a daemon (`ctnode serve`).
     Start {
@@ -237,11 +246,26 @@ fn detect_gui_spec() -> std::result::Result<ctcommon::GuiSpec, String> {
     Ok(spec)
 }
 
+/// `--gpu` -> request; range/policy checks stay on the node (`check_create`, `E_GPU_*`), so 0 passes through.
+fn gpu_spec(gpu: bool, mem: Option<u32>, device: Option<String>) -> Option<ctcommon::GpuSpec> {
+    gpu.then(|| ctcommon::GpuSpec {
+        gpu_mem_mb: mem.unwrap_or(0),
+        device,
+    })
+}
+
 async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
     // create has no id yet; everything else resolves the name first
     let op = match cmd {
         SbCmd::Ls => RpcOp::List {},
-        SbCmd::Create { name, image, gui } => {
+        SbCmd::Create {
+            name,
+            image,
+            gui,
+            gpu,
+            gpu_mem,
+            gpu_device,
+        } => {
             let Some(key) = local_key(name) else {
                 return Ok(fail(2, "invalid name"));
             };
@@ -272,7 +296,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 io_weight: None,
                 nice: None,
                 gui: gui_spec,
-                gpu: None,
+                gpu: gpu_spec(*gpu, *gpu_mem, gpu_device.clone()),
                 secrets: vec![],
             };
             RpcOp::Create { spec }
@@ -635,6 +659,9 @@ mod tests {
                 name: "a".into(),
                 image: "i".into(),
                 gui: false,
+                gpu: false,
+                gpu_mem: None,
+                gpu_device: None,
             },
             SbCmd::Start { name: "a".into() },
             SbCmd::Restart { name: "a".into() },
@@ -744,5 +771,42 @@ mod tests {
         assert!(log
             .iter()
             .any(|l| l.contains("\"update\"") && l.contains("\"cpuset_cpus\":\"0-1\"")));
+    }
+
+    #[derive(clap::Parser)]
+    struct P {
+        #[command(subcommand)]
+        c: SbCmd,
+    }
+    fn gpu_of(a: &[&str]) -> Result<Option<ctcommon::GpuSpec>, clap::Error> {
+        use clap::Parser;
+        let v: Vec<&str> = ["p", "create", "x"].iter().chain(a).copied().collect();
+        match P::try_parse_from(v)?.c {
+            SbCmd::Create {
+                gpu,
+                gpu_mem,
+                gpu_device,
+                ..
+            } => Ok(gpu_spec(gpu, gpu_mem, gpu_device)),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn create_gpu_flags_map_to_spec() {
+        assert_eq!(gpu_of(&[]).unwrap(), None);
+        assert_eq!(
+            gpu_of(&["--gpu", "--gpu-mem", "512"]).unwrap(),
+            Some(ctcommon::GpuSpec { gpu_mem_mb: 512, device: None })
+        );
+        assert_eq!(
+            gpu_of(&["--gpu", "--gpu-mem", "0", "--gpu-device", "GPU-1"]).unwrap(),
+            Some(ctcommon::GpuSpec { gpu_mem_mb: 0, device: Some("GPU-1".into()) })
+        );
+        // memory/device without --gpu, or --gpu without memory, are CLI errors
+        assert!(gpu_of(&["--gpu-mem", "512"]).is_err());
+        assert!(gpu_of(&["--gpu-device", "GPU-1"]).is_err());
+        assert!(gpu_of(&["--gpu"]).is_err());
+        assert!(gpu_of(&["--gpu", "--gpu-mem", "99999999999"]).is_err());
     }
 }
