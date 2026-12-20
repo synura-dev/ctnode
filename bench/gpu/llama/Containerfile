@@ -1,0 +1,20 @@
+# llama.cpp CUDA (Pascal sm_61) cho bench. CUDA 12.6 (CUDA 13 bo Pascal). Tag ghim: b13537.
+ARG CUDA_VER=12.6.3
+FROM docker.io/nvidia/cuda:${CUDA_VER}-devel-ubuntu22.04 AS build
+ARG LLAMA_TAG=b13537
+RUN apt-get update && apt-get install -y --no-install-recommends git cmake build-essential ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch ${LLAMA_TAG} https://github.com/ggml-org/llama.cpp /src
+WORKDIR /src
+RUN cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_NATIVE=OFF \
+      -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+      -DLLAMA_BUILD_TOOLS=ON -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+ && cmake --build build -j4 --target llama-bench \
+ && mkdir -p /out/lib && cp build/bin/llama-bench /out/ && cp build/bin/*.so* /out/lib/ \
+ && cp -a /usr/local/cuda/lib64/libcudart.so.12* /usr/local/cuda/lib64/libcublas.so.12* /usr/local/cuda/lib64/libcublasLt.so.12* /out/lib/ \
+ && echo ${LLAMA_TAG} > /out/TAG
+
+FROM docker.io/library/ubuntu:22.04
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/ /app/
+ENV LD_LIBRARY_PATH=/app/lib NVIDIA_VISIBLE_DEVICES=all
+ENTRYPOINT ["/app/llama-bench"]
