@@ -205,6 +205,7 @@ pub fn apply(p: &Policy, r: &mut NodeRecipe) {
     r.allow_unsafe_crun = p.allow_unsafe.iter().any(|v| v == "crun");
     r.gpu.devices = p.gpu.devices.clone();
     r.gpu.vram_reserve_mb = p.gpu.vram_reserve_mb;
+    r.gpu.ctx_overhead_mb = p.gpu.ctx_overhead_mb.min(4096); // clamp 0..=4096
     r.gpu.opts = p.gpu.optimizations.iter().filter_map(|o| gpu_opt(o)).collect();
 }
 
@@ -532,6 +533,17 @@ mod gpu_policy_tests {
     fn unknown_optimization_rejected() {
         let e = load_str("[gpu]\noptimizations = [\"lazy\", \"turbo\"]\n").unwrap_err();
         assert_eq!(e.code, "policy_invalid");
+    }
+
+    #[test]
+    fn ctx_overhead_default_copied_and_clamped() {
+        let mut r = NodeRecipe::default();
+        apply(&load_str(&format!("{CRUN}[gpu]\ndevices = [\"nvidia.com/gpu=0\"]\n")).unwrap().policy, &mut r);
+        assert_eq!(r.gpu.ctx_overhead_mb, 192);
+        apply(&load_str(&format!("{CRUN}[gpu]\nctx_overhead_mb = 256\n")).unwrap().policy, &mut r);
+        assert_eq!(r.gpu.ctx_overhead_mb, 256);
+        apply(&load_str(&format!("{CRUN}[gpu]\nctx_overhead_mb = 999999\n")).unwrap().policy, &mut r);
+        assert_eq!(r.gpu.ctx_overhead_mb, 4096);
     }
 
     #[test]

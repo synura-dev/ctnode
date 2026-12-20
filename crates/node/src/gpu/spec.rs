@@ -75,6 +75,7 @@ mod tests {
             gpu: GpuRecipe {
                 devices: vec!["nvidia.com/gpu=0".into()],
                 vram_reserve_mb: 0,
+                ctx_overhead_mb: 0,
                 opts: opts.iter().copied().collect(),
                 ext: Some(GpuExtDecl {
                     cdi_devices: vec!["nvidia.com/gpu=0".into()],
