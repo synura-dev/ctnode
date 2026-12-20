@@ -1,0 +1,32 @@
+{
+  "mode": "cpu",
+  "ts": "2026-12-20T05:25:12.203153+00:00",
+  "host": {
+    "gpu": "NVIDIA GeForce GTX 1050",
+    "driver": "580.196.07",
+    "persistence": "Disabled"
+  },
+  "runs": 5,
+  "metrics": {
+    "llama_pp512_tps": {
+      "median": 65.8217,
+      "p95": 66.4423,
+      "unit": "tokens/s",
+      "better": "higher"
+    },
+    "llama_tg128_tps": {
+      "median": 5.40515,
+      "p95": 32.3485,
+      "unit": "tokens/s",
+      "better": "higher"
+    },
+    "llama_load_ms": {
+      "median": 641.0,
+      "p95": 11531.0,
+      "unit": "ms",
+      "better": "lower"
+    }
+  },
+  "model": "/media/networld/11. Agents/projects/ctnode/exts/ext-llm-runtime/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+  "build": "298b8ae3f"
+}
