@@ -37,6 +37,10 @@ UNITS = {
     "h2d_pinned_gbps": ("GB/s", "higher"),
     "d2h_pinned_gbps": ("GB/s", "higher"),
     "sgemm_gflops": ("GFLOPS", "higher"),
+    "resnet50_fp32_ips": ("img/s", "higher"),
+    "resnet50_fp16_ips": ("img/s", "higher"),
+    "resnet50_fp32_p95_ms": ("ms", "lower"),
+    "resnet50_fp16_p95_ms": ("ms", "lower"),
 }
 for k, (u, b) in UNITS.items():
     add(k, [m[k] for m in main if k in m], u, b)
