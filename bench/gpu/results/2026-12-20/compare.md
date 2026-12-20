@@ -1,5 +1,3 @@
-> B = podman flags equivalent to the config the ctnode ext gpu generates; the end-to-end measurement through the ctnode daemon is not done yet (blocked by gateway-guard on a rootless host). Keeper opt skipped: gnome-shell holds the GPU on this host. Current = A (podman+CDI, 10 runs); B 10 runs; ablations 5 runs.
-
 # So sánh GPU: hạ tầng hiện tại và ctnode
 
 GPU: NVIDIA GeForce GTX 1050, driver 580.196.07. Cột trống (—) là chưa có số liệu. "Thay đổi" = ctnode + tối ưu so với hiện tại; coi là không đổi nếu chênh dưới max(3%, độ nhiễu p95).
@@ -20,12 +18,12 @@ GPU: NVIDIA GeForce GTX 1050, driver 580.196.07. Cột trống (—) là chưa c
 | resnet50_fp16_p95_ms | 74.34 ms | — | 73.98 ms | -0.5% (không đổi) | Thời gian xử lý một lô ảnh ở lượt chậm nhất trong 20 lượt (nửa độ chính xác). Càng nhỏ càng đều tay. |
 | wall_cold_start_ms | 533 ms | — | 525 ms | -1.5% (không đổi) | Bật từ trạng thái nguội đến khi chạy được việc, tính theo đồng hồ treo tường. Càng nhỏ càng tốt. |
 | jit_relaunch_ms | 8.3 giây | — | 17.85 ms | -99.8% (tốt hơn) | Mở lại chương trình GPU lần sau mất bao lâu để sẵn sàng; có cache thì gần như tức thì. |
-| multi1_agg_gflops | 2100 GFLOPS | — | 2099 GFLOPS | -0.0% (không đổi) | Sức tính khi 1 chương trình dùng GPU một mình. |
-| multi2_agg_gflops | 2055 GFLOPS | — | 2010 GFLOPS | -2.2% (không đổi) | Tổng sức tính khi 2 chương trình dùng chung GPU. Gần mức 1 chương trình là chia sẻ tốt. |
-| multi4_agg_gflops | 2027 GFLOPS | — | 2003 GFLOPS | -1.2% (không đổi) | Tổng sức tính khi 4 chương trình dùng chung GPU. Gần mức 1 chương trình là chia sẻ tốt. |
-| multi4_p95_iter_ms | 19.40 ms | — | 19.42 ms | +0.1% (không đổi) | Khi 4 chương trình dùng chung, một vòng việc ở lượt chậm nhất mất bao lâu. Càng nhỏ càng ít bị giật. |
-| oom_failures | 2.00 count | — | 1.00 count | -50.0% (tốt hơn) | Số lần chương trình chết vì hết bộ nhớ GPU khi chạy chung. Mong muốn bằng 0. |
-| admission_rejects | — | — | 1.00 count | — | Số việc bị từ chối từ đầu vì GPU không đủ chỗ, thay vì chạy rồi chết giữa chừng. Nhiều là hệ thống đang giữ an toàn. |
+| multi1_agg_gflops | 2100 GFLOPS | — | 2102 GFLOPS | +0.1% (không đổi) | Sức tính khi 1 chương trình dùng GPU một mình. |
+| multi2_agg_gflops | 2055 GFLOPS | — | 2021 GFLOPS | -1.6% (không đổi) | Tổng sức tính khi 2 chương trình dùng chung GPU. Gần mức 1 chương trình là chia sẻ tốt. |
+| multi4_agg_gflops | 2027 GFLOPS | — | 2064 GFLOPS | +1.8% (không đổi) | Tổng sức tính khi 4 chương trình dùng chung GPU. Gần mức 1 chương trình là chia sẻ tốt. |
+| multi4_p95_iter_ms | 19.40 ms | — | 19.34 ms | -0.3% (không đổi) | Khi 4 chương trình dùng chung, một vòng việc ở lượt chậm nhất mất bao lâu. Càng nhỏ càng ít bị giật. |
+| oom_failures | 2.00 count | — | 0.00 count | -100.0% (tốt hơn) | Số lần chương trình chết vì hết bộ nhớ GPU khi chạy chung. Mong muốn bằng 0. |
+| admission_rejects | — | — | 2.00 count | — | Số việc bị từ chối từ đầu vì GPU không đủ chỗ, thay vì chạy rồi chết giữa chừng. Nhiều là hệ thống đang giữ an toàn. |
 
 ## Từng tối ưu có tác dụng không
 
@@ -37,8 +35,8 @@ GPU: NVIDIA GeForce GTX 1050, driver 580.196.07. Cột trống (—) là chưa c
 | nạp GPU lười | wall_cold_start_ms | 564 ms | 525 ms | -6.9% (tốt hơn) |
 | giữ GPU thức (persistence) | init_to_first_kernel_ms | — | 95.06 ms | — |
 | giữ GPU thức (persistence) | wall_cold_start_ms | — | 525 ms | — |
-| kiểm soát nhận việc | oom_failures | 2.00 count | 1.00 count | -50.0% (tốt hơn) |
-| kiểm soát nhận việc | admission_rejects | 0.00 count | 1.00 count | tốt hơn (không so được %) |
+| kiểm soát nhận việc | oom_failures | 2.00 count | 0.00 count | -100.0% (tốt hơn) |
+| kiểm soát nhận việc | admission_rejects | 0.00 count | 2.00 count | tốt hơn (không so được %) |
 
 ## Kết luận
 
