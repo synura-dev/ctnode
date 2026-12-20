@@ -46,7 +46,7 @@ Repo CHƯA có: module `gpu`, trường GPU trong `SandboxSpec`/`Policy`/`NodeRe
    vram_reserve_mb = 256            # chừa cho desktop/driver
    optimizations = ["jit_cache", "lazy", "keeper", "admission"]  # công tắc A/B
    ```
-   `devices` khác rỗng mà thiếu `crun` trong `allow_unsafe` -> `policy_invalid` (như luật `min_isolation=none` ở `policy_file.rs:137-143`). Tên device phải khớp `nvidia.com/gpu=<số>|all`; khác -> `policy_invalid`.
+   `devices` khác rỗng mà thiếu `crun` trong `allow_unsafe` -> `policy_invalid` (như luật `min_isolation=none` ở `policy_file.rs:137-143`). Tên device phải khớp `nvidia.com/gpu=<số>` (v1 không cho `all`; khóa nhãn `ct.gpu` = đúng chuỗi này, admission cộng dồn theo index); khác -> `policy_invalid`.
 2. **Ext GPU có chữ ký**: manifest ext thêm mục tùy chọn `[gpu]` (vẫn `api = 1`; node cũ gặp field lạ sẽ `manifest_invalid` = fail closed):
    ```toml
    name = "gpu"
@@ -56,7 +56,7 @@ Repo CHƯA có: module `gpu`, trường GPU trong `SandboxSpec`/`Policy`/`NodeRe
    env = { CUDA_MODULE_LOADING = "LAZY", CUDA_CACHE_MAXSIZE = "1073741824" }
    ```
    `gpu.env` chỉ nhận khóa trong allowlist cứng ở core (`CUDA_MODULE_LOADING`, `CUDA_CACHE_MAXSIZE`, `CUDA_CACHE_DISABLE`, `CUDA_DEVICE_MAX_CONNECTIONS`); khóa khác -> `manifest_invalid`. Env này chỉ vào sandbox GPU (khác `ext_env` toàn cục). Tối đa 1 ext khai `[gpu]`; ext thứ hai -> `manifest_invalid` (duplicate).
-3. **Yêu cầu từng sandbox**: `SandboxSpec.gpu: Option<GpuSpec { gpu_mem_mb: u32, device: Option<String> }>`. Kiểm ở `check_create` (phía node, không tin client): key `l-*`; runtime chọn được là `crun`; device (mặc định phần tử đầu) thuộc **giao** của policy `devices` và ext `cdi_devices`; `1 <= gpu_mem_mb <= 65536`. Sai -> `RtError::Rejected` với mã cố định: `gpu_not_enabled`, `gpu_requires_local`, `gpu_requires_crun`, `gpu_device_not_allowed`, `gpu_mem_invalid`.
+3. **Yêu cầu từng sandbox**: `SandboxSpec.gpu: Option<GpuSpec { gpu_mem_mb: u32, device: Option<String> }>`. Kiểm ở `check_create` (phía node, không tin client): key `l-*`; policy `allow_unsafe` chứa `crun` (không buộc runtime của node sang crun: per-sandbox crun, sandbox có `gpu` chạy crun riêng, sandbox không gpu giữ runtime node, vd gVisor); device (mặc định phần tử đầu) thuộc **giao** của policy `devices` và ext `cdi_devices`; `1 <= gpu_mem_mb <= 65536`. Sai -> `RtError::Rejected` với mã cố định: `gpu_not_enabled`, `gpu_requires_local`, `gpu_requires_crun`, `gpu_device_not_allowed`, `gpu_mem_invalid`.
 
 Cấp device: thêm `{"path": "nvidia.com/gpu=0"}` vào mảng `devices` của SpecGenerator (gộp với `/dev/dri/renderD128` của GUI nếu có). Giả định chưa kiểm: libpod REST nhận tên CDI trong `devices[].path` như CLI `--device` (podman >= 4.1). Task 3 có bước kiểm thật; nếu sai thì fallback là đọc `/etc/cdi/nvidia.yaml` và tự chuyển thành danh sách device node + mount (phức tạp hơn, ghi Open decision D6).
 

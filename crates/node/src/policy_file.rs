@@ -219,17 +219,12 @@ fn gpu_opt(s: &str) -> Option<crate::gpu::GpuOpt> {
     }
 }
 
-/// CDI device allowlist form: `nvidia.com/gpu=<digits>` or `=all` (no paths, no separators).
-fn gpu_device_ok(d: &str) -> bool {
-    d.strip_prefix("nvidia.com/gpu=").is_some_and(|i| {
-        i == "all" || (!i.is_empty() && i.len() <= 4 && i.bytes().all(|b| b.is_ascii_digit()))
-    })
-}
+use crate::gpu::gpu_device_ok;
 
 fn validate_gpu(p: &Policy, crun: bool) -> Result<(), String> {
     if let Some(bad) = p.gpu.devices.iter().find(|d| !gpu_device_ok(d)) {
         return Err(format!(
-            "gpu.devices: invalid CDI device {bad:?} (want nvidia.com/gpu=<n|all>)"
+            "gpu.devices: invalid CDI device {bad:?} (want nvidia.com/gpu=<index>)"
         ));
     }
     if let Some(bad) = p.gpu.optimizations.iter().find(|o| gpu_opt(o).is_none()) {
@@ -511,7 +506,7 @@ mod gpu_policy_tests {
     fn devices_require_crun() {
         let e = load_str("[gpu]\ndevices = [\"nvidia.com/gpu=0\"]\n").unwrap_err();
         assert_eq!(e.code, "policy_invalid");
-        let ok = format!("{CRUN}[gpu]\ndevices = [\"nvidia.com/gpu=0\", \"nvidia.com/gpu=all\"]\n");
+        let ok = format!("{CRUN}[gpu]\ndevices = [\"nvidia.com/gpu=0\", \"nvidia.com/gpu=1\"]\n");
         assert!(load_str(&ok).is_ok());
         // empty devices need nothing
         assert!(load_str("[gpu]\nvram_reserve_mb = 100\n").is_ok());
@@ -524,6 +519,7 @@ mod gpu_policy_tests {
             "nvidia.com/gpu=0;x",
             "nvidia.com/gpu=",
             "nvidia.com/gpu=-1",
+            "nvidia.com/gpu=all",
             "x/y=0",
             "",
         ] {

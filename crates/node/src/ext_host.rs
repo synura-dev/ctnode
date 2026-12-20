@@ -69,24 +69,13 @@ pub fn validate_extension_name(name: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Validate resource limits fail-closed: `mem_mb` and `cpu_secs` must be non-zero
-/// and strictly below `RLIM_INFINITY`.
-/// CDI device name `vendor.tld/class=name` (podman `--device` form); no whitespace or path tricks.
+/// CDI device name: same rule as the policy allowlist (`nvidia.com/gpu=<index>`).
 fn valid_cdi_device(d: &str) -> bool {
-    let ok = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    };
-    match d.split_once('/') {
-        Some((vendor, rest)) => match rest.split_once('=') {
-            Some((class, name)) => ok(vendor) && ok(class) && ok(name),
-            None => false,
-        },
-        None => false,
-    }
+    crate::gpu::gpu_device_ok(d)
 }
 
+/// Validate resource limits fail-closed: `mem_mb` and `cpu_secs` must be non-zero
+/// and strictly below `RLIM_INFINITY`.
 fn validate_rlimits(limits: &AppLimits) -> Result<(libc::rlim_t, libc::rlim_t), AppError> {
     if limits.mem_mb == 0 {
         return Err(AppError::ResourceLimit("mem_mb must be > 0".into()));
@@ -510,6 +499,16 @@ impl ExtensionRegistry {
                                 m.name, d
                             )));
                         }
+                    }
+                    if let Some((k, _)) = g
+                        .env
+                        .iter()
+                        .find(|(k, v)| !crate::gpu::gpu_env_value_ok(k, v))
+                    {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: gpu: env value for {k} invalid",
+                            m.name
+                        )));
                     }
                     if let Some(k) = g
                         .env
@@ -1638,6 +1637,16 @@ pubkey = "{WRONG_PK}"
             ("\"/dev/nvidia0\"", "", "cdi"),
             ("\"nvidia.com/gpu\"", "", "cdi"),
             ("\"a b/gpu=0\"", "", "cdi"),
+            ("\"nvidia.com/gpu=all\"", "", "cdi"),
+            ("\"nvidia.com/gpu=-1\"", "", "cdi"),
+            ("\"nvidia.com/../gpu=0\"", "", "cdi"),
+            ("\"-x.com/gpu=0\"", "", "cdi"),
+            ("", "CUDA_CACHE_MAXSIZE = \"abc\"\n", "CUDA_CACHE_MAXSIZE"),
+            ("", "CUDA_CACHE_MAXSIZE = \"\"\n", "CUDA_CACHE_MAXSIZE"),
+            ("", "CUDA_MODULE_LOADING = \"X\"\n", "CUDA_MODULE_LOADING"),
+            ("", "CUDA_CACHE_DISABLE = \"a\\nb\"\n", "CUDA_CACHE_DISABLE"),
+            ("", "CUDA_CACHE_DISABLE = \"a\\u0000b\"\n", "CUDA_CACHE_DISABLE"),
+            ("", "CUDA_DEVICE_MAX_CONNECTIONS = \"é\"\n", "CUDA_DEVICE_MAX_CONNECTIONS"),
         ] {
             let d = tempfile::tempdir().unwrap();
             std::fs::write(d.path().join("01.toml"), gm("g", devs, env)).unwrap();
@@ -1651,6 +1660,23 @@ pubkey = "{WRONG_PK}"
         assert_skipped_invalid(d.path(), "02", "gpu");
         let reg = load_signed(d.path(), &[]).unwrap();
         assert_eq!(names(&reg), vec!["g1"]);
+    }
+
+    #[test]
+    fn gpu_env_value_length_and_good_values() {
+        let gm = |env: String| format!("name = \"g\"\n[gpu]\ncdi_devices = []\n[gpu.env]\n{env}");
+        let d = tempfile::tempdir().unwrap();
+        let long = "a".repeat(257);
+        std::fs::write(d.path().join("01.toml"), gm(format!("CUDA_DEVICE_MAX_CONNECTIONS = \"{long}\"\n"))).unwrap();
+        assert_skipped_invalid(d.path(), "01", "CUDA_DEVICE_MAX_CONNECTIONS");
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("01.toml"),
+            gm("CUDA_MODULE_LOADING = \"LAZY\"\nCUDA_CACHE_MAXSIZE = \"4294967296\"\nCUDA_CACHE_DISABLE = \"0\"\nCUDA_DEVICE_MAX_CONNECTIONS = \"8\"\n".into()),
+        )
+        .unwrap();
+        let reg = load_signed(d.path(), &[]).unwrap();
+        assert!(reg.gpu_decl().is_some(), "{:?}", reg.rejected());
     }
 
     #[test]
