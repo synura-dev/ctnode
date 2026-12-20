@@ -1,1 +1,136 @@
-//! Task T5
+//! `nvidia-smi` backed GpuInventory. Any failure -> Err (caller: `gpu_inventory_unavailable`).
+use super::{GpuInventory, VramReading};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+
+const MAX_OUT: u64 = 64 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Parse `--query-gpu=index,uuid,memory.total,memory.free --format=csv,noheader,nounits`.
+/// Strict: every line must have 4 fields, numbers only, non-empty uuid; no GPU = Err.
+/// UUID is validated but dropped (never logged/audited).
+// shortcut: persistence_enabled/compute_cap are not queried here (T9 doctor/T8 keeper
+// may extend the query); filled with false/(0,0).
+pub fn parse_smi(out: &str) -> Result<Vec<(u32, VramReading)>, String> {
+    let mut v = Vec::new();
+    for line in out.trim_end_matches('\n').split('\n') {
+        let f: Vec<&str> = line.trim_end_matches('\r').split(',').map(str::trim).collect();
+        if f.len() != 4 || f[1].is_empty() {
+            return Err(format!("bad nvidia-smi line: {line:?}"));
+        }
+        let n = |s: &str| s.parse::<u32>().map_err(|_| format!("bad number {s:?}"));
+        v.push((
+            n(f[0])?,
+            VramReading { total_mb: n(f[2])?, free_mb: n(f[3])?, persistence_enabled: false, compute_cap: (0, 0) },
+        ));
+    }
+    if v.is_empty() || out.trim().is_empty() {
+        return Err("no gpu reported".into());
+    }
+    Ok(v)
+}
+
+pub struct NvidiaSmi {
+    pub bin: String,
+}
+
+impl Default for NvidiaSmi {
+    fn default() -> Self {
+        Self { bin: "nvidia-smi".into() }
+    }
+}
+
+impl NvidiaSmi {
+    async fn run(&self) -> Result<String, String> {
+        let mut child = tokio::process::Command::new(&self.bin)
+            .args(["--query-gpu=index,uuid,memory.total,memory.free", "--format=csv,noheader,nounits"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("spawn nvidia-smi: {e}"))?;
+        let mut so = child.stdout.take().ok_or("no stdout")?.take(MAX_OUT + 1);
+        let fut = async {
+            let mut buf = Vec::new();
+            so.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+            if buf.len() as u64 > MAX_OUT {
+                return Err("nvidia-smi output too large".to_string());
+            }
+            let st = child.wait().await.map_err(|e| e.to_string())?;
+            if !st.success() {
+                return Err(format!("nvidia-smi exit {st}"));
+            }
+            String::from_utf8(buf).map_err(|_| "non-utf8 output".to_string())
+        };
+        tokio::time::timeout(TIMEOUT, fut).await.map_err(|_| "nvidia-smi timeout".to_string())?
+    }
+}
+
+#[async_trait::async_trait]
+impl GpuInventory for NvidiaSmi {
+    async fn read(&self, device_idx: u32) -> Result<VramReading, String> {
+        let all = parse_smi(&self.run().await?)?;
+        all.into_iter().find(|(i, _)| *i == device_idx).map(|(_, r)| r).ok_or_else(|| format!("gpu {device_idx} not found"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_gpu_real_sample() {
+        let v = parse_smi("0, GPU-202ce82d-5ba7-979a-0dcc-26633f73a254, 3072, 3007\n").unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].0, v[0].1.total_mb, v[0].1.free_mb), (0, 3072, 3007));
+    }
+    #[test]
+    fn many_gpus() {
+        let v = parse_smi("0, GPU-a, 8000, 7000\n1, GPU-b, 4000, 10\n").unwrap();
+        assert_eq!(v.iter().map(|x| (x.0, x.1.free_mb)).collect::<Vec<_>>(), [(0, 7000), (1, 10)]);
+    }
+    #[test]
+    fn na_empty_garbage_err() {
+        assert!(parse_smi("0, GPU-a, [N/A], 100\n").is_err());
+        assert!(parse_smi("").is_err());
+        assert!(parse_smi("\n").is_err());
+        assert!(parse_smi("0, GPU-a, 10, 5\n\n1, GPU-b, 10, 5\n").is_err());
+        assert!(parse_smi("garbage").is_err());
+        assert!(parse_smi("0, GPU-a, 10\n").is_err());
+        assert!(parse_smi("0, , 10, 5\n").is_err());
+        assert!(parse_smi("0, GPU-a, -1, 5\n").is_err());
+    }
+
+    fn script(body: &str) -> (tempfile::TempDir, NvidiaSmi) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("smi.sh");
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = p.to_string_lossy().into_owned();
+        (d, NvidiaSmi { bin })
+    }
+
+    #[tokio::test]
+    async fn read_ok_and_missing_device() {
+        let (_d, s) = script("echo '0, GPU-a, 3072, 3007'");
+        assert_eq!(s.read(0).await.unwrap().free_mb, 3007);
+        assert!(s.read(1).await.is_err());
+    }
+    #[tokio::test]
+    async fn failure_modes_fail_closed() {
+        assert!(NvidiaSmi { bin: "/nonexistent/nvidia-smi".into() }.read(0).await.is_err());
+        let (_d, s) = script("exit 9");
+        assert!(s.read(0).await.is_err());
+        let (_d, s) = script("echo junk");
+        assert!(s.read(0).await.is_err());
+    }
+    #[tokio::test]
+    async fn timeout_fails_closed() {
+        let (_d, s) = script("sleep 10");
+        let t = std::time::Instant::now();
+        assert!(s.read(0).await.unwrap_err().contains("timeout"));
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+}
