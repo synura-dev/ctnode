@@ -20,6 +20,46 @@ LOAD_SEC="${LOAD_SEC:-10}" LOAD_MEM="${LOAD_MEM:-900}"
 MULTI_RUNS="${MULTI_RUNS:-$(( RUNS < 3 ? RUNS : 3 ))}"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 
+# podman-opt / podman-opt-no-<jit_cache|lazy|admission>: podman flags equivalent to what the ctnode ext gpu
+# generates (crates/node/src/gpu/spec.rs apply_gpu). JSON mode becomes ctnode / ctnode-no-<opt>.
+# shortcut: keeper opt skipped, gnome-shell holds the GPU on this host.
+OPT_JIT=0 OPT_LAZY=0 OPT_ADM=0 JSON_MODE="$MODE" NOTE=""
+JIT_DEST=/var/cache/ctgpu-jit
+case "$MODE" in
+  podman-opt|podman-opt-no-*)
+    OPT_JIT=1 OPT_LAZY=1 OPT_ADM=1; JSON_MODE=ctnode
+    NOTE="podman flags equivalent to the ctnode ext gpu config"
+    if [ "$MODE" != podman-opt ]; then
+      off="${MODE#podman-opt-no-}"; off="${off//-/_}"
+      case "$off" in
+        jit_cache) OPT_JIT=0;; lazy) OPT_LAZY=0;; admission) OPT_ADM=0;;
+        *) echo "unknown opt $off" >&2; exit 64;;
+      esac
+      JSON_MODE="ctnode-no-${off//_/-}"
+    fi
+    MODE_BASE=podman;;
+  *) MODE_BASE="$MODE";;
+esac
+JIT_VOL="ctgpu-bench-jit-$JSON_MODE"
+# opt_flags <mem_mb>: extra podman flags for the ctnode-equivalent modes
+opt_flags() {
+  [ "$JSON_MODE" = podman ] && return 0
+  [ -n "$NOTE" ] || return 0
+  printf '%s\n' --runtime crun --label ct.gpu=nvidia.com/gpu=0 --label "ct.gpu.mem=$1" --label ct.isolation.reduced=gpu
+  [ "$OPT_LAZY" = 1 ] && printf '%s\n' -e CUDA_MODULE_LOADING=LAZY
+  if [ "$OPT_JIT" = 1 ]; then
+    printf '%s\n' -e "CUDA_CACHE_PATH=$JIT_DEST" -e CUDA_CACHE_MAXSIZE=1073741824 -v "$JIT_VOL:$JIT_DEST:rw"
+  fi
+  return 0
+}
+# admit <mem_mb> <reserved_mb>: ctnode rule, refuse when min(free-256, total-256-reserved) < mem
+admit() {
+  local total free
+  IFS=', ' read -r total free < <(nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits)
+  local a=$((free - 256)) b=$((total - 256 - $2))
+  [ $((a < b ? a : b)) -ge "$1" ]
+}
+
 # bench <args...>: run the benchmark once in the selected environment.
 SP=/usr/local/lib/python3.11/site-packages/nvidia
 LLP="$SP/cuda_nvrtc/lib:$SP/cublas/lib:$SP/cuda_runtime/lib:$SP/nvjitlink/lib"
@@ -32,11 +72,14 @@ wait_load() {
   echo "load average stayed >= 2: $(cat /proc/loadavg); aborting" >&2; exit 3
 }
 bench() {
-  case "$MODE" in
+  local mem=512 extra=()
+  [ "${1:-}" = --load ] && mem="$LOAD_MEM"
+  mapfile -t extra < <(opt_flags "$mem")
+  case "$MODE_BASE" in
     # bare: host has no torch; native C++ binary (gpubench.cu) only when built into bin/
     bare)   [ -x "$HERE/bin/gpubench" ] || { echo "bare: no bin/gpubench (host has no torch)" >&2; exit 64; }
             "$HERE/bin/gpubench" "$@";;
-    podman) timeout 300 podman run --rm --device nvidia.com/gpu=0 --cpus 2 --memory 6g \
+    podman) timeout 300 podman run --rm --device nvidia.com/gpu=0 --cpus 2 --memory 6g "${extra[@]}" \
               -e "LD_LIBRARY_PATH=$LLP" -v "$HERE:/b:ro" --entrypoint python3 "$IMAGE" /b/gpubench.py "$@";;
     # ctnode) hook for the ctnode sandbox path (added by a later task)
     *) echo "mode $MODE not implemented" >&2; exit 64;;
@@ -45,6 +88,9 @@ bench() {
 now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
 
 wait_load
+# real cache miss on first measurement: drop only this script's own JIT volume
+[ "$OPT_JIT" = 1 ] && podman volume rm -f "$JIT_VOL" > /dev/null 2>&1 || true
+: > "$T/rejects"
 step() { echo "step=$1 run=$2 t=$(date +%T)" >&2; }
 : > "$T/main"; : > "$T/wall"; : > "$T/relaunch"
 for i in $(seq 1 "$RUNS"); do
@@ -62,8 +108,12 @@ done
 for r in $(seq 1 "$MULTI_RUNS"); do
   for k in 1 2 4; do
     step multi_k"$k" "$r"
-    pids=()
+    pids=() reserved=0
     for j in $(seq 1 "$k"); do
+      if [ "$OPT_ADM" = 1 ] && ! admit "$LOAD_MEM" "$reserved"; then
+        echo "$r" >> "$T/rejects"; continue
+      fi
+      reserved=$((reserved + LOAD_MEM))
       bench --load "$LOAD_SEC" --mem "$LOAD_MEM" > "$T/multi_${k}_${r}_${j}" 2>/dev/null &
       pids+=($!)
     done
@@ -72,5 +122,5 @@ for r in $(seq 1 "$MULTI_RUNS"); do
 done
 
 GPU="$(nvidia-smi --query-gpu=name,driver_version,persistence_mode --format=csv,noheader || true)"
-python3 -I "$HERE/agg.py" "$T" "$MODE" "$RUNS" "$GPU" > "$OUT"
+python3 -I "$HERE/agg.py" "$T" "$JSON_MODE" "$RUNS" "$GPU" "$NOTE" > "$OUT"
 echo "wrote $OUT"
