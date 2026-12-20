@@ -9,33 +9,34 @@ use sha2::{Digest, Sha256};
 
 pub const JIT_DEST: &str = "/var/cache/ctgpu-jit";
 
-/// `ctgpu-jit-<owner>-<12 hex of sha256(digest)>`: one JIT cache per owner and image.
+/// `ctgpu-jit-<owner>-<8 hex of sha256(raw owner)>-<12 hex of sha256(digest)>`: one JIT cache per
+/// owner and image; the owner hash keeps sanitised names (`a/b` vs `a_b`) distinct.
 pub fn jit_volume_name(owner: &str, image_digest: &str) -> String {
     let h = Sha256::digest(image_digest.as_bytes());
     let hex: String = h.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let oh: String = Sha256::digest(owner.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
     let owner: String = owner
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-' { c } else { '_' })
         .collect();
-    format!("ctgpu-jit-{owner}-{hex}")
+    format!("ctgpu-jit-{owner}-{oh}-{hex}")
 }
 
+/// Make `cs[k]` the same JSON kind as `empty` (object or array); wrong kind -> replaced.
 fn ensure(cs: &mut Value, k: &str, empty: Value) {
-    if cs[k].is_array() != empty.is_array() || cs[k].is_null() {
+    let ok = (empty.is_array() && cs[k].is_array()) || (empty.is_object() && cs[k].is_object());
+    if !ok {
         cs[k] = empty;
     }
 }
 
-/// No-op when `s.gpu` is None or no device is allowed.
+/// No-op when `s.gpu` is None or the device is invalid / outside policy ∩ ext (re-checked here:
+/// defense in depth, same rule as validation).
 pub fn apply_gpu(cs: &mut Value, s: &SandboxSpec, r: &NodeRecipe, jit_vol: Option<&str>) {
     let Some(g) = &s.gpu else { return };
     let ext = r.gpu.ext.as_ref();
-    let dev = match &g.device {
-        Some(d) => d.clone(),
-        None => match r.gpu.devices.iter().find(|d| ext.is_some_and(|e| e.cdi_devices.contains(d))) {
-            Some(d) => d.clone(),
-            None => return,
-        },
+    let Some(dev) = crate::spec::resolve_gpu_device(g, r).filter(|d| super::gpu_device_ok(d)) else {
+        return;
     };
     ensure(cs, "devices", json!([]));
     cs["devices"].as_array_mut().unwrap().push(json!({"path": dev}));
@@ -166,8 +167,56 @@ mod tests {
         let n = jit_volume_name("u12", "sha256:abc");
         assert_eq!(n, jit_volume_name("u12", "sha256:abc"));
         assert_ne!(n, jit_volume_name("u12", "sha256:abd"));
-        assert!(n.starts_with("ctgpu-jit-u12-") && n.len() == "ctgpu-jit-u12-".len() + 12);
+        assert!(n.starts_with("ctgpu-jit-u12-") && n.len() == "ctgpu-jit-u12-".len() + 8 + 1 + 12);
         assert!(ok(&n));
         assert!(ok(&jit_volume_name("a/b c", "d")));
+    }
+
+    #[test]
+    fn jit_name_injective_over_owner() {
+        assert_ne!(jit_volume_name("a/b", "d"), jit_volume_name("a_b", "d"));
+    }
+
+    #[test]
+    fn invalid_device_leaves_cs_unchanged() {
+        let sp_dev = |d: &str| sp(Some(GpuSpec { gpu_mem_mb: 512, device: Some(d.into()) }));
+        for d in ["/dev/mem", "nvidia.com/gpu=all", "nvidia.com/gpu=1"] {
+            let mut cs = base();
+            apply_gpu(&mut cs, &sp_dev(d), &recipe(&[GpuOpt::Lazy]), None);
+            assert_eq!(cs, base(), "device {d}");
+        }
+        // policy lists `all` (and ext too): never applied even when auto-picked
+        let mut r = recipe(&[]);
+        r.gpu.devices = vec!["nvidia.com/gpu=all".into()];
+        r.gpu.ext.as_mut().unwrap().cdi_devices = vec!["nvidia.com/gpu=all".into()];
+        let mut cs = base();
+        apply_gpu(&mut cs, &sp(g()), &r, None);
+        assert_eq!(cs, base());
+        // no ext: unchanged
+        let mut r = recipe(&[]);
+        r.gpu.ext = None;
+        let mut cs = base();
+        apply_gpu(&mut cs, &sp(g()), &r, None);
+        assert_eq!(cs, base());
+    }
+
+    #[test]
+    fn ext_env_outside_allowlist_filtered() {
+        let mut r = recipe(&[]);
+        r.gpu.ext.as_mut().unwrap().env.insert("LD_PRELOAD".into(), "/x.so".into());
+        let mut cs = json!({});
+        apply_gpu(&mut cs, &sp(g()), &r, None);
+        assert!(cs["env"].get("LD_PRELOAD").is_none());
+        assert_eq!(cs["env"]["CUDA_CACHE_MAXSIZE"], "1");
+    }
+
+    #[test]
+    fn ensure_fixes_wrong_types_without_panic() {
+        let mut cs = json!({"devices": {}, "labels": [], "env": 5, "volumes": "x"});
+        apply_gpu(&mut cs, &sp(g()), &recipe(&[GpuOpt::JitCache]), Some("v1"));
+        assert!(cs["devices"].is_array() && cs["volumes"].is_array());
+        assert!(cs["labels"].is_object() && cs["env"].is_object());
+        assert_eq!(cs["devices"][0]["path"], "nvidia.com/gpu=0");
+        assert_eq!(cs["volumes"][0]["Name"], "v1");
     }
 }

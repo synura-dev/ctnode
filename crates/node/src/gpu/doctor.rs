@@ -28,7 +28,7 @@ pub fn doctor_lines(
             if r.persistence_enabled {
                 v.push("gpu: persistence mode Enabled".into());
             } else {
-                v.push("gpu: persistence mode Disabled (run `nvidia-smi -pm 1` or enable the keeper; doctor never runs sudo)".into());
+                v.push("gpu: persistence mode Disabled (run `nvidia-smi -pm 1` or enable the keeper; doctor never runs sudo; a running keeper holds the device open and blocks `rmmod nvidia` / `nvidia-smi -r` on driver upgrade: stop the node first)".into());
             }
             match r.compute_cap {
                 (0, 0) => v.push("gpu: compute capability unknown".into()),
