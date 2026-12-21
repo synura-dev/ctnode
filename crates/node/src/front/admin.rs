@@ -84,6 +84,10 @@ pub(crate) fn record_audit(action: impl Into<String>, actor: impl Into<String>, 
     }
 }
 
+pub(crate) fn audit_count() -> usize {
+    audit_ring().lock().map(|q| q.len()).unwrap_or(0)
+}
+
 pub(crate) fn recent_audit(limit: usize) -> Vec<AuditEvent> {
     let cap = limit.min(MAX_AUDIT_EVENTS);
     let Ok(q) = audit_ring().lock() else {
@@ -172,8 +176,17 @@ impl Frontend for Admin {
                 }
             });
         }));
+        let refresher_stop = stop.child_token();
+        let refresher = crate::telemetry::TelemetryHub::spawn_refresher(
+            core.clone(),
+            std::time::Duration::from_secs(5),
+            refresher_stop.clone(),
+        );
         let daemon = unsafe { libc::geteuid() };
-        serve(&self.sock, daemon, core, stop, IDLE).await
+        let res = serve(&self.sock, daemon, core, stop, IDLE).await;
+        refresher_stop.cancel();
+        let _ = refresher.await;
+        res
     }
 }
 
@@ -469,7 +482,9 @@ fn required_permission_for_op(op: &str) -> Option<&'static str> {
         | "ext_set_permissions"
         | "ext_set_config"
         | "ext_restart" => Some("ext:manage"),
-        "node_info" | "doctor" | "pkgcache_stats" | "audit_recent" => Some("admin"),
+        "node_info" | "doctor" | "pkgcache_stats" | "audit_recent" | "telemetry_snapshot" => {
+            Some("admin")
+        }
         _ => None,
     }
 }
@@ -537,6 +552,11 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                 v["bytes"] = json!(0);
                 Ok(v)
             }
+        }
+        "telemetry_snapshot" => {
+            let snap = core.telemetry.snapshot();
+            serde_json::to_value(snap.as_ref())
+                .map_err(|e| format!("serialize telemetry snapshot: {e}"))
         }
         "audit_recent" => {
             let limit = params
@@ -1035,6 +1055,20 @@ mod tests {
         assert_eq!(r["ok"], true);
         assert!(!r["data"]["events"].as_array().unwrap().is_empty());
 
+        // Lock-free telemetry_snapshot reflects latest published snapshot
+        core.telemetry.publish(crate::telemetry::TelemetrySnapshot {
+            updated_at_secs: 123456,
+            egress: json!({ "allowed": 42, "blocked": 1 }),
+            pkgcache: Some(json!({ "enabled": true, "hits": 9 })),
+            audit_count: 3,
+        });
+        let r = rpc(&mut s, json!({"id":"14a","op":"telemetry_snapshot"})).await;
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["data"]["updated_at_secs"], 123456);
+        assert_eq!(r["data"]["egress"]["allowed"], 42);
+        assert_eq!(r["data"]["pkgcache"]["hits"], 9);
+        assert_eq!(r["data"]["audit_count"], 3);
+
         // Invalid ext_id rejected before dispatch
         let r = rpc(&mut s, json!({"id":"14b","op":"node_info","ext_id":""})).await;
         assert_eq!(r["ok"], false);
@@ -1211,6 +1245,15 @@ mod tests {
         .await;
         assert_eq!(r["ok"], false);
         assert!(r["error"].as_str().unwrap().contains("disabled"));
+
+        // 7. telemetry_snapshot requires "admin" permission on ext channel
+        let r = rpc(
+            &mut client_stream,
+            json!({"id":"8","op":"telemetry_snapshot","ext_id":"ext-b"}),
+        )
+        .await;
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("ext-a"));
 
         drop(client_stream);
         srv.await.unwrap();
