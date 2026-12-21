@@ -788,6 +788,15 @@ impl UnixSocketAppRunner {
     /// Validate spec & rlimits, open & verify binary (anti-TOCTOU), spawn isolated child
     /// from `/proc/self/fd/<fd>`, and wait for its verified Unix socket to accept connections.
     pub async fn start(spec: ExtensionSpec) -> Result<Self, AppError> {
+        Self::start_with_admin(spec, None).await
+    }
+
+    /// Same as `start`, optionally passing a pre-connected Unix socket fd (`CTNODE_ADMIN_FD`)
+    /// for host-bound per-extension admin RPC.
+    pub async fn start_with_admin(
+        spec: ExtensionSpec,
+        admin_fd: Option<std::os::unix::net::UnixStream>,
+    ) -> Result<Self, AppError> {
         validate_extension_name(&spec.name)?;
         let (mem_rlim, cpu_rlim) = validate_rlimits(&spec.limits)?;
 
@@ -810,6 +819,7 @@ impl UnixSocketAppRunner {
 
         let raw_fd = binary_file.as_raw_fd();
         let fd_path = format!("/proc/self/fd/{raw_fd}");
+        let admin_raw_fd = admin_fd.as_ref().map(|s| s.as_raw_fd());
 
         let mut cmd = Command::new(&fd_path);
         cmd.env_clear()
@@ -817,6 +827,9 @@ impl UnixSocketAppRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(afd) = admin_raw_fd {
+            cmd.env("CTNODE_ADMIN_FD", afd.to_string());
+        }
 
         // SAFETY: `pre_exec` runs after `fork()` and before `exec()`.
         // Only async-signal-safe `libc::fcntl` and `libc::setrlimit` are called.
@@ -828,6 +841,15 @@ impl UnixSocketAppRunner {
                 }
                 if libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if let Some(afd) = admin_raw_fd {
+                    let aflags = libc::fcntl(afd, libc::F_GETFD);
+                    if aflags < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::fcntl(afd, libc::F_SETFD, aflags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 let as_lim = libc::rlimit {
                     rlim_cur: mem_rlim,
@@ -850,8 +872,9 @@ impl UnixSocketAppRunner {
         let child = cmd
             .spawn()
             .map_err(|e| AppError::Io(format!("spawn extension {} failed: {e}", spec.name)))?;
-        // Keep `binary_file` alive until after `spawn()` completes.
+        // Keep `binary_file` and `admin_fd` alive until after `spawn()` completes.
         drop(binary_file);
+        drop(admin_fd);
 
         let child_pid = child.id();
         let runner = Self {
