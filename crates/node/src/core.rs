@@ -78,6 +78,11 @@ impl NodeCore {
         Arc::new(self.lp.scoped(owner))
     }
 
+    /// Non-blocking accessor for the package cache handle, if initialized.
+    pub(crate) fn pkgcache_handle(&self) -> Option<Arc<PkgCacheHandle>> {
+        self.net.get().and_then(|n| n.pk.clone())
+    }
+
     /// Builds a `DriverRegistry` for `owner`, attaching verified extension runtimes in parallel
     /// without overriding the default `gvisor`/Podman driver.
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
