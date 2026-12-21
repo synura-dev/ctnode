@@ -47,6 +47,7 @@ pub(crate) struct NodeCore {
     pub pty: Arc<dyn PtyBackend>,
     pub(crate) ext_features: Vec<String>,
     pub(crate) ext_mgr: Arc<crate::ext_mgr::ExtensionManager>,
+    pub(crate) telemetry: Arc<crate::telemetry::TelemetryHub>,
     #[cfg(test)]
     pub(crate) runtimes: crate::runtime_ext::RuntimeRegistry,
     boot: Arc<dyn Boot>,
@@ -328,6 +329,7 @@ impl NodeCore {
             pty,
             ext_features: vec![],
             ext_mgr,
+            telemetry: Arc::new(crate::telemetry::TelemetryHub::new()),
             #[cfg(test)]
             runtimes: Default::default(),
             boot,
@@ -439,6 +441,7 @@ impl NodeCore {
             pty,
             ext_features,
             ext_mgr,
+            telemetry: Arc::new(crate::telemetry::TelemetryHub::new()),
             #[cfg(test)]
             runtimes: runtime_reg,
             boot: Arc::new(real),
