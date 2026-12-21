@@ -257,13 +257,14 @@
         return;
       }
       box.innerHTML = list.map(ext => {
-        const name = ext.name || String(ext);
+        const name = ext.id || ext.name || String(ext);
         const enabled = !!ext.enabled;
+        const sub = [ext.kind, ext.status || (enabled ? 'enabled' : 'disabled')].filter(Boolean).join(' · ');
         const sel = selectedExt === name ? 'selected' : '';
         return `<div class="ext-item ${sel}" onclick="selectExt('${escAttr(name)}')">
           <div>
             <div class="ext-name">${esc(name)}</div>
-            <div class="ext-sub">${esc(ext.status || (enabled ? 'enabled' : 'disabled'))}</div>
+            <div class="ext-sub">${esc(sub)}</div>
           </div>
           <label class="switch" onclick="event.stopPropagation()">
             <input type="checkbox" ${enabled ? 'checked' : ''} onchange="toggleExt('${escAttr(name)}', this.checked)" />
