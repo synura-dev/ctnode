@@ -29,6 +29,9 @@ pub struct ExtState {
 #[derive(Clone, Debug, Serialize)]
 pub struct ExtInfo {
     pub id: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub enabled: bool,
     pub status: String,
     pub pid: Option<u32>,
@@ -41,6 +44,12 @@ pub struct ExtInfo {
     pub config: Map<String, Value>,
 }
 
+#[derive(Clone, Debug)]
+struct DiscoveredCliExt {
+    id: String,
+    path: PathBuf,
+}
+
 struct RunningExt {
     runner: UnixSocketAppRunner,
     started_at: Instant,
@@ -51,6 +60,7 @@ pub struct ExtensionManager {
     registry: ExtensionRegistry,
     runners: tokio::sync::Mutex<BTreeMap<String, RunningExt>>,
     logs: Mutex<BTreeMap<String, Vec<String>>>,
+    cli_search_dirs: Option<Vec<PathBuf>>,
 }
 
 impl ExtensionManager {
@@ -60,7 +70,14 @@ impl ExtensionManager {
             registry,
             runners: tokio::sync::Mutex::new(BTreeMap::new()),
             logs: Mutex::new(BTreeMap::new()),
+            cli_search_dirs: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cli_search_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.cli_search_dirs = Some(dirs);
+        self
     }
 
     pub fn registry(&self) -> &ExtensionRegistry {
@@ -136,6 +153,111 @@ impl ExtensionManager {
         out
     }
 
+    fn default_cli_search_dirs() -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            let home = PathBuf::from(home);
+            dirs.push(home.join(".local/share/ctnode/extensions"));
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(parent) = exe.parent() {
+                    dirs.push(parent.to_path_buf());
+                }
+            }
+            dirs.push(home.join(".local/bin"));
+        } else if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        dirs
+    }
+
+    fn discover_cli_exts(&self) -> Vec<DiscoveredCliExt> {
+        let dirs = self
+            .cli_search_dirs
+            .clone()
+            .unwrap_or_else(Self::default_cli_search_dirs);
+        let mut seen = std::collections::HashSet::new();
+        let mut v1_names = std::collections::HashSet::new();
+        for ext in self.registry.extensions() {
+            v1_names.insert(ext.name.clone());
+            seen.insert(ext.name.clone());
+        }
+        let mut out = Vec::new();
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut names: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    if !name.starts_with("ctnode-") {
+                        return None;
+                    }
+                    let path = e.path();
+                    let meta = std::fs::metadata(&path).ok()?;
+                    if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
+                        return None;
+                    }
+                    Some((name, path))
+                })
+                .collect();
+            names.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, path) in names {
+                if seen.contains(&name) {
+                    continue;
+                }
+                if let Some(short) = name.strip_prefix("ctnode-") {
+                    if v1_names.contains(short) {
+                        continue;
+                    }
+                }
+                seen.insert(name.clone());
+                out.push(DiscoveredCliExt { id: name, path });
+            }
+        }
+        out
+    }
+
+    fn load_cli_state(&self, id: &str) -> Result<ExtState, String> {
+        let path = self.state_path(id);
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw)
+                .map_err(|e| format!("corrupt ext state {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ExtState {
+                enabled: true,
+                granted_permissions: Vec::new(),
+                config: Map::new(),
+            }),
+            Err(e) => Err(format!("read ext state {}: {e}", path.display())),
+        }
+    }
+
+    fn build_cli_info(&self, cli: &DiscoveredCliExt) -> Result<ExtInfo, String> {
+        let state = self.load_cli_state(&cli.id)?;
+        let status = if state.enabled {
+            "enabled".to_string()
+        } else {
+            "disabled".to_string()
+        };
+        Ok(ExtInfo {
+            id: cli.id.clone(),
+            kind: "cli".to_string(),
+            path: Some(cli.path.display().to_string()),
+            enabled: state.enabled,
+            status,
+            pid: None,
+            uptime_secs: None,
+            has_binary: true,
+            features: Vec::new(),
+            requested_permissions: Vec::new(),
+            granted_permissions: state.granted_permissions,
+            settings: Vec::new(),
+            config: state.config,
+        })
+    }
+
     async fn build_info(&self, ext: &LoadedExtension) -> Result<ExtInfo, String> {
         let state = self.load_state(&ext.name)?;
         let runners = self.runners.lock().await;
@@ -157,6 +279,8 @@ impl ExtensionManager {
         };
         Ok(ExtInfo {
             id: ext.name.clone(),
+            kind: "v1".to_string(),
+            path: ext.binary_path.as_ref().map(|p| p.display().to_string()),
             enabled: state.enabled,
             status,
             pid,
@@ -177,12 +301,22 @@ impl ExtensionManager {
                 out.push(info);
             }
         }
+        for cli in self.discover_cli_exts() {
+            if let Ok(info) = self.build_cli_info(&cli) {
+                out.push(info);
+            }
+        }
         out
     }
 
     pub async fn get(&self, id: &str) -> Result<ExtInfo, String> {
-        let ext = self.find_ext(id)?;
-        self.build_info(ext).await
+        if let Ok(ext) = self.find_ext(id) {
+            return self.build_info(ext).await;
+        }
+        if let Some(cli) = self.discover_cli_exts().into_iter().find(|c| c.id == id) {
+            return self.build_cli_info(&cli);
+        }
+        Err(format!("extension not found: {id}"))
     }
 
     async fn start_runner(&self, ext: &LoadedExtension) -> Result<(), String> {
@@ -220,23 +354,32 @@ impl ExtensionManager {
     }
 
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<ExtInfo, String> {
-        let ext = self.find_ext(id)?;
-        let mut state = self.load_state(id)?;
-        state.enabled = enabled;
-        self.save_state(id, &state)?;
-        if enabled {
-            if ext.binary_path.is_some() {
-                self.start_runner(ext).await?;
+        if let Ok(ext) = self.find_ext(id) {
+            let mut state = self.load_state(id)?;
+            state.enabled = enabled;
+            self.save_state(id, &state)?;
+            if enabled {
+                if ext.binary_path.is_some() {
+                    self.start_runner(ext).await?;
+                } else {
+                    self.push_log(id, "enabled (declarative)");
+                }
             } else {
-                self.push_log(id, "enabled (declarative)");
+                self.stop_runner(id).await;
+                if ext.binary_path.is_none() {
+                    self.push_log(id, "disabled");
+                }
             }
-        } else {
-            self.stop_runner(id).await;
-            if ext.binary_path.is_none() {
-                self.push_log(id, "disabled");
-            }
+            return self.build_info(ext).await;
         }
-        self.build_info(ext).await
+        if let Some(cli) = self.discover_cli_exts().into_iter().find(|c| c.id == id) {
+            let mut state = self.load_cli_state(id)?;
+            state.enabled = enabled;
+            self.save_state(id, &state)?;
+            self.push_log(id, if enabled { "enabled (cli)" } else { "disabled (cli)" });
+            return self.build_cli_info(&cli);
+        }
+        Err(format!("extension not found: {id}"))
     }
 
     pub async fn set_permissions(
@@ -331,6 +474,7 @@ pub(crate) fn test_manager(state_dir: &std::path::Path, exts: Vec<LoadedExtensio
         state_dir.to_path_buf(),
         ExtensionRegistry::from_loaded_for_test(exts),
     )
+    .with_cli_search_dirs(Vec::new())
 }
 
 #[cfg(test)]
@@ -431,5 +575,45 @@ mod tests {
         let info = mgr.set_enabled("demo", false).await.unwrap();
         assert!(!info.enabled);
         assert_eq!(info.status, "stopped");
+    }
+
+    #[tokio::test]
+    async fn cli_extension_discovery_and_dedup() {
+        let td = tempfile::tempdir().unwrap();
+        let dir1 = td.path().join("share-exts");
+        let dir2 = td.path().join("bin");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+
+        let make_exec = |p: &std::path::Path| {
+            std::fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // Executable CLI exts
+        make_exec(&dir1.join("ctnode-ui"));
+        make_exec(&dir2.join("ctnode-ui")); // duplicate of dir1
+        make_exec(&dir2.join("ctnode-app"));
+        make_exec(&dir2.join("ctnode-demo")); // collides with v1 "demo"
+        // Non-executable should be ignored
+        std::fs::write(dir2.join("ctnode-nonexec"), "nope").unwrap();
+        std::fs::set_permissions(dir2.join("ctnode-nonexec"), std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mgr = test_manager(td.path(), vec![sample_ext("demo")])
+            .with_cli_search_dirs(vec![dir1.clone(), dir2.clone()]);
+
+        let list = mgr.list().await;
+        let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["demo", "ctnode-ui", "ctnode-app"]);
+
+        let ui = mgr.get("ctnode-ui").await.unwrap();
+        assert_eq!(ui.kind, "cli");
+        assert!(ui.enabled);
+        assert_eq!(ui.status, "enabled");
+        assert_eq!(ui.path.as_deref(), Some(dir1.join("ctnode-ui").to_str().unwrap()));
+
+        let ui_disabled = mgr.set_enabled("ctnode-ui", false).await.unwrap();
+        assert!(!ui_disabled.enabled);
+        assert_eq!(ui_disabled.status, "disabled");
     }
 }
