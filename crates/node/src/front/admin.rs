@@ -23,6 +23,24 @@ const MAX_CONNS: usize = 16;
 const MAX_LINE_BYTES: usize = 256 * 1024;
 const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_AUDIT_EVENTS: usize = 200;
+const MAX_AUDIT_ACTOR_CHARS: usize = 64;
+const MAX_AUDIT_DETAIL_CHARS: usize = 256;
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max {
+        out.push_str("...");
+    }
+    out
+}
+
+fn is_valid_ext_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct AuditEvent {
@@ -46,6 +64,13 @@ fn audit_ring() -> &'static Mutex<VecDeque<AuditEvent>> {
 }
 
 pub(crate) fn record_audit(action: impl Into<String>, actor: impl Into<String>, detail: Value) {
+    let actor_s = truncate_chars(&actor.into(), MAX_AUDIT_ACTOR_CHARS);
+    let bounded_detail = match serde_json::to_string(&detail) {
+        Ok(s) if s.chars().count() > MAX_AUDIT_DETAIL_CHARS => {
+            Value::String(truncate_chars(&s, MAX_AUDIT_DETAIL_CHARS))
+        }
+        _ => detail,
+    };
     if let Ok(mut q) = audit_ring().lock() {
         if q.len() >= MAX_AUDIT_EVENTS {
             q.pop_front();
@@ -53,8 +78,8 @@ pub(crate) fn record_audit(action: impl Into<String>, actor: impl Into<String>, 
         q.push_back(AuditEvent {
             ts_ms: now_ms(),
             action: action.into(),
-            actor: actor.into(),
-            detail,
+            actor: actor_s,
+            detail: bounded_detail,
         });
     }
 }
@@ -91,6 +116,9 @@ struct AdminReq {
     op: String,
     #[serde(default)]
     params: Value,
+    /// Declarative extension scope check on the host-admin UDS (`uid == daemon`).
+    /// NOTE: `admin.sock` is a host-admin channel; self-declared `ext_id` is NOT a hard
+    /// security boundary against same-UID processes (hard isolation requires per-extension UDS).
     #[serde(default)]
     ext_id: Option<String>,
 }
@@ -407,7 +435,12 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
         .as_deref()
         .map(|e| format!("ext:{e}"))
         .unwrap_or_else(|| "local".to_string());
+    // `admin.sock` is a host-admin channel (`uid == daemon`). `ext_id` is a declarative
+    // scope check only; hard extension isolation requires per-extension UDS in a later phase.
     if let Some(ref ext_id) = req.ext_id {
+        if !is_valid_ext_id(ext_id) {
+            return AdminResp::err(id, "invalid ext_id: must match [a-z0-9_-]{1,64}");
+        }
         let Some(perm) = required_permission_for_op(&req.op) else {
             return AdminResp::err(id, format!("unknown op: {}", req.op));
         };
@@ -538,48 +571,56 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
                 .or_else(|| params.get("id"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty());
+            let budget = std::time::Duration::from_secs(5);
             if let Some(name) = target {
-                match rt.stats(name).await {
-                    Ok(st) => Ok(json!({
+                match tokio::time::timeout(budget, rt.stats(name)).await {
+                    Ok(Ok(st)) => Ok(json!({
                         "name": name,
                         "ok": true,
                         "stats": st,
                     })),
-                    Err(e) => Ok(json!({
+                    Ok(Err(e)) => Ok(json!({
                         "name": name,
                         "ok": false,
                         "stats": Value::Null,
                         "error": e.to_string(),
                     })),
+                    Err(_) => Err("sandbox_stats timed out".into()),
                 }
             } else {
-                let list = rt.list().await.unwrap_or_default();
-                let mut out = Vec::with_capacity(list.len());
-                for sb in list {
-                    match rt.stats(&sb.id).await {
-                        Ok(st) => out.push(json!({
-                            "id": sb.id,
-                            "name": sb.key,
-                            "state": sb.state,
-                            "ok": true,
-                            "stats": st,
-                        })),
-                        Err(e) => out.push(json!({
-                            "id": sb.id,
-                            "name": sb.key,
-                            "state": sb.state,
-                            "ok": false,
-                            "stats": Value::Null,
-                            "error": e.to_string(),
-                        })),
+                let collect = async {
+                    let list = rt.list().await.map_err(|e| e.to_string())?;
+                    let mut out = Vec::with_capacity(list.len());
+                    for sb in list {
+                        match rt.stats(&sb.id).await {
+                            Ok(st) => out.push(json!({
+                                "id": sb.id,
+                                "name": sb.key,
+                                "state": sb.state,
+                                "ok": true,
+                                "stats": st,
+                            })),
+                            Err(e) => out.push(json!({
+                                "id": sb.id,
+                                "name": sb.key,
+                                "state": sb.state,
+                                "ok": false,
+                                "stats": Value::Null,
+                                "error": e.to_string(),
+                            })),
+                        }
                     }
+                    Ok::<Value, String>(json!({ "sandboxes": out }))
+                };
+                match tokio::time::timeout(budget, collect).await {
+                    Ok(r) => r,
+                    Err(_) => Err("sandbox_stats timed out".into()),
                 }
-                Ok(json!({ "sandboxes": out }))
             }
         }
         "sandbox_delete" => match req_str(&params, "id") {
             Ok(sb_id) => {
-                if is_ctnode_app_scope(sb_id) {
+                let res = if is_ctnode_app_scope(sb_id) {
                     ctnode_app_scope_stop(sb_id)
                         .await
                         .map(|_| json!({ "deleted": sb_id }))
@@ -593,7 +634,11 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
                         .await
                         .map(|_| json!({ "deleted": sb_id }))
                         .map_err(|e| e.to_string())
+                };
+                if res.is_ok() {
+                    record_audit("sandbox_delete", &actor, json!({ "id": sb_id }));
                 }
+                res
             }
             Err(e) => Err(e),
         },
@@ -637,11 +682,21 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
             req_str(&params, "id"),
             params.get("enabled").and_then(|v| v.as_bool()),
         ) {
-            (Ok(ext_id), Some(enabled)) => core
-                .ext_mgr
-                .set_enabled(ext_id, enabled)
-                .await
-                .map(|info| serde_json::to_value(info).unwrap_or(json!({}))),
+            (Ok(ext_id), Some(enabled)) => {
+                let res = core
+                    .ext_mgr
+                    .set_enabled(ext_id, enabled)
+                    .await
+                    .map(|info| serde_json::to_value(info).unwrap_or(json!({})));
+                if res.is_ok() {
+                    record_audit(
+                        "ext_set_enabled",
+                        &actor,
+                        json!({ "id": ext_id, "enabled": enabled }),
+                    );
+                }
+                res
+            }
             (Err(e), _) => Err(e),
             (_, None) => Err("missing or invalid parameter: enabled".into()),
         },
@@ -659,11 +714,22 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
                     })
                     .collect();
                 match perms {
-                    Ok(p) => core
-                        .ext_mgr
-                        .set_permissions(ext_id, p)
-                        .await
-                        .map(|info| serde_json::to_value(info).unwrap_or(json!({}))),
+                    Ok(p) => {
+                        let count = p.len();
+                        let res = core
+                            .ext_mgr
+                            .set_permissions(ext_id, p)
+                            .await
+                            .map(|info| serde_json::to_value(info).unwrap_or(json!({})));
+                        if res.is_ok() {
+                            record_audit(
+                                "ext_set_permissions",
+                                &actor,
+                                json!({ "id": ext_id, "count": count }),
+                            );
+                        }
+                        res
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -676,20 +742,36 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
         ) {
             (Ok(ext_id), Some(obj)) => {
                 let map: Map<String, Value> = obj.clone();
-                core.ext_mgr
+                let keys: Vec<String> = map.keys().cloned().collect();
+                let res = core
+                    .ext_mgr
                     .set_config(ext_id, map)
                     .await
-                    .map(|info| serde_json::to_value(info).unwrap_or(json!({})))
+                    .map(|info| serde_json::to_value(info).unwrap_or(json!({})));
+                if res.is_ok() {
+                    record_audit(
+                        "ext_set_config",
+                        &actor,
+                        json!({ "id": ext_id, "keys": keys }),
+                    );
+                }
+                res
             }
             (Err(e), _) => Err(e),
             (_, None) => Err("missing or invalid parameter: config".into()),
         },
         "ext_restart" => match req_str(&params, "id") {
-            Ok(ext_id) => core
-                .ext_mgr
-                .restart(ext_id)
-                .await
-                .map(|info| serde_json::to_value(info).unwrap_or(json!({}))),
+            Ok(ext_id) => {
+                let res = core
+                    .ext_mgr
+                    .restart(ext_id)
+                    .await
+                    .map(|info| serde_json::to_value(info).unwrap_or(json!({})));
+                if res.is_ok() {
+                    record_audit("ext_restart", &actor, json!({ "id": ext_id }));
+                }
+                res
+            }
             Err(e) => Err(e),
         },
         "ext_logs" => match req_str(&params, "id") {
@@ -880,9 +962,10 @@ mod tests {
         assert_eq!(r["data"]["enabled"], false);
         assert_eq!(r["data"]["hits"], 0);
 
+        // sandbox_stats without name propagates rt.list() error when podman.sock is absent
         let r = rpc(&mut s, json!({"id":"11","op":"sandbox_stats"})).await;
-        assert_eq!(r["ok"], true);
-        assert!(r["data"]["sandboxes"].is_array());
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].is_string());
 
         let r = rpc(
             &mut s,
@@ -907,11 +990,16 @@ mod tests {
         assert_eq!(r["ok"], true);
         assert!(!r["data"]["events"].as_array().unwrap().is_empty());
 
+        // Invalid ext_id rejected before dispatch
+        let r = rpc(&mut s, json!({"id":"14b","op":"node_info","ext_id":""})).await;
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("invalid ext_id"));
+
         // Extension permission enforcement via ext_id:
         // "ui" currently has ["admin"] granted, NOT "sandbox:read"
         let r = rpc(
             &mut s,
-            json!({"id":"15","op":"sandbox_stats","ext_id":"ui"}),
+            json!({"id":"15","op":"sandbox_stats","params":{"name":"nonexistent"},"ext_id":"ui"}),
         )
         .await;
         assert_eq!(r["ok"], false);
@@ -921,7 +1009,7 @@ mod tests {
         let r = rpc(&mut s, json!({"id":"16","op":"node_info","ext_id":"ui"})).await;
         assert_eq!(r["ok"], true);
 
-        // Grant "sandbox:read" to "ui" -> sandbox_stats now allowed
+        // Grant "sandbox:read" to "ui" -> sandbox_stats with name now allowed
         let r = rpc(
             &mut s,
             json!({"id":"17","op":"ext_set_permissions","params":{"id":"ui","permissions":["admin","sandbox:read"]}}),
@@ -930,7 +1018,7 @@ mod tests {
         assert_eq!(r["ok"], true);
         let r = rpc(
             &mut s,
-            json!({"id":"18","op":"sandbox_stats","ext_id":"ui"}),
+            json!({"id":"18","op":"sandbox_stats","params":{"name":"nonexistent"},"ext_id":"ui"}),
         )
         .await;
         assert_eq!(r["ok"], true);
