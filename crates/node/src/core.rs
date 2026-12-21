@@ -47,7 +47,7 @@ pub(crate) struct NodeCore {
     pub pty: Arc<dyn PtyBackend>,
     pub(crate) ext_features: Vec<String>,
     pub(crate) ext_mgr: Arc<crate::ext_mgr::ExtensionManager>,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) runtimes: crate::runtime_ext::RuntimeRegistry,
     boot: Arc<dyn Boot>,
     net: OnceCell<NetState>,
@@ -165,7 +165,7 @@ impl NodeCore {
     /// Builds a `DriverRegistry` for `owner`.
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn driver_registry(
         &self,
         owner: crate::front::Owner,
@@ -177,7 +177,7 @@ impl NodeCore {
     /// - `None`, `Some("gvisor")`, or `Some("ct-runsc")` selects default `gvisor` (fail-closed if not ready).
     /// - Any other explicit name must exist in `self.runtimes` (verified, no args, meets `min_isolation`);
     ///   otherwise returns `Err(RtError::Rejected(..))` without falling back to `runc` or any other runtime.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn select_registered_runtime(
         &self,
         requested: Option<&str>,
@@ -232,7 +232,7 @@ impl NodeCore {
     /// Resolve a runtime driver for `owner` and an optional explicit runtime name.
     /// Defaults to `active_runtime_for(owner)` (`gvisor`/Podman or `runsc-direct`);
     /// explicit unknown/rejected names or unavailable KVM runtimes fail closed with a clear error.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn runtime_for(
         &self,
         owner: crate::front::Owner,
@@ -245,7 +245,7 @@ impl NodeCore {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn runtime_for_with_kvm_device(
         &self,
         owner: crate::front::Owner,
@@ -328,6 +328,7 @@ impl NodeCore {
             pty,
             ext_features: vec![],
             ext_mgr,
+            #[cfg(test)]
             runtimes: Default::default(),
             boot,
             net: OnceCell::new(),
@@ -438,6 +439,7 @@ impl NodeCore {
             pty,
             ext_features,
             ext_mgr,
+            #[cfg(test)]
             runtimes: runtime_reg,
             boot: Arc::new(real),
             net: OnceCell::new(),

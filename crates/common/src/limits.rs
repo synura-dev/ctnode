@@ -10,6 +10,21 @@ pub const MIN_CPUS: f64 = 0.1;
 pub const MIN_MEMORY: u64 = 64 * MIB;
 pub const MIN_DISK: u64 = 256 * MIB;
 
+/// Parse an integer size with optional binary suffix (`K`/`M`/`G`/`T`, case-insensitive) into bytes.
+/// Returns `None` on invalid syntax or `u64` overflow.
+pub fn parse_binary_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mul) = match s.chars().last() {
+        Some('K' | 'k') => (&s[..s.len() - 1], 1u64 << 10),
+        Some('M' | 'm') => (&s[..s.len() - 1], MIB),
+        Some('G' | 'g') => (&s[..s.len() - 1], GIB),
+        Some('T' | 't') => (&s[..s.len() - 1], TIB),
+        _ => (s, 1),
+    };
+    let n: u64 = num.parse().ok()?;
+    n.checked_mul(mul)
+}
+
 /// A plan = one FIXED resource pool per account ("túi chung"): `cpus`/`memory`/`disk` are account totals shared by up to
 /// `max_sandboxes` sandboxes; each sandbox picks its size inside what is left. No hidden higher ceiling, no "unlimited".
 /// `swap` is per sandbox (extra over its memory; hidden from customer views). Old rows (`*_default`/`*_max`/`total_*`)
