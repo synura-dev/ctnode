@@ -477,7 +477,7 @@ mod tests {
                         "id": "1",
                         "ok": true,
                         "data": {
-                            "name": req["params"]["name"],
+                            "id": req["params"]["id"],
                             "granted_permissions": req["params"]["granted_permissions"]
                         }
                     }),

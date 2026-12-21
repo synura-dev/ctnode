@@ -192,7 +192,7 @@ impl ExtensionManager {
                 .flatten()
                 .filter_map(|e| {
                     let name = e.file_name().into_string().ok()?;
-                    if !name.starts_with("ctnode-") {
+                    if !name.starts_with("ctnode-") || name.ends_with(".d") {
                         return None;
                     }
                     let path = e.path();
@@ -595,6 +595,7 @@ mod tests {
         make_exec(&dir2.join("ctnode-ui")); // duplicate of dir1
         make_exec(&dir2.join("ctnode-app"));
         make_exec(&dir2.join("ctnode-demo")); // collides with v1 "demo"
+        make_exec(&dir2.join("ctnode-ui.d")); // cargo dep file should be ignored
         // Non-executable should be ignored
         std::fs::write(dir2.join("ctnode-nonexec"), "nope").unwrap();
         std::fs::set_permissions(dir2.join("ctnode-nonexec"), std::fs::Permissions::from_mode(0o644)).unwrap();

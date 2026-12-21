@@ -241,9 +241,41 @@ fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing or invalid parameter: {key}"))
 }
 
-async fn podman_ps_containers() -> Vec<Value> {
-    let fut = tokio::process::Command::new("podman")
-        .args(["ps", "-a", "--format", "json"])
+fn is_ctnode_app_scope(id: &str) -> bool {
+    id.starts_with("ctnode-app-") && id.ends_with(".scope")
+}
+
+fn parse_ctnode_app_scope_line(line: &str) -> Option<Value> {
+    let unit = line.split_whitespace().next()?;
+    if !is_ctnode_app_scope(unit) {
+        return None;
+    }
+    let rest = unit.strip_prefix("ctnode-app-")?.strip_suffix(".scope")?;
+    let app = rest
+        .rsplit_once('-')
+        .map(|(a, _)| a)
+        .filter(|a| !a.is_empty())
+        .unwrap_or(rest);
+    Some(json!({
+        "id": unit,
+        "name": app,
+        "status": "active/running",
+        "state": "running",
+        "source": "ctnode-app",
+    }))
+}
+
+async fn ctnode_app_scopes() -> Vec<Value> {
+    let fut = tokio::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "list-units",
+            "--type=scope",
+            "--state=running",
+            "--plain",
+            "--no-legend",
+            "ctnode-app-*.scope",
+        ])
         .output();
     let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(3), fut).await else {
         return Vec::new();
@@ -251,98 +283,44 @@ async fn podman_ps_containers() -> Vec<Value> {
     if !out.status.success() {
         return Vec::new();
     }
-    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return Vec::new();
-    };
-    items
-        .into_iter()
-        .filter_map(|item| {
-            let obj = item.as_object()?;
-            let id = obj
-                .get("Id")
-                .or_else(|| obj.get("ID"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let name = obj
-                .get("Names")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str())
-                .or_else(|| obj.get("Name").and_then(|v| v.as_str()))
-                .map(|s| s.trim_start_matches('/').to_string())
-                .unwrap_or_else(|| id.clone());
-            if id.is_empty() && name.is_empty() {
-                return None;
-            }
-            let image = obj
-                .get("Image")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let state = obj
-                .get("State")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let status = obj
-                .get("Status")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&state)
-                .to_string();
-            Some(json!({
-                "id": if !name.is_empty() { name.clone() } else { id.clone() },
-                "container_id": id,
-                "name": name,
-                "image": image,
-                "status": status,
-                "state": state,
-                "source": "podman",
-            }))
-        })
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(parse_ctnode_app_scope_line)
         .collect()
 }
 
-async fn podman_logs_fallback(sb_id: &str, tail: u32) -> Result<String, String> {
+async fn ctnode_app_scope_logs(unit: &str, tail: u32) -> Result<String, String> {
     let tail_s = tail.to_string();
-    let fut = tokio::process::Command::new("podman")
-        .args(["logs", "--tail", &tail_s, sb_id])
+    let fut = tokio::process::Command::new("journalctl")
+        .args(["--user", "-u", unit, "-n", &tail_s, "--no-pager"])
         .output();
     let out = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
         .await
-        .map_err(|_| "podman logs timed out".to_string())?
-        .map_err(|e| format!("podman logs failed: {e}"))?;
+        .map_err(|_| "journalctl timed out".to_string())?
+        .map_err(|e| format!("journalctl failed: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() {
-            format!("podman logs exited with {}", out.status)
+            format!("journalctl exited with {}", out.status)
         } else {
             err
         });
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    Ok(match (stdout.is_empty(), stderr.is_empty()) {
-        (false, false) => format!("{stdout}{stderr}"),
-        (false, true) => stdout.into_owned(),
-        (true, false) => stderr.into_owned(),
-        (true, true) => String::new(),
-    })
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-async fn podman_rm_fallback(sb_id: &str) -> Result<(), String> {
-    let fut = tokio::process::Command::new("podman")
-        .args(["rm", "-f", sb_id])
+async fn ctnode_app_scope_stop(unit: &str) -> Result<(), String> {
+    let fut = tokio::process::Command::new("systemctl")
+        .args(["--user", "stop", unit])
         .output();
     let out = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
         .await
-        .map_err(|_| "podman rm timed out".to_string())?
-        .map_err(|e| format!("podman rm failed: {e}"))?;
+        .map_err(|_| "systemctl stop timed out".to_string())?
+        .map_err(|e| format!("systemctl stop failed: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() {
-            format!("podman rm exited with {}", out.status)
+            format!("systemctl stop exited with {}", out.status)
         } else {
             err
         });
@@ -403,11 +381,19 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
             let rt = core.active_runtime_for(Owner::Local);
             let mut items: Vec<Value> = match rt.list().await {
                 Ok(list) => match serde_json::to_value(list) {
-                    Ok(Value::Array(arr)) => arr,
+                    Ok(Value::Array(mut arr)) => {
+                        for item in &mut arr {
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.entry("source".to_string())
+                                    .or_insert_with(|| Value::String("core".to_string()));
+                            }
+                        }
+                        arr
+                    }
                     _ => Vec::new(),
                 },
                 Err(e) => {
-                    tracing::debug!("admin sandbox_list core runtime err (falling back to podman): {e}");
+                    tracing::debug!("admin sandbox_list core runtime err: {e}");
                     Vec::new()
                 }
             };
@@ -416,37 +402,34 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
                 if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
                     seen.insert(id.to_string());
                 }
-                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                    seen.insert(name.to_string());
-                }
             }
-            for pc in podman_ps_containers().await {
-                let dup_id = pc
+            for sc in ctnode_app_scopes().await {
+                let dup_id = sc
                     .get("id")
                     .and_then(|v| v.as_str())
                     .is_some_and(|s| seen.contains(s));
-                let dup_cid = pc
-                    .get("container_id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| seen.contains(s));
-                if !dup_id && !dup_cid {
-                    items.push(pc);
+                if !dup_id {
+                    items.push(sc);
                 }
             }
             Ok(Value::Array(items))
         }
         "sandbox_delete" => match req_str(&params, "id") {
             Ok(sb_id) => {
-                let purge_work = params
-                    .get("purge_work")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let rt = core.active_runtime_for(Owner::Local);
-                match rt.remove(sb_id, purge_work).await {
-                    Ok(_) => Ok(json!({ "deleted": sb_id })),
-                    Err(_) => podman_rm_fallback(sb_id)
+                if is_ctnode_app_scope(sb_id) {
+                    ctnode_app_scope_stop(sb_id)
                         .await
-                        .map(|_| json!({ "deleted": sb_id })),
+                        .map(|_| json!({ "deleted": sb_id }))
+                } else {
+                    let purge_work = params
+                        .get("purge_work")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let rt = core.active_runtime_for(Owner::Local);
+                    rt.remove(sb_id, purge_work)
+                        .await
+                        .map(|_| json!({ "deleted": sb_id }))
+                        .map_err(|e| e.to_string())
                 }
             }
             Err(e) => Err(e),
@@ -458,15 +441,19 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
                     .and_then(|v| v.as_u64())
                     .map(|n| n as u32)
                     .unwrap_or(100);
-                let rt = core.active_runtime_for(Owner::Local);
-                match rt.logs(sb_id, tail).await {
-                    Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes).into_owned();
-                        Ok(json!({ "id": sb_id, "logs": text }))
-                    }
-                    Err(_) => podman_logs_fallback(sb_id, tail)
+                if is_ctnode_app_scope(sb_id) {
+                    ctnode_app_scope_logs(sb_id, tail)
                         .await
-                        .map(|text| json!({ "id": sb_id, "logs": text })),
+                        .map(|text| json!({ "id": sb_id, "logs": text }))
+                } else {
+                    let rt = core.active_runtime_for(Owner::Local);
+                    rt.logs(sb_id, tail)
+                        .await
+                        .map(|bytes| {
+                            let text = String::from_utf8_lossy(&bytes).into_owned();
+                            json!({ "id": sb_id, "logs": text })
+                        })
+                        .map_err(|e| e.to_string())
                 }
             }
             Err(e) => Err(e),
@@ -727,5 +714,21 @@ mod tests {
         drop(s);
         stop.cancel();
         srv.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn parse_ctnode_app_scope_line_extracts_app_name() {
+        let item = parse_ctnode_app_scope_line(
+            "ctnode-app-my-app-12345.scope loaded active running /usr/bin/foo",
+        )
+        .unwrap();
+        assert_eq!(item["id"], "ctnode-app-my-app-12345.scope");
+        assert_eq!(item["name"], "my-app");
+        assert_eq!(item["status"], "active/running");
+        assert_eq!(item["state"], "running");
+        assert_eq!(item["source"], "ctnode-app");
+
+        assert!(parse_ctnode_app_scope_line("other-unit.scope loaded active running").is_none());
+        assert!(parse_ctnode_app_scope_line("").is_none());
     }
 }

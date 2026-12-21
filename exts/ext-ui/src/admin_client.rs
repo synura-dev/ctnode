@@ -155,11 +155,11 @@ impl AdminClient {
     }
 
     pub async fn ext_get(&self, name: &str) -> Result<Value, AdminError> {
-        self.call("ext_get", json!({ "name": name })).await
+        self.call("ext_get", json!({ "id": name })).await
     }
 
     pub async fn ext_set_enabled(&self, name: &str, enabled: bool) -> Result<Value, AdminError> {
-        self.call("ext_set_enabled", json!({ "name": name, "enabled": enabled }))
+        self.call("ext_set_enabled", json!({ "id": name, "enabled": enabled }))
             .await
     }
 
@@ -170,22 +170,22 @@ impl AdminClient {
     ) -> Result<Value, AdminError> {
         self.call(
             "ext_set_permissions",
-            json!({ "name": name, "granted_permissions": granted_permissions }),
+            json!({ "id": name, "granted_permissions": granted_permissions }),
         )
         .await
     }
 
     pub async fn ext_set_config(&self, name: &str, config: Value) -> Result<Value, AdminError> {
-        self.call("ext_set_config", json!({ "name": name, "config": config }))
+        self.call("ext_set_config", json!({ "id": name, "config": config }))
             .await
     }
 
     pub async fn ext_restart(&self, name: &str) -> Result<Value, AdminError> {
-        self.call("ext_restart", json!({ "name": name })).await
+        self.call("ext_restart", json!({ "id": name })).await
     }
 
     pub async fn ext_logs(&self, name: &str, tail: Option<usize>) -> Result<Value, AdminError> {
-        let mut params = json!({ "name": name });
+        let mut params = json!({ "id": name });
         if let Some(t) = tail {
             params["tail"] = json!(t);
         }
