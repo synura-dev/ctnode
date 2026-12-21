@@ -9,3 +9,4 @@ schema/*.new
 exts/*
 !exts/ext-example/
 !exts/ext-hw-accel/
+!exts/ext-ui/

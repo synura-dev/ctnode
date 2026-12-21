@@ -1,0 +1,17 @@
+# ctnode ext-ui manifest example
+# Build: cargo build --release --manifest-path exts/ext-ui/Cargo.toml
+# Run standalone: ./target/release/ctnode-ui --listen 127.0.0.1:7810
+
+name = "ui"
+api = 1
+binary = "/path/to/ctnode-ui"
+sig = "/path/to/ctnode-ui.minisig"
+pubkey = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+startup_timeout_ms = 3000
+requested_permissions = ["admin_uds"]
+
+[limits]
+mem_mb = 64
+cpu_secs = 30
+max_body_bytes = 1048576
+timeout_ms = 10000
