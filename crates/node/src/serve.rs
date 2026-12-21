@@ -94,7 +94,8 @@ pub async fn serve(
     mcp_addr: SocketAddr,
     stop: CancellationToken,
 ) -> Result<()> {
-    let fronts = fronts(modes, &cfg.state_dir, mcp_addr)?;
+    let mut fronts = fronts(modes, &cfg.state_dir, mcp_addr)?;
+    fronts.push(Box::new(crate::front::admin::Admin::new(&cfg.state_dir)));
     check_modes(modes)?;
     let local = modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp));
     let core = crate::core::NodeCore::start(cfg).await?;

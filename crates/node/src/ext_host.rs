@@ -232,6 +232,38 @@ pub struct UnixSocketAppRunner {
 
 pub type ExtensionHost = UnixSocketAppRunner;
 
+/// Valid Android-lite extension permissions.
+pub const VALID_PERMISSIONS: [&str; 8] = [
+    "sandbox:read",
+    "sandbox:write",
+    "egress:read",
+    "egress:write",
+    "gpu",
+    "fs:ro",
+    "ext:manage",
+    "admin",
+];
+
+pub fn is_valid_permission(p: &str) -> bool {
+    VALID_PERMISSIONS.contains(&p)
+}
+
+/// Declarative setting field in an extension manifest.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingField {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type", alias = "field_type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub secret: bool,
+}
+
 /// Read-only bind mount contributed by an extension to tenant sandboxes.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -262,6 +294,12 @@ pub struct ExtensionManifest {
     pub runtime: Option<ctcommon::isolation::RuntimeDecl>,
     /// Optional GPU declaration (CDI devices + allowlisted env); never merged into `ext_env`.
     pub gpu: Option<crate::gpu::GpuExtDecl>,
+    /// Requested Android-lite permissions.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// Declarative settings schema.
+    #[serde(default)]
+    pub settings: Vec<SettingField>,
 }
 
 /// Validated extension metadata loaded from `--ext-dir`.
@@ -279,6 +317,8 @@ pub struct LoadedExtension {
     /// Optional runtime declaration, registered at node start by `runtime_ext`.
     pub runtime: Option<ctcommon::isolation::RuntimeDecl>,
     pub gpu: Option<crate::gpu::GpuExtDecl>,
+    pub permissions: Vec<String>,
+    pub settings: Vec<SettingField>,
 }
 
 impl LoadedExtension {
@@ -393,6 +433,15 @@ impl ExtensionRegistry {
 
     pub fn extensions(&self) -> &[LoadedExtension] {
         &self.extensions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_loaded_for_test(extensions: Vec<LoadedExtension>) -> Self {
+        Self {
+            extensions,
+            rejected: Vec::new(),
+            invalid_reasons: Vec::new(),
+        }
     }
 
     /// Scan `dir` for `*.toml` extension manifests, validate names/mounts, and verify minisign signatures
@@ -527,6 +576,28 @@ impl ExtensionRegistry {
                         m.name
                     )));
                 }
+                for p in &m.permissions {
+                    if !is_valid_permission(p) {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: unknown permission {:?}",
+                            m.name, p
+                        )));
+                    }
+                }
+                for s in &m.settings {
+                    if s.key.trim().is_empty() {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: setting key must not be empty",
+                            m.name
+                        )));
+                    }
+                    if !matches!(s.field_type.as_str(), "bool" | "string" | "int" | "select") {
+                        return Err(AppError::Protocol(format!(
+                            "extension {}: invalid setting field_type {:?}",
+                            m.name, s.field_type
+                        )));
+                    }
+                }
                 for f in &m.features {
                     let t = f.trim();
                     if !t.is_empty() && !t.starts_with("ext:") {
@@ -636,6 +707,8 @@ impl ExtensionRegistry {
                     pubkey,
                     limits,
                     startup_timeout_ms: m.startup_timeout_ms.unwrap_or(DEFAULT_STARTUP_TIMEOUT_MS),
+                    permissions: m.permissions,
+                    settings: m.settings,
                 }))
             })();
             match outcome {
@@ -823,6 +896,10 @@ impl UnixSocketAppRunner {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    pub fn child_pid(&self) -> u32 {
+        self.child_pid
     }
 
     /// Kill child process and remove Unix socket file.

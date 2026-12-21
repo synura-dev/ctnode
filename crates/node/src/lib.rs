@@ -6,6 +6,7 @@ pub mod driver;
 pub mod egress;
 pub mod export;
 pub mod ext_host;
+pub mod ext_mgr;
 pub(crate) mod front;
 pub mod gpu;
 pub mod gvisor;

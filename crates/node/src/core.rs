@@ -46,6 +46,7 @@ pub(crate) struct NodeCore {
     pub(crate) outbox: Outbox,
     pub pty: Arc<dyn PtyBackend>,
     pub(crate) ext_features: Vec<String>,
+    pub(crate) ext_mgr: Arc<crate::ext_mgr::ExtensionManager>,
     #[allow(dead_code)]
     pub(crate) runtimes: crate::runtime_ext::RuntimeRegistry,
     boot: Arc<dyn Boot>,
@@ -308,6 +309,10 @@ impl NodeCore {
         let pty: Arc<dyn PtyBackend> = Arc::new(PodmanBackend(Arc::new(
             lp.scoped(crate::front::Owner::Server),
         )));
+        let ext_mgr = Arc::new(crate::ext_mgr::ExtensionManager::new(
+            cfg.state_dir.clone(),
+            Default::default(),
+        ));
         Arc::new(NodeCore {
             cfg,
             lp,
@@ -317,6 +322,7 @@ impl NodeCore {
             outbox,
             pty,
             ext_features: vec![],
+            ext_mgr,
             runtimes: Default::default(),
             boot,
             net: OnceCell::new(),
@@ -397,6 +403,10 @@ impl NodeCore {
         cfg.recipe.ext_ro_mounts = ext_reg.sandbox_ro_mounts();
         cfg.recipe.ext_env = ext_reg.sandbox_env();
         cfg.recipe.gpu.ext = ext_reg.gpu_decl();
+        let ext_mgr = Arc::new(crate::ext_mgr::ExtensionManager::new(
+            cfg.state_dir.clone(),
+            ext_reg,
+        ));
 
         let mut real = RealBoot::new(&cfg);
         let (lp, limits, outbox, gvc) = (
@@ -422,6 +432,7 @@ impl NodeCore {
             outbox,
             pty,
             ext_features,
+            ext_mgr,
             runtimes: runtime_reg,
             boot: Arc::new(real),
             net: OnceCell::new(),
