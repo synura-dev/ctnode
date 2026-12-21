@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ctnode UI</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+        <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+        <path d="M8 9h8M8 15h5"></path>
+      </svg>
+      <span>ctnode</span>
+    </div>
+    <div class="row-actions">
+      <span id="daemon-status" class="status-pill">Đang kiểm tra...</span>
+      <button class="btn" onclick="refreshCurrentTab()">Làm mới</button>
+    </div>
+  </header>
+
+  <nav>
+    <button class="active" data-tab="dashboard" onclick="switchTab('dashboard')">Dashboard</button>
+    <button data-tab="sandboxes" onclick="switchTab('sandboxes')">Sandboxes</button>
+    <button data-tab="settings" onclick="switchTab('settings')">Core Settings</button>
+    <button data-tab="extensions" onclick="switchTab('extensions')">Extensions</button>
+  </nav>
+
+  <main>
+    <div id="offline-banner" class="banner hidden">
+      <div>
+        <strong>ctnode daemon chưa chạy / không kết nối được Admin UDS.</strong>
+        <div id="offline-detail" class="muted" style="font-size:12px;"></div>
+      </div>
+      <button class="btn" onclick="refreshCurrentTab()">Thử lại</button>
+    </div>
+
+    <!-- Dashboard -->
+    <section id="tab-dashboard" class="tab-panel active">
+      <div class="grid">
+        <div class="card">
+          <div class="metric-label">Sandboxes</div>
+          <div id="metric-sandboxes" class="metric-val">-</div>
+        </div>
+        <div class="card">
+          <div class="metric-label">Extensions</div>
+          <div id="metric-exts" class="metric-val">-</div>
+        </div>
+        <div class="card">
+          <div class="metric-label">Node Version</div>
+          <div id="metric-version" class="metric-val">-</div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Node Info</h2>
+        <pre id="node-info-json" class="logs">Đang tải...</pre>
+      </div>
+      <div class="card">
+        <h2>Doctor</h2>
+        <pre id="doctor-json" class="logs">Đang tải...</pre>
+      </div>
+    </section>
+
+    <!-- Sandboxes -->
+    <section id="tab-sandboxes" class="tab-panel">
+      <div class="card">
+        <h2>Danh sách Sandbox</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Trạng thái</th>
+              <th>Hành động</th>
+            </tr>
+          </thead>
+          <tbody id="sandbox-tbody">
+            <tr><td colspan="3" class="muted">Đang tải...</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="sandbox-logs-card" class="card" style="display:none;">
+        <div class="row-actions" style="justify-content:space-between;">
+          <h3 id="sandbox-logs-title" style="margin:0;">Logs</h3>
+          <button class="btn" onclick="document.getElementById('sandbox-logs-card').style.display='none'">Đóng</button>
+        </div>
+        <pre id="sandbox-logs-pre" class="logs"></pre>
+      </div>
+    </section>
+
+    <!-- Core Settings -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="card">
+        <h2>Egress Allowlist</h2>
+        <p class="muted" style="margin-top:0;">Mỗi dòng một domain/host/CIDR được phép kết nối ra ngoài.</p>
+        <textarea id="egress-textarea" placeholder="api.github.com&#10;10.0.0.0/8"></textarea>
+        <div class="row-actions" style="margin-top:12px;">
+          <button class="btn btn-primary" onclick="saveEgress()">Lưu Egress</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Extensions -->
+    <section id="tab-extensions" class="tab-panel">
+      <div class="ext-layout">
+        <div>
+          <div id="ext-list-container" class="muted">Đang tải...</div>
+        </div>
+        <div id="ext-detail-panel" class="card">
+          <p class="muted">Chọn một extension để xem quyền, cấu hình và logs.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let currentTab = 'dashboard';
+    let selectedExt = null;
+    let currentExtDetail = null;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    function setOnline(online, detail) {
+      const pill = document.getElementById('daemon-status');
+      const banner = document.getElementById('offline-banner');
+      if (online) {
+        pill.textContent = 'Daemon Online';
+        pill.className = 'status-pill online';
+        banner.classList.add('hidden');
+      } else {
+        pill.textContent = 'Daemon Offline';
+        pill.className = 'status-pill offline';
+        banner.classList.remove('hidden');
+        document.getElementById('offline-detail').textContent = detail || '';
+      }
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      const json = await res.json().catch(() => ({ ok: false, error: 'Invalid response' }));
+      if (json.daemon_offline) {
+        setOnline(false, json.detail || json.sock_path || '');
+      } else if (res.ok && json.ok) {
+        setOnline(true);
+      }
+      return { status: res.status, ...json };
+    }
+
+    function switchTab(tab) {
+      currentTab = tab;
+      document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tab));
+      refreshCurrentTab();
+    }
+
+    function refreshCurrentTab() {
+      if (currentTab === 'dashboard') loadDashboard();
+      else if (currentTab === 'sandboxes') loadSandboxes();
+      else if (currentTab === 'settings') loadEgress();
+      else if (currentTab === 'extensions') loadExts();
+    }
+
+    async function loadDashboard() {
+      const r = await api('/api/dashboard');
+      if (!r.ok) return;
+      const d = r.data || {};
+      document.getElementById('metric-sandboxes').textContent = d.sandbox_count ?? '-';
+      document.getElementById('metric-exts').textContent = d.ext_count ?? '-';
+      document.getElementById('metric-version').textContent = (d.node_info && (d.node_info.version || d.node_info.node_id)) || '-';
+      document.getElementById('node-info-json').textContent = JSON.stringify(d.node_info, null, 2);
+      document.getElementById('doctor-json').textContent = JSON.stringify(d.doctor, null, 2);
+    }
+
+    async function loadSandboxes() {
+      const r = await api('/api/sandboxes');
+      const tbody = document.getElementById('sandbox-tbody');
+      if (!r.ok) {
+        tbody.innerHTML = '<tr><td colspan="3" class="muted">Không tải được danh sách sandbox.</td></tr>';
+        return;
+      }
+      const list = Array.isArray(r.data) ? r.data : (r.data && r.data.sandboxes) || [];
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="3" class="muted">Chưa có sandbox nào.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map(sb => {
+        const id = sb.id || sb.name || String(sb);
+        const st = sb.status || sb.state || 'unknown';
+        return `<tr>
+          <td><code>${esc(id)}</code></td>
+          <td>${esc(st)}</td>
+          <td class="row-actions">
+            <button class="btn" onclick="viewSandboxLogs('${escAttr(id)}')">Logs</button>
+            <button class="btn btn-danger" onclick="deleteSandbox('${escAttr(id)}')">Xóa</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function viewSandboxLogs(id) {
+      const r = await api('/api/sandboxes/' + encodeURIComponent(id) + '/logs?tail=200');
+      document.getElementById('sandbox-logs-card').style.display = 'block';
+      document.getElementById('sandbox-logs-title').textContent = 'Logs: ' + id;
+      const pre = document.getElementById('sandbox-logs-pre');
+      pre.textContent = r.ok ? (typeof r.data === 'string' ? r.data : (r.data && r.data.logs) || JSON.stringify(r.data, null, 2)) : (r.error || 'Lỗi tải logs');
+    }
+
+    async function deleteSandbox(id) {
+      if (!confirm('Xóa sandbox ' + id + '?')) return;
+      const r = await api('/api/sandboxes/' + encodeURIComponent(id), { method: 'DELETE' });
+      if (r.ok) {
+        showToast('Đã xóa sandbox ' + id);
+        loadSandboxes();
+      } else {
+        showToast('Lỗi: ' + (r.error || 'không xóa được'));
+      }
+    }
+
+    async function loadEgress() {
+      const r = await api('/api/egress');
+      if (!r.ok) return;
+      const list = Array.isArray(r.data) ? r.data : (r.data && r.data.allowlist) || [];
+      document.getElementById('egress-textarea').value = list.join('\n');
+    }
+
+    async function saveEgress() {
+      const lines = document.getElementById('egress-textarea').value
+        .split('\n').map(s => s.trim()).filter(Boolean);
+      const r = await api('/api/egress', {
+        method: 'PUT',
+        body: JSON.stringify({ allowlist: lines })
+      });
+      showToast(r.ok ? 'Đã lưu egress allowlist' : ('Lỗi: ' + (r.error || 'không lưu được')));
+    }
+
+    async function loadExts() {
+      const r = await api('/api/exts');
+      const box = document.getElementById('ext-list-container');
+      if (!r.ok) {
+        box.innerHTML = '<div class="muted">Không tải được danh sách extensions.</div>';
+        return;
+      }
+      const list = Array.isArray(r.data) ? r.data : (r.data && r.data.exts) || [];
+      if (!list.length) {
+        box.innerHTML = '<div class="muted">Chưa có extension nào.</div>';
+        return;
+      }
+      box.innerHTML = list.map(ext => {
+        const name = ext.name || String(ext);
+        const enabled = !!ext.enabled;
+        const sel = selectedExt === name ? 'selected' : '';
+        return `<div class="ext-item ${sel}" onclick="selectExt('${escAttr(name)}')">
+          <div>
+            <div class="ext-name">${esc(name)}</div>
+            <div class="ext-sub">${esc(ext.status || (enabled ? 'enabled' : 'disabled'))}</div>
+          </div>
+          <label class="switch" onclick="event.stopPropagation()">
+            <input type="checkbox" ${enabled ? 'checked' : ''} onchange="toggleExt('${escAttr(name)}', this.checked)" />
+            <span class="slider"></span>
+          </label>
+        </div>`;
+      }).join('');
+      if (selectedExt) selectExt(selectedExt);
+    }
+
+    async function toggleExt(name, enabled) {
+      const r = await api('/api/exts/' + encodeURIComponent(name) + '/enabled', {
+        method: 'POST',
+        body: JSON.stringify({ enabled })
+      });
+      showToast(r.ok ? `${name}: ${enabled ? 'đã bật' : 'đã tắt'}` : ('Lỗi: ' + r.error));
+      loadExts();
+    }
+
+    async function selectExt(name) {
+      selectedExt = name;
+      document.querySelectorAll('.ext-item').forEach(el => {
+        el.classList.toggle('selected', el.querySelector('.ext-name')?.textContent === name);
+      });
+      const r = await api('/api/exts/' + encodeURIComponent(name));
+      const panel = document.getElementById('ext-detail-panel');
+      if (!r.ok) {
+        panel.innerHTML = `<p class="muted">Không tải được chi tiết ${esc(name)}: ${esc(r.error || '')}</p>`;
+        return;
+      }
+      const d = r.data || {};
+      currentExtDetail = d;
+      const reqPerms = d.requested_permissions || [];
+      const granted = new Set(d.granted_permissions || []);
+      const schema = d.schema || [];
+      const cfg = d.config || {};
+
+      const permsHtml = reqPerms.length
+        ? reqPerms.map(p => `<div class="perm-row">
+            <span><code>${esc(p)}</code></span>
+            <label class="switch">
+              <input type="checkbox" class="perm-toggle" data-perm="${escAttr(p)}" ${granted.has(p) ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>`).join('')
+        : '<p class="muted">Extension không yêu cầu quyền đặc biệt.</p>';
+
+      const fieldsHtml = schema.length
+        ? schema.map(f => {
+            const key = f.key || f.name;
+            const label = f.label || key;
+            const val = cfg[key] ?? f.default ?? '';
+            const type = f.type || 'string';
+            if (type === 'bool' || type === 'boolean') {
+              return `<div class="field-row">
+                <label>${esc(label)}</label>
+                <label class="switch">
+                  <input type="checkbox" class="cfg-field" data-key="${escAttr(key)}" data-type="bool" ${val ? 'checked' : ''} />
+                  <span class="slider"></span>
+                </label>
+              </div>`;
+            }
+            if (type === 'select') {
+              const opts = (f.options || []).map(o => `<option value="${escAttr(o)}" ${String(val) === String(o) ? 'selected' : ''}>${esc(o)}</option>`).join('');
+              return `<div class="field-block">
+                <label>${esc(label)}</label>
+                <select class="cfg-field" data-key="${escAttr(key)}" data-type="select">${opts}</select>
+              </div>`;
+            }
+            const inputType = type === 'secret' ? 'password' : (type === 'int' || type === 'number' ? 'number' : 'text');
+            return `<div class="field-block">
+              <label>${esc(label)}</label>
+              <input type="${inputType}" class="cfg-field" data-key="${escAttr(key)}" data-type="${escAttr(type)}" value="${escAttr(String(val))}" />
+            </div>`;
+          }).join('')
+        : '<p class="muted">Không có schema cấu hình.</p>';
+
+      panel.innerHTML = `
+        <div class="row-actions" style="justify-content:space-between; margin-bottom:14px;">
+          <h2 style="margin:0;">${esc(name)}</h2>
+          <div class="row-actions">
+            <button class="btn" onclick="restartExt('${escAttr(name)}')">Restart</button>
+            <button class="btn" onclick="loadExtLogs('${escAttr(name)}')">Tải Logs</button>
+          </div>
+        </div>
+
+        <h3>Permissions</h3>
+        ${permsHtml}
+        ${reqPerms.length ? `<div style="margin-top:10px; margin-bottom:18px;"><button class="btn btn-primary" onclick="saveExtPermissions('${escAttr(name)}')">Lưu quyền</button></div>` : ''}
+
+        <h3>Settings</h3>
+        ${fieldsHtml}
+        ${schema.length ? `<div style="margin-top:10px; margin-bottom:18px;"><button class="btn btn-primary" onclick="saveExtConfig('${escAttr(name)}')">Lưu cấu hình</button></div>` : ''}
+
+        <h3>Logs</h3>
+        <pre id="ext-logs-pre" class="logs">Nhấn "Tải Logs" để xem.</pre>
+      `;
+    }
+
+    async function saveExtPermissions(name) {
+      const granted = Array.from(document.querySelectorAll('.perm-toggle'))
+        .filter(el => el.checked)
+        .map(el => el.dataset.perm);
+      const r = await api('/api/exts/' + encodeURIComponent(name) + '/permissions', {
+        method: 'POST',
+        body: JSON.stringify({ granted_permissions: granted })
+      });
+      showToast(r.ok ? 'Đã lưu quyền' : ('Lỗi: ' + r.error));
+    }
+
+    async function saveExtConfig(name) {
+      const config = {};
+      document.querySelectorAll('.cfg-field').forEach(el => {
+        const k = el.dataset.key;
+        const t = el.dataset.type;
+        if (t === 'bool') config[k] = el.checked;
+        else if (t === 'int') config[k] = parseInt(el.value, 10) || 0;
+        else if (t === 'number') config[k] = parseFloat(el.value) || 0;
+        else config[k] = el.value;
+      });
+      const r = await api('/api/exts/' + encodeURIComponent(name) + '/config', {
+        method: 'POST',
+        body: JSON.stringify(config)
+      });
+      showToast(r.ok ? 'Đã lưu cấu hình' : ('Lỗi: ' + r.error));
+    }
+
+    async function restartExt(name) {
+      const r = await api('/api/exts/' + encodeURIComponent(name) + '/restart', { method: 'POST' });
+      showToast(r.ok ? 'Đã khởi động lại ' + name : ('Lỗi: ' + r.error));
+    }
+
+    async function loadExtLogs(name) {
+      const r = await api('/api/exts/' + encodeURIComponent(name) + '/logs?tail=200');
+      const pre = document.getElementById('ext-logs-pre');
+      if (!pre) return;
+      pre.textContent = r.ok ? (typeof r.data === 'string' ? r.data : (r.data && r.data.logs) || JSON.stringify(r.data, null, 2)) : (r.error || 'Lỗi tải logs');
+    }
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+    function escAttr(s) { return esc(s); }
+
+    loadDashboard();
+  </script>
+</body>
+</html>
