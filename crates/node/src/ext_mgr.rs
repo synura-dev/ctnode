@@ -9,8 +9,11 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+pub(crate) type AdminChannelSpawner =
+    Arc<dyn Fn(String, tokio::net::UnixStream) + Send + Sync>;
 
 const MAX_LOG_LINES: usize = 200;
 
@@ -61,6 +64,7 @@ pub struct ExtensionManager {
     runners: tokio::sync::Mutex<BTreeMap<String, RunningExt>>,
     logs: Mutex<BTreeMap<String, Vec<String>>>,
     cli_search_dirs: Option<Vec<PathBuf>>,
+    admin_spawner: Mutex<Option<AdminChannelSpawner>>,
 }
 
 impl ExtensionManager {
@@ -71,6 +75,13 @@ impl ExtensionManager {
             runners: tokio::sync::Mutex::new(BTreeMap::new()),
             logs: Mutex::new(BTreeMap::new()),
             cli_search_dirs: None,
+            admin_spawner: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn set_admin_spawner(&self, spawner: AdminChannelSpawner) {
+        if let Ok(mut guard) = self.admin_spawner.lock() {
+            *guard = Some(spawner);
         }
     }
 
@@ -325,9 +336,32 @@ impl ExtensionManager {
         };
         std::fs::create_dir_all(self.socket_dir())
             .map_err(|e| format!("create ext-sock dir: {e}"))?;
-        let runner = UnixSocketAppRunner::start(spec)
-            .await
-            .map_err(|e| format!("start extension {}: {e}", ext.name))?;
+        let spawner = self
+            .admin_spawner
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let (runner, host_admin_stream) = if spawner.is_some() {
+            let (host_std, child_std) = std::os::unix::net::UnixStream::pair()
+                .map_err(|e| format!("create admin socketpair for {}: {e}", ext.name))?;
+            host_std
+                .set_nonblocking(true)
+                .map_err(|e| format!("set_nonblocking admin socket for {}: {e}", ext.name))?;
+            let host_stream = tokio::net::UnixStream::from_std(host_std)
+                .map_err(|e| format!("tokio admin socket for {}: {e}", ext.name))?;
+            let runner = UnixSocketAppRunner::start_with_admin(spec, Some(child_std))
+                .await
+                .map_err(|e| format!("start extension {}: {e}", ext.name))?;
+            (runner, Some(host_stream))
+        } else {
+            let runner = UnixSocketAppRunner::start(spec)
+                .await
+                .map_err(|e| format!("start extension {}: {e}", ext.name))?;
+            (runner, None)
+        };
+        if let (Some(spawner), Some(host_stream)) = (spawner, host_admin_stream) {
+            spawner(ext.name.clone(), host_stream);
+        }
         let pid = runner.child_pid();
         let mut runners = self.runners.lock().await;
         if let Some(mut old) = runners.remove(&ext.name) {

@@ -161,6 +161,17 @@ impl Frontend for Admin {
         Owner::Local
     }
     async fn run(self: Box<Self>, core: Arc<NodeCore>, stop: CancellationToken) -> Result<()> {
+        let c = core.clone();
+        let s = stop.clone();
+        core.ext_mgr.set_admin_spawner(Arc::new(move |ext_id, stream| {
+            let (c, s) = (c.clone(), s.clone());
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = serve_ext_channel(stream, ext_id, c) => {},
+                    _ = s.cancelled() => {},
+                }
+            });
+        }));
         let daemon = unsafe { libc::geteuid() };
         serve(&self.sock, daemon, core, stop, IDLE).await
     }
@@ -273,7 +284,43 @@ async fn conn(stream: UnixStream, core: Arc<NodeCore>, idle: std::time::Duration
             continue;
         }
         let resp = match serde_json::from_str::<AdminReq>(trimmed) {
-            Ok(req) => handle(&core, req).await,
+            Ok(req) => handle(&core, req, None).await,
+            Err(e) => AdminResp::err(String::new(), format!("invalid json: {e}")),
+        };
+        if write_resp(&mut wr, &resp).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Serve a dedicated per-extension admin RPC channel (e.g. from `UnixStream::pair()`).
+///
+/// The `ext_id` is hard-bound by the host; any `ext_id` field supplied by the peer is ignored
+/// and every request is checked fail-closed against `core.ext_mgr.require_permission(&ext_id, perm)`.
+pub(crate) async fn serve_ext_channel(stream: UnixStream, ext_id: String, core: Arc<NodeCore>) {
+    let (rd, mut wr) = stream.into_split();
+    let mut reader = BufReader::new(rd);
+    loop {
+        let mut line = String::new();
+        let read_res = (&mut reader)
+            .take((MAX_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)
+            .await;
+        match read_res {
+            Ok(0) | Err(_) => break,
+            Ok(n) if n > MAX_LINE_BYTES => {
+                let resp = AdminResp::err(String::new(), "request exceeds max frame size");
+                let _ = write_resp(&mut wr, &resp).await;
+                break;
+            }
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<AdminReq>(trimmed) {
+            Ok(req) => handle(&core, req, Some(&ext_id)).await,
             Err(e) => AdminResp::err(String::new(), format!("invalid json: {e}")),
         };
         if write_resp(&mut wr, &resp).await.is_err() {
@@ -427,17 +474,15 @@ fn required_permission_for_op(op: &str) -> Option<&'static str> {
     }
 }
 
-async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
+async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> AdminResp {
     let id = req.id;
     let params = req.params;
-    let actor = req
-        .ext_id
-        .as_deref()
+    // On a host-bound per-extension channel (`bound_ext_id.is_some()`), ignore client `req.ext_id`.
+    let effective_ext_id = bound_ext_id.or(req.ext_id.as_deref());
+    let actor = effective_ext_id
         .map(|e| format!("ext:{e}"))
         .unwrap_or_else(|| "local".to_string());
-    // `admin.sock` is a host-admin channel (`uid == daemon`). `ext_id` is a declarative
-    // scope check only; hard extension isolation requires per-extension UDS in a later phase.
-    if let Some(ref ext_id) = req.ext_id {
+    if let Some(ext_id) = effective_ext_id {
         if !is_valid_ext_id(ext_id) {
             return AdminResp::err(id, "invalid ext_id: must match [a-z0-9_-]{1,64}");
         }
@@ -1026,6 +1071,149 @@ mod tests {
         drop(s);
         stop.cancel();
         srv.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ext_channel_binds_ext_id_and_enforces_permissions() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = AgentCfg {
+            creds: crate::join::NodeCreds {
+                server: "http://127.0.0.1:1".parse().unwrap(),
+                node_id: "test-node".into(),
+                node_token: "test-token".into(),
+                server_secret: "test-secret".into(),
+            },
+            recipe: crate::recipe::NodeRecipe::default(),
+            sock: td.path().join("podman.sock"),
+            monitor: crate::monitor::MonitorCfg::default(),
+            state_dir: td.path().to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::default(),
+            driver: crate::driver::DriverKind::Podman,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: None,
+            ext_trusted_keys: vec![],
+        };
+        let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
+        let limits = Arc::new(LimitStore::open(td.path().join("limits.json")));
+        let mut core = Arc::try_unwrap(NodeCore::assemble(
+            cfg,
+            lp,
+            limits,
+            Default::default(),
+            Default::default(),
+            Arc::new(NoopBoot),
+        ))
+        .ok()
+        .unwrap();
+        let mk_ext = |name: &str, perms: Vec<&str>| crate::ext_host::LoadedExtension {
+            name: name.into(),
+            features: vec![format!("ext:{name}")],
+            ro_mounts: vec![],
+            env: BTreeMap::new(),
+            binary_path: None,
+            sig_path: None,
+            pubkey: None,
+            limits: AppLimits::default(),
+            startup_timeout_ms: 2000,
+            runtime: None,
+            gpu: None,
+            permissions: perms.into_iter().map(String::from).collect(),
+            settings: vec![],
+        };
+        core.ext_mgr = Arc::new(crate::ext_mgr::test_manager(
+            td.path(),
+            vec![
+                mk_ext("ext-a", vec!["sandbox:read", "egress:read"]),
+                mk_ext("ext-b", vec!["admin", "sandbox:read", "egress:read"]),
+            ],
+        ));
+        let core = Arc::new(core);
+
+        // Give ext-b full permissions + enabled=true to prove ext-a cannot spoof ext-b.
+        core.ext_mgr
+            .set_permissions(
+                "ext-b",
+                vec!["admin".into(), "sandbox:read".into(), "egress:read".into()],
+            )
+            .await
+            .unwrap();
+        core.ext_mgr.set_enabled("ext-b", true).await.unwrap();
+
+        let (host_stream, mut client_stream) = UnixStream::pair().unwrap();
+        let srv = tokio::spawn(serve_ext_channel(
+            host_stream,
+            "ext-a".to_string(),
+            core.clone(),
+        ));
+
+        // 1. Spoofing ext-b on ext-a's channel -> denied as ext-a (fail-closed)
+        let r = rpc(
+            &mut client_stream,
+            json!({"id":"1","op":"node_info","ext_id":"ext-b"}),
+        )
+        .await;
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("ext-a"));
+
+        // 2. Omitting ext_id on ext-a's channel -> cannot bypass to "local"
+        let r = rpc(&mut client_stream, json!({"id":"2","op":"node_info"})).await;
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("ext-a"));
+
+        // 3. Grant sandbox:read to ext-a while enabled=false -> still denied fail-closed
+        core.ext_mgr
+            .set_permissions("ext-a", vec!["sandbox:read".into()])
+            .await
+            .unwrap();
+        let r = rpc(
+            &mut client_stream,
+            json!({"id":"3","op":"sandbox_stats","params":{"name":"nonexistent"},"ext_id":"ext-b"}),
+        )
+        .await;
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("disabled"));
+
+        // 4. Enable ext-a -> granted sandbox:read now succeeds (even with omitted or spoofed ext_id)
+        core.ext_mgr.set_enabled("ext-a", true).await.unwrap();
+        let r = rpc(
+            &mut client_stream,
+            json!({"id":"4","op":"sandbox_stats","params":{"name":"nonexistent"}}),
+        )
+        .await;
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["data"]["name"], "nonexistent");
+
+        let r = rpc(
+            &mut client_stream,
+            json!({"id":"5","op":"sandbox_stats","params":{"name":"nonexistent"},"ext_id":"ext-b"}),
+        )
+        .await;
+        assert_eq!(r["ok"], true);
+
+        // 5. Ungranted egress:read on ext-a -> denied even when spoofing ext-b (which has egress:read)
+        let r = rpc(
+            &mut client_stream,
+            json!({"id":"6","op":"egress_get","ext_id":"ext-b"}),
+        )
+        .await;
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("ext-a"));
+
+        // 6. Disabling ext-a immediately revokes access fail-closed
+        core.ext_mgr.set_enabled("ext-a", false).await.unwrap();
+        let r = rpc(
+            &mut client_stream,
+            json!({"id":"7","op":"sandbox_stats","params":{"name":"nonexistent"}}),
+        )
+        .await;
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("disabled"));
+
+        drop(client_stream);
+        srv.await.unwrap();
     }
 
     #[test]
