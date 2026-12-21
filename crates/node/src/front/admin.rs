@@ -241,6 +241,115 @@ fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing or invalid parameter: {key}"))
 }
 
+async fn podman_ps_containers() -> Vec<Value> {
+    let fut = tokio::process::Command::new("podman")
+        .args(["ps", "-a", "--format", "json"])
+        .output();
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(3), fut).await else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let id = obj
+                .get("Id")
+                .or_else(|| obj.get("ID"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = obj
+                .get("Names")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .or_else(|| obj.get("Name").and_then(|v| v.as_str()))
+                .map(|s| s.trim_start_matches('/').to_string())
+                .unwrap_or_else(|| id.clone());
+            if id.is_empty() && name.is_empty() {
+                return None;
+            }
+            let image = obj
+                .get("Image")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let state = obj
+                .get("State")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let status = obj
+                .get("Status")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&state)
+                .to_string();
+            Some(json!({
+                "id": if !name.is_empty() { name.clone() } else { id.clone() },
+                "container_id": id,
+                "name": name,
+                "image": image,
+                "status": status,
+                "state": state,
+                "source": "podman",
+            }))
+        })
+        .collect()
+}
+
+async fn podman_logs_fallback(sb_id: &str, tail: u32) -> Result<String, String> {
+    let tail_s = tail.to_string();
+    let fut = tokio::process::Command::new("podman")
+        .args(["logs", "--tail", &tail_s, sb_id])
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+        .await
+        .map_err(|_| "podman logs timed out".to_string())?
+        .map_err(|e| format!("podman logs failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("podman logs exited with {}", out.status)
+        } else {
+            err
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Ok(match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout}{stderr}"),
+        (false, true) => stdout.into_owned(),
+        (true, false) => stderr.into_owned(),
+        (true, true) => String::new(),
+    })
+}
+
+async fn podman_rm_fallback(sb_id: &str) -> Result<(), String> {
+    let fut = tokio::process::Command::new("podman")
+        .args(["rm", "-f", sb_id])
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+        .await
+        .map_err(|_| "podman rm timed out".to_string())?
+        .map_err(|e| format!("podman rm failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("podman rm exited with {}", out.status)
+        } else {
+            err
+        });
+    }
+    Ok(())
+}
+
 async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
     let id = req.id;
     let params = req.params;
@@ -251,7 +360,7 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
             "topology": format!("{:?}", core.cfg.topology),
             "state_dir": core.cfg.state_dir.display().to_string(),
             "ext_features": core.ext_features,
-            "extensions_count": core.ext_mgr.registry().extensions().len(),
+            "extensions_count": core.ext_mgr.list().await.len(),
         })),
         "doctor" => {
             let rejected: Vec<Value> = core
@@ -292,10 +401,39 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
         }
         "sandbox_list" => {
             let rt = core.active_runtime_for(Owner::Local);
-            rt.list()
-                .await
-                .map(|list| serde_json::to_value(list).unwrap_or(json!([])))
-                .map_err(|e| e.to_string())
+            let mut items: Vec<Value> = match rt.list().await {
+                Ok(list) => match serde_json::to_value(list) {
+                    Ok(Value::Array(arr)) => arr,
+                    _ => Vec::new(),
+                },
+                Err(e) => {
+                    tracing::debug!("admin sandbox_list core runtime err (falling back to podman): {e}");
+                    Vec::new()
+                }
+            };
+            let mut seen = std::collections::HashSet::new();
+            for item in &items {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    seen.insert(id.to_string());
+                }
+                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                    seen.insert(name.to_string());
+                }
+            }
+            for pc in podman_ps_containers().await {
+                let dup_id = pc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| seen.contains(s));
+                let dup_cid = pc
+                    .get("container_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| seen.contains(s));
+                if !dup_id && !dup_cid {
+                    items.push(pc);
+                }
+            }
+            Ok(Value::Array(items))
         }
         "sandbox_delete" => match req_str(&params, "id") {
             Ok(sb_id) => {
@@ -304,10 +442,12 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let rt = core.active_runtime_for(Owner::Local);
-                rt.remove(sb_id, purge_work)
-                    .await
-                    .map(|_| json!({ "deleted": sb_id }))
-                    .map_err(|e| e.to_string())
+                match rt.remove(sb_id, purge_work).await {
+                    Ok(_) => Ok(json!({ "deleted": sb_id })),
+                    Err(_) => podman_rm_fallback(sb_id)
+                        .await
+                        .map(|_| json!({ "deleted": sb_id })),
+                }
             }
             Err(e) => Err(e),
         },
@@ -319,13 +459,15 @@ async fn handle(core: &NodeCore, req: AdminReq) -> AdminResp {
                     .map(|n| n as u32)
                     .unwrap_or(100);
                 let rt = core.active_runtime_for(Owner::Local);
-                rt.logs(sb_id, tail)
-                    .await
-                    .map(|bytes| {
+                match rt.logs(sb_id, tail).await {
+                    Ok(bytes) => {
                         let text = String::from_utf8_lossy(&bytes).into_owned();
-                        json!({ "id": sb_id, "logs": text })
-                    })
-                    .map_err(|e| e.to_string())
+                        Ok(json!({ "id": sb_id, "logs": text }))
+                    }
+                    Err(_) => podman_logs_fallback(sb_id, tail)
+                        .await
+                        .map(|text| json!({ "id": sb_id, "logs": text })),
+                }
             }
             Err(e) => Err(e),
         },
