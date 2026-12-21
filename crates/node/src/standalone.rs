@@ -14,9 +14,8 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 pub(crate) const MAX_CPUS: f64 = 4.0;
 pub(crate) const MAX_MEM: u64 = 8 * GIB;
-pub(crate) const MIN_MEM: u64 = 64 * MIB;
 pub(crate) const MAX_DISK: u64 = 64 * GIB;
-pub(crate) const MIN_DISK: u64 = 256 * MIB;
+pub(crate) use ctcommon::{MIN_DISK, MIN_MEMORY as MIN_MEM};
 pub(crate) const MAX_PIDS: u32 = 4096;
 pub(crate) const MAX_NOFILE: u32 = 65536;
 

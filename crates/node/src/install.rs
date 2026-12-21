@@ -214,21 +214,9 @@ pub const UNIT_DIR: &str = "/etc/systemd/system";
 
 /// "50G" / "500M" / "1T" / plain bytes (binary multiples). Min 64 MiB (XFS needs room).
 pub fn parse_size(s: &str) -> Result<u64> {
-    let s = s.trim();
-    let (num, mul) = match s.chars().last() {
-        Some('K' | 'k') => (&s[..s.len() - 1], 1u64 << 10),
-        Some('M' | 'm') => (&s[..s.len() - 1], 1 << 20),
-        Some('G' | 'g') => (&s[..s.len() - 1], 1 << 30),
-        Some('T' | 't') => (&s[..s.len() - 1], 1 << 40),
-        _ => (s, 1),
-    };
-    let n: u64 = num
-        .parse()
-        .map_err(|_| anyhow!("bad size {s:?} (use e.g. 50G)"))?;
-    let b = n
-        .checked_mul(mul)
-        .ok_or_else(|| anyhow!("size too large"))?;
-    if b < 64 << 20 {
+    let b = ctcommon::limits::parse_binary_size(s)
+        .ok_or_else(|| anyhow!("bad size {s:?} (use e.g. 50G)"))?;
+    if b < ctcommon::MIN_MEMORY {
         bail!("size must be at least 64M");
     }
     Ok(b)
