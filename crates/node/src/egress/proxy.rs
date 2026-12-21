@@ -129,6 +129,12 @@ struct Shared {
 
 impl Shared {
     fn log(&self, key: &str, host: &str, port: u16, verdict: &str) {
+        let metrics = super::stats::global_metrics();
+        if verdict == "allow" {
+            metrics.record_allow();
+        } else if verdict.starts_with("deny:") {
+            metrics.record_block(key, host, port, verdict);
+        }
         let l = log_line(key, host, port, verdict);
         tracing::info!("{l}");
         if let Some(s) = &self.cfg.log_sink {

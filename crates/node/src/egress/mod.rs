@@ -3,3 +3,4 @@ pub mod allowlist;
 pub mod ipfilter;
 pub mod nft;
 pub mod proxy;
+pub mod stats;

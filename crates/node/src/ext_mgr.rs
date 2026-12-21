@@ -382,6 +382,30 @@ impl ExtensionManager {
         Err(format!("extension not found: {id}"))
     }
 
+    pub fn require_permission(&self, ext_id: &str, perm: &str) -> Result<(), String> {
+        if !is_valid_permission(perm) {
+            return Err(format!("invalid permission: {perm}"));
+        }
+        let ext = self.find_ext(ext_id)?;
+        if !ext.permissions.iter().any(|p| p == perm) {
+            return Err(format!(
+                "permission denied: extension {ext_id} does not declare {perm}"
+            ));
+        }
+        let state = self.load_state(ext_id)?;
+        if !state.enabled {
+            return Err(format!(
+                "permission denied: extension {ext_id} is disabled"
+            ));
+        }
+        if !state.granted_permissions.iter().any(|p| p == perm) {
+            return Err(format!(
+                "permission denied: extension {ext_id} lacks {perm}"
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn set_permissions(
         &self,
         id: &str,
@@ -616,5 +640,39 @@ mod tests {
         let ui_disabled = mgr.set_enabled("ctnode-ui", false).await.unwrap();
         assert!(!ui_disabled.enabled);
         assert_eq!(ui_disabled.status, "disabled");
+    }
+
+    #[tokio::test]
+    async fn require_permission_fail_closed() {
+        let td = tempfile::tempdir().unwrap();
+        let mgr = test_manager(td.path(), vec![sample_ext("demo")]);
+
+        // Unknown extension and invalid permission fail closed
+        assert!(mgr.require_permission("missing", "sandbox:read").is_err());
+        assert!(mgr.require_permission("demo", "bogus:perm").is_err());
+        // Not declared by extension
+        assert!(mgr.require_permission("demo", "admin").is_err());
+        // Declared but not yet granted -> denied
+        assert!(mgr.require_permission("demo", "sandbox:read").is_err());
+
+        // Grant sandbox:read while disabled -> still denied (enabled=false fails closed)
+        mgr.set_permissions("demo", vec!["sandbox:read".into()])
+            .await
+            .unwrap();
+        assert!(mgr.require_permission("demo", "sandbox:read").is_err());
+
+        // Enable extension -> granted sandbox:read allowed; ungranted egress:read still denied
+        mgr.set_enabled("demo", true).await.unwrap();
+        assert!(mgr.require_permission("demo", "sandbox:read").is_ok());
+        assert!(mgr.require_permission("demo", "egress:read").is_err());
+
+        // Disable extension while permission remains granted -> denied again
+        mgr.set_enabled("demo", false).await.unwrap();
+        assert!(mgr.require_permission("demo", "sandbox:read").is_err());
+
+        // Re-enable and revoke -> denied again
+        mgr.set_enabled("demo", true).await.unwrap();
+        mgr.set_permissions("demo", vec![]).await.unwrap();
+        assert!(mgr.require_permission("demo", "sandbox:read").is_err());
     }
 }
