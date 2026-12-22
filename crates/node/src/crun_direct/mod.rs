@@ -85,9 +85,51 @@ pub fn detect_pasta_bin() -> Option<PathBuf> {
     )
 }
 
-/// Diagnostic lines for `ctnode doctor` reporting `crun` and `pasta` availability.
+/// Detect portable `runsc` installed by `ext-runtime-gvisor` at
+/// `$XDG_DATA_HOME/ctnode/runtimes/gvisor/runsc` (or `$HOME/.local/share/...`).
+pub fn portable_runsc_bin() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        })?;
+    let bin = base.join("ctnode/runtimes/gvisor/runsc");
+    let meta = std::fs::metadata(&bin).ok()?;
+    if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+        Some(bin)
+    } else {
+        None
+    }
+}
+
+/// Detect `podman` binary via `PATH` or standard paths.
+pub fn detect_podman_bin() -> Option<PathBuf> {
+    find_binary(
+        "CTNODE_PODMAN_BIN",
+        &["/usr/bin/podman", "/usr/local/bin/podman"],
+        "podman",
+    )
+}
+
+/// Diagnostic lines for `ctnode doctor` reporting core (`crun`, `pasta`) and extension (`podman`, `gvisor` portable) runtimes.
 pub fn doctor_lines() -> Vec<String> {
-    format_doctor_lines(detect_crun_bin().as_deref(), detect_pasta_bin().as_deref())
+    let runsc = portable_runsc_bin().or_else(|| {
+        find_binary(
+            "CTNODE_RUNSC_BIN",
+            &["/usr/bin/runsc", "/usr/local/bin/runsc"],
+            "runsc",
+        )
+    });
+    format_runtime_doctor_lines(
+        detect_crun_bin().as_deref(),
+        detect_pasta_bin().as_deref(),
+        detect_podman_bin().as_deref(),
+        runsc.as_deref(),
+    )
 }
 
 pub fn format_doctor_lines(crun: Option<&Path>, pasta: Option<&Path>) -> Vec<String> {
@@ -100,6 +142,24 @@ pub fn format_doctor_lines(crun: Option<&Path>, pasta: Option<&Path>) -> Vec<Str
         None => "pasta: not found (crun-direct will use isolated no-net)".to_string(),
     };
     vec![crun_line, pasta_line]
+}
+
+pub fn format_runtime_doctor_lines(
+    crun: Option<&Path>,
+    pasta: Option<&Path>,
+    podman: Option<&Path>,
+    runsc: Option<&Path>,
+) -> Vec<String> {
+    let mut lines = format_doctor_lines(crun, pasta);
+    lines.push(match podman {
+        Some(p) => format!("runtime-ext podman: ok ({})", p.display()),
+        None => "runtime-ext podman: not found".to_string(),
+    });
+    lines.push(match runsc {
+        Some(p) => format!("runtime-ext gvisor (runsc): ok ({})", p.display()),
+        None => "runtime-ext gvisor (runsc): not installed (run exts/ext-runtime-gvisor/ctnode-runtime-gvisor install)".to_string(),
+    });
+    lines
 }
 
 /// Strict identifier validation: starts with ASCII alphanumeric (`[a-zA-Z0-9]`),
@@ -998,6 +1058,16 @@ mod tests {
         let missing = format_doctor_lines(None, None);
         assert!(missing[0].contains("crun: not found"));
         assert!(missing[1].contains("pasta: not found"));
+
+        let full = format_runtime_doctor_lines(
+            Some(Path::new("/usr/bin/crun")),
+            Some(Path::new("/usr/bin/pasta")),
+            Some(Path::new("/usr/bin/podman")),
+            Some(Path::new("/home/u/.local/share/ctnode/runtimes/gvisor/runsc")),
+        );
+        assert_eq!(full.len(), 4);
+        assert!(full[2].contains("runtime-ext podman: ok"));
+        assert!(full[3].contains("runtime-ext gvisor (runsc): ok"));
     }
 
     #[test]

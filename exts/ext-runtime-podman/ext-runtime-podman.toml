@@ -1,0 +1,11 @@
+# ctnode runtime extension: Podman backend
+id = "ext-runtime-podman"
+version = "0.1.0"
+api = 1
+description = "Optional Podman runtime extension for ctnode"
+
+[runtime]
+name = "podman-ext"
+binary = "ctnode-runtime-podman"
+kind = "oci"
+isolation = "container"

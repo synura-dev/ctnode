@@ -1739,5 +1739,8 @@ fn resolve_runsc_bin(
             return bin;
         }
     }
+    if let Some(portable) = crate::crun_direct::portable_runsc_bin() {
+        return portable;
+    }
     std::path::PathBuf::from("runsc")
 }

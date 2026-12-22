@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+UID_NUM="$(id -u)"
+DEFAULT_SOCK="${XDG_RUNTIME_DIR:-/run/user/${UID_NUM}}/podman/podman.sock"
+SOCK="${CTNODE_PODMAN_SOCK:-$DEFAULT_SOCK}"
+
+cmd_status() {
+  if command -v podman >/dev/null 2>&1; then
+    local bin ver sock_state
+    bin="$(command -v podman)"
+    ver="$(podman --version 2>/dev/null || echo unknown)"
+    if [ -S "$SOCK" ] || [ -S "/run/podman/podman.sock" ]; then
+      sock_state="socket ok"
+    else
+      sock_state="socket missing ($SOCK)"
+    fi
+    echo "podman-ext: ok ($bin) [$ver; $sock_state]"
+    exit 0
+  else
+    echo "podman-ext: not found"
+    exit 1
+  fi
+}
+
+cmd_doctor() {
+  cmd_status
+}
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  doctor) cmd_doctor ;;
+  *)
+    echo "Usage: ctnode-runtime-podman <status|doctor>" >&2
+    exit 2
+    ;;
+esac
