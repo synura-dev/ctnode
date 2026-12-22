@@ -1,0 +1,11 @@
+# ctnode runtime extension: portable gVisor (runsc)
+id = "ext-runtime-gvisor"
+version = "0.1.0"
+api = 1
+description = "Portable gVisor (runsc) runtime extension without sudo"
+
+[runtime]
+name = "gvisor-portable"
+binary = "ctnode-runtime-gvisor"
+kind = "oci"
+isolation = "gvisor"

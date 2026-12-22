@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+INSTALL_DIR="$DATA_HOME/ctnode/runtimes/gvisor"
+RUNSC_BIN="$INSTALL_DIR/runsc"
+ARCH="$(uname -m)"
+GVISOR_VERSION="${CTNODE_GVISOR_VERSION:-20250210.0}"
+BASE_URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/${ARCH}"
+
+cmd_install() {
+  mkdir -p "$INSTALL_DIR"
+  local tmp_dir
+  tmp_dir="$(mktemp -d "${INSTALL_DIR}/.tmp.XXXXXX")"
+  trap "rm -rf '${tmp_dir}'" EXIT
+
+  echo "Downloading runsc (${ARCH}) from ${BASE_URL}/runsc ..."
+  curl -fsSL "${BASE_URL}/runsc" -o "${tmp_dir}/runsc"
+  curl -fsSL "${BASE_URL}/runsc.sha512" -o "${tmp_dir}/runsc.sha512"
+
+  echo "Verifying SHA-512 checksum ..."
+  (cd "$tmp_dir" && sha512sum -c runsc.sha512)
+
+  chmod 755 "${tmp_dir}/runsc"
+  mv -f "${tmp_dir}/runsc" "$RUNSC_BIN"
+  rm -rf "$tmp_dir"
+  trap - EXIT
+  echo "Installed portable runsc at: $RUNSC_BIN"
+  "$RUNSC_BIN" --version
+}
+
+cmd_status() {
+  if [ -x "$RUNSC_BIN" ]; then
+    local ver
+    ver="$("$RUNSC_BIN" --version 2>/dev/null | head -n 1 || echo unknown)"
+    echo "gvisor-portable: ok ($RUNSC_BIN) [$ver]"
+    exit 0
+  elif command -v runsc >/dev/null 2>&1; then
+    local sys_bin
+    sys_bin="$(command -v runsc)"
+    echo "gvisor-portable: not installed (system runsc found at $sys_bin)"
+    exit 0
+  else
+    echo "gvisor-portable: not installed ($RUNSC_BIN)"
+    exit 1
+  fi
+}
+
+cmd_remove() {
+  if [ -f "$RUNSC_BIN" ]; then
+    rm -f "$RUNSC_BIN"
+    rmdir "$INSTALL_DIR" 2>/dev/null || true
+    echo "Removed $RUNSC_BIN"
+  else
+    echo "Not installed: $RUNSC_BIN"
+  fi
+}
+
+case "${1:-status}" in
+  install) cmd_install ;;
+  status)  cmd_status ;;
+  remove)  cmd_remove ;;
+  *)
+    echo "Usage: ctnode-runtime-gvisor <install|status|remove>" >&2
+    exit 2
+    ;;
+esac
