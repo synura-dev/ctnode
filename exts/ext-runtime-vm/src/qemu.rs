@@ -1,0 +1,226 @@
+use std::path::PathBuf;
+
+pub const DEFAULT_QEMU_BIN: &str = "qemu-system-x86_64";
+pub const SANDBOX_ARG: &str =
+    "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny";
+pub const MICROVM_MACHINE: &str =
+    "microvm,x-option-roms=off,pit=off,pic=off,isa-serial=off,rtc=off";
+pub const AGENT_PORT_NAME: &str = "org.ctnode.agent";
+pub const EGRESS_PORT_NAME: &str = "org.ctnode.egress";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkMode {
+    /// Default: completely isolated, no NIC attached.
+    None,
+    /// Isolated egress channel bridged over virtio-serial to ctnode's egress allowlist proxy.
+    /// Never opens host TCP ports or L2 bridges.
+    EgressProxy {
+        proxy_sock: PathBuf,
+        allowlist: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct MicrovmConfig {
+    pub qemu_bin: String,
+    pub vcpus: u32,
+    pub mem_mib: u64,
+    pub kernel: Option<PathBuf>,
+    pub kernel_append: String,
+    pub rootfs_overlay: PathBuf,
+    pub work_disk: Option<PathBuf>,
+    pub qmp_sock: PathBuf,
+    pub agent_sock: PathBuf,
+    pub vsock_cid: Option<u32>,
+    pub network: NetworkMode,
+    pub enable_balloon: bool,
+}
+
+/// Escape commas in QEMU option values (`,` -> `,,`).
+pub fn escape_qemu_opt_value(s: &str) -> String {
+    s.replace(',', ",,")
+}
+
+impl MicrovmConfig {
+    pub fn build_argv(&self) -> Vec<String> {
+        let mut args = vec![
+            "-enable-kvm".to_string(),
+            "-M".to_string(),
+            MICROVM_MACHINE.to_string(),
+            "-nodefaults".to_string(),
+            "-nographic".to_string(),
+            "-sandbox".to_string(),
+            SANDBOX_ARG.to_string(),
+            "-cpu".to_string(),
+            "host".to_string(),
+            "-smp".to_string(),
+            self.vcpus.max(1).to_string(),
+            "-m".to_string(),
+            format!("{}M", self.mem_mib.max(64)),
+        ];
+
+        if let Some(ref kernel) = self.kernel {
+            args.push("-kernel".to_string());
+            args.push(kernel.display().to_string());
+            if !self.kernel_append.is_empty() {
+                args.push("-append".to_string());
+                args.push(self.kernel_append.clone());
+            }
+        }
+
+        // Rootfs qcow2 overlay
+        args.push("-drive".to_string());
+        args.push(format!(
+            "id=rootfs,file={},format=qcow2,if=none",
+            escape_qemu_opt_value(&self.rootfs_overlay.display().to_string())
+        ));
+        args.push("-device".to_string());
+        args.push("virtio-blk-device,drive=rootfs".to_string());
+
+        // Optional persistent /work disk
+        if let Some(ref work) = self.work_disk {
+            args.push("-drive".to_string());
+            args.push(format!(
+                "id=work,file={},format=qcow2,if=none",
+                escape_qemu_opt_value(&work.display().to_string())
+            ));
+            args.push("-device".to_string());
+            args.push("virtio-blk-device,drive=work".to_string());
+        }
+
+        // QMP control socket (0600 inside 0700 sandbox dir)
+        args.push("-qmp".to_string());
+        args.push(format!(
+            "unix:{},server=on,wait=off",
+            escape_qemu_opt_value(&self.qmp_sock.display().to_string())
+        ));
+
+        // virtio-balloon with free-page-reporting
+        if self.enable_balloon {
+            args.push("-device".to_string());
+            args.push("virtio-balloon-device,free-page-reporting=on".to_string());
+        }
+
+        // virtio-rng for guest entropy
+        args.push("-device".to_string());
+        args.push("virtio-rng-device".to_string());
+
+        // virtio-serial bus + guest-agent channel
+        args.push("-device".to_string());
+        args.push("virtio-serial-device".to_string());
+        args.push("-chardev".to_string());
+        args.push(format!(
+            "socket,id=agent,path={},server=on,wait=off",
+            escape_qemu_opt_value(&self.agent_sock.display().to_string())
+        ));
+        args.push("-device".to_string());
+        args.push(format!(
+            "virtserialport,chardev=agent,name={AGENT_PORT_NAME}"
+        ));
+
+        // Optional virtio-vsock
+        if let Some(cid) = self.vsock_cid {
+            args.push("-device".to_string());
+            args.push(format!("vhost-vsock-device,guest-cid={cid}"));
+        }
+
+        // Network isolation: none by default; egress proxy via local Unix socket only
+        if let NetworkMode::EgressProxy { ref proxy_sock, .. } = self.network {
+            args.push("-chardev".to_string());
+            args.push(format!(
+                "socket,id=egress,path={},server=off",
+                escape_qemu_opt_value(&proxy_sock.display().to_string())
+            ));
+            args.push("-device".to_string());
+            args.push(format!(
+                "virtserialport,chardev=egress,name={EGRESS_PORT_NAME}"
+            ));
+        }
+
+        args
+    }
+}
+
+/// Set `PR_SET_PDEATHSIG` to SIGTERM so child processes do not outlive the driver.
+#[cfg(target_os = "linux")]
+pub fn set_pdeathsig_sigterm() -> std::io::Result<()> {
+    let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_pdeathsig_sigterm() -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cfg(network: NetworkMode) -> MicrovmConfig {
+        MicrovmConfig {
+            qemu_bin: DEFAULT_QEMU_BIN.into(),
+            vcpus: 2,
+            mem_mib: 512,
+            kernel: Some(PathBuf::from("/var/lib/ctnode/vmlinux")),
+            kernel_append: "console=hvc0 root=/dev/vda rw quiet".into(),
+            rootfs_overlay: PathBuf::from("/tmp/sb1/overlay.qcow2"),
+            work_disk: None,
+            qmp_sock: PathBuf::from("/tmp/sb1/qmp.sock"),
+            agent_sock: PathBuf::from("/tmp/sb1/agent.sock"),
+            vsock_cid: None,
+            network,
+            enable_balloon: true,
+        }
+    }
+
+    #[test]
+    fn microvm_argv_enforces_hardening_and_no_tcp() {
+        let argv = sample_cfg(NetworkMode::None).build_argv();
+        assert!(argv.contains(&"-enable-kvm".to_string()));
+        assert!(argv.contains(&"-nodefaults".to_string()));
+        assert!(argv.contains(&"-nographic".to_string()));
+        assert!(argv.contains(&"-sandbox".to_string()));
+        assert!(argv.contains(&SANDBOX_ARG.to_string()));
+        assert!(argv.contains(&MICROVM_MACHINE.to_string()));
+        assert!(argv.iter().any(|a| a.contains("virtio-balloon-device,free-page-reporting=on")));
+        assert!(argv.iter().any(|a| a.contains("org.ctnode.agent")));
+        // Must never attach a NIC or expose TCP/VNC ports
+        assert!(!argv.iter().any(|a| a.contains("virtio-net")));
+        assert!(!argv.iter().any(|a| a.contains("hostfwd")));
+        assert!(!argv.iter().any(|a| a.contains("-vnc")));
+        assert!(!argv.iter().any(|a| a.contains("tcp:")));
+    }
+
+    #[test]
+    fn microvm_argv_with_egress_proxy_uses_unix_virtserial_only() {
+        let argv = sample_cfg(NetworkMode::EgressProxy {
+            proxy_sock: PathBuf::from("/run/ctnode/egress.sock"),
+            allowlist: vec!["api.github.com".into()],
+        })
+        .build_argv();
+        assert!(argv.iter().any(|a| a.contains("org.ctnode.egress")));
+        assert!(argv.iter().any(|a| a.contains("/run/ctnode/egress.sock")));
+        assert!(!argv.iter().any(|a| a.contains("virtio-net")));
+        assert!(!argv.iter().any(|a| a.contains("tcp:")));
+    }
+
+    #[test]
+    fn microvm_argv_escapes_commas_in_paths() {
+        let mut cfg = sample_cfg(NetworkMode::EgressProxy {
+            proxy_sock: PathBuf::from("/tmp/a,b/egress.sock"),
+            allowlist: Vec::new(),
+        });
+        cfg.rootfs_overlay = PathBuf::from("/tmp/a,b/overlay.qcow2");
+        cfg.qmp_sock = PathBuf::from("/tmp/a,b/qmp.sock");
+        cfg.agent_sock = PathBuf::from("/tmp/a,b/agent.sock");
+        let argv = cfg.build_argv();
+        assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/overlay.qcow2")));
+        assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/qmp.sock")));
+        assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/agent.sock")));
+        assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/egress.sock")));
+    }
+}
