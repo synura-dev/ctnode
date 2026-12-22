@@ -33,6 +33,7 @@ pub mod runsc_direct;
 pub mod runtime_ext;
 pub mod secrets;
 pub mod serve;
+pub mod socket_driver;
 pub mod spec;
 pub(crate) mod standalone;
 pub use standalone::{compute_auto_limits, doctor_pids_warning, AutoLimits};

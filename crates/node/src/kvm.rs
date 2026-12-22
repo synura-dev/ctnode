@@ -170,6 +170,102 @@ pub fn ensure_kvm_ready(device: &Path, runtime_name: &str) -> Result<(), RtError
     )))
 }
 
+/// Optional host dependencies for VM profiles (`linux-gui`, `vm-iso`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmDepsProbe {
+    pub qemu_ok: bool,
+    pub dri_render_nodes: Vec<PathBuf>,
+    pub ovmf_code: Option<PathBuf>,
+    pub swtpm_ok: bool,
+}
+
+const OVMF_CANDIDATES: &[&str] = &[
+    "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "/usr/share/OVMF/OVMF_CODE.fd",
+    "/usr/share/ovmf/OVMF.fd",
+    "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+];
+
+fn find_bin_on_path(bin: &str, path_env: Option<&OsStr>) -> bool {
+    let Some(path_env) = path_env else {
+        return false;
+    };
+    std::env::split_paths(path_env).any(|d| is_executable_file(&d.join(bin)))
+}
+
+fn find_dri_render_nodes(dri_dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dri_dir) else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("renderD"))
+        })
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+pub fn probe_vm_deps(
+    path_env: Option<&OsStr>,
+    dri_dir: &Path,
+    ovmf_candidates: &[&str],
+) -> VmDepsProbe {
+    let qemu_ok = find_bin_on_path("qemu-system-x86_64", path_env);
+    let swtpm_ok = find_bin_on_path("swtpm", path_env);
+    let dri_render_nodes = find_dri_render_nodes(dri_dir);
+    let ovmf_code = ovmf_candidates
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file());
+    VmDepsProbe {
+        qemu_ok,
+        dri_render_nodes,
+        ovmf_code,
+        swtpm_ok,
+    }
+}
+
+pub fn probe_vm_deps_system() -> VmDepsProbe {
+    probe_vm_deps(
+        std::env::var_os("PATH").as_deref(),
+        Path::new("/dev/dri"),
+        OVMF_CANDIDATES,
+    )
+}
+
+impl VmDepsProbe {
+    /// Concise lines for `ctnode doctor` reporting optional VM profile dependencies.
+    pub fn doctor_lines(&self) -> Vec<String> {
+        let qemu = if self.qemu_ok { "ok" } else { "missing" };
+        let dri = if self.dri_render_nodes.is_empty() {
+            "none (linux-gui will use software fallback)".to_string()
+        } else {
+            self.dri_render_nodes
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let ovmf = match &self.ovmf_code {
+            Some(p) => p.display().to_string(),
+            None => "missing (optional, needed for vm-iso)".to_string(),
+        };
+        let swtpm = if self.swtpm_ok {
+            "ok"
+        } else {
+            "missing (optional, needed for vm-iso)"
+        };
+        vec![format!(
+            "vm-deps: qemu-system-x86_64={qemu}, dri=[{dri}], ovmf={ovmf}, swtpm={swtpm}"
+        )]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

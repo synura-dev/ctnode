@@ -327,7 +327,9 @@ impl NodeCore {
             crate::driver::DriverKind::Podman => {
                 Arc::new(crate::driver::PodmanDriver::new(self.runtime(owner)))
             }
-            crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::CrunDirect => {
+            crate::driver::DriverKind::RunscDirect
+            | crate::driver::DriverKind::CrunDirect
+            | crate::driver::DriverKind::External => {
                 self.active_runtime()
             }
         }

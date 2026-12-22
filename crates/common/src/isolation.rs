@@ -15,14 +15,13 @@ pub enum IsolationLevel {
 }
 
 /// Runtime kind. `oci` wraps Kata, crun-krun and runsc through an OCI runtime under podman.
-/// `driver` is reserved for a dedicated driver (v0.2): it deserializes, but the node
-/// rejects it with [`RUNTIME_KIND_UNSUPPORTED`].
+/// `driver` runs an external runtime daemon speaking JSON-RPC 2.0 NDJSON over a `0600` Unix socket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeKind {
     #[default]
     Oci,
-    /// Dedicated driver (Runtime over a socket), reserved for v0.2.
+    /// External driver daemon speaking JSON-RPC 2.0 NDJSON over a `0600` Unix domain socket.
     Driver,
 }
 

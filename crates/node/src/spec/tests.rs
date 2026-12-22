@@ -740,6 +740,8 @@ fn xrt(
         path: format!("/state/runtimes/{name}/abc123/{name}").into(),
         args: vec![],
         verified: l,
+        kind: ctcommon::isolation::RuntimeKind::Oci,
+        caps: ctcommon::isolation::RuntimeCaps::default(),
     }
 }
 

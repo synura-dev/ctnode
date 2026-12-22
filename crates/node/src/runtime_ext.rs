@@ -2,7 +2,8 @@
 //! Fail closed: bad sig/sha/args or a failed probe means the runtime is NOT registered (never downgraded).
 use crate::ext_host::verify_bytes_signature;
 use ctcommon::isolation::{
-    IsolationLevel, IsolationProbe, RuntimeDecl, RuntimeKind, RUNTIME_KIND_UNSUPPORTED,
+    IsolationLevel, IsolationProbe, RuntimeCaps, RuntimeDecl, RuntimeKind,
+    RUNTIME_KIND_UNSUPPORTED,
 };
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
@@ -16,6 +17,7 @@ pub const E_SHA: &str = "runtime_sha_mismatch";
 pub const E_ARGS: &str = "runtime_args_forbidden";
 pub const E_IO: &str = "runtime_io";
 pub const E_PROBE: &str = "runtime_probe_failed";
+pub const E_KVM: &str = "runtime_kvm_unavailable";
 
 /// Whitelist: the only arg form accepted is exactly `--platform=<value>` with these values.
 /// runsc uses Go `flag` (`-x`, `--x v`, `--x=v` all parse), so anything else, including split forms, is refused.
@@ -38,18 +40,36 @@ pub struct RegisteredRuntime {
     pub path: PathBuf,
     pub args: Vec<String>,
     pub verified: IsolationLevel,
+    pub kind: RuntimeKind,
+    pub caps: RuntimeCaps,
 }
 
-#[derive(Default)]
 pub struct RuntimeRegistry {
     runtimes: Vec<RegisteredRuntime>,
     /// (runtime name, error code) for doctor + audit; rejected runtimes are listed here only.
     rejected: Vec<(String, String)>,
     /// Source extension of each `rejected` entry (same index); a success clears only its own source's entries.
     rejected_src: Vec<String>,
+    /// KVM device path checked when `decl.caps.needs_kvm` is true (overridable in tests).
+    kvm_device: PathBuf,
+}
+
+impl Default for RuntimeRegistry {
+    fn default() -> Self {
+        Self {
+            runtimes: Vec::new(),
+            rejected: Vec::new(),
+            rejected_src: Vec::new(),
+            kvm_device: PathBuf::from(crate::kvm::DEFAULT_KVM_DEVICE),
+        }
+    }
 }
 
 impl RuntimeRegistry {
+    pub fn with_kvm_device(mut self, device: PathBuf) -> Self {
+        self.kvm_device = device;
+        self
+    }
     pub fn runtimes(&self) -> &[RegisteredRuntime] {
         &self.runtimes
     }
@@ -131,9 +151,6 @@ impl RuntimeRegistry {
         state_dir: &Path,
         probe: &dyn IsolationProbe,
     ) -> Result<RegisteredRuntime, String> {
-        if decl.kind != RuntimeKind::Oci {
-            return Err(E_KIND.into());
-        }
         decl.validate().map_err(|_| E_DECL.to_string())?;
         if !name_ok(&decl.name)
             || decl.name == crate::gvisor::RUNTIME_NAME
@@ -142,8 +159,22 @@ impl RuntimeRegistry {
         {
             return Err(E_DECL.into());
         }
-        if forbidden_arg(&decl.args).is_some() {
-            return Err(E_ARGS.into());
+        match decl.kind {
+            RuntimeKind::Oci => {
+                if forbidden_arg(&decl.args).is_some() {
+                    return Err(E_ARGS.into());
+                }
+            }
+            RuntimeKind::Driver => {
+                if !decl.args.is_empty() {
+                    return Err(E_ARGS.into());
+                }
+            }
+        }
+        if decl.caps.needs_kvm
+            && crate::kvm::ensure_kvm_ready(&self.kvm_device, &decl.name).is_err()
+        {
+            return Err(E_KVM.into());
         }
         let (_f, bytes) = crate::ext_host::open_and_read_binary(&ext_dir.join(&decl.binary))
             .map_err(|_| E_IO.to_string())?;
@@ -180,6 +211,8 @@ impl RuntimeRegistry {
                 path,
                 args: decl.args.clone(),
                 verified: l,
+                kind: decl.kind,
+                caps: decl.caps.clone(),
             }),
             _ => {
                 let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
@@ -381,15 +414,42 @@ pub async fn ensure_canary_image(
     }
 }
 
-/// The real probe: canary container via local podman with the digest-pinned image (`--pull=never`).
-pub fn real_probe(
-) -> crate::gvisor::level_probe::LevelProbe<crate::gvisor::level_probe::PodmanCanary> {
-    crate::gvisor::level_probe::LevelProbe {
-        canary: crate::gvisor::level_probe::PodmanCanary::new(
-            vec!["podman".into()],
-            crate::gvisor::probe::criteria::DEFAULT_IMAGE.into(),
-        ),
-        host: crate::gvisor::level_probe::HostFacts::read(),
+/// Real probe dispatching `RuntimeKind::Oci` to `PodmanCanary` and `RuntimeKind::Driver` to `DriverCanary`.
+pub struct RealProbe {
+    oci: crate::gvisor::level_probe::LevelProbe<crate::gvisor::level_probe::PodmanCanary>,
+    driver: crate::gvisor::level_probe::LevelProbe<crate::gvisor::level_probe::DriverCanary>,
+}
+
+#[async_trait::async_trait]
+impl IsolationProbe for RealProbe {
+    async fn probe(
+        &self,
+        decl: &RuntimeDecl,
+        bin: &Path,
+        args: &[String],
+    ) -> ctcommon::isolation::ProbeVerdict {
+        match decl.kind {
+            RuntimeKind::Oci => self.oci.probe(decl, bin, args).await,
+            RuntimeKind::Driver => self.driver.probe(decl, bin, args).await,
+        }
+    }
+}
+
+/// The real probe: canary container via local podman for OCI, or `DriverCanary` for external drivers.
+pub fn real_probe() -> RealProbe {
+    let host = crate::gvisor::level_probe::HostFacts::read();
+    RealProbe {
+        oci: crate::gvisor::level_probe::LevelProbe {
+            canary: crate::gvisor::level_probe::PodmanCanary::new(
+                vec!["podman".into()],
+                crate::gvisor::probe::criteria::DEFAULT_IMAGE.into(),
+            ),
+            host: host.clone(),
+        },
+        driver: crate::gvisor::level_probe::LevelProbe {
+            canary: crate::gvisor::level_probe::DriverCanary::default(),
+            host,
+        },
     }
 }
 
@@ -719,6 +779,8 @@ pub(crate) mod tests {
             path: st.path().join("runtimes/ct-fake/oldsha/rt"),
             args: vec![],
             verified: IsolationLevel::Gvisor,
+            kind: RuntimeKind::Oci,
+            caps: RuntimeCaps::default(),
         });
         reg.load(
             &decl,
@@ -992,44 +1054,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn forbidden_args_and_kind_not_registered() {
-        let tmp = std::env::temp_dir().join(format!("rt-ext-{}", rand::random::<u32>()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let mut reg = RuntimeRegistry::default();
-        let d = decl(&["--network=host"], IsolationLevel::Gvisor);
+    async fn forbidden_args_and_driver_kvm_checks() {
+        let (d, mut decl0) = signed_dir();
+        let st = tempfile::tempdir().unwrap();
+        let missing_kvm = st.path().join("no-kvm");
+        let fake_kvm = st.path().join("fake-kvm");
+        std::fs::write(&fake_kvm, b"").unwrap();
+
+        let mut reg = RuntimeRegistry::default().with_kvm_device(missing_kvm.clone());
+        let bad_oci = decl(&["--network=host"], IsolationLevel::Gvisor);
         assert_eq!(
             reg.load(
-                &d,
-                &tmp,
-                &tk("k"),
-                &tmp,
+                &bad_oci,
+                d.path(),
+                &tk(PK),
+                st.path(),
                 &P(Some(IsolationLevel::Gvisor), "")
             )
             .await
             .unwrap_err(),
             E_ARGS
         );
-        let mut d = decl(&[], IsolationLevel::Gvisor);
-        d.kind = RuntimeKind::Driver;
+
+        // Driver with non-empty args -> rejected with E_ARGS
+        decl0.kind = RuntimeKind::Driver;
+        decl0.isolation = IsolationLevel::Microvm;
+        decl0.args = vec!["--platform=kvm".into()];
         assert_eq!(
             reg.load(
-                &d,
-                &tmp,
-                &tk("k"),
-                &tmp,
-                &P(Some(IsolationLevel::Gvisor), "")
+                &decl0,
+                d.path(),
+                &tk(PK),
+                st.path(),
+                &P(Some(IsolationLevel::Microvm), "")
             )
             .await
             .unwrap_err(),
-            E_KIND
+            E_ARGS
         );
-        let d = decl(&[], IsolationLevel::None);
+
+        // Driver with needs_kvm=true and missing /dev/kvm -> rejected with E_KVM
+        decl0.args.clear();
+        decl0.caps.needs_kvm = true;
         assert_eq!(
             reg.load(
-                &d,
-                &tmp,
-                &tk("k"),
-                &tmp,
+                &decl0,
+                d.path(),
+                &tk(PK),
+                st.path(),
+                &P(Some(IsolationLevel::Microvm), "")
+            )
+            .await
+            .unwrap_err(),
+            E_KVM
+        );
+
+        // Driver with needs_kvm=true and accessible /dev/kvm -> accepted
+        let mut reg_ok = RuntimeRegistry::default().with_kvm_device(fake_kvm);
+        reg_ok
+            .load(
+                &decl0,
+                d.path(),
+                &tk(PK),
+                st.path(),
+                &P(Some(IsolationLevel::Microvm), ""),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg_ok.runtimes().len(), 1);
+        assert_eq!(reg_ok.runtimes()[0].kind, RuntimeKind::Driver);
+        assert!(reg_ok.runtimes()[0].caps.needs_kvm);
+        assert_eq!(reg_ok.runtimes()[0].verified, IsolationLevel::Microvm);
+        let _ = std::fs::set_permissions(
+            reg_ok.runtimes()[0].path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        );
+
+        let none_decl = decl(&[], IsolationLevel::None);
+        assert_eq!(
+            reg.load(
+                &none_decl,
+                d.path(),
+                &tk(PK),
+                st.path(),
                 &P(Some(IsolationLevel::Gvisor), "")
             )
             .await
@@ -1037,6 +1144,5 @@ pub(crate) mod tests {
             E_DECL
         );
         assert!(reg.runtimes().is_empty() && reg.best().is_none() && reg.rejected().len() == 3);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
