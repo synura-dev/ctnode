@@ -189,8 +189,43 @@ fn map_admin_result(res: Result<Value, AdminError>) -> Response {
     }
 }
 
-async fn index_handler() -> Html<&'static str> {
-    Html(INDEX_HTML)
+fn scan_gui_apps(state_dir: &FsPath) -> Vec<String> {
+    let mut apps = Vec::new();
+    let sandboxes_dir = state_dir.join("sandboxes");
+    if let Ok(entries) = std::fs::read_dir(&sandboxes_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str() else { continue };
+            if !is_valid_sandbox_id(id) {
+                continue;
+            }
+            let display_sock = entry.path().join("display.sock");
+            if let Ok(meta) = std::fs::symlink_metadata(&display_sock) {
+                if !meta.file_type().is_symlink() {
+                    apps.push(id.to_string());
+                }
+            }
+        }
+    }
+    apps.sort();
+    apps
+}
+
+async fn index_handler(State(state): State<Arc<AppState>>) -> Html<String> {
+    let apps = scan_gui_apps(&state.state_dir);
+    let gui_html = if apps.is_empty() {
+        r#"<span class="muted">Chưa có GUI app nào đang chạy.</span>"#.to_string()
+    } else {
+        apps.iter()
+            .map(|id| {
+                format!(
+                    r#"<a class="btn btn-primary" href="/app/{id}" style="text-decoration:none;">Mở {id}</a>"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Html(INDEX_HTML.replace("<!-- GUI_APPS_LIST -->", &gui_html))
 }
 
 async fn style_handler() -> impl IntoResponse {
@@ -1143,6 +1178,32 @@ mod tests {
 
         drop(tcp);
         mock_vnc.await.unwrap();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn index_lists_gui_apps_with_links() {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!("ctnode-ui-gui-list-{pid}-{nanos}"));
+        let sb_dir = state_dir.join("sandboxes/steam");
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        std::fs::write(sb_dir.join("display.sock"), b"").unwrap();
+
+        let admin_sock = temp_sock("gui-list-admin");
+        let addr = spawn_test_server_with_state(admin_sock, state_dir.clone(), "tok").await;
+
+        let resp = http_raw(
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "expected 200, got: {resp}");
+        assert!(resp.contains("/app/steam"), "expected /app/steam link in index");
+
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 }
