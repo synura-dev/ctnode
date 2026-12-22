@@ -15,11 +15,14 @@ use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static COMMIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const FUSE_MOUNT_TIMEOUT: Duration = Duration::from_secs(5);
 const FUSE_PID_FILE: &str = "fuse-overlayfs.pid";
@@ -123,9 +126,15 @@ impl RootfsMount {
     }
 
     /// Cleanly unmount `rootfs` and `ram` tmpfs (if any), and release all layer locks.
-    pub fn unmount(mut self) -> Result<()> {
-        self.unmounted = true;
-        unmount_and_cleanup(&self.bundle_dir)
+    /// If unmounting fails, returns `Err((self, err))` so `_layer_locks` remain held.
+    pub fn unmount(mut self) -> std::result::Result<(), (Self, anyhow::Error)> {
+        match unmount_and_cleanup(&self.bundle_dir) {
+            Ok(()) => {
+                self.unmounted = true;
+                Ok(())
+            }
+            Err(e) => Err((self, e)),
+        }
     }
 }
 
@@ -578,31 +587,43 @@ pub fn mount_rootfs(cfg: &RootfsMountCfg) -> Result<RootfsMount> {
 }
 
 fn unescape_mountinfo_path(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
             if let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4]) {
                 if let Ok(val) = u8::from_str_radix(oct, 8) {
-                    out.push(val as char);
+                    out.push(val);
                     i += 4;
                     continue;
                 }
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Check `/proc/self/mountinfo` to determine whether `target` is currently a mountpoint.
+/// Refuses to follow symlinks.
 fn is_mountpoint(target: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
     let Ok(canon) = fs::canonicalize(target) else {
         return false;
     };
-    let Ok(canon_str) = canon.to_str().ok_or(()) else {
+    let Some(canon_str) = canon.to_str() else {
         return false;
     };
     let Ok(content) = fs::read_to_string("/proc/self/mountinfo") else {
@@ -620,8 +641,35 @@ fn is_mountpoint(target: &Path) -> bool {
     false
 }
 
+fn try_fusermount(target: &Path) -> bool {
+    for tool in ["fusermount3", "fusermount"] {
+        if let Ok(status) = Command::new(tool)
+            .args(["-u", "-z"])
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            if status.success() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn try_umount_target(target: &Path) -> Result<()> {
-    if !target.exists() || !is_mountpoint(target) {
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        bail!(
+            "storage: refusing to unmount symlink target: {}",
+            target.display()
+        );
+    }
+    if !is_mountpoint(target) {
         return Ok(());
     }
     let c_target = path_to_cstring(target)?;
@@ -631,7 +679,7 @@ fn try_umount_target(target: &Path) -> Result<()> {
     }
     let err = io::Error::last_os_error();
     match err.raw_os_error() {
-        Some(libc::EINVAL) | Some(libc::ENOENT) => return Ok(()),
+        Some(libc::EINVAL) | Some(libc::ENOENT) => Ok(()),
         Some(libc::EBUSY) => {
             let rc2 = unsafe { libc::umount2(c_target.as_ptr(), libc::MNT_DETACH) };
             if rc2 == 0 {
@@ -641,47 +689,26 @@ fn try_umount_target(target: &Path) -> Result<()> {
             if matches!(err2.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOENT)) {
                 return Ok(());
             }
-            return Err(err2).with_context(|| {
+            if try_fusermount(target) {
+                return Ok(());
+            }
+            Err(err2).with_context(|| {
                 format!("umount2(MNT_DETACH) failed for {}", target.display())
-            });
+            })
         }
         Some(libc::EPERM) => {
-            // Rootless FUSE mounts may require fusermount3 / fusermount -u -z.
-            for tool in ["fusermount3", "fusermount"] {
-                if let Ok(status) = Command::new(tool)
-                    .args(["-u", "-z"])
-                    .arg(target)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                {
-                    if status.success() {
-                        return Ok(());
-                    }
-                }
+            if try_fusermount(target) {
+                return Ok(());
             }
-            return Err(err).with_context(|| format!("umount2 failed for {}", target.display()));
+            Err(err).with_context(|| format!("umount2 failed for {}", target.display()))
         }
-        _ => return Err(err).with_context(|| format!("umount2 failed for {}", target.display())),
+        _ => Err(err).with_context(|| format!("umount2 failed for {}", target.display())),
     }
 }
 
-/// Idempotently unmount `<bundle_dir>/rootfs` and `<bundle_dir>/ram` (with `MNT_DETACH` fallback
-/// if busy) and stop any tracked `fuse-overlayfs` helper process.
+/// Idempotently unmount `<bundle_dir>/rootfs` and `<bundle_dir>/ram` (with `MNT_DETACH` /
+/// `fusermount3 -uz` fallback). Never unmounts symlinks and never kills unvalidated PIDs.
 pub fn unmount_and_cleanup(bundle_dir: &Path) -> Result<()> {
-    let pid_file = bundle_dir.join(FUSE_PID_FILE);
-    if let Ok(raw) = fs::read_to_string(&pid_file) {
-        if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
-            if pid > 0 {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
-        }
-        let _ = fs::remove_file(&pid_file);
-    }
-
     let mut first_err: Option<anyhow::Error> = None;
     let rootfs = bundle_dir.join("rootfs");
     if let Err(e) = try_umount_target(&rootfs) {
@@ -693,6 +720,9 @@ pub fn unmount_and_cleanup(bundle_dir: &Path) -> Result<()> {
             first_err = Some(e);
         }
     }
+
+    let pid_file = bundle_dir.join(FUSE_PID_FILE);
+    let _ = fs::remove_file(&pid_file);
 
     if let Some(e) = first_err {
         return Err(e);
@@ -736,6 +766,51 @@ fn validate_relative_path(rel: &Path) -> Result<()> {
     Ok(())
 }
 
+fn remove_existing_dest(dst_path: &Path) -> Result<()> {
+    if let Ok(dst_meta) = fs::symlink_metadata(dst_path) {
+        if dst_meta.file_type().is_dir() {
+            fs::remove_dir_all(dst_path)
+                .with_context(|| format!("remove existing dir {}", dst_path.display()))?;
+        } else {
+            fs::remove_file(dst_path)
+                .with_context(|| format!("remove existing entry {}", dst_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_atomic(src_path: &Path, dst_path: &Path, mode: u32) -> Result<u64> {
+    let parent = dst_path
+        .parent()
+        .ok_or_else(|| anyhow!("storage: dst_path has no parent: {}", dst_path.display()))?;
+    let seq = COMMIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".ctnode-commit-{}-{seq}.tmp", std::process::id()));
+
+    let res = (|| -> Result<u64> {
+        let mut src = File::open(src_path)
+            .with_context(|| format!("open src file {}", src_path.display()))?;
+        let mut tmp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        let copied = io::copy(&mut src, &mut tmp)
+            .with_context(|| format!("copy {} -> {}", src_path.display(), tmp_path.display()))?;
+        drop(tmp);
+        let safe_mode = mode & 0o0777;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(safe_mode));
+        fs::rename(&tmp_path, dst_path).with_context(|| {
+            format!("rename {} -> {}", tmp_path.display(), dst_path.display())
+        })?;
+        Ok(copied)
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
 fn commit_dir_recursive(
     base_upper: &Path,
     cur_upper: &Path,
@@ -757,24 +832,16 @@ fn commit_dir_recursive(
             .with_context(|| format!("lstat {}", src_path.display()))?;
         let ftype = meta.file_type();
 
-        // If destination already exists as a symlink, remove it so we never follow it outside dest_root.
-        if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
-            if dst_meta.file_type().is_symlink() {
-                fs::remove_file(&dst_path)
-                    .with_context(|| format!("remove existing symlink {}", dst_path.display()))?;
-            }
-        }
-
-        if ftype.is_symlink() {
+        if ftype.is_char_device()
+            && libc::major(meta.rdev()) == 0
+            && libc::minor(meta.rdev()) == 0
+        {
+            // OverlayFS whiteout (char device 0/0): delete corresponding entry in dest_dir.
+            remove_existing_dest(&dst_path)?;
+        } else if ftype.is_symlink() {
             let link_target = fs::read_link(&src_path)
                 .with_context(|| format!("read_link {}", src_path.display()))?;
-            if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
-                if dst_meta.is_dir() {
-                    fs::remove_dir_all(&dst_path)?;
-                } else {
-                    fs::remove_file(&dst_path)?;
-                }
-            }
+            remove_existing_dest(&dst_path)?;
             std::os::unix::fs::symlink(&link_target, &dst_path).with_context(|| {
                 format!(
                     "create symlink {} -> {}",
@@ -785,32 +852,31 @@ fn commit_dir_recursive(
             stats.symlinks_created += 1;
         } else if ftype.is_dir() {
             if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
-                if !dst_meta.is_dir() {
+                if dst_meta.file_type().is_symlink() || !dst_meta.is_dir() {
                     fs::remove_file(&dst_path)?;
+                } else {
+                    // Ensure existing directory is writable while committing children.
+                    let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o700));
                 }
             }
             fs::create_dir_all(&dst_path)
                 .with_context(|| format!("create dir {}", dst_path.display()))?;
-            let mode = meta.permissions().mode() & 0o7777;
-            let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode));
             stats.dirs_created += 1;
             commit_dir_recursive(base_upper, &src_path, dest_root, stats)?;
+            let safe_mode = meta.permissions().mode() & 0o0777;
+            let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(safe_mode));
         } else if ftype.is_file() {
             if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
                 if dst_meta.is_dir() {
                     fs::remove_dir_all(&dst_path)?;
                 }
             }
-            let copied = fs::copy(&src_path, &dst_path).with_context(|| {
-                format!("copy {} -> {}", src_path.display(), dst_path.display())
-            })?;
-            let mode = meta.permissions().mode() & 0o7777;
-            let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode));
+            let copied = copy_file_atomic(&src_path, &dst_path, meta.permissions().mode())?;
             stats.files_copied += 1;
             stats.bytes_copied += copied;
         }
-        // Special files (char devices such as overlayfs whiteouts 0/0, FIFOs, sockets) are skipped
-        // in plain userspace copy since creating device nodes requires CAP_MKNOD.
+        // Other special files (non-whiteout devices, FIFOs, sockets) are skipped without
+        // disturbing existing entries at dst_path.
     }
     Ok(())
 }
@@ -976,5 +1042,77 @@ mod tests {
 
         unmount_and_cleanup(&bundle).expect("idempotent cleanup 1");
         unmount_and_cleanup(&bundle).expect("idempotent cleanup 2");
+    }
+
+    #[test]
+    fn unmount_and_cleanup_refuses_symlink_targets() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bundle = tmp.path().join("bundle-sym");
+        fs::create_dir_all(&bundle).unwrap();
+        std::os::unix::fs::symlink("/", bundle.join("rootfs")).unwrap();
+        assert!(!is_mountpoint(&bundle.join("rootfs")));
+        assert!(unmount_and_cleanup(&bundle).is_err());
+
+        let bundle2 = tmp.path().join("bundle-sym-ram");
+        fs::create_dir_all(bundle2.join("rootfs")).unwrap();
+        std::os::unix::fs::symlink("/", bundle2.join("ram")).unwrap();
+        assert!(!is_mountpoint(&bundle2.join("ram")));
+        assert!(unmount_and_cleanup(&bundle2).is_err());
+    }
+
+    #[test]
+    fn unescape_mountinfo_path_preserves_utf8_and_rejects_non_octal() {
+        // Space (\040) and UTF-8 multi-byte "việt" preserved intact.
+        assert_eq!(
+            unescape_mountinfo_path("/mnt/thư\\040mục/việt"),
+            "/mnt/thư mục/việt"
+        );
+        // Non-octal escape like \+07 or \089 must not be decoded.
+        assert_eq!(
+            unescape_mountinfo_path("/mnt/a\\+07b\\089c"),
+            "/mnt/a\\+07b\\089c"
+        );
+    }
+
+    #[test]
+    fn commit_upper_to_dir_handles_readonly_dir_strips_setuid_and_preserves_hardlink() {
+        let tmp = TempDir::new().expect("tempdir");
+        let upper = tmp.path().join("upper");
+        let dest = tmp.path().join("dest");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(upper.join("ro_dir")).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // File inside a 0o555 read-only directory with setuid bit (0o4755).
+        let src_file = upper.join("ro_dir/tool");
+        fs::write(&src_file, b"new-content").unwrap();
+        fs::set_permissions(&src_file, fs::Permissions::from_mode(0o4755)).unwrap();
+        fs::set_permissions(upper.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Pre-existing hardlink in dest pointing to outside/anchor; atomic rename must NOT
+        // overwrite outside/anchor.
+        let anchor = outside.join("anchor");
+        fs::write(&anchor, b"original-anchor").unwrap();
+        fs::create_dir_all(dest.join("ro_dir")).unwrap();
+        fs::hard_link(&anchor, dest.join("ro_dir/tool")).unwrap();
+
+        let stats = commit_upper_to_dir(&upper, &dest).expect("commit ro_dir");
+        assert_eq!(stats.files_copied, 1);
+        assert_eq!(stats.dirs_created, 1);
+
+        // Restore write bit on upper/ro_dir so TempDir cleanup succeeds cleanly.
+        let _ = fs::set_permissions(upper.join("ro_dir"), fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(dest.join("ro_dir"), fs::Permissions::from_mode(0o755));
+
+        assert_eq!(fs::read_to_string(dest.join("ro_dir/tool")).unwrap(), "new-content");
+        assert_eq!(fs::read_to_string(&anchor).unwrap(), "original-anchor");
+
+        let dst_mode = fs::symlink_metadata(dest.join("ro_dir/tool"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(dst_mode, 0o0755, "setuid bit must be stripped");
     }
 }
