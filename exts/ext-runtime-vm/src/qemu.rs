@@ -7,6 +7,39 @@ pub const MICROVM_MACHINE: &str =
     "microvm,x-option-roms=off,pit=off,pic=off,isa-serial=off,rtc=off";
 pub const AGENT_PORT_NAME: &str = "org.ctnode.agent";
 pub const EGRESS_PORT_NAME: &str = "org.ctnode.egress";
+pub const DISPLAY_PORT_NAME: &str = "org.ctnode.display";
+pub const Q35_MACHINE: &str = "q35";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmProfile {
+    /// Phase 1: headless microvm.
+    LinuxMicrovm,
+    /// Phase 2: q35 GUI VM with virtio-gpu (GL or software fallback) and RFB over virtserialport.
+    LinuxGui {
+        /// Host DRI render node (e.g. `/dev/dri/renderD128`) for `virtio-gpu-gl-pci`.
+        /// `None` uses software `virtio-gpu-pci` + `-display none`.
+        dri_rendernode: Option<PathBuf>,
+        /// Host Unix socket (`0600`) tunneled to guest RFB/VNC via `org.ctnode.display`.
+        display_sock: PathBuf,
+    },
+}
+
+/// Detect the first available `/dev/dri/renderD*` node on the host.
+pub fn detect_dri_rendernode() -> Option<PathBuf> {
+    let entries = std::fs::read_dir("/dev/dri").ok()?;
+    let mut nodes: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("renderD"))
+                .unwrap_or(false)
+        })
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetworkMode {
@@ -34,6 +67,7 @@ pub struct MicrovmConfig {
     pub vsock_cid: Option<u32>,
     pub network: NetworkMode,
     pub enable_balloon: bool,
+    pub profile: VmProfile,
 }
 
 /// Escape commas in QEMU option values (`,` -> `,,`).
@@ -43,12 +77,57 @@ pub fn escape_qemu_opt_value(s: &str) -> String {
 
 impl MicrovmConfig {
     pub fn build_argv(&self) -> Vec<String> {
+        let is_gui = matches!(self.profile, VmProfile::LinuxGui { .. });
+        let (machine, blk_dev, balloon_dev, rng_dev, serial_dev, vsock_dev) = if is_gui {
+            (
+                Q35_MACHINE,
+                "virtio-blk-pci",
+                "virtio-balloon-pci",
+                "virtio-rng-pci",
+                "virtio-serial-pci",
+                "vhost-vsock-pci",
+            )
+        } else {
+            (
+                MICROVM_MACHINE,
+                "virtio-blk-device",
+                "virtio-balloon-device",
+                "virtio-rng-device",
+                "virtio-serial-device",
+                "vhost-vsock-device",
+            )
+        };
+
         let mut args = vec![
             "-enable-kvm".to_string(),
             "-M".to_string(),
-            MICROVM_MACHINE.to_string(),
+            machine.to_string(),
             "-nodefaults".to_string(),
-            "-nographic".to_string(),
+        ];
+
+        match &self.profile {
+            VmProfile::LinuxMicrovm => {
+                args.push("-nographic".to_string());
+            }
+            VmProfile::LinuxGui { dri_rendernode, .. } => {
+                if let Some(node) = dri_rendernode {
+                    args.push("-device".to_string());
+                    args.push("virtio-gpu-gl-pci".to_string());
+                    args.push("-display".to_string());
+                    args.push(format!(
+                        "egl-headless,rendernode={}",
+                        escape_qemu_opt_value(&node.display().to_string())
+                    ));
+                } else {
+                    args.push("-device".to_string());
+                    args.push("virtio-gpu-pci".to_string());
+                    args.push("-display".to_string());
+                    args.push("none".to_string());
+                }
+            }
+        }
+
+        args.extend([
             "-sandbox".to_string(),
             SANDBOX_ARG.to_string(),
             "-cpu".to_string(),
@@ -57,7 +136,7 @@ impl MicrovmConfig {
             self.vcpus.max(1).to_string(),
             "-m".to_string(),
             format!("{}M", self.mem_mib.max(64)),
-        ];
+        ]);
 
         if let Some(ref kernel) = self.kernel {
             args.push("-kernel".to_string());
@@ -75,7 +154,7 @@ impl MicrovmConfig {
             escape_qemu_opt_value(&self.rootfs_overlay.display().to_string())
         ));
         args.push("-device".to_string());
-        args.push("virtio-blk-device,drive=rootfs".to_string());
+        args.push(format!("{blk_dev},drive=rootfs"));
 
         // Optional persistent /work disk
         if let Some(ref work) = self.work_disk {
@@ -85,7 +164,7 @@ impl MicrovmConfig {
                 escape_qemu_opt_value(&work.display().to_string())
             ));
             args.push("-device".to_string());
-            args.push("virtio-blk-device,drive=work".to_string());
+            args.push(format!("{blk_dev},drive=work"));
         }
 
         // QMP control socket (0600 inside 0700 sandbox dir)
@@ -98,16 +177,16 @@ impl MicrovmConfig {
         // virtio-balloon with free-page-reporting
         if self.enable_balloon {
             args.push("-device".to_string());
-            args.push("virtio-balloon-device,free-page-reporting=on".to_string());
+            args.push(format!("{balloon_dev},free-page-reporting=on"));
         }
 
         // virtio-rng for guest entropy
         args.push("-device".to_string());
-        args.push("virtio-rng-device".to_string());
+        args.push(rng_dev.to_string());
 
         // virtio-serial bus + guest-agent channel
         args.push("-device".to_string());
-        args.push("virtio-serial-device".to_string());
+        args.push(serial_dev.to_string());
         args.push("-chardev".to_string());
         args.push(format!(
             "socket,id=agent,path={},server=on,wait=off",
@@ -118,10 +197,23 @@ impl MicrovmConfig {
             "virtserialport,chardev=agent,name={AGENT_PORT_NAME}"
         ));
 
+        // GUI display RFB/VNC tunnel over virtserialport (Unix socket 0600, never TCP)
+        if let VmProfile::LinuxGui { ref display_sock, .. } = self.profile {
+            args.push("-chardev".to_string());
+            args.push(format!(
+                "socket,id=display,path={},server=on,wait=off",
+                escape_qemu_opt_value(&display_sock.display().to_string())
+            ));
+            args.push("-device".to_string());
+            args.push(format!(
+                "virtserialport,chardev=display,name={DISPLAY_PORT_NAME}"
+            ));
+        }
+
         // Optional virtio-vsock
         if let Some(cid) = self.vsock_cid {
             args.push("-device".to_string());
-            args.push(format!("vhost-vsock-device,guest-cid={cid}"));
+            args.push(format!("{vsock_dev},guest-cid={cid}"));
         }
 
         // Network isolation: none by default; egress proxy via local Unix socket only
@@ -174,6 +266,7 @@ mod tests {
             vsock_cid: None,
             network,
             enable_balloon: true,
+            profile: VmProfile::LinuxMicrovm,
         }
     }
 
@@ -222,5 +315,44 @@ mod tests {
         assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/qmp.sock")));
         assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/agent.sock")));
         assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/egress.sock")));
+    }
+
+    #[test]
+    fn linux_gui_argv_with_gl_uses_virtio_gpu_gl_and_display_sock() {
+        let mut cfg = sample_cfg(NetworkMode::None);
+        cfg.profile = VmProfile::LinuxGui {
+            dri_rendernode: Some(PathBuf::from("/dev/dri/renderD128")),
+            display_sock: PathBuf::from("/tmp/sb1/display.sock"),
+        };
+        let argv = cfg.build_argv();
+        assert!(argv.contains(&"-nodefaults".to_string()));
+        assert!(argv.contains(&"-sandbox".to_string()));
+        assert!(argv.contains(&SANDBOX_ARG.to_string()));
+        assert!(argv.contains(&Q35_MACHINE.to_string()));
+        assert!(argv.contains(&"virtio-gpu-gl-pci".to_string()));
+        assert!(argv.iter().any(|a| a == "egl-headless,rendernode=/dev/dri/renderD128"));
+        assert!(argv.iter().any(|a| a.contains("id=display,path=/tmp/sb1/display.sock")));
+        assert!(argv.iter().any(|a| a.contains("org.ctnode.display")));
+        assert!(!argv.iter().any(|a| a.contains("-vnc")));
+        assert!(!argv.iter().any(|a| a.contains("tcp:")));
+        assert!(!argv.iter().any(|a| a.contains("virtio-net")));
+    }
+
+    #[test]
+    fn linux_gui_argv_software_fallback_uses_virtio_gpu_pci_and_no_tcp() {
+        let mut cfg = sample_cfg(NetworkMode::None);
+        cfg.profile = VmProfile::LinuxGui {
+            dri_rendernode: None,
+            display_sock: PathBuf::from("/tmp/sb1/display.sock"),
+        };
+        let argv = cfg.build_argv();
+        assert!(argv.contains(&"-nodefaults".to_string()));
+        assert!(argv.contains(&SANDBOX_ARG.to_string()));
+        assert!(argv.contains(&"virtio-gpu-pci".to_string()));
+        assert!(!argv.contains(&"virtio-gpu-gl-pci".to_string()));
+        assert!(argv.windows(2).any(|w| w[0] == "-display" && w[1] == "none"));
+        assert!(argv.iter().any(|a| a.contains("org.ctnode.display")));
+        assert!(!argv.iter().any(|a| a.contains("-vnc")));
+        assert!(!argv.iter().any(|a| a.contains("tcp:")));
     }
 }

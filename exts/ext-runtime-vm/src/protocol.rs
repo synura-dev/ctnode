@@ -293,6 +293,12 @@ pub struct ResourceUpdate {
     pub memory_bytes: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DisplayEndpointOut {
+    pub transport: String,
+    pub path: String,
+}
+
 /// Minimal subset of ctnode SandboxSpec needed by the VM driver.
 /// Unknown fields are ignored so forward-compatible specs deserialize cleanly.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -309,10 +315,14 @@ pub struct SandboxSpec {
     pub pids: Option<u32>,
     #[serde(default)]
     pub egress_proxy_sock: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "egress_allow")]
     pub egress_allowlist: Vec<String>,
     #[serde(default)]
     pub kernel: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub gui_gl: Option<bool>,
 }
 
 #[cfg(test)]

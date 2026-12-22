@@ -150,6 +150,10 @@ impl AdminClient {
         self.call("sandbox_logs", params).await
     }
 
+    pub async fn sandbox_display_endpoint(&self, id: &str) -> Result<Value, AdminError> {
+        self.call("sandbox_display_endpoint", json!({ "id": id })).await
+    }
+
     pub async fn ext_list(&self) -> Result<Value, AdminError> {
         self.call("ext_list", json!({})).await
     }

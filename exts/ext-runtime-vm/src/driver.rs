@@ -1,11 +1,14 @@
 use crate::cgroup::{CgroupHandle, CgroupLimits};
 use crate::guest_proto::{decode_frame, encode_frame, GuestEnvelope, GuestReq, GuestResp};
 use crate::protocol::{
-    read_bounded_line, DriverError, ExecOut, ExecReq, HealthOut, HelloOut, NodeCapacity,
-    ProbeCanaryOut, ProbeCanaryReq, ReadLineStatus, ResourceUpdate, SandboxInfo, SandboxSpec,
-    SandboxState, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    read_bounded_line, DisplayEndpointOut, DriverError, ExecOut, ExecReq, HealthOut, HelloOut,
+    NodeCapacity, ProbeCanaryOut, ProbeCanaryReq, ReadLineStatus, ResourceUpdate, SandboxInfo,
+    SandboxSpec, SandboxState, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
-use crate::qemu::{set_pdeathsig_sigterm, MicrovmConfig, NetworkMode, DEFAULT_QEMU_BIN};
+use crate::qemu::{
+    detect_dri_rendernode, set_pdeathsig_sigterm, MicrovmConfig, NetworkMode, VmProfile,
+    DEFAULT_QEMU_BIN,
+};
 use crate::qmp::QmpClient;
 use crate::storage::{cleanup_sandbox_dir, create_overlay, dir_disk_used};
 use std::collections::HashMap;
@@ -35,6 +38,7 @@ struct SandboxRecord {
     dir: PathBuf,
     qmp_sock: PathBuf,
     agent_sock: PathBuf,
+    display_sock: Option<PathBuf>,
     log_path: PathBuf,
     limits: CgroupLimits,
     cfg: MicrovmConfig,
@@ -68,7 +72,12 @@ impl VmDriver {
             protocol_version: PROTOCOL_VERSION.to_string(),
             name: "vm".to_string(),
             runtime_kind: "vm".to_string(),
-            features: vec!["pause".into(), "update".into(), "snapshot".into()],
+            features: vec![
+                "pause".into(),
+                "update".into(),
+                "snapshot".into(),
+                "gui_vsock".into(),
+            ],
             pid: std::process::id(),
         }
     }
@@ -148,6 +157,31 @@ impl VmDriver {
         let agent_sock = sb_dir.join("agent.sock");
         let log_path = sb_dir.join("console.log");
 
+        let is_gui = spec.profile.as_deref() == Some("linux-gui")
+            || spec.image.starts_with("vm-gui://");
+        let (profile, display_sock) = if is_gui {
+            let ds = sb_dir.join("display.sock");
+            let gl_enabled = spec.gui_gl.unwrap_or_else(|| {
+                std::env::var("CTNODE_VM_GUI_GL")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true)
+            });
+            let dri_rendernode = if gl_enabled {
+                detect_dri_rendernode()
+            } else {
+                None
+            };
+            (
+                VmProfile::LinuxGui {
+                    dri_rendernode,
+                    display_sock: ds.clone(),
+                },
+                Some(ds),
+            )
+        } else {
+            (VmProfile::LinuxMicrovm, None)
+        };
+
         let cfg = MicrovmConfig {
             qemu_bin: self.qemu_bin.clone(),
             vcpus: cpus.ceil() as u32,
@@ -161,6 +195,7 @@ impl VmDriver {
             vsock_cid: None,
             network,
             enable_balloon: true,
+            profile,
         };
 
         let limits = CgroupLimits {
@@ -178,6 +213,7 @@ impl VmDriver {
             dir: sb_dir,
             qmp_sock,
             agent_sock,
+            display_sock,
             log_path,
             limits,
             cfg,
@@ -191,7 +227,7 @@ impl VmDriver {
     }
 
     pub async fn start(&self, id: &str) -> Result<(), DriverError> {
-        let (qmp_sock, agent_sock) = {
+        let (qmp_sock, agent_sock, display_sock) = {
             let mut map = self.sandboxes.lock().await;
             let rec = map
                 .get_mut(id)
@@ -245,22 +281,46 @@ impl VmDriver {
 
             rec.child = Some(child);
             rec.state = "running".into();
-            (rec.qmp_sock.clone(), rec.agent_sock.clone())
+            (
+                rec.qmp_sock.clone(),
+                rec.agent_sock.clone(),
+                rec.display_sock.clone(),
+            )
         };
 
-        // Wait briefly for QEMU to create qmp.sock & agent.sock and enforce 0600 permissions
+        // Wait briefly for QEMU to create sockets and enforce 0600 permissions
         for _ in 0..25 {
-            if qmp_sock.exists() && agent_sock.exists() {
+            let disp_ready = display_sock.as_ref().map(|p| p.exists()).unwrap_or(true);
+            if qmp_sock.exists() && agent_sock.exists() && disp_ready {
                 break;
             }
             sleep(Duration::from_millis(20)).await;
         }
-        for sock in [&qmp_sock, &agent_sock] {
+        for sock in [Some(&qmp_sock), Some(&agent_sock), display_sock.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             if sock.exists() {
                 let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600));
             }
         }
         Ok(())
+    }
+
+    pub async fn display_endpoint(&self, id: &str) -> Result<DisplayEndpointOut, DriverError> {
+        let map = self.sandboxes.lock().await;
+        let rec = map
+            .get(id)
+            .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
+        match &rec.display_sock {
+            Some(path) => Ok(DisplayEndpointOut {
+                transport: "unix".into(),
+                path: path.display().to_string(),
+            }),
+            None => Err(DriverError::Rejected(format!(
+                "sandbox {id} is not configured with linux-gui profile"
+            ))),
+        }
     }
 
     pub async fn stop(&self, id: &str, timeout_secs: u64) -> Result<(), DriverError> {
@@ -568,6 +628,8 @@ impl VmDriver {
                 egress_proxy_sock: None,
                 egress_allowlist: Vec::new(),
                 kernel: Some(kernel),
+                profile: None,
+                gui_gl: None,
             })
             .await?;
 
@@ -635,6 +697,7 @@ fn read_tail_capped(path: &Path, max_bytes: u64) -> Vec<u8> {
 fn resolve_base_image(image: &str) -> Option<PathBuf> {
     let stripped = image
         .strip_prefix("vm-micro://")
+        .or_else(|| image.strip_prefix("vm-gui://"))
         .or_else(|| image.strip_prefix("file://"))
         .unwrap_or(image);
     let p = PathBuf::from(stripped);
@@ -715,6 +778,8 @@ mod tests {
                 egress_proxy_sock: None,
                 egress_allowlist: Vec::new(),
                 kernel: None,
+                profile: None,
+                gui_gl: None,
             })
             .await
             .unwrap();

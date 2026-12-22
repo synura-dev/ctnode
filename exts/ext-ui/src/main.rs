@@ -1,6 +1,7 @@
 mod admin_client;
 
 use admin_client::{AdminClient, AdminError};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, COOKIE, LOCATION, SET_COOKIE};
 use axum::http::{HeaderValue, StatusCode};
@@ -12,8 +13,17 @@ use clap::Parser;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::Semaphore;
+
+const MAX_WS_CONNS: usize = 16;
+const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
@@ -29,6 +39,10 @@ struct Args {
     #[arg(long, env = "CTNODE_ADMIN_SOCK")]
     admin_sock: Option<PathBuf>,
 
+    /// Path to ctnode state directory (used to validate display.sock paths)
+    #[arg(long, env = "CTNODE_STATE_DIR")]
+    state_dir: Option<PathBuf>,
+
     /// Auth token (auto-generated if empty)
     #[arg(long, env = "CTNODE_UI_TOKEN")]
     token: Option<String>,
@@ -37,12 +51,18 @@ struct Args {
 #[derive(Clone)]
 struct AppState {
     admin: AdminClient,
+    state_dir: PathBuf,
     token: String,
+    ws_permits: Arc<Semaphore>,
+}
+
+fn default_state_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".local/state/ctnode")
 }
 
 fn default_admin_sock() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".local/state/ctnode/admin/ctnode-admin.sock")
+    default_state_dir().join("admin/ctnode-admin.sock")
 }
 
 fn generate_token() -> String {
@@ -122,8 +142,9 @@ async fn auth_middleware(
             if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
                 resp.headers_mut().insert(SET_COOKIE, hv);
             }
-            resp.headers_mut()
-                .insert(LOCATION, HeaderValue::from_static("/"));
+            let target = HeaderValue::from_str(req.uri().path())
+                .unwrap_or_else(|_| HeaderValue::from_static("/"));
+            resp.headers_mut().insert(LOCATION, target);
             return resp;
         }
     }
@@ -319,10 +340,259 @@ async fn ext_logs_handler(
     map_admin_result(state.admin.ext_logs(&name, tail).await)
 }
 
+fn is_valid_sandbox_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validate that `sock_path` is an absolute, non-symlink path matching exactly
+/// `<canon_state>/sandboxes/<id>/display.sock` (no traversal, no symlink escape,
+/// and never pointing to `admin.sock`, `qmp.sock`, `agent.sock`, or another sandbox).
+fn validate_display_socket_path(
+    state_dir: &FsPath,
+    id: &str,
+    sock_path: &FsPath,
+) -> Result<PathBuf, &'static str> {
+    if !is_valid_sandbox_id(id) {
+        return Err("invalid sandbox id");
+    }
+    if !sock_path.is_absolute() {
+        return Err("display socket path must be absolute");
+    }
+    if sock_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("path traversal not allowed");
+    }
+    let meta =
+        std::fs::symlink_metadata(sock_path).map_err(|_| "display socket does not exist")?;
+    if meta.file_type().is_symlink() {
+        return Err("display socket must not be a symlink");
+    }
+    let canon_state =
+        std::fs::canonicalize(state_dir).map_err(|_| "state_dir does not exist")?;
+    let canon_sock =
+        std::fs::canonicalize(sock_path).map_err(|_| "display socket does not exist")?;
+    let expected = canon_state.join("sandboxes").join(id).join("display.sock");
+    if canon_sock != expected {
+        return Err("display socket path does not match sandbox display.sock");
+    }
+    Ok(canon_sock)
+}
+
+fn should_fallback_display_endpoint(err: &AdminError) -> bool {
+    if err.is_disconnected() {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("-32601")
+        || msg.contains("method not found")
+        || msg.contains("unknown op")
+        || msg.contains("unknown method")
+}
+
+async fn resolve_display_socket(state: &AppState, id: &str) -> Result<PathBuf, (StatusCode, String)> {
+    if !is_valid_sandbox_id(id) {
+        return Err((StatusCode::BAD_REQUEST, "invalid sandbox id".into()));
+    }
+
+    match state.admin.sandbox_display_endpoint(id).await {
+        Ok(val) => {
+            let p = val
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "admin response missing display socket path".into(),
+                    )
+                })?;
+            return validate_display_socket_path(&state.state_dir, id, FsPath::new(p))
+                .map_err(|e| (StatusCode::FORBIDDEN, e.into()));
+        }
+        Err(ref e) if should_fallback_display_endpoint(e) => {
+            // Only fallback in standalone/dev mode or when daemon does not implement the op yet.
+        }
+        Err(e) => {
+            // Fail closed on explicit daemon rejections (permission, not-gui, not-found).
+            return Err((StatusCode::FORBIDDEN, e.to_string()));
+        }
+    }
+
+    let fallback = state
+        .state_dir
+        .join("sandboxes")
+        .join(id)
+        .join("display.sock");
+    if fallback.exists() {
+        return validate_display_socket_path(&state.state_dir, id, &fallback)
+            .map_err(|e| (StatusCode::FORBIDDEN, e.into()));
+    }
+
+    Err((
+        StatusCode::NOT_FOUND,
+        format!("display socket not available for sandbox {id}"),
+    ))
+}
+
+fn render_app_viewer(id: &str) -> String {
+    let escaped = id
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ctnode app — {escaped}</title>
+<style>
+html,body{{margin:0;height:100%;background:#111;color:#eee;font-family:system-ui,sans-serif;display:flex;flex-direction:column}}
+header{{display:flex;align-items:center;justify-content:space-between;padding:8px 14px;background:#1c1c1c;border-bottom:1px solid #333;font-size:13px}}
+#status{{color:#9ca3af}}
+main{{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden}}
+canvas{{background:#000;max-width:100%;max-height:100%;outline:none}}
+button{{background:#2d2d2d;color:#eee;border:1px solid #444;padding:4px 10px;border-radius:4px;cursor:pointer}}
+</style>
+</head>
+<body>
+<header>
+  <span>Sandbox: <strong>{escaped}</strong></span>
+  <span id="status">Connecting...</span>
+  <button id="reconnect" type="button">Reconnect</button>
+</header>
+<main><canvas id="screen" width="1280" height="720" tabindex="0"></canvas></main>
+<script>
+(() => {{
+  const statusEl = document.getElementById('status');
+  const canvas = document.getElementById('screen');
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = proto + '//' + location.host + '/app/{escaped}/ws';
+  let ws = null;
+  function connect() {{
+    if (ws) try {{ ws.close(); }} catch (_) {{}}
+    statusEl.textContent = 'Connecting...';
+    ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {{ statusEl.textContent = 'Connected (RFB stream)'; }};
+    ws.onmessage = (ev) => {{
+      const bytes = new Uint8Array(ev.data);
+      if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x46 && bytes[2] === 0x42) {{
+        // Echo RFB protocol version handshake
+        ws.send(bytes.slice(0, 12));
+        statusEl.textContent = 'RFB Handshake OK';
+      }}
+    }};
+    ws.onclose = () => {{ statusEl.textContent = 'Disconnected'; }};
+    ws.onerror = () => {{ statusEl.textContent = 'Connection error'; }};
+  }}
+  document.getElementById('reconnect').addEventListener('click', connect);
+  connect();
+}})();
+</script>
+</body>
+</html>"#
+    )
+}
+
+async fn app_viewer_handler(Path(id): Path<String>) -> Response {
+    if !is_valid_sandbox_id(&id) {
+        return (StatusCode::BAD_REQUEST, "invalid sandbox id").into_response();
+    }
+    Html(render_app_viewer(&id)).into_response()
+}
+
+async fn app_ws_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let permit = match state.ws_permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many concurrent display sessions",
+            )
+                .into_response()
+        }
+    };
+
+    let sock_path = match resolve_display_socket(&state, &id).await {
+        Ok(p) => p,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
+
+    let unix = match UnixStream::connect(&sock_path).await {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("failed to connect display socket: {e}"),
+            )
+                .into_response()
+        }
+    };
+
+    ws.max_frame_size(MAX_WS_FRAME_BYTES)
+        .max_message_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            bridge_ws_unix(socket, unix).await;
+        })
+}
+
+async fn bridge_ws_unix(mut ws: WebSocket, unix: UnixStream) {
+    let (mut u_read, mut u_write) = unix.into_split();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(WS_IDLE_TIMEOUT) => break,
+            ws_msg = ws.recv() => {
+                match ws_msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        match tokio::time::timeout(WS_WRITE_TIMEOUT, u_write.write_all(&data)).await {
+                            Ok(Ok(())) => {}
+                            _ => break,
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws.send(Message::Pong(p))).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+            n = u_read.read(&mut buf) => {
+                match n {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        match tokio::time::timeout(
+                            WS_WRITE_TIMEOUT,
+                            ws.send(Message::Binary(buf[..n].to_vec().into())),
+                        ).await {
+                            Ok(Ok(())) => {}
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index_handler))
         .route("/style.css", get(style_handler))
+        .route("/app/{id}", get(app_viewer_handler))
+        .route("/app/{id}/ws", get(app_ws_handler))
         .route("/api/dashboard", get(dashboard_handler))
         .route("/api/sandboxes", get(sandbox_list_handler))
         .route("/api/sandboxes/{id}", delete(sandbox_delete_handler))
@@ -346,6 +616,7 @@ fn build_router(state: Arc<AppState>) -> Router {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
     let sock_path = args.admin_sock.unwrap_or_else(default_admin_sock);
     let token = match args.token {
         Some(t) if !t.trim().is_empty() => t,
@@ -360,7 +631,9 @@ async fn main() {
 
     let state = Arc::new(AppState {
         admin: AdminClient::new(sock_path),
+        state_dir,
         token,
+        ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNS)),
     });
 
     let app = build_router(state);
@@ -377,9 +650,19 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream, UnixListener};
 
     async fn spawn_test_server(sock: PathBuf, token: &str) -> std::net::SocketAddr {
+        spawn_test_server_with_state(sock, std::env::temp_dir(), token).await
+    }
+
+    async fn spawn_test_server_with_state(
+        sock: PathBuf,
+        state_dir: PathBuf,
+        token: &str,
+    ) -> std::net::SocketAddr {
         let state = Arc::new(AppState {
             admin: AdminClient::new(sock),
+            state_dir,
             token: token.to_string(),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNS)),
         });
         let app = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -517,5 +800,164 @@ mod tests {
 
         mock.await.unwrap();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn display_socket_path_validation_blocks_traversal_symlinks_and_other_sockets() {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("ctnode-ui-val-{pid}-{nanos}"));
+        let sb_dir = base.join("sandboxes/sb1");
+        let sb2_dir = base.join("sandboxes/sb2");
+        let admin_dir = base.join("admin");
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        std::fs::create_dir_all(&sb2_dir).unwrap();
+        std::fs::create_dir_all(&admin_dir).unwrap();
+
+        let good = sb_dir.join("display.sock");
+        let qmp = sb_dir.join("qmp.sock");
+        let admin_sock = admin_dir.join("ctnode-admin.sock");
+        let other_sb = sb2_dir.join("display.sock");
+        std::fs::write(&good, b"").unwrap();
+        std::fs::write(&qmp, b"").unwrap();
+        std::fs::write(&admin_sock, b"").unwrap();
+        std::fs::write(&other_sb, b"").unwrap();
+
+        // Symlink inside sb_dir pointing to admin_sock
+        let symlink_path = sb_dir.join("link.sock");
+        std::os::unix::fs::symlink(&admin_sock, &symlink_path).unwrap();
+
+        assert!(validate_display_socket_path(&base, "sb1", &good).is_ok());
+        assert!(validate_display_socket_path(&base, "sb1", FsPath::new("relative/display.sock")).is_err());
+        assert!(validate_display_socket_path(&base, "sb1", &base.join("sandboxes/../etc/passwd")).is_err());
+        assert!(validate_display_socket_path(&base, "sb1", FsPath::new("/etc/hosts")).is_err());
+        // Must reject qmp.sock, admin.sock, another sandbox's display.sock, and symlinks
+        assert!(validate_display_socket_path(&base, "sb1", &qmp).is_err());
+        assert!(validate_display_socket_path(&base, "sb1", &admin_sock).is_err());
+        assert!(validate_display_socket_path(&base, "sb1", &other_sb).is_err());
+        assert!(validate_display_socket_path(&base, "sb1", &symlink_path).is_err());
+
+        // Strict sandbox id allowlist [A-Za-z0-9_-]{1,64}
+        assert!(!is_valid_sandbox_id(""));
+        assert!(!is_valid_sandbox_id("../escape"));
+        assert!(!is_valid_sandbox_id("a/b"));
+        assert!(!is_valid_sandbox_id("sb.1"));
+        assert!(!is_valid_sandbox_id("sb'1"));
+        assert!(!is_valid_sandbox_id("sb\n1"));
+        assert!(!is_valid_sandbox_id(&"a".repeat(65)));
+        assert!(is_valid_sandbox_id("vm-123_abc"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn app_viewer_and_ws_bridge_proxies_rfb_over_unix_socket() {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!("ctnode-ui-ws-{pid}-{nanos}"));
+        let sb_dir = state_dir.join("sandboxes/test-gui");
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        let display_sock = sb_dir.join("display.sock");
+
+        let unix_listener = UnixListener::bind(&display_sock).unwrap();
+        let mock_vnc = tokio::spawn(async move {
+            let (mut stream, _) = unix_listener.accept().await.unwrap();
+            // Send RFB server greeting
+            stream.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).await.unwrap();
+            // Echo back client RFB bytes
+            stream.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let admin_sock = temp_sock("ws-admin");
+        let addr = spawn_test_server_with_state(admin_sock, state_dir.clone(), "tok").await;
+
+        // 1. Viewer page without token -> 401
+        let r_unauth = http_raw(
+            addr,
+            "GET /app/test-gui HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"));
+
+        // 2. Viewer page with token -> 200 HTML
+        let r_html = http_raw(
+            addr,
+            "GET /app/test-gui HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_html.starts_with("HTTP/1.1 200"));
+        assert!(r_html.contains("/app/test-gui/ws"));
+
+        // 3. WS without token -> 401
+        let r_ws_unauth = http_raw(
+            addr,
+            "GET /app/test-gui/ws HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_ws_unauth.starts_with("HTTP/1.1 401"));
+
+        // 4. WS with token -> 101 Switching Protocols + bidirectional binary RFB bridge
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let upgrade_req = concat!(
+            "GET /app/test-gui/ws HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Authorization: Bearer tok\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        tcp.write_all(upgrade_req.as_bytes()).await.unwrap();
+
+        // Read HTTP 101 response headers
+        let mut resp_buf = Vec::new();
+        let mut tmp = [0u8; 1];
+        while !resp_buf.ends_with(b"\r\n\r\n") {
+            tcp.read_exact(&mut tmp).await.unwrap();
+            resp_buf.push(tmp[0]);
+        }
+        let headers = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            headers.starts_with("HTTP/1.1 101"),
+            "expected 101, got: {headers}"
+        );
+
+        // Read first server binary frame: "RFB 003.008\n" (12 bytes)
+        let mut hdr = [0u8; 2];
+        tcp.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0] & 0x0f, 0x02, "expected binary frame opcode");
+        let len = (hdr[1] & 0x7f) as usize;
+        let mut payload = vec![0u8; len];
+        tcp.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"RFB 003.008\n");
+
+        // Send masked client binary frame: "PING"
+        let msg = b"PING";
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut frame = vec![0x82u8, 0x80 | (msg.len() as u8)];
+        frame.extend_from_slice(&mask);
+        for (i, b) in msg.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        tcp.write_all(&frame).await.unwrap();
+
+        // Read echoed server binary frame: "PING"
+        tcp.read_exact(&mut hdr).await.unwrap();
+        let echo_len = (hdr[1] & 0x7f) as usize;
+        let mut echo_payload = vec![0u8; echo_len];
+        tcp.read_exact(&mut echo_payload).await.unwrap();
+        assert_eq!(&echo_payload, b"PING");
+
+        drop(tcp);
+        mock_vnc.await.unwrap();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }
