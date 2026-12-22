@@ -28,6 +28,8 @@ use url::Url;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_UNPACKED_LAYER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_CONFIG_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 
 const ACCEPT_MANIFEST: &str = concat!(
@@ -391,6 +393,17 @@ impl ImageStore {
             .fetch_manifest_bytes(&image_ref.manifest_url(), &mut token)
             .await?;
 
+        if image_ref.reference.starts_with("sha256:") {
+            let _ = parse_sha256_digest(&image_ref.reference)?;
+            if manifest_digest != image_ref.reference {
+                bail!(
+                    "image_store: manifest digest mismatch: expected {}, got {}",
+                    image_ref.reference,
+                    manifest_digest
+                );
+            }
+        }
+
         let parsed: OciManifestOrIndex =
             serde_json::from_slice(&manifest_bytes).context("parse OCI manifest/index JSON")?;
 
@@ -404,11 +417,20 @@ impl ImageStore {
                         .map(|p| p.os == "linux" && p.architecture == arch)
                         .unwrap_or(false)
                 })
-                .or_else(|| manifests.first())
-                .ok_or_else(|| anyhow!("image_store: empty manifest list"))?;
+                .ok_or_else(|| {
+                    anyhow!("image_store: no manifest matching linux/{arch} in index")
+                })?;
 
+            let _ = parse_sha256_digest(&chosen.digest)?;
             let url = image_ref.manifest_by_digest_url(&chosen.digest);
             let (sub_bytes, sub_digest) = self.fetch_manifest_bytes(&url, &mut token).await?;
+            if sub_digest != chosen.digest {
+                bail!(
+                    "image_store: platform manifest digest mismatch: expected {}, got {}",
+                    chosen.digest,
+                    sub_digest
+                );
+            }
             let sub: OciManifestOrIndex =
                 serde_json::from_slice(&sub_bytes).context("parse platform OCI manifest")?;
             (sub, sub_digest)
@@ -507,7 +529,7 @@ impl ImageStore {
             .layout
             .image_layers_dir()
             .join(format!("{hex_digest}.unpack.lock"));
-        let _lock = acquire_lock_async(lock_path).await?;
+        let lock = acquire_lock_async(lock_path).await?;
         if dest_dir.is_dir() {
             return Ok(dest_dir);
         }
@@ -521,11 +543,20 @@ impl ImageStore {
         let dest_clone = dest_dir.clone();
 
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let _lock = lock;
+            if dest_clone.is_dir() {
+                return Ok(());
+            }
             fs::create_dir_all(&tmp_dir)
                 .with_context(|| format!("create tmp layer dir {}", tmp_dir.display()))?;
             let mut guard = TempGuard::dir(tmp_dir);
 
-            unpack_archive_into(&blob_owned, guard.path(), &media_owned)?;
+            unpack_archive_into(
+                &blob_owned,
+                guard.path(),
+                &media_owned,
+                DEFAULT_MAX_UNPACKED_LAYER_BYTES,
+            )?;
 
             fs::rename(guard.path(), &dest_clone)
                 .with_context(|| format!("atomic rename layer to {}", dest_clone.display()))?;
@@ -562,12 +593,7 @@ impl ImageStore {
         let resp = self
             .http_get_bytes_with_auth(url, Some(ACCEPT_MANIFEST), self.max_manifest_bytes, token)
             .await?;
-        let digest = resp
-            .headers
-            .get("docker-content-digest")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("sha256:{}", hex_encode(&Sha256::digest(&resp.body))));
+        let digest = format!("sha256:{}", hex_encode(&Sha256::digest(&resp.body)));
         Ok((resp.body, digest))
     }
 
@@ -926,12 +952,38 @@ struct BearerChallenge {
 }
 
 fn parse_www_authenticate_bearer(header: &str) -> Option<BearerChallenge> {
-    let rest = header.trim().strip_prefix("Bearer ")?.trim();
+    let trimmed = header.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    let rest = trimmed[7..].trim();
     let mut realm = None;
     let mut service = None;
     let mut scope = None;
 
-    for part in rest.split(',') {
+    // Split on commas outside double quotes.
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(&rest[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&rest[start..]);
+
+    for part in parts {
         let part = part.trim();
         if let Some((k, v)) = part.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
@@ -997,6 +1049,14 @@ pub fn validate_sha256_hex(hex: &str) -> Result<()> {
 }
 
 fn parse_image_config(blob_path: &Path) -> Result<ImageConfig> {
+    let meta = fs::metadata(blob_path)
+        .with_context(|| format!("stat config blob {}", blob_path.display()))?;
+    if meta.len() > MAX_CONFIG_BLOB_BYTES {
+        bail!(
+            "image_store: config blob exceeds max size ({MAX_CONFIG_BLOB_BYTES} bytes): {}",
+            meta.len()
+        );
+    }
     let raw = fs::read(blob_path)
         .with_context(|| format!("read config blob {}", blob_path.display()))?;
     let parsed: OciConfigBlob =
@@ -1038,21 +1098,26 @@ fn detect_compression(blob_path: &Path, media_type: &str) -> Result<LayerCompres
     Ok(LayerCompression::RawTar)
 }
 
-fn unpack_archive_into(blob_path: &Path, dest_dir: &Path, media_type: &str) -> Result<()> {
+fn unpack_archive_into(
+    blob_path: &Path,
+    dest_dir: &Path,
+    media_type: &str,
+    max_unpacked_bytes: u64,
+) -> Result<()> {
     let comp = detect_compression(blob_path, media_type)?;
     let file = File::open(blob_path)
         .with_context(|| format!("open layer blob {}", blob_path.display()))?;
     match comp {
         LayerCompression::Gzip => {
             let dec = flate2::read::GzDecoder::new(file);
-            unpack_tar_reader(dec, dest_dir)
+            unpack_tar_reader(dec, dest_dir, max_unpacked_bytes)
         }
         LayerCompression::Zstd => {
             let dec = ruzstd::decoding::StreamingDecoder::new(file)
                 .map_err(|e| anyhow!("zstd decoder init: {e:?}"))?;
-            unpack_tar_reader(dec, dest_dir)
+            unpack_tar_reader(dec, dest_dir, max_unpacked_bytes)
         }
-        LayerCompression::RawTar => unpack_tar_reader(file, dest_dir),
+        LayerCompression::RawTar => unpack_tar_reader(file, dest_dir, max_unpacked_bytes),
     }
 }
 
@@ -1134,11 +1199,44 @@ fn validate_link_target(entry_rel: &Path, link_target: &Path, is_hardlink: bool)
     Ok(())
 }
 
-fn unpack_tar_reader<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
+/// Verifies that no ancestor component of `rel` under `base` is a symlink or non-directory.
+fn ensure_no_symlink_ancestors(base: &Path, rel: &Path) -> Result<()> {
+    let mut cur = base.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(part) = comp {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if !meta.file_type().is_dir() {
+                            bail!(
+                                "image_store: tar entry traverses symlink or non-dir component: {:?}",
+                                rel
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur)?;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_tar_reader<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+    max_unpacked_bytes: u64,
+) -> Result<()> {
     let mut archive = tar::Archive::new(reader);
     archive.set_preserve_permissions(true);
     archive.set_preserve_mtime(true);
     archive.set_unpack_xattrs(false);
+
+    let mut total_written: u64 = 0;
 
     for entry_res in archive.entries().context("read tar entries")? {
         let mut entry = entry_res.context("read tar entry")?;
@@ -1149,20 +1247,18 @@ fn unpack_tar_reader<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
 
         let entry_type = entry.header().entry_type();
 
-        // Handle OCI whiteouts safely without requiring root `mknod`:
-        // - `.wh.<name>`: remove `<name>` if it existed earlier in the same layer and keep marker.
-        // - `.wh..wh..opq`: keep marker file for overlay metadata.
+        // Validate OCI whiteout names strictly: reject `.wh.`, `.wh..`, `.wh...`, nested `.wh.`, or separators.
         if let Some(fname) = rel_path.file_name().and_then(|n| n.to_str()) {
             if let Some(target_name) = fname.strip_prefix(".wh.") {
-                if target_name != ".wh..opq" {
-                    let target = dest_dir
-                        .join(rel_path.parent().unwrap_or_else(|| Path::new("")))
-                        .join(target_name);
-                    if target.is_dir() {
-                        let _ = fs::remove_dir_all(&target);
-                    } else {
-                        let _ = fs::remove_file(&target);
-                    }
+                if target_name != ".wh..opq"
+                    && (target_name.is_empty()
+                        || target_name == "."
+                        || target_name == ".."
+                        || target_name.contains('/')
+                        || target_name.contains('\\')
+                        || target_name.starts_with(".wh."))
+                {
+                    bail!("image_store: invalid whiteout entry: {:?}", rel_path);
                 }
             }
         }
@@ -1176,16 +1272,22 @@ fn unpack_tar_reader<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
             validate_link_target(&rel_path, &link_name, entry_type.is_hard_link())?;
         }
 
+        // Ensure no ancestor directory is a symlink before creating anything.
+        ensure_no_symlink_ancestors(dest_dir, &rel_path)?;
+
         let target_path = dest_dir.join(&rel_path);
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
+        // If target already exists as a symlink, remove it before overwriting.
+        if let Ok(meta) = fs::symlink_metadata(&target_path) {
+            if meta.file_type().is_symlink() {
+                fs::remove_file(&target_path)?;
+            }
         }
 
         if entry_type.is_dir() {
             fs::create_dir_all(&target_path)?;
         } else if entry_type.is_symlink() {
             let link_name = entry.link_name()?.unwrap().into_owned();
-            if target_path.exists() || target_path.symlink_metadata().is_ok() {
+            if target_path.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&target_path);
             }
             std::os::unix::fs::symlink(&link_name, &target_path)?;
@@ -1193,14 +1295,32 @@ fn unpack_tar_reader<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
             let link_name = entry.link_name()?.unwrap().into_owned();
             let clean_link = sanitize_tar_path(&link_name)?
                 .ok_or_else(|| anyhow!("empty hardlink target for {:?}", rel_path))?;
-            let src = dest_dir.join(clean_link);
-            if target_path.exists() || target_path.symlink_metadata().is_ok() {
+            ensure_no_symlink_ancestors(dest_dir, &clean_link)?;
+            let src = dest_dir.join(&clean_link);
+            let src_meta = fs::symlink_metadata(&src)
+                .with_context(|| format!("stat hardlink source {:?}", clean_link))?;
+            if src_meta.file_type().is_symlink() {
+                bail!(
+                    "image_store: hardlink source is symlink: {:?} -> {:?}",
+                    rel_path,
+                    clean_link
+                );
+            }
+            if target_path.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&target_path);
             }
             fs::hard_link(&src, &target_path)?;
         } else if entry_type.is_file() {
             let mut out = File::create(&target_path)?;
-            io::copy(&mut entry, &mut out)?;
+            let remaining = max_unpacked_bytes.saturating_sub(total_written);
+            let mut limited = (&mut entry).take(remaining.saturating_add(1));
+            let copied = io::copy(&mut limited, &mut out)?;
+            total_written = total_written.saturating_add(copied);
+            if total_written > max_unpacked_bytes {
+                bail!(
+                    "image_store: unpacked layer exceeds max size ({max_unpacked_bytes} bytes)"
+                );
+            }
             if let Ok(mode) = entry.header().mode() {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(mode & 0o7777));
@@ -1542,5 +1662,120 @@ mod tests {
             let name = entry.file_name().to_string_lossy().to_string();
             assert!(!name.starts_with(".tmp-"), "leftover tmp dir: {name}");
         }
+    }
+
+    #[tokio::test]
+    async fn unpack_rejects_write_through_symlink_dir() {
+        let (_tmp, layout) = temp_layout();
+        let store = ImageStore::new(layout.clone());
+
+        // Symlink `esc -> /etc` followed by file `esc/pwned` must be rejected.
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let mut sym = tar::Header::new_gnu();
+            sym.set_entry_type(tar::EntryType::Symlink);
+            sym.set_size(0);
+            sym.set_mode(0o777);
+            builder.append_link(&mut sym, "esc", "/etc").unwrap();
+
+            let mut file_hdr = tar::Header::new_gnu();
+            let data = b"pwned";
+            file_hdr.set_size(data.len() as u64);
+            file_hdr.set_mode(0o644);
+            file_hdr.set_cksum();
+            builder.append_data(&mut file_hdr, "esc/pwned", &data[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let hex = hex_encode(&Sha256::digest(&tar_buf));
+        let blob_path = layout.blobs_dir().join(&hex);
+        fs::write(&blob_path, &tar_buf).unwrap();
+
+        let err = store
+            .unpack_layer(&blob_path, &hex, "application/vnd.oci.image.layer.v1.tar")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("traverses symlink"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!layout.image_layers_dir().join(&hex).exists());
+    }
+
+    #[tokio::test]
+    async fn unpack_rejects_invalid_whiteout_dotdot() {
+        let (_tmp, layout) = temp_layout();
+        let store = ImageStore::new(layout.clone());
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "sub/.wh...", &b""[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let hex = hex_encode(&Sha256::digest(&tar_buf));
+        let blob_path = layout.blobs_dir().join(&hex);
+        fs::write(&blob_path, &tar_buf).unwrap();
+
+        let err = store
+            .unpack_layer(&blob_path, &hex, "application/vnd.oci.image.layer.v1.tar")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid whiteout"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!layout.image_layers_dir().join(&hex).exists());
+    }
+
+    #[tokio::test]
+    async fn pull_rejects_manifest_digest_mismatch() {
+        let (_tmp, layout) = temp_layout();
+
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "digest": format!("sha256:{}", "b".repeat(64)) },
+            "layers": []
+        }))
+        .unwrap();
+        let wrong_ref_digest = format!("sha256:{}", "c".repeat(64));
+
+        let mut manifests = HashMap::new();
+        manifests.insert(wrong_ref_digest.clone(), manifest);
+
+        let host = spawn_mock_registry(MockRegistry {
+            manifests: Arc::new(manifests),
+            blobs: Arc::new(HashMap::new()),
+            require_token: None,
+            blob_hits: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+
+        let store = ImageStore::new(layout).with_allow_http(true);
+        let err = store
+            .pull(&format!("http://{host}/demo@{wrong_ref_digest}"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("manifest digest mismatch"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn parse_bearer_challenge_case_insensitive_and_quoted_comma() {
+        let parsed = parse_www_authenticate_bearer(
+            r#"bearer realm="https://auth.example/token",service="reg",scope="repository:org/app:pull,push""#,
+        )
+        .unwrap();
+        assert_eq!(parsed.realm, "https://auth.example/token");
+        assert_eq!(parsed.service.as_deref(), Some("reg"));
+        assert_eq!(parsed.scope.as_deref(), Some("repository:org/app:pull,push"));
     }
 }
