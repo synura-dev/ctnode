@@ -489,6 +489,28 @@ impl CrunDirectDriver {
             .map_err(|e| RtError::Other(format!("parse crun state: {e}")))?;
         Ok(Some(v))
     }
+
+    /// Freeze an idle sandbox via `crun pause` (cgroup.freeze).
+    pub async fn freeze_sandbox(&self, id: &str) -> RtResult<()> {
+        validate_name(id)?;
+        let out = self.run_crun(&["pause", id], self.cfg.cmd_timeout).await?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(RtError::Other(format!("crun pause failed: {msg}")));
+        }
+        Ok(())
+    }
+
+    /// Thaw a frozen sandbox via `crun resume`.
+    pub async fn thaw_sandbox(&self, id: &str) -> RtResult<()> {
+        validate_name(id)?;
+        let out = self.run_crun(&["resume", id], self.cfg.cmd_timeout).await?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(RtError::Other(format!("crun resume failed: {msg}")));
+        }
+        Ok(())
+    }
 }
 
 impl SandboxDriver for CrunDirectDriver {
