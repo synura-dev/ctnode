@@ -1,6 +1,7 @@
 mod admin_client;
 
 use admin_client::{AdminClient, AdminError};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, COOKIE, LOCATION, SET_COOKIE};
 use axum::http::{HeaderValue, StatusCode};
@@ -12,8 +13,10 @@ use clap::Parser;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
@@ -29,6 +32,10 @@ struct Args {
     #[arg(long, env = "CTNODE_ADMIN_SOCK")]
     admin_sock: Option<PathBuf>,
 
+    /// Path to ctnode state directory (used to validate display.sock paths)
+    #[arg(long, env = "CTNODE_STATE_DIR")]
+    state_dir: Option<PathBuf>,
+
     /// Auth token (auto-generated if empty)
     #[arg(long, env = "CTNODE_UI_TOKEN")]
     token: Option<String>,
@@ -37,12 +44,17 @@ struct Args {
 #[derive(Clone)]
 struct AppState {
     admin: AdminClient,
+    state_dir: PathBuf,
     token: String,
 }
 
-fn default_admin_sock() -> PathBuf {
+fn default_state_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".local/state/ctnode/admin/ctnode-admin.sock")
+    PathBuf::from(home).join(".local/state/ctnode")
+}
+
+fn default_admin_sock() -> PathBuf {
+    default_state_dir().join("admin/ctnode-admin.sock")
 }
 
 fn generate_token() -> String {
@@ -122,8 +134,9 @@ async fn auth_middleware(
             if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
                 resp.headers_mut().insert(SET_COOKIE, hv);
             }
-            resp.headers_mut()
-                .insert(LOCATION, HeaderValue::from_static("/"));
+            let target = HeaderValue::from_str(req.uri().path())
+                .unwrap_or_else(|_| HeaderValue::from_static("/"));
+            resp.headers_mut().insert(LOCATION, target);
             return resp;
         }
     }
@@ -319,10 +332,199 @@ async fn ext_logs_handler(
     map_admin_result(state.admin.ext_logs(&name, tail).await)
 }
 
+fn is_valid_sandbox_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
+        && !id.contains('\0')
+}
+
+/// Validate that `sock_path` is an absolute path strictly inside `state_dir`
+/// without any `..` traversal or symlink escape.
+fn validate_display_socket_path(
+    state_dir: &FsPath,
+    sock_path: &FsPath,
+) -> Result<PathBuf, &'static str> {
+    if !sock_path.is_absolute() {
+        return Err("display socket path must be absolute");
+    }
+    if sock_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("path traversal not allowed");
+    }
+    let canon_state =
+        std::fs::canonicalize(state_dir).map_err(|_| "state_dir does not exist")?;
+    let canon_sock =
+        std::fs::canonicalize(sock_path).map_err(|_| "display socket does not exist")?;
+    if !canon_sock.starts_with(&canon_state) {
+        return Err("display socket outside state_dir");
+    }
+    Ok(canon_sock)
+}
+
+async fn resolve_display_socket(state: &AppState, id: &str) -> Result<PathBuf, (StatusCode, String)> {
+    if !is_valid_sandbox_id(id) {
+        return Err((StatusCode::BAD_REQUEST, "invalid sandbox id".into()));
+    }
+
+    if let Ok(val) = state.admin.sandbox_display_endpoint(id).await {
+        if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
+            return validate_display_socket_path(&state.state_dir, FsPath::new(p))
+                .map_err(|e| (StatusCode::FORBIDDEN, e.into()));
+        }
+    }
+
+    let fallback = state
+        .state_dir
+        .join("sandboxes")
+        .join(id)
+        .join("display.sock");
+    if fallback.exists() {
+        return validate_display_socket_path(&state.state_dir, &fallback)
+            .map_err(|e| (StatusCode::FORBIDDEN, e.into()));
+    }
+
+    Err((
+        StatusCode::NOT_FOUND,
+        format!("display socket not available for sandbox {id}"),
+    ))
+}
+
+fn render_app_viewer(id: &str) -> String {
+    let escaped = id
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ctnode app — {escaped}</title>
+<style>
+html,body{{margin:0;height:100%;background:#111;color:#eee;font-family:system-ui,sans-serif;display:flex;flex-direction:column}}
+header{{display:flex;align-items:center;justify-content:space-between;padding:8px 14px;background:#1c1c1c;border-bottom:1px solid #333;font-size:13px}}
+#status{{color:#9ca3af}}
+main{{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden}}
+canvas{{background:#000;max-width:100%;max-height:100%;outline:none}}
+button{{background:#2d2d2d;color:#eee;border:1px solid #444;padding:4px 10px;border-radius:4px;cursor:pointer}}
+</style>
+</head>
+<body>
+<header>
+  <span>Sandbox: <strong>{escaped}</strong></span>
+  <span id="status">Connecting...</span>
+  <button id="reconnect" type="button">Reconnect</button>
+</header>
+<main><canvas id="screen" width="1280" height="720" tabindex="0"></canvas></main>
+<script>
+(() => {{
+  const statusEl = document.getElementById('status');
+  const canvas = document.getElementById('screen');
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = proto + '//' + location.host + '/app/{escaped}/ws';
+  let ws = null;
+  function connect() {{
+    if (ws) try {{ ws.close(); }} catch (_) {{}}
+    statusEl.textContent = 'Connecting...';
+    ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {{ statusEl.textContent = 'Connected (RFB stream)'; }};
+    ws.onmessage = (ev) => {{
+      const bytes = new Uint8Array(ev.data);
+      if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x46 && bytes[2] === 0x42) {{
+        // Echo RFB protocol version handshake
+        ws.send(bytes.slice(0, 12));
+        statusEl.textContent = 'RFB Handshake OK';
+      }}
+    }};
+    ws.onclose = () => {{ statusEl.textContent = 'Disconnected'; }};
+    ws.onerror = () => {{ statusEl.textContent = 'Connection error'; }};
+  }}
+  document.getElementById('reconnect').addEventListener('click', connect);
+  connect();
+}})();
+</script>
+</body>
+</html>"#
+    )
+}
+
+async fn app_viewer_handler(Path(id): Path<String>) -> Response {
+    if !is_valid_sandbox_id(&id) {
+        return (StatusCode::BAD_REQUEST, "invalid sandbox id").into_response();
+    }
+    Html(render_app_viewer(&id)).into_response()
+}
+
+async fn app_ws_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let sock_path = match resolve_display_socket(&state, &id).await {
+        Ok(p) => p,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
+
+    let unix = match UnixStream::connect(&sock_path).await {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("failed to connect display socket: {e}"),
+            )
+                .into_response()
+        }
+    };
+
+    ws.on_upgrade(move |socket| bridge_ws_unix(socket, unix))
+}
+
+async fn bridge_ws_unix(mut ws: WebSocket, unix: UnixStream) {
+    let (mut u_read, mut u_write) = unix.into_split();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        tokio::select! {
+            ws_msg = ws.recv() => {
+                match ws_msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        if u_write.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+            n = u_read.read(&mut buf) => {
+                match n {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if ws.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index_handler))
         .route("/style.css", get(style_handler))
+        .route("/app/{id}", get(app_viewer_handler))
+        .route("/app/{id}/ws", get(app_ws_handler))
         .route("/api/dashboard", get(dashboard_handler))
         .route("/api/sandboxes", get(sandbox_list_handler))
         .route("/api/sandboxes/{id}", delete(sandbox_delete_handler))
@@ -346,6 +548,7 @@ fn build_router(state: Arc<AppState>) -> Router {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
     let sock_path = args.admin_sock.unwrap_or_else(default_admin_sock);
     let token = match args.token {
         Some(t) if !t.trim().is_empty() => t,
@@ -360,6 +563,7 @@ async fn main() {
 
     let state = Arc::new(AppState {
         admin: AdminClient::new(sock_path),
+        state_dir,
         token,
     });
 
@@ -377,8 +581,17 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream, UnixListener};
 
     async fn spawn_test_server(sock: PathBuf, token: &str) -> std::net::SocketAddr {
+        spawn_test_server_with_state(sock, std::env::temp_dir(), token).await
+    }
+
+    async fn spawn_test_server_with_state(
+        sock: PathBuf,
+        state_dir: PathBuf,
+        token: &str,
+    ) -> std::net::SocketAddr {
         let state = Arc::new(AppState {
             admin: AdminClient::new(sock),
+            state_dir,
             token: token.to_string(),
         });
         let app = build_router(state);
@@ -517,5 +730,137 @@ mod tests {
 
         mock.await.unwrap();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn display_socket_path_validation_blocks_traversal() {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("ctnode-ui-val-{pid}-{nanos}"));
+        let sb_dir = base.join("sandboxes/sb1");
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        let good = sb_dir.join("display.sock");
+        std::fs::write(&good, b"").unwrap();
+
+        assert!(validate_display_socket_path(&base, &good).is_ok());
+        assert!(validate_display_socket_path(&base, FsPath::new("relative/display.sock")).is_err());
+        assert!(validate_display_socket_path(&base, &base.join("sandboxes/../etc/passwd")).is_err());
+        assert!(validate_display_socket_path(&base, FsPath::new("/etc/hosts")).is_err());
+        assert!(!is_valid_sandbox_id("../escape"));
+        assert!(!is_valid_sandbox_id("a/b"));
+        assert!(is_valid_sandbox_id("vm-123-1"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn app_viewer_and_ws_bridge_proxies_rfb_over_unix_socket() {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!("ctnode-ui-ws-{pid}-{nanos}"));
+        let sb_dir = state_dir.join("sandboxes/test-gui");
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        let display_sock = sb_dir.join("display.sock");
+
+        let unix_listener = UnixListener::bind(&display_sock).unwrap();
+        let mock_vnc = tokio::spawn(async move {
+            let (mut stream, _) = unix_listener.accept().await.unwrap();
+            // Send RFB server greeting
+            stream.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).await.unwrap();
+            // Echo back client RFB bytes
+            stream.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let admin_sock = temp_sock("ws-admin");
+        let addr = spawn_test_server_with_state(admin_sock, state_dir.clone(), "tok").await;
+
+        // 1. Viewer page without token -> 401
+        let r_unauth = http_raw(
+            addr,
+            "GET /app/test-gui HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"));
+
+        // 2. Viewer page with token -> 200 HTML
+        let r_html = http_raw(
+            addr,
+            "GET /app/test-gui HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_html.starts_with("HTTP/1.1 200"));
+        assert!(r_html.contains("/app/test-gui/ws"));
+
+        // 3. WS without token -> 401
+        let r_ws_unauth = http_raw(
+            addr,
+            "GET /app/test-gui/ws HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_ws_unauth.starts_with("HTTP/1.1 401"));
+
+        // 4. WS with token -> 101 Switching Protocols + bidirectional binary RFB bridge
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let upgrade_req = concat!(
+            "GET /app/test-gui/ws HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Authorization: Bearer tok\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        tcp.write_all(upgrade_req.as_bytes()).await.unwrap();
+
+        // Read HTTP 101 response headers
+        let mut resp_buf = Vec::new();
+        let mut tmp = [0u8; 1];
+        while !resp_buf.ends_with(b"\r\n\r\n") {
+            tcp.read_exact(&mut tmp).await.unwrap();
+            resp_buf.push(tmp[0]);
+        }
+        let headers = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            headers.starts_with("HTTP/1.1 101"),
+            "expected 101, got: {headers}"
+        );
+
+        // Read first server binary frame: "RFB 003.008\n" (12 bytes)
+        let mut hdr = [0u8; 2];
+        tcp.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0] & 0x0f, 0x02, "expected binary frame opcode");
+        let len = (hdr[1] & 0x7f) as usize;
+        let mut payload = vec![0u8; len];
+        tcp.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"RFB 003.008\n");
+
+        // Send masked client binary frame: "PING"
+        let msg = b"PING";
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut frame = vec![0x82u8, 0x80 | (msg.len() as u8)];
+        frame.extend_from_slice(&mask);
+        for (i, b) in msg.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        tcp.write_all(&frame).await.unwrap();
+
+        // Read echoed server binary frame: "PING"
+        tcp.read_exact(&mut hdr).await.unwrap();
+        let echo_len = (hdr[1] & 0x7f) as usize;
+        let mut echo_payload = vec![0u8; echo_len];
+        tcp.read_exact(&mut echo_payload).await.unwrap();
+        assert_eq!(&echo_payload, b"PING");
+
+        drop(tcp);
+        mock_vnc.await.unwrap();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

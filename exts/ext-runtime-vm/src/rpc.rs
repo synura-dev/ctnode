@@ -232,6 +232,15 @@ pub async fn dispatch(
             },
             _ => Err(DriverError::Rejected("missing id, dir, or tar_b64".into())),
         },
+        "sandbox.display_endpoint" | "runtime.display_endpoint" => {
+            match req.params.get("id").and_then(|v| v.as_str()) {
+                Some(sid) => driver
+                    .display_endpoint(sid)
+                    .await
+                    .map(|ep| serde_json::to_value(ep).unwrap()),
+                None => Err(DriverError::Rejected("missing id".into())),
+            }
+        }
         other => return RpcResponse::method_not_found(id, other),
     };
 
@@ -344,5 +353,71 @@ mod tests {
         .await;
         assert!(r6.error.is_none());
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn rpc_display_endpoint_returns_unix_sock_for_gui_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drv = VmDriver::new(tmp.path().join("state"));
+        let sd = Notify::new();
+
+        // Create a microvm (non-GUI) sandbox
+        let r_micro = dispatch(
+            RpcRequest {
+                jsonrpc: "2.0".into(),
+                id: json!(1),
+                method: "runtime.create".into(),
+                params: json!({"spec": {"key": "micro-k", "image": "vm-micro://none"}}),
+            },
+            &drv,
+            &sd,
+        )
+        .await;
+        let micro_id = r_micro.result.unwrap()["id"].as_str().unwrap().to_string();
+
+        // display_endpoint on non-GUI -> rejected
+        let r_err = dispatch(
+            RpcRequest {
+                jsonrpc: "2.0".into(),
+                id: json!(2),
+                method: "sandbox.display_endpoint".into(),
+                params: json!({"id": micro_id}),
+            },
+            &drv,
+            &sd,
+        )
+        .await;
+        assert_eq!(r_err.error.unwrap().data.unwrap().kind, "rejected");
+
+        // Create a linux-gui sandbox
+        let r_gui = dispatch(
+            RpcRequest {
+                jsonrpc: "2.0".into(),
+                id: json!(3),
+                method: "runtime.create".into(),
+                params: json!({"spec": {"key": "gui-k", "image": "vm-gui://none", "gui_gl": false}}),
+            },
+            &drv,
+            &sd,
+        )
+        .await;
+        let gui_id = r_gui.result.unwrap()["id"].as_str().unwrap().to_string();
+
+        // display_endpoint on GUI -> returns unix transport + display.sock path
+        let r_ok = dispatch(
+            RpcRequest {
+                jsonrpc: "2.0".into(),
+                id: json!(4),
+                method: "sandbox.display_endpoint".into(),
+                params: json!({"id": gui_id}),
+            },
+            &drv,
+            &sd,
+        )
+        .await;
+        assert!(r_ok.error.is_none());
+        let res = r_ok.result.unwrap();
+        assert_eq!(res["transport"], "unix");
+        assert!(res["path"].as_str().unwrap().ends_with("display.sock"));
     }
 }
