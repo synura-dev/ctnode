@@ -13,6 +13,7 @@ use crate::wire::{self, Applier, CmdApplier, Egress};
 use anyhow::Result;
 use ctcommon::proto::RpcOp;
 use ctcommon::Runtime;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::OnceCell;
@@ -93,6 +94,7 @@ impl NodeCore {
         lp: &Arc<LocalPodman>,
         runtimes: &crate::runtime_ext::RuntimeRegistry,
         egress_table: Arc<crate::wire::SandboxTable>,
+        pkgcache_ready: Arc<AtomicBool>,
         owner: crate::front::Owner,
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
         let podman: Arc<dyn crate::driver::SandboxDriver> =
@@ -159,6 +161,7 @@ impl NodeCore {
             }
             ccfg.egress_table = Some(egress_table.clone());
             ccfg.proxy_port = cfg.recipe.proxy_port;
+            ccfg.pkgcache_ready = pkgcache_ready.clone();
             if cfg.recipe.pkg_cache.enabled {
                 ccfg.pkgcache_port = Some(cfg.recipe.pkg_cache.port);
                 ccfg.pkgcache_routes = cfg.recipe.pkg_cache.routes.clone();
@@ -178,6 +181,7 @@ impl NodeCore {
                 }
                 ccfg.egress_table = Some(egress_table.clone());
                 ccfg.proxy_port = cfg.recipe.proxy_port;
+                ccfg.pkgcache_ready = pkgcache_ready.clone();
                 if cfg.recipe.pkg_cache.enabled {
                     ccfg.pkgcache_port = Some(cfg.recipe.pkg_cache.port);
                     ccfg.pkgcache_routes = cfg.recipe.pkg_cache.routes.clone();
@@ -229,6 +233,7 @@ impl NodeCore {
             &self.lp,
             &self.runtimes,
             Arc::new(crate::wire::SandboxTable::default()),
+            Arc::new(AtomicBool::new(false)),
             owner,
         )
     }
@@ -491,6 +496,7 @@ impl NodeCore {
             &lp,
             &runtime_reg,
             real.egress.table.clone(),
+            real.pkgcache_ready.clone(),
             crate::front::Owner::Server,
         )
         .and_then(|reg| reg.for_kind(cfg.driver))
@@ -633,6 +639,7 @@ struct RealBoot {
     recipe: crate::recipe::NodeRecipe,
     host_public: Arc<RwLock<Vec<std::net::IpAddr>>>,
     egress: Arc<Egress>,
+    pkgcache_ready: Arc<AtomicBool>,
     work: Arc<WorkMeter>,
     lp: Arc<LocalPodman>,
     lp_mon: Arc<LocalPodman>,
@@ -691,6 +698,7 @@ impl RealBoot {
             recipe,
             host_public,
             egress,
+            pkgcache_ready: Arc::new(AtomicBool::new(false)),
             work,
             lp,
             lp_mon,
@@ -732,6 +740,7 @@ impl Boot for RealBoot {
             .await
             .map(Arc::new);
             if let Some(h) = pk.clone() {
+                self.pkgcache_ready.store(true, Ordering::Release);
                 tokio::spawn(async move {
                     loop {
                         tokio::time::sleep(Duration::from_secs(60)).await;

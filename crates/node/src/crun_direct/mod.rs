@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -48,6 +49,7 @@ pub struct CrunDirectCfg {
     pub pkgcache_port: Option<u16>,
     pub pkgcache_routes: Vec<String>,
     pub pkgcache_cfg_dir: Option<PathBuf>,
+    pub pkgcache_ready: Arc<AtomicBool>,
     pub egress_override: Option<net::CrunEgressMode>,
 }
 
@@ -68,6 +70,7 @@ impl std::fmt::Debug for CrunDirectCfg {
             .field("pkgcache_port", &self.pkgcache_port)
             .field("pkgcache_routes", &self.pkgcache_routes)
             .field("pkgcache_cfg_dir", &self.pkgcache_cfg_dir)
+            .field("pkgcache_ready", &self.pkgcache_ready.load(Ordering::Relaxed))
             .field("egress_override", &self.egress_override)
             .finish()
     }
@@ -124,6 +127,7 @@ impl CrunDirectCfg {
             pkgcache_port: None,
             pkgcache_routes: Vec::new(),
             pkgcache_cfg_dir: None,
+            pkgcache_ready: Arc::new(AtomicBool::new(false)),
             egress_override: None,
         }
     }
@@ -572,8 +576,6 @@ pub fn build_oci_spec(
             ] {
                 env.push(format!("{k}={v}"));
             }
-        }
-        if ns.egress_mode != net::CrunEgressMode::None {
             if let Some(ref pk) = ns.pkg_cache {
                 let base = format!("http://ctcache:{}", pk.port);
                 let on = |name: &str| pk.routes.iter().any(|r| r == name);
@@ -619,6 +621,8 @@ pub fn build_oci_spec(
                     }));
                 }
             }
+        }
+        if ns.egress_mode != net::CrunEgressMode::None {
             if let Some(ref hosts_path) = ns.etc_hosts_path {
                 mounts.push(json!({
                     "destination": "/etc/hosts",
@@ -803,7 +807,7 @@ impl CrunDirectDriver {
     async fn attach_network(
         &self,
         id: &str,
-        spec: &SandboxSpec,
+        egress_allow: &[String],
         bundle: &Path,
         egress_mode: net::CrunEgressMode,
         sandbox_ip: Option<std::net::Ipv4Addr>,
@@ -843,7 +847,7 @@ impl CrunDirectDriver {
                     RtError::Other("crun-direct: missing loopback IP for ProxyAllowlist".into())
                 })?;
                 if let Some(ref table) = self.cfg.egress_table {
-                    table.set(id, EgressPolicy::ProxyAllowlist, &spec.egress_allow);
+                    table.set(id, EgressPolicy::ProxyAllowlist, egress_allow);
                     table.bind(id, IpAddr::V4(ip));
                 }
                 let mut forwarders = Vec::new();
@@ -861,20 +865,22 @@ impl CrunDirectDriver {
                 forwards.push((self.cfg.proxy_port, fwd_proxy.local_port()));
                 forwarders.push(fwd_proxy);
 
-                if let Some(pk_port) = self.cfg.pkgcache_port {
-                    match net::LoopbackForwarder::start(ip, pk_port).await {
-                        Ok(fwd_pk) => {
-                            forwards.push((pk_port, fwd_pk.local_port()));
-                            forwarders.push(fwd_pk);
-                        }
-                        Err(e) => {
-                            for mut f in forwarders {
-                                f.shutdown().await;
+                if self.cfg.pkgcache_ready.load(Ordering::Acquire) {
+                    if let Some(pk_port) = self.cfg.pkgcache_port {
+                        match net::LoopbackForwarder::start(ip, pk_port).await {
+                            Ok(fwd_pk) => {
+                                forwards.push((pk_port, fwd_pk.local_port()));
+                                forwarders.push(fwd_pk);
                             }
-                            if let Some(ref table) = self.cfg.egress_table {
-                                table.forget(id);
+                            Err(e) => {
+                                for mut f in forwarders {
+                                    f.shutdown().await;
+                                }
+                                if let Some(ref table) = self.cfg.egress_table {
+                                    table.forget(id);
+                                }
+                                return Err(e);
                             }
-                            return Err(e);
                         }
                     }
                 }
@@ -1104,7 +1110,8 @@ impl Runtime for CrunDirectDriver {
         } else {
             None
         };
-        // Early guard holds the loopback IP lease so any failure before attach_network releases it.
+        // Early guard holds the loopback IP lease and egress_table so any failure or cancellation
+        // before attach_network releases the IP and forgets the sandbox from SandboxTable.
         let mut net_guard = sandbox_ip.map(|ip| {
             net::NetGuard::new(
                 id.clone(),
@@ -1112,7 +1119,7 @@ impl Runtime for CrunDirectDriver {
                 Vec::new(),
                 Some(ip),
                 Some(self.loopback_pool.clone()),
-                None,
+                self.cfg.egress_table.clone(),
             )
         });
 
@@ -1124,9 +1131,13 @@ impl Runtime for CrunDirectDriver {
             }
             let hosts_path = etc_dir.join("hosts");
             let hostname = sanitize_hostname(&spec.key);
-            let hosts_content = format!(
-                "127.0.0.1 localhost\n::1 localhost\n127.0.0.1 ctcache\n127.0.1.1 {hostname}\n"
-            );
+            let hosts_content = if egress_mode == net::CrunEgressMode::ProxyAllowlist {
+                format!(
+                    "127.0.0.1 localhost\n::1 localhost\n127.0.0.1 ctcache\n127.0.1.1 {hostname}\n"
+                )
+            } else {
+                format!("127.0.0.1 localhost\n::1 localhost\n127.0.1.1 {hostname}\n")
+            };
             if let Err(e) = std::fs::write(&hosts_path, hosts_content) {
                 rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
                 return Err(RtError::Other(format!("write bundle etc/hosts: {e}")));
@@ -1136,13 +1147,19 @@ impl Runtime for CrunDirectDriver {
             None
         };
 
-        let pkg_cache = match (self.cfg.pkgcache_port, self.cfg.pkgcache_cfg_dir.as_ref()) {
-            (Some(port), Some(cfg_dir)) if cfg_dir.is_dir() => Some(PkgCacheMountCfg {
-                port,
-                routes: self.cfg.pkgcache_routes.clone(),
-                cfg_dir: cfg_dir.clone(),
-            }),
-            _ => None,
+        let pkg_cache = if egress_mode == net::CrunEgressMode::ProxyAllowlist
+            && self.cfg.pkgcache_ready.load(Ordering::Acquire)
+        {
+            match (self.cfg.pkgcache_port, self.cfg.pkgcache_cfg_dir.as_ref()) {
+                (Some(port), Some(cfg_dir)) if cfg_dir.is_dir() => Some(PkgCacheMountCfg {
+                    port,
+                    routes: self.cfg.pkgcache_routes.clone(),
+                    cfg_dir: cfg_dir.clone(),
+                }),
+                _ => None,
+            }
+        } else {
+            None
         };
         let net_spec = CrunDirectNetSpec {
             egress_mode,
@@ -1180,12 +1197,18 @@ impl Runtime for CrunDirectDriver {
             return Err(RtError::Other(format!("write config.json: {e}")));
         }
 
+        let egress_str = match spec.egress {
+            EgressPolicy::Direct => "direct",
+            EgressPolicy::ProxyAllowlist => "proxy_allowlist",
+        };
         let meta = json!({
             "key": spec.key,
             "image": spec.image,
             "cpus": spec.cpus,
             "memory_bytes": spec.memory_bytes,
             "pids": spec.pids,
+            "egress": egress_str,
+            "egress_allow": spec.egress_allow,
         });
         let _ = std::fs::write(
             bundle.join("meta.json"),
@@ -1239,14 +1262,14 @@ impl Runtime for CrunDirectDriver {
                     "crun-direct: container PID unavailable after crun create for {id}"
                 )));
             };
-            // Attach network; on success, replace the early lease guard (preventing double-release).
+            // Attach network; on success, disarm the early lease guard (preventing double-release).
             match self
-                .attach_network(&id, spec, &bundle, egress_mode, sandbox_ip, pid)
+                .attach_network(&id, &spec.egress_allow, &bundle, egress_mode, sandbox_ip, pid)
                 .await
             {
                 Ok(attached) => {
-                    if let Some(early) = net_guard.take() {
-                        std::mem::forget(early);
+                    if let Some(mut early) = net_guard.take() {
+                        early.disarm();
                     }
                     net_guard = attached;
                 }
@@ -1340,18 +1363,134 @@ impl Runtime for CrunDirectDriver {
         let _ = self
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
+
+        let meta: Value = std::fs::read(bundle.join("meta.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| json!({}));
+        let egress_policy = match meta.get("egress").and_then(Value::as_str) {
+            Some("direct") => EgressPolicy::Direct,
+            _ => EgressPolicy::ProxyAllowlist,
+        };
+        let egress_allow: Vec<String> = meta
+            .get("egress_allow")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let egress_mode = net::resolve_egress_mode(
+            egress_policy,
+            self.cfg.pasta_bin.as_deref(),
+            self.cfg.egress_override,
+        )?;
+
+        let sandbox_ip = if egress_mode == net::CrunEgressMode::ProxyAllowlist {
+            Some(self.loopback_pool.alloc()?)
+        } else {
+            None
+        };
+        let mut net_guard = sandbox_ip.map(|ip| {
+            net::NetGuard::new(
+                id.to_string(),
+                None,
+                Vec::new(),
+                Some(ip),
+                Some(self.loopback_pool.clone()),
+                self.cfg.egress_table.clone(),
+            )
+        });
+
         let bundle_str = bundle.to_string_lossy().to_string();
         let out = self
             .run_crun(
                 &["create", "--bundle", &bundle_str, id],
                 self.cfg.cmd_timeout,
             )
-            .await?;
-        if !out.status.success() {
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(RtError::Other(format!("crun recreate failed: {msg}")));
+            .await;
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                if let Some(mut ng) = net_guard {
+                    ng.shutdown().await;
+                }
+                let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                return Err(RtError::Other(format!("crun recreate failed: {msg}")));
+            }
+            Err(e) => {
+                if let Some(mut ng) = net_guard {
+                    ng.shutdown().await;
+                }
+                return Err(e);
+            }
         }
-        self.start(id).await
+
+        if egress_mode != net::CrunEgressMode::None {
+            let container_pid = match self.state_json(id).await {
+                Ok(Some(st)) => st.get("pid").and_then(Value::as_u64).map(|p| p as u32),
+                Ok(None) => None,
+                Err(e) => {
+                    let _ = self
+                        .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
+                        .await;
+                    if let Some(mut ng) = net_guard {
+                        ng.shutdown().await;
+                    }
+                    return Err(e);
+                }
+            };
+            let Some(pid) = container_pid.filter(|&p| p > 0) else {
+                let _ = self
+                    .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
+                    .await;
+                if let Some(mut ng) = net_guard {
+                    ng.shutdown().await;
+                }
+                return Err(RtError::Other(format!(
+                    "crun-direct: container PID unavailable after crun recreate for {id}"
+                )));
+            };
+            match self
+                .attach_network(id, &egress_allow, &bundle, egress_mode, sandbox_ip, pid)
+                .await
+            {
+                Ok(attached) => {
+                    if let Some(mut early) = net_guard.take() {
+                        early.disarm();
+                    }
+                    net_guard = attached;
+                }
+                Err(e) => {
+                    let _ = self
+                        .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
+                        .await;
+                    if let Some(mut ng) = net_guard {
+                        ng.shutdown().await;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        if let Err(e) = self.start(id).await {
+            let _ = self
+                .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
+                .await;
+            if let Some(mut ng) = net_guard {
+                ng.shutdown().await;
+            }
+            return Err(e);
+        }
+
+        if let Some(ng) = net_guard {
+            if let Some(active) = self.active_guards.lock().unwrap().get_mut(id) {
+                active.net_guard = Some(ng);
+            }
+        }
+        Ok(())
     }
 
     async fn remove(&self, id: &str, purge_work: bool) -> RtResult<()> {

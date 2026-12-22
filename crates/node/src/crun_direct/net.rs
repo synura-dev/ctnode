@@ -205,7 +205,9 @@ impl LoopbackForwarder {
         let upstream = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), upstream_port);
 
         let task = tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
             loop {
+                while conns.try_join_next().is_some() {}
                 let accepted = tokio::select! {
                     biased;
                     _ = cancel_loop.cancelled() => break,
@@ -215,6 +217,11 @@ impl LoopbackForwarder {
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::debug!("crun-direct: forwarder accept error: {e}");
+                        tokio::select! {
+                            biased;
+                            _ = cancel_loop.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
                         continue;
                     }
                 };
@@ -229,7 +236,7 @@ impl LoopbackForwarder {
                     }
                 };
                 let conn_cancel = cancel_loop.clone();
-                tokio::spawn(async move {
+                conns.spawn(async move {
                     let _permit = permit;
                     let socket = match TcpSocket::new_v4() {
                         Ok(s) => s,
@@ -264,6 +271,8 @@ impl LoopbackForwarder {
                     }
                 });
             }
+            conns.abort_all();
+            while conns.join_next().await.is_some() {}
         });
 
         Ok(Self {
@@ -414,6 +423,14 @@ impl SandboxNetGuard {
 
     pub fn sandbox_ip(&self) -> Option<Ipv4Addr> {
         self.sandbox_ip
+    }
+
+    /// Disarm this guard so dropping it does not release the IP or forget from `SandboxTable`
+    /// (used when ownership is transferred to a fully attached guard).
+    pub fn disarm(&mut self) {
+        self.sandbox_ip = None;
+        self.pool = None;
+        self.table = None;
     }
 
     /// Cleanly stop `pasta` and forwarders, release the loopback IP, and forget from `SandboxTable`.
