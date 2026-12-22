@@ -15,8 +15,15 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::sync::Semaphore;
+
+const MAX_WS_CONNS: usize = 16;
+const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
@@ -46,6 +53,7 @@ struct AppState {
     admin: AdminClient,
     state_dir: PathBuf,
     token: String,
+    ws_permits: Arc<Semaphore>,
 }
 
 fn default_state_dir() -> PathBuf {
@@ -334,18 +342,23 @@ async fn ext_logs_handler(
 
 fn is_valid_sandbox_id(id: &str) -> bool {
     !id.is_empty()
-        && !id.contains('/')
-        && !id.contains('\\')
-        && !id.contains("..")
-        && !id.contains('\0')
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Validate that `sock_path` is an absolute path strictly inside `state_dir`
-/// without any `..` traversal or symlink escape.
+/// Validate that `sock_path` is an absolute, non-symlink path matching exactly
+/// `<canon_state>/sandboxes/<id>/display.sock` (no traversal, no symlink escape,
+/// and never pointing to `admin.sock`, `qmp.sock`, `agent.sock`, or another sandbox).
 fn validate_display_socket_path(
     state_dir: &FsPath,
+    id: &str,
     sock_path: &FsPath,
 ) -> Result<PathBuf, &'static str> {
+    if !is_valid_sandbox_id(id) {
+        return Err("invalid sandbox id");
+    }
     if !sock_path.is_absolute() {
         return Err("display socket path must be absolute");
     }
@@ -355,14 +368,31 @@ fn validate_display_socket_path(
     {
         return Err("path traversal not allowed");
     }
+    let meta =
+        std::fs::symlink_metadata(sock_path).map_err(|_| "display socket does not exist")?;
+    if meta.file_type().is_symlink() {
+        return Err("display socket must not be a symlink");
+    }
     let canon_state =
         std::fs::canonicalize(state_dir).map_err(|_| "state_dir does not exist")?;
     let canon_sock =
         std::fs::canonicalize(sock_path).map_err(|_| "display socket does not exist")?;
-    if !canon_sock.starts_with(&canon_state) {
-        return Err("display socket outside state_dir");
+    let expected = canon_state.join("sandboxes").join(id).join("display.sock");
+    if canon_sock != expected {
+        return Err("display socket path does not match sandbox display.sock");
     }
     Ok(canon_sock)
+}
+
+fn should_fallback_display_endpoint(err: &AdminError) -> bool {
+    if err.is_disconnected() {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("-32601")
+        || msg.contains("method not found")
+        || msg.contains("unknown op")
+        || msg.contains("unknown method")
 }
 
 async fn resolve_display_socket(state: &AppState, id: &str) -> Result<PathBuf, (StatusCode, String)> {
@@ -370,10 +400,26 @@ async fn resolve_display_socket(state: &AppState, id: &str) -> Result<PathBuf, (
         return Err((StatusCode::BAD_REQUEST, "invalid sandbox id".into()));
     }
 
-    if let Ok(val) = state.admin.sandbox_display_endpoint(id).await {
-        if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
-            return validate_display_socket_path(&state.state_dir, FsPath::new(p))
+    match state.admin.sandbox_display_endpoint(id).await {
+        Ok(val) => {
+            let p = val
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "admin response missing display socket path".into(),
+                    )
+                })?;
+            return validate_display_socket_path(&state.state_dir, id, FsPath::new(p))
                 .map_err(|e| (StatusCode::FORBIDDEN, e.into()));
+        }
+        Err(ref e) if should_fallback_display_endpoint(e) => {
+            // Only fallback in standalone/dev mode or when daemon does not implement the op yet.
+        }
+        Err(e) => {
+            // Fail closed on explicit daemon rejections (permission, not-gui, not-found).
+            return Err((StatusCode::FORBIDDEN, e.to_string()));
         }
     }
 
@@ -383,7 +429,7 @@ async fn resolve_display_socket(state: &AppState, id: &str) -> Result<PathBuf, (
         .join(id)
         .join("display.sock");
     if fallback.exists() {
-        return validate_display_socket_path(&state.state_dir, &fallback)
+        return validate_display_socket_path(&state.state_dir, id, &fallback)
             .map_err(|e| (StatusCode::FORBIDDEN, e.into()));
     }
 
@@ -466,6 +512,17 @@ async fn app_ws_handler(
     Path(id): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let permit = match state.ws_permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many concurrent display sessions",
+            )
+                .into_response()
+        }
+    };
+
     let sock_path = match resolve_display_socket(&state, &id).await {
         Ok(p) => p,
         Err((code, msg)) => return (code, msg).into_response(),
@@ -482,7 +539,12 @@ async fn app_ws_handler(
         }
     };
 
-    ws.on_upgrade(move |socket| bridge_ws_unix(socket, unix))
+    ws.max_frame_size(MAX_WS_FRAME_BYTES)
+        .max_message_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            bridge_ws_unix(socket, unix).await;
+        })
 }
 
 async fn bridge_ws_unix(mut ws: WebSocket, unix: UnixStream) {
@@ -490,15 +552,17 @@ async fn bridge_ws_unix(mut ws: WebSocket, unix: UnixStream) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         tokio::select! {
+            _ = tokio::time::sleep(WS_IDLE_TIMEOUT) => break,
             ws_msg = ws.recv() => {
                 match ws_msg {
                     Some(Ok(Message::Binary(data))) => {
-                        if u_write.write_all(&data).await.is_err() {
-                            break;
+                        match tokio::time::timeout(WS_WRITE_TIMEOUT, u_write.write_all(&data)).await {
+                            Ok(Ok(())) => {}
+                            _ => break,
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
-                        let _ = ws.send(Message::Pong(p)).await;
+                        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws.send(Message::Pong(p))).await;
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(_)) => {}
@@ -509,8 +573,12 @@ async fn bridge_ws_unix(mut ws: WebSocket, unix: UnixStream) {
                 match n {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if ws.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
-                            break;
+                        match tokio::time::timeout(
+                            WS_WRITE_TIMEOUT,
+                            ws.send(Message::Binary(buf[..n].to_vec().into())),
+                        ).await {
+                            Ok(Ok(())) => {}
+                            _ => break,
                         }
                     }
                 }
@@ -565,6 +633,7 @@ async fn main() {
         admin: AdminClient::new(sock_path),
         state_dir,
         token,
+        ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNS)),
     });
 
     let app = build_router(state);
@@ -593,6 +662,7 @@ mod tests {
             admin: AdminClient::new(sock),
             state_dir,
             token: token.to_string(),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNS)),
         });
         let app = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -733,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn display_socket_path_validation_blocks_traversal() {
+    fn display_socket_path_validation_blocks_traversal_symlinks_and_other_sockets() {
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -741,17 +811,44 @@ mod tests {
             .as_nanos();
         let base = std::env::temp_dir().join(format!("ctnode-ui-val-{pid}-{nanos}"));
         let sb_dir = base.join("sandboxes/sb1");
+        let sb2_dir = base.join("sandboxes/sb2");
+        let admin_dir = base.join("admin");
         std::fs::create_dir_all(&sb_dir).unwrap();
-        let good = sb_dir.join("display.sock");
-        std::fs::write(&good, b"").unwrap();
+        std::fs::create_dir_all(&sb2_dir).unwrap();
+        std::fs::create_dir_all(&admin_dir).unwrap();
 
-        assert!(validate_display_socket_path(&base, &good).is_ok());
-        assert!(validate_display_socket_path(&base, FsPath::new("relative/display.sock")).is_err());
-        assert!(validate_display_socket_path(&base, &base.join("sandboxes/../etc/passwd")).is_err());
-        assert!(validate_display_socket_path(&base, FsPath::new("/etc/hosts")).is_err());
+        let good = sb_dir.join("display.sock");
+        let qmp = sb_dir.join("qmp.sock");
+        let admin_sock = admin_dir.join("ctnode-admin.sock");
+        let other_sb = sb2_dir.join("display.sock");
+        std::fs::write(&good, b"").unwrap();
+        std::fs::write(&qmp, b"").unwrap();
+        std::fs::write(&admin_sock, b"").unwrap();
+        std::fs::write(&other_sb, b"").unwrap();
+
+        // Symlink inside sb_dir pointing to admin_sock
+        let symlink_path = sb_dir.join("link.sock");
+        std::os::unix::fs::symlink(&admin_sock, &symlink_path).unwrap();
+
+        assert!(validate_display_socket_path(&base, "sb1", &good).is_ok());
+        assert!(validate_display_socket_path(&base, "sb1", FsPath::new("relative/display.sock")).is_err());
+        assert!(validate_display_socket_path(&base, "sb1", &base.join("sandboxes/../etc/passwd")).is_err());
+        assert!(validate_display_socket_path(&base, "sb1", FsPath::new("/etc/hosts")).is_err());
+        // Must reject qmp.sock, admin.sock, another sandbox's display.sock, and symlinks
+        assert!(validate_display_socket_path(&base, "sb1", &qmp).is_err());
+        assert!(validate_display_socket_path(&base, "sb1", &admin_sock).is_err());
+        assert!(validate_display_socket_path(&base, "sb1", &other_sb).is_err());
+        assert!(validate_display_socket_path(&base, "sb1", &symlink_path).is_err());
+
+        // Strict sandbox id allowlist [A-Za-z0-9_-]{1,64}
+        assert!(!is_valid_sandbox_id(""));
         assert!(!is_valid_sandbox_id("../escape"));
         assert!(!is_valid_sandbox_id("a/b"));
-        assert!(is_valid_sandbox_id("vm-123-1"));
+        assert!(!is_valid_sandbox_id("sb.1"));
+        assert!(!is_valid_sandbox_id("sb'1"));
+        assert!(!is_valid_sandbox_id("sb\n1"));
+        assert!(!is_valid_sandbox_id(&"a".repeat(65)));
+        assert!(is_valid_sandbox_id("vm-123_abc"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

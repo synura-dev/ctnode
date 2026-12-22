@@ -315,7 +315,7 @@ pub struct SandboxSpec {
     pub pids: Option<u32>,
     #[serde(default)]
     pub egress_proxy_sock: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "egress_allow")]
     pub egress_allowlist: Vec<String>,
     #[serde(default)]
     pub kernel: Option<String>,
