@@ -1,6 +1,7 @@
 //! Direct OCI sandbox driver calling `crun` without Podman or `conmon`.
 //! Manages OCI bundles under `<state_root>/<id>` with optional rootless userns and `pasta` networking.
 pub mod image_store;
+pub mod storage;
 
 use crate::driver::{DriverKind, SandboxDriver};
 use crate::hostmem;
