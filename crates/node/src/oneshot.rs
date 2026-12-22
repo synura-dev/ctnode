@@ -69,7 +69,7 @@ pub enum SbCmd {
         #[arg(long, requires = "gpu")]
         gpu_device: Option<String>,
         /// Optional runtime override for this sandbox (e.g. podman, crun, runsc-direct).
-        #[arg(long)]
+        #[arg(long = "sb-runtime")]
         runtime: Option<String>,
     },
     /// Needs a daemon (`ctnode serve`).

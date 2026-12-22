@@ -137,9 +137,10 @@ fn resolve_rootfs_path(rootfs_dir: &Path, image: &str) -> RtResult<PathBuf> {
             "crun-direct: invalid image name: {image:?}"
         )));
     }
-    let direct = Path::new(image);
-    if direct.is_absolute() && direct.is_dir() {
-        return Ok(direct.to_path_buf());
+    if Path::new(image).is_absolute() {
+        return Err(RtError::Rejected(format!(
+            "crun-direct: absolute image path rejected: {image:?}"
+        )));
     }
     if image.split('/').any(|seg| seg == "..") {
         return Err(RtError::Rejected(format!(
@@ -164,14 +165,23 @@ fn resolve_rootfs_path(rootfs_dir: &Path, image: &str) -> RtResult<PathBuf> {
             no_digest.to_string()
         }
     };
+    let canon_root = std::fs::canonicalize(rootfs_dir).map_err(|e| {
+        RtError::Rejected(format!(
+            "crun-direct: rootfs_dir unavailable ({}): {e}",
+            rootfs_dir.display()
+        ))
+    })?;
     let path = rootfs_dir.join(&candidate);
-    if !path.is_dir() {
+    let canon_path = std::fs::canonicalize(&path).map_err(|_| {
+        RtError::Rejected(format!("crun-direct: rootfs not found: {}", path.display()))
+    })?;
+    if !canon_path.starts_with(&canon_root) || !canon_path.is_dir() {
         return Err(RtError::Rejected(format!(
-            "crun-direct: rootfs not found: {}",
+            "crun-direct: rootfs escapes rootfs_dir: {}",
             path.display()
         )));
     }
-    Ok(path)
+    Ok(canon_path)
 }
 
 fn sanitize_hostname(key: &str) -> String {
@@ -246,6 +256,7 @@ pub fn build_oci_spec(
         json!({ "type": "uts" }),
         json!({ "type": "mount" }),
         json!({ "type": "network" }),
+        json!({ "type": "cgroup" }),
     ];
     let mut linux = serde_json::Map::new();
     if rootless {
@@ -315,7 +326,8 @@ pub fn build_oci_spec(
         json!({
             "destination": "/proc",
             "type": "proc",
-            "source": "proc"
+            "source": "proc",
+            "options": ["nosuid", "noexec", "nodev"]
         }),
         json!({
             "destination": "/dev",
@@ -339,7 +351,7 @@ pub fn build_oci_spec(
             "destination": "/tmp",
             "type": "tmpfs",
             "source": "tmpfs",
-            "options": ["nosuid", "nodev", format!("size={tmp_size}")]
+            "options": ["nosuid", "noexec", "nodev", format!("size={tmp_size}")]
         }),
         json!({
             "destination": "/work",
@@ -448,7 +460,8 @@ impl CrunDirectDriver {
         let root = self.crun_root();
         let _ = std::fs::create_dir_all(&root);
         let mut cmd = Command::new(&self.cfg.crun_bin);
-        cmd.arg("--root")
+        cmd.kill_on_drop(true)
+            .arg("--root")
             .arg(&root)
             .args(args)
             .stdin(Stdio::null())
@@ -502,10 +515,24 @@ impl Runtime for CrunDirectDriver {
         validate_name(&spec.key)?;
         let rootfs = resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image)?;
         let id = spec.key.clone();
+        let bundles_parent = self.cfg.state_root.join("bundles");
+        std::fs::create_dir_all(&bundles_parent)
+            .map_err(|e| RtError::Other(format!("create bundles dir: {e}")))?;
         let bundle = self.bundle_dir(&id);
+        match std::fs::create_dir(&bundle) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(RtError::Rejected(format!(
+                    "crun-direct: sandbox already exists: {id}"
+                )));
+            }
+            Err(e) => return Err(RtError::Other(format!("create bundle dir: {e}"))),
+        }
         let workdir = bundle.join("work");
-        std::fs::create_dir_all(&workdir)
-            .map_err(|e| RtError::Other(format!("create bundle workdir: {e}")))?;
+        if let Err(e) = std::fs::create_dir(&workdir) {
+            let _ = std::fs::remove_dir_all(&bundle);
+            return Err(RtError::Other(format!("create bundle workdir: {e}")));
+        }
 
         let oci = match build_oci_spec(spec, &rootfs, &workdir, self.cfg.rootless) {
             Ok(v) => v,
@@ -600,19 +627,47 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn restart(&self, id: &str) -> RtResult<()> {
+        validate_name(id)?;
+        let bundle = self.bundle_dir(id);
+        if !bundle.is_dir() {
+            return Err(RtError::NotFound);
+        }
         self.stop(id, 5).await?;
+        let _ = self
+            .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
+            .await;
+        let bundle_str = bundle.to_string_lossy().to_string();
+        let out = self
+            .run_crun(
+                &["create", "--bundle", &bundle_str, id],
+                self.cfg.cmd_timeout,
+            )
+            .await?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(RtError::Other(format!("crun recreate failed: {msg}")));
+        }
         self.start(id).await
     }
 
-    async fn remove(&self, id: &str, _purge_work: bool) -> RtResult<()> {
+    async fn remove(&self, id: &str, purge_work: bool) -> RtResult<()> {
         validate_name(id)?;
         let _ = self
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
         let bundle = self.bundle_dir(id);
         if bundle.exists() {
-            std::fs::remove_dir_all(&bundle)
-                .map_err(|e| RtError::Other(format!("remove bundle: {e}")))?;
+            if purge_work {
+                std::fs::remove_dir_all(&bundle)
+                    .map_err(|e| RtError::Other(format!("remove bundle: {e}")))?;
+            } else {
+                for file in ["config.json", "meta.json", "console.log"] {
+                    let p = bundle.join(file);
+                    if p.exists() {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -862,13 +917,31 @@ mod tests {
             .iter()
             .filter_map(|v| v["type"].as_str())
             .collect();
-        for required in ["pid", "ipc", "uts", "mount", "network", "user"] {
+        for required in ["pid", "ipc", "uts", "mount", "network", "cgroup", "user"] {
             assert!(ns.contains(&required), "missing namespace {required}");
         }
         assert!(oci["linux"]["uidMappings"].is_array());
         assert!(oci["linux"]["gidMappings"].is_array());
 
         let mounts = oci["mounts"].as_array().unwrap();
+        let proc_m = mounts.iter().find(|m| m["destination"] == "/proc").unwrap();
+        let proc_opts: Vec<&str> = proc_m["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for opt in ["nosuid", "noexec", "nodev"] {
+            assert!(proc_opts.contains(&opt), "missing /proc option {opt}");
+        }
+        let tmp_m = mounts.iter().find(|m| m["destination"] == "/tmp").unwrap();
+        let tmp_opts: Vec<&str> = tmp_m["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(tmp_opts.contains(&"noexec"), "missing /tmp noexec");
         assert!(mounts.iter().any(|m| m["destination"] == "/work"
             && m["source"] == "/var/lib/ctnode/crun/bundles/sb-crun-1/work"));
 
@@ -925,5 +998,59 @@ mod tests {
         let missing = format_doctor_lines(None, None);
         assert!(missing[0].contains("crun: not found"));
         assert!(missing[1].contains("pasta: not found"));
+    }
+
+    #[test]
+    fn resolve_rootfs_rejects_absolute_and_symlink_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs_dir = tmp.path().join("rootfs");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(rootfs_dir.join("alpine")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, rootfs_dir.join("escape")).unwrap();
+
+        assert!(resolve_rootfs_path(&rootfs_dir, "alpine").is_ok());
+        assert!(resolve_rootfs_path(&rootfs_dir, outside.to_str().unwrap()).is_err());
+        assert!(resolve_rootfs_path(&rootfs_dir, "escape").is_err());
+    }
+
+    #[tokio::test]
+    async fn create_refuses_existing_bundle_without_deleting_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs_dir = tmp.path().join("rootfs");
+        std::fs::create_dir_all(rootfs_dir.join("alpine")).unwrap();
+        let state_root = tmp.path().join("crun");
+        let existing_work = state_root.join("bundles").join("sb-crun-1").join("work");
+        std::fs::create_dir_all(&existing_work).unwrap();
+        let sentinel = existing_work.join("keep.txt");
+        std::fs::write(&sentinel, b"important").unwrap();
+
+        let cfg = CrunDirectCfg::new(state_root, rootfs_dir);
+        let driver = CrunDirectDriver::new(cfg);
+        let err = driver.create(&sample_spec()).await.unwrap_err();
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("already exists")));
+        assert!(sentinel.is_file(), "existing bundle work must not be deleted");
+    }
+
+    #[tokio::test]
+    async fn remove_respects_purge_work_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("crun");
+        let bundle = state_root.join("bundles").join("sb-keep");
+        let work = bundle.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(bundle.join("config.json"), b"{}").unwrap();
+        std::fs::write(work.join("data.txt"), b"ok").unwrap();
+
+        let mut cfg = CrunDirectCfg::new(state_root, tmp.path().join("rootfs"));
+        cfg.crun_bin = PathBuf::from("/bin/true");
+        let driver = CrunDirectDriver::new(cfg);
+
+        driver.remove("sb-keep", false).await.unwrap();
+        assert!(!bundle.join("config.json").exists());
+        assert!(work.join("data.txt").is_file(), "work/ must be preserved when purge_work=false");
+
+        driver.remove("sb-keep", true).await.unwrap();
+        assert!(!bundle.exists(), "bundle must be removed when purge_work=true");
     }
 }

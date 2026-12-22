@@ -35,6 +35,7 @@ struct RunOpts {
     tier: ctcommon::NodeTier,
     /// Sandbox runtime driver: podman | crun | crun-direct | runsc-direct
     #[arg(
+        global = true,
         long = "driver",
         visible_alias = "runtime",
         default_value_t = ctnode::driver::DriverKind::Podman
@@ -992,13 +993,16 @@ mod tests {
             "sb",
             "create",
             "demo",
-            "--runtime",
+            "--driver",
+            "crun",
+            "--sb-runtime",
             "crun",
         ])
         .unwrap();
-        let Cmd::Sb { cmd, .. } = c3.cmd else {
+        let Cmd::Sb { cmd, run } = c3.cmd else {
             panic!("expected sb");
         };
+        assert_eq!(run.driver, ctnode::driver::DriverKind::CrunDirect);
         assert!(matches!(
             cmd,
             ctnode::oneshot::SbCmd::Create { ref name, ref runtime, .. }

@@ -137,6 +137,11 @@ impl NodeCore {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| cfg.state_dir.join("rootfs"));
         if cfg.driver == crate::driver::DriverKind::CrunDirect {
+            if !cfg.recipe.allow_unsafe_crun {
+                return Err(ctcommon::RtError::Rejected(
+                    "crun-direct requires policy allow_unsafe = [\"crun\"]".into(),
+                ));
+            }
             let Some(crun_bin) = crate::crun_direct::detect_crun_bin() else {
                 return Err(ctcommon::RtError::Rejected(
                     "crun-direct requires crun binary (not found; install crun or set CTNODE_CRUN_BIN)".into(),
@@ -148,13 +153,15 @@ impl NodeCore {
             );
             ccfg.crun_bin = crun_bin;
             reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
-        } else if let Some(crun_bin) = crate::crun_direct::detect_crun_bin() {
-            let mut ccfg = crate::crun_direct::CrunDirectCfg::new(
-                cfg.state_dir.join("crun"),
-                crun_rootfs_dir,
-            );
-            ccfg.crun_bin = crun_bin;
-            reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
+        } else if cfg.recipe.allow_unsafe_crun {
+            if let Some(crun_bin) = crate::crun_direct::detect_crun_bin() {
+                let mut ccfg = crate::crun_direct::CrunDirectCfg::new(
+                    cfg.state_dir.join("crun"),
+                    crun_rootfs_dir,
+                );
+                ccfg.crun_bin = crun_bin;
+                reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
+            }
         }
         // Register verified extension runtimes alongside the default driver (never overriding default).
         for rt in runtimes.runtimes() {
