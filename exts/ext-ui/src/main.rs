@@ -456,7 +456,7 @@ html,body{{margin:0;height:100%;background:#111;color:#eee;font-family:system-ui
 header{{display:flex;align-items:center;justify-content:space-between;padding:8px 14px;background:#1c1c1c;border-bottom:1px solid #333;font-size:13px}}
 #status{{color:#9ca3af}}
 main{{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden}}
-canvas{{background:#000;max-width:100%;max-height:100%;outline:none}}
+canvas{{background:#000;max-width:100%;max-height:100%;outline:none;cursor:crosshair}}
 button{{background:#2d2d2d;color:#eee;border:1px solid #444;padding:4px 10px;border-radius:4px;cursor:pointer}}
 </style>
 </head>
@@ -471,22 +471,207 @@ button{{background:#2d2d2d;color:#eee;border:1px solid #444;padding:4px 10px;bor
 (() => {{
   const statusEl = document.getElementById('status');
   const canvas = document.getElementById('screen');
+  const ctx = canvas.getContext('2d');
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = proto + '//' + location.host + '/app/{escaped}/ws';
+
   let ws = null;
+  let state = 'version'; // version -> sec_types -> sec_result -> server_init -> running
+  let buf = new Uint8Array(0);
+  let fbW = 1280, fbH = 720, bpp = 4;
+  let btnMask = 0;
+
+  function appendBuf(chunk) {{
+    const next = new Uint8Array(buf.length + chunk.length);
+    next.set(buf, 0);
+    next.set(chunk, buf.length);
+    buf = next;
+  }}
+  function consume(n) {{
+    const out = buf.slice(0, n);
+    buf = buf.slice(n);
+    return out;
+  }}
+  function u16(b, o) {{ return (b[o] << 8) | b[o + 1]; }}
+  function u32(b, o) {{ return ((b[o] << 24) >>> 0) + (b[o + 1] << 16) + (b[o + 2] << 8) + b[o + 3]; }}
+  function i32(b, o) {{ return (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]; }}
+
+  function sendRaw(arr) {{
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(new Uint8Array(arr));
+  }}
+
+  function requestFrame(incremental) {{
+    sendRaw([
+      3, incremental ? 1 : 0,
+      0, 0, 0, 0,
+      (fbW >> 8) & 0xff, fbW & 0xff,
+      (fbH >> 8) & 0xff, fbH & 0xff
+    ]);
+  }}
+
+  function sendPixelFormatAndEncodings() {{
+    // SetPixelFormat: 32bpp, depth 24, little-endian, true-color, R=16, G=8, B=0
+    sendRaw([
+      0, 0, 0, 0,
+      32, 24, 0, 1,
+      0, 255, 0, 255, 0, 255,
+      16, 8, 0, 0, 0, 0
+    ]);
+    // SetEncodings: Raw (0), CopyRect (1)
+    sendRaw([2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1]);
+  }}
+
+  function processBuffer() {{
+    while (true) {{
+      if (state === 'version') {{
+        if (buf.length < 12) return;
+        const ver = consume(12);
+        // Echo RFB 3.8 (or server version)
+        sendRaw(ver);
+        statusEl.textContent = 'RFB Handshake OK';
+        state = 'sec_types';
+      }} else if (state === 'sec_types') {{
+        if (buf.length < 1) return;
+        const count = buf[0];
+        if (count === 0) {{ statusEl.textContent = 'RFB Auth Failed'; return; }}
+        if (buf.length < 1 + count) return;
+        const types = consume(1 + count).slice(1);
+        if (!types.includes(1)) {{ statusEl.textContent = 'RFB: No-Auth (type 1) unsupported'; return; }}
+        sendRaw([1]); // SecurityType: None
+        state = 'sec_result';
+      }} else if (state === 'sec_result') {{
+        if (buf.length < 4) return;
+        const res = u32(consume(4), 0);
+        if (res !== 0) {{ statusEl.textContent = 'RFB Security Rejected'; return; }}
+        sendRaw([1]); // ClientInit: shared = 1
+        state = 'server_init';
+      }} else if (state === 'server_init') {{
+        if (buf.length < 24) return;
+        const nameLen = u32(buf, 20);
+        if (buf.length < 24 + nameLen) return;
+        const init = consume(24 + nameLen);
+        fbW = u16(init, 0);
+        fbH = u16(init, 2);
+        canvas.width = fbW;
+        canvas.height = fbH;
+        const name = new TextDecoder().decode(init.slice(24));
+        statusEl.textContent = 'Connected: ' + name + ' (' + fbW + 'x' + fbH + ')';
+        sendPixelFormatAndEncodings();
+        requestFrame(false);
+        state = 'running';
+      }} else if (state === 'running') {{
+        if (buf.length < 1) return;
+        const msgType = buf[0];
+        if (msgType === 0) {{
+          // FramebufferUpdate
+          if (buf.length < 4) return;
+          const numRects = u16(buf, 2);
+          let off = 4;
+          const rects = [];
+          for (let i = 0; i < numRects; i++) {{
+            if (buf.length < off + 12) return;
+            const x = u16(buf, off), y = u16(buf, off + 2);
+            const w = u16(buf, off + 4), h = u16(buf, off + 6);
+            const enc = i32(buf, off + 8);
+            off += 12;
+            if (enc === 0) {{
+              const bytes = w * h * bpp;
+              if (buf.length < off + bytes) return;
+              rects.push({{ enc, x, y, w, h, off, bytes }});
+              off += bytes;
+            }} else if (enc === 1) {{
+              if (buf.length < off + 4) return;
+              const sx = u16(buf, off), sy = u16(buf, off + 2);
+              rects.push({{ enc, x, y, w, h, sx, sy }});
+              off += 4;
+            }} else {{
+              statusEl.textContent = 'Unsupported RFB encoding: ' + enc;
+              return;
+            }}
+          }}
+          const frame = consume(off);
+          for (const r of rects) {{
+            if (r.enc === 0 && r.w > 0 && r.h > 0) {{
+              const img = ctx.createImageData(r.w, r.h);
+              const d = img.data;
+              for (let p = 0, s = r.off; p < d.length; p += 4, s += 4) {{
+                d[p]     = frame[s + 2]; // R
+                d[p + 1] = frame[s + 1]; // G
+                d[p + 2] = frame[s];     // B
+                d[p + 3] = 255;          // A
+              }}
+              ctx.putImageData(img, r.x, r.y);
+            }} else if (r.enc === 1 && r.w > 0 && r.h > 0) {{
+              ctx.drawImage(canvas, r.sx, r.sy, r.w, r.h, r.x, r.y, r.w, r.h);
+            }}
+          }}
+          requestFrame(true);
+        }} else if (msgType === 2) {{
+          consume(1); // Bell
+        }} else if (msgType === 3) {{
+          if (buf.length < 8) return;
+          const len = u32(buf, 4);
+          if (buf.length < 8 + len) return;
+          consume(8 + len); // ServerCutText
+        }} else {{
+          return;
+        }}
+      }}
+    }}
+  }}
+
+  function sendPointer(ev) {{
+    if (state !== 'running') return;
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(fbW - 1, Math.round((ev.clientX - rect.left) * fbW / rect.width)));
+    const y = Math.max(0, Math.min(fbH - 1, Math.round((ev.clientY - rect.top) * fbH / rect.height)));
+    sendRaw([5, btnMask, (x >> 8) & 0xff, x & 0xff, (y >> 8) & 0xff, y & 0xff]);
+  }}
+  canvas.addEventListener('mousemove', sendPointer);
+  canvas.addEventListener('mousedown', (ev) => {{
+    canvas.focus();
+    btnMask |= (1 << (ev.button === 2 ? 2 : ev.button === 1 ? 1 : 0));
+    sendPointer(ev);
+  }});
+  canvas.addEventListener('mouseup', (ev) => {{
+    btnMask &= ~(1 << (ev.button === 2 ? 2 : ev.button === 1 ? 1 : 0));
+    sendPointer(ev);
+  }});
+  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+  function keyToSym(ev) {{
+    const map = {{
+      Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b,
+      Delete: 0xffff, Home: 0xff50, Left: 0xff51, ArrowLeft: 0xff51,
+      Up: 0xff52, ArrowUp: 0xff52, Right: 0xff53, ArrowRight: 0xff53,
+      Down: 0xff54, ArrowDown: 0xff54, PageUp: 0xff55, PageDown: 0xff56,
+      End: 0xff57, Shift: 0xffe1, Control: 0xffe3, Alt: 0xffe9
+    }};
+    if (map[ev.key]) return map[ev.key];
+    if (ev.key.length === 1) return ev.key.charCodeAt(0);
+    return 0;
+  }}
+  function sendKey(down, ev) {{
+    if (state !== 'running') return;
+    const sym = keyToSym(ev);
+    if (!sym) return;
+    ev.preventDefault();
+    sendRaw([4, down ? 1 : 0, 0, 0, (sym >> 24) & 0xff, (sym >> 16) & 0xff, (sym >> 8) & 0xff, sym & 0xff]);
+  }}
+  canvas.addEventListener('keydown', (ev) => sendKey(true, ev));
+  canvas.addEventListener('keyup', (ev) => sendKey(false, ev));
+
   function connect() {{
     if (ws) try {{ ws.close(); }} catch (_) {{}}
+    buf = new Uint8Array(0);
+    state = 'version';
     statusEl.textContent = 'Connecting...';
     ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {{ statusEl.textContent = 'Connected (RFB stream)'; }};
     ws.onmessage = (ev) => {{
-      const bytes = new Uint8Array(ev.data);
-      if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x46 && bytes[2] === 0x42) {{
-        // Echo RFB protocol version handshake
-        ws.send(bytes.slice(0, 12));
-        statusEl.textContent = 'RFB Handshake OK';
-      }}
+      appendBuf(new Uint8Array(ev.data));
+      processBuffer();
     }};
     ws.onclose = () => {{ statusEl.textContent = 'Disconnected'; }};
     ws.onerror = () => {{ statusEl.textContent = 'Connection error'; }};
