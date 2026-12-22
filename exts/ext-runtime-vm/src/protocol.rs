@@ -1,8 +1,43 @@
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
 /// Maximum NDJSON frame size (16 MiB), matching ctnode SocketDriver.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const PROTOCOL_VERSION: &str = "1";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadLineStatus {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+/// Read a single `\n`-delimited line without allocating more than `max_bytes + 1` bytes.
+/// If a line exceeds `max_bytes`, drains until `\n` (or EOF) and returns `ReadLineStatus::TooLong`.
+pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<ReadLineStatus> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.take(limit).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(ReadLineStatus::Eof);
+    }
+    if buf.len() > max_bytes || (!buf.ends_with(b"\n") && n as u64 == limit) {
+        // Drain remainder of oversized line so framing stays aligned
+        let mut discard = Vec::new();
+        while !buf.ends_with(b"\n") {
+            discard.clear();
+            let d = reader.take(64 * 1024).read_until(b'\n', &mut discard).await?;
+            if d == 0 || discard.ends_with(b"\n") {
+                break;
+            }
+        }
+        return Ok(ReadLineStatus::TooLong);
+    }
+    Ok(ReadLineStatus::Line(buf))
+}
 
 pub mod b64_bytes {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -278,4 +313,22 @@ pub struct SandboxSpec {
     pub egress_allowlist: Vec<String>,
     #[serde(default)]
     pub kernel: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn read_bounded_line_rejects_oversized_and_resyncs() {
+        let data = b"12345678901234567890\nok\n";
+        let mut reader = BufReader::new(&data[..]);
+        let r1 = read_bounded_line(&mut reader, 10).await.unwrap();
+        assert_eq!(r1, ReadLineStatus::TooLong);
+        let r2 = read_bounded_line(&mut reader, 10).await.unwrap();
+        assert_eq!(r2, ReadLineStatus::Line(b"ok\n".to_vec()));
+        let r3 = read_bounded_line(&mut reader, 10).await.unwrap();
+        assert_eq!(r3, ReadLineStatus::Eof);
+    }
 }

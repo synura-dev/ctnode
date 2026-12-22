@@ -1,25 +1,30 @@
 use crate::cgroup::{CgroupHandle, CgroupLimits};
 use crate::guest_proto::{decode_frame, encode_frame, GuestReq, GuestResp};
 use crate::protocol::{
-    DriverError, ExecOut, ExecReq, HealthOut, HelloOut, NodeCapacity, ProbeCanaryOut,
-    ProbeCanaryReq, ResourceUpdate, SandboxInfo, SandboxSpec, SandboxState, PROTOCOL_VERSION,
+    read_bounded_line, DriverError, ExecOut, ExecReq, HealthOut, HelloOut, NodeCapacity,
+    ProbeCanaryOut, ProbeCanaryReq, ReadLineStatus, ResourceUpdate, SandboxInfo, SandboxSpec,
+    SandboxState, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use crate::qemu::{set_pdeathsig_sigterm, MicrovmConfig, NetworkMode, DEFAULT_QEMU_BIN};
 use crate::qmp::QmpClient;
 use crate::storage::{cleanup_sandbox_dir, create_overlay, dir_disk_used};
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
-use tokio::time::{timeout, Duration};
+use tokio::time::{sleep, timeout, Duration};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum raw bytes read from console.log so base64 encoding stays well under 16 MiB.
+pub const MAX_LOG_READ_BYTES: u64 = 8 * 1024 * 1024;
 
 struct SandboxRecord {
     id: String,
@@ -34,6 +39,7 @@ struct SandboxRecord {
     cfg: MicrovmConfig,
     child: Option<Child>,
     cgroup: Option<CgroupHandle>,
+    agent_lock: Arc<Mutex<()>>,
 }
 
 pub struct VmDriver {
@@ -110,7 +116,8 @@ impl VmDriver {
         let sb_dir = self.state_dir.join("sandboxes").join(&id);
         std::fs::create_dir_all(&sb_dir)
             .map_err(|e| DriverError::Other(format!("mkdir sandbox dir: {e}")))?;
-        let _ = std::fs::set_permissions(&sb_dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(&sb_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| DriverError::Other(format!("chmod 0700 sandbox dir: {e}")))?;
 
         let overlay = sb_dir.join("overlay.qcow2");
         let base_path = resolve_base_image(&spec.image);
@@ -175,6 +182,7 @@ impl VmDriver {
             cfg,
             child: None,
             cgroup: None,
+            agent_lock: Arc::new(Mutex::new(())),
         };
 
         self.sandboxes.lock().await.insert(id.clone(), rec);
@@ -182,80 +190,112 @@ impl VmDriver {
     }
 
     pub async fn start(&self, id: &str) -> Result<(), DriverError> {
-        let mut map = self.sandboxes.lock().await;
-        let rec = map
-            .get_mut(id)
-            .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
-        if rec.child.is_some() {
-            return Ok(());
+        let (qmp_sock, agent_sock) = {
+            let mut map = self.sandboxes.lock().await;
+            let rec = map
+                .get_mut(id)
+                .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
+            if rec.child.is_some() {
+                return Ok(());
+            }
+            if !rec.cfg.rootfs_overlay.exists() {
+                return Err(DriverError::Unavailable(format!(
+                    "rootfs overlay missing: {}",
+                    rec.cfg.rootfs_overlay.display()
+                )));
+            }
+
+            let log_file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&rec.log_path)
+                .map_err(|e| DriverError::Other(format!("open console log: {e}")))?;
+            let log_err = log_file
+                .try_clone()
+                .map_err(|e| DriverError::Other(format!("clone console log: {e}")))?;
+
+            let argv = rec.cfg.build_argv();
+            let mut cmd = Command::new(&rec.cfg.qemu_bin);
+            cmd.args(&argv)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err));
+
+            unsafe {
+                cmd.pre_exec(|| set_pdeathsig_sigterm());
+            }
+
+            let child = cmd
+                .spawn()
+                .map_err(|e| DriverError::Unavailable(format!("spawn qemu: {e}")))?;
+
+            if let Some(pid) = child.id() {
+                match CgroupHandle::create_and_apply(&self.cgroup_base, id, &rec.limits) {
+                    Ok(Some(cg)) => {
+                        if let Err(e) = cg.attach_pid(pid) {
+                            eprintln!("cgroup attach warning for {id}: {e}");
+                        }
+                        rec.cgroup = Some(cg);
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("cgroup setup warning for {id}: {e}"),
+                }
+            }
+
+            rec.child = Some(child);
+            rec.state = "running".into();
+            (rec.qmp_sock.clone(), rec.agent_sock.clone())
+        };
+
+        // Wait briefly for QEMU to create qmp.sock & agent.sock and enforce 0600 permissions
+        for _ in 0..25 {
+            if qmp_sock.exists() && agent_sock.exists() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
         }
-        if !rec.cfg.rootfs_overlay.exists() {
-            return Err(DriverError::Unavailable(format!(
-                "rootfs overlay missing: {}",
-                rec.cfg.rootfs_overlay.display()
-            )));
-        }
-
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&rec.log_path)
-            .map_err(|e| DriverError::Other(format!("open console log: {e}")))?;
-        let log_err = log_file
-            .try_clone()
-            .map_err(|e| DriverError::Other(format!("clone console log: {e}")))?;
-
-        let argv = rec.cfg.build_argv();
-        let mut cmd = Command::new(&rec.cfg.qemu_bin);
-        cmd.args(&argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err));
-
-        unsafe {
-            cmd.pre_exec(|| set_pdeathsig_sigterm());
-        }
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| DriverError::Unavailable(format!("spawn qemu: {e}")))?;
-
-        if let Some(pid) = child.id() {
-            if let Ok(Some(cg)) =
-                CgroupHandle::create_and_apply(&self.cgroup_base, id, &rec.limits)
-            {
-                let _ = cg.attach_pid(pid);
-                rec.cgroup = Some(cg);
+        for sock in [&qmp_sock, &agent_sock] {
+            if sock.exists() {
+                let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600));
             }
         }
-
-        rec.child = Some(child);
-        rec.state = "running".into();
         Ok(())
     }
 
     pub async fn stop(&self, id: &str, timeout_secs: u64) -> Result<(), DriverError> {
-        let mut map = self.sandboxes.lock().await;
-        let rec = map
-            .get_mut(id)
-            .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
+        // Extract qmp_sock and child without holding the sandboxes mutex across async I/O
+        let (qmp_sock, child_opt) = {
+            let mut map = self.sandboxes.lock().await;
+            let rec = map
+                .get_mut(id)
+                .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
+            (rec.qmp_sock.clone(), rec.child.take())
+        };
 
-        if rec.qmp_sock.exists() {
-            if let Ok(mut qmp) = QmpClient::connect(&rec.qmp_sock).await {
+        let grace = Duration::from_secs(timeout_secs.clamp(1, 5));
+        if qmp_sock.exists() {
+            if let Ok(mut qmp) = QmpClient::connect(&qmp_sock).await {
                 let _ = qmp.system_powerdown().await;
-                let _ = qmp.quit().await;
             }
         }
 
-        if let Some(mut child) = rec.child.take() {
-            let wait_dur = Duration::from_secs(timeout_secs.max(1).min(30));
-            if timeout(wait_dur, child.wait()).await.is_err() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+        if let Some(mut child) = child_opt {
+            if timeout(grace, child.wait()).await.is_err() {
+                if qmp_sock.exists() {
+                    if let Ok(mut qmp) = QmpClient::connect(&qmp_sock).await {
+                        let _ = qmp.quit().await;
+                    }
+                }
+                if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
             }
         }
 
-        rec.state = "stopped".into();
+        if let Some(rec) = self.sandboxes.lock().await.get_mut(id) {
+            rec.state = "stopped".into();
+        }
         Ok(())
     }
 
@@ -265,32 +305,50 @@ impl VmDriver {
     }
 
     pub async fn pause(&self, id: &str) -> Result<(), DriverError> {
-        let mut map = self.sandboxes.lock().await;
-        let rec = map
-            .get_mut(id)
-            .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
-        if rec.qmp_sock.exists() {
-            let mut qmp = QmpClient::connect(&rec.qmp_sock)
-                .await
-                .map_err(DriverError::Unavailable)?;
-            qmp.stop().await.map_err(DriverError::Unavailable)?;
+        let qmp_sock = {
+            let map = self.sandboxes.lock().await;
+            let rec = map
+                .get(id)
+                .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
+            rec.qmp_sock.clone()
+        };
+        if !qmp_sock.exists() {
+            return Err(DriverError::Unavailable(
+                "qmp socket not available for pause".into(),
+            ));
         }
-        rec.state = "paused".into();
+        let mut qmp = QmpClient::connect(&qmp_sock)
+            .await
+            .map_err(DriverError::Unavailable)?;
+        qmp.stop().await.map_err(DriverError::Unavailable)?;
+
+        if let Some(rec) = self.sandboxes.lock().await.get_mut(id) {
+            rec.state = "paused".into();
+        }
         Ok(())
     }
 
     pub async fn unpause(&self, id: &str) -> Result<(), DriverError> {
-        let mut map = self.sandboxes.lock().await;
-        let rec = map
-            .get_mut(id)
-            .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
-        if rec.qmp_sock.exists() {
-            let mut qmp = QmpClient::connect(&rec.qmp_sock)
-                .await
-                .map_err(DriverError::Unavailable)?;
-            qmp.cont().await.map_err(DriverError::Unavailable)?;
+        let qmp_sock = {
+            let map = self.sandboxes.lock().await;
+            let rec = map
+                .get(id)
+                .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
+            rec.qmp_sock.clone()
+        };
+        if !qmp_sock.exists() {
+            return Err(DriverError::Unavailable(
+                "qmp socket not available for unpause".into(),
+            ));
         }
-        rec.state = "running".into();
+        let mut qmp = QmpClient::connect(&qmp_sock)
+            .await
+            .map_err(DriverError::Unavailable)?;
+        qmp.cont().await.map_err(DriverError::Unavailable)?;
+
+        if let Some(rec) = self.sandboxes.lock().await.get_mut(id) {
+            rec.state = "running".into();
+        }
         Ok(())
     }
 
@@ -309,7 +367,7 @@ impl VmDriver {
             rec.limits.io_weight = Some(w);
         }
         if let Some(ref cg) = rec.cgroup {
-            let _ = cg.apply(&rec.limits);
+            cg.apply(&rec.limits).map_err(DriverError::Other)?;
         }
         Ok(())
     }
@@ -373,7 +431,7 @@ impl VmDriver {
                 .log_path
                 .clone()
         };
-        let content = std::fs::read(&log_path).unwrap_or_default();
+        let content = read_tail_capped(&log_path, MAX_LOG_READ_BYTES);
         if tail == 0 {
             return Ok(content);
         }
@@ -384,16 +442,17 @@ impl VmDriver {
     }
 
     pub async fn stats(&self, id: &str) -> Result<serde_json::Value, DriverError> {
-        let agent_sock = {
+        let (agent_sock, agent_lock) = {
             let map = self.sandboxes.lock().await;
-            map.get(id)
-                .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?
-                .agent_sock
-                .clone()
+            let rec = map
+                .get(id)
+                .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
+            (rec.agent_sock.clone(), Arc::clone(&rec.agent_lock))
         };
         if !agent_sock.exists() {
             return Ok(serde_json::json!({ "status": "agent_unavailable" }));
         }
+        let _guard = agent_lock.lock().await;
         match guest_rpc(&agent_sock, &GuestReq::Stats, Duration::from_secs(5)).await {
             Ok(GuestResp::Stats {
                 mem_total_bytes,
@@ -433,12 +492,12 @@ impl VmDriver {
     }
 
     pub async fn exec(&self, id: &str, req: ExecReq) -> Result<ExecOut, DriverError> {
-        let agent_sock = {
+        let (agent_sock, agent_lock) = {
             let map = self.sandboxes.lock().await;
-            map.get(id)
-                .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?
-                .agent_sock
-                .clone()
+            let rec = map
+                .get(id)
+                .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
+            (rec.agent_sock.clone(), Arc::clone(&rec.agent_lock))
         };
         let dur = Duration::from_secs(req.timeout_secs.max(1) + 5);
         let greq = GuestReq::Exec {
@@ -448,6 +507,7 @@ impl VmDriver {
             timeout_secs: req.timeout_secs,
             cap: req.cap,
         };
+        let _guard = agent_lock.lock().await;
         match guest_rpc(&agent_sock, &greq, dur).await {
             Ok(GuestResp::ExecResult {
                 stdout,
@@ -469,17 +529,18 @@ impl VmDriver {
     }
 
     pub async fn archive_put(&self, id: &str, dir: &str, tar: Vec<u8>) -> Result<(), DriverError> {
-        let agent_sock = {
+        let (agent_sock, agent_lock) = {
             let map = self.sandboxes.lock().await;
-            map.get(id)
-                .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?
-                .agent_sock
-                .clone()
+            let rec = map
+                .get(id)
+                .ok_or_else(|| DriverError::NotFound(format!("sandbox {id} not found")))?;
+            (rec.agent_sock.clone(), Arc::clone(&rec.agent_lock))
         };
         let greq = GuestReq::ArchivePut {
             dir: dir.to_string(),
             tar,
         };
+        let _guard = agent_lock.lock().await;
         match guest_rpc(&agent_sock, &greq, Duration::from_secs(30)).await {
             Ok(GuestResp::Ok) => Ok(()),
             Ok(GuestResp::Error { message }) => Err(DriverError::Other(message)),
@@ -511,23 +572,36 @@ impl VmDriver {
 
         let run_res = async {
             self.start(&id).await?;
-            let out = self
-                .exec(
-                    &id,
-                    ExecReq {
-                        argv: vec!["/bin/sh".into(), "-c".into(), req.script],
-                        workdir: None,
-                        env: Vec::new(),
-                        timeout_secs: req.timeout_secs.max(5),
-                        cap: 64 * 1024,
-                    },
-                )
-                .await?;
-            Ok::<ProbeCanaryOut, DriverError>(ProbeCanaryOut {
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                exit_code: out.exit_code.unwrap_or(-1),
-            })
+            // Retry briefly while guest kernel + guest-agent boot
+            let mut last_err = None;
+            for _ in 0..10 {
+                match self
+                    .exec(
+                        &id,
+                        ExecReq {
+                            argv: vec!["/bin/sh".into(), "-c".into(), req.script.clone()],
+                            workdir: None,
+                            env: Vec::new(),
+                            timeout_secs: req.timeout_secs.max(5),
+                            cap: 64 * 1024,
+                        },
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        return Ok(ProbeCanaryOut {
+                            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                            exit_code: out.exit_code.unwrap_or(-1),
+                        });
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| DriverError::Unavailable("canary boot timeout".into())))
         }
         .await;
 
@@ -541,6 +615,20 @@ impl VmDriver {
             let _ = self.stop(&id, 3).await;
         }
     }
+}
+
+fn read_tail_capped(path: &Path, max_bytes: u64) -> Vec<u8> {
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes {
+        let _ = f.seek(SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut buf = Vec::new();
+    let _ = f.take(max_bytes).read_to_end(&mut buf);
+    buf
 }
 
 fn resolve_base_image(image: &str) -> Option<PathBuf> {
@@ -581,16 +669,53 @@ async fn guest_rpc(sock: &Path, req: &GuestReq, dur: Duration) -> Result<GuestRe
             .await
             .map_err(|e| format!("flush guest agent: {e}"))?;
         let mut reader = BufReader::new(r);
-        let mut line = Vec::new();
-        let n = reader
-            .read_until(b'\n', &mut line)
+        match read_bounded_line(&mut reader, MAX_FRAME_BYTES)
             .await
-            .map_err(|e| format!("read guest agent: {e}"))?;
-        if n == 0 {
-            return Err("guest agent closed connection".into());
+            .map_err(|e| format!("read guest agent: {e}"))?
+        {
+            ReadLineStatus::Eof => Err("guest agent closed connection".into()),
+            ReadLineStatus::TooLong => Err("guest agent frame exceeds max size".into()),
+            ReadLineStatus::Line(line) => decode_frame(&line),
         }
-        decode_frame(&line)
     })
     .await
     .map_err(|_| "guest agent timeout".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pause_and_unpause_fail_without_qmp_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drv = VmDriver::new(tmp.path().join("state"));
+        let id = drv
+            .create(SandboxSpec {
+                key: "k1".into(),
+                image: "vm-micro://nonexistent".into(),
+                cpus: None,
+                memory_bytes: None,
+                disk_bytes: None,
+                pids: None,
+                egress_proxy_sock: None,
+                egress_allowlist: Vec::new(),
+                kernel: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(matches!(drv.pause(&id).await, Err(DriverError::Unavailable(_))));
+        assert!(matches!(drv.unpause(&id).await, Err(DriverError::Unavailable(_))));
+        assert_eq!(drv.inspect(&id).await.unwrap().state, "created");
+    }
+
+    #[test]
+    fn read_tail_capped_truncates_large_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("console.log");
+        std::fs::write(&p, b"0123456789abcdef").unwrap();
+        let out = read_tail_capped(&p, 6);
+        assert_eq!(out, b"abcdef");
+    }
 }

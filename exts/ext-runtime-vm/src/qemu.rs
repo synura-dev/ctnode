@@ -36,6 +36,11 @@ pub struct MicrovmConfig {
     pub enable_balloon: bool,
 }
 
+/// Escape commas in QEMU option values (`,` -> `,,`).
+pub fn escape_qemu_opt_value(s: &str) -> String {
+    s.replace(',', ",,")
+}
+
 impl MicrovmConfig {
     pub fn build_argv(&self) -> Vec<String> {
         let mut args = vec![
@@ -67,7 +72,7 @@ impl MicrovmConfig {
         args.push("-drive".to_string());
         args.push(format!(
             "id=rootfs,file={},format=qcow2,if=none",
-            self.rootfs_overlay.display()
+            escape_qemu_opt_value(&self.rootfs_overlay.display().to_string())
         ));
         args.push("-device".to_string());
         args.push("virtio-blk-device,drive=rootfs".to_string());
@@ -77,7 +82,7 @@ impl MicrovmConfig {
             args.push("-drive".to_string());
             args.push(format!(
                 "id=work,file={},format=qcow2,if=none",
-                work.display()
+                escape_qemu_opt_value(&work.display().to_string())
             ));
             args.push("-device".to_string());
             args.push("virtio-blk-device,drive=work".to_string());
@@ -87,7 +92,7 @@ impl MicrovmConfig {
         args.push("-qmp".to_string());
         args.push(format!(
             "unix:{},server=on,wait=off",
-            self.qmp_sock.display()
+            escape_qemu_opt_value(&self.qmp_sock.display().to_string())
         ));
 
         // virtio-balloon with free-page-reporting
@@ -106,7 +111,7 @@ impl MicrovmConfig {
         args.push("-chardev".to_string());
         args.push(format!(
             "socket,id=agent,path={},server=on,wait=off",
-            self.agent_sock.display()
+            escape_qemu_opt_value(&self.agent_sock.display().to_string())
         ));
         args.push("-device".to_string());
         args.push(format!(
@@ -124,7 +129,7 @@ impl MicrovmConfig {
             args.push("-chardev".to_string());
             args.push(format!(
                 "socket,id=egress,path={},server=off",
-                proxy_sock.display()
+                escape_qemu_opt_value(&proxy_sock.display().to_string())
             ));
             args.push("-device".to_string());
             args.push(format!(
@@ -201,5 +206,21 @@ mod tests {
         assert!(argv.iter().any(|a| a.contains("/run/ctnode/egress.sock")));
         assert!(!argv.iter().any(|a| a.contains("virtio-net")));
         assert!(!argv.iter().any(|a| a.contains("tcp:")));
+    }
+
+    #[test]
+    fn microvm_argv_escapes_commas_in_paths() {
+        let mut cfg = sample_cfg(NetworkMode::EgressProxy {
+            proxy_sock: PathBuf::from("/tmp/a,b/egress.sock"),
+            allowlist: Vec::new(),
+        });
+        cfg.rootfs_overlay = PathBuf::from("/tmp/a,b/overlay.qcow2");
+        cfg.qmp_sock = PathBuf::from("/tmp/a,b/qmp.sock");
+        cfg.agent_sock = PathBuf::from("/tmp/a,b/agent.sock");
+        let argv = cfg.build_argv();
+        assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/overlay.qcow2")));
+        assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/qmp.sock")));
+        assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/agent.sock")));
+        assert!(argv.iter().any(|a| a.contains("/tmp/a,,b/egress.sock")));
     }
 }

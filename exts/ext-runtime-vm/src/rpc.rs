@@ -1,14 +1,14 @@
 use crate::driver::VmDriver;
 use crate::protocol::{
-    DriverError, ExecReq, ProbeCanaryReq, ResourceUpdate, RpcRequest, RpcResponse, SandboxSpec,
-    MAX_FRAME_BYTES,
+    read_bounded_line, DriverError, ExecReq, ProbeCanaryReq, ReadLineStatus, ResourceUpdate,
+    RpcRequest, RpcResponse, SandboxSpec, MAX_FRAME_BYTES,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
@@ -57,21 +57,19 @@ pub async fn serve_unix(
 async fn handle_conn(stream: UnixStream, driver: Arc<VmDriver>, shutdown: Arc<Notify>) {
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
-    let mut buf = Vec::new();
 
     loop {
-        buf.clear();
-        let n = match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        if n > MAX_FRAME_BYTES {
-            let resp = RpcResponse::invalid_request(Value::Null, "frame exceeds 16 MiB limit");
-            if write_response(&mut w, &resp).await.is_err() {
-                break;
+        let buf = match read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
+            Ok(ReadLineStatus::Eof) | Err(_) => break,
+            Ok(ReadLineStatus::TooLong) => {
+                let resp = RpcResponse::invalid_request(Value::Null, "frame exceeds 16 MiB limit");
+                if write_response(&mut w, &resp).await.is_err() {
+                    break;
+                }
+                continue;
             }
-            continue;
-        }
+            Ok(ReadLineStatus::Line(b)) => b,
+        };
         let resp = match serde_json::from_slice::<RpcRequest>(&buf) {
             Ok(req) => dispatch(req, &driver, &shutdown).await,
             Err(e) => RpcResponse::invalid_request(Value::Null, format!("invalid json-rpc: {e}")),
@@ -189,7 +187,8 @@ pub async fn dispatch(
                     .params
                     .get("tail")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(100) as u32;
+                    .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+                    .unwrap_or(100);
                 driver
                     .logs(sid, tail)
                     .await

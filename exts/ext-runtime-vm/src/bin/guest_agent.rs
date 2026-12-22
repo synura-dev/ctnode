@@ -1,10 +1,11 @@
 use clap::Parser;
 use ext_runtime_vm::guest_proto::{decode_frame, encode_frame, GuestReq, GuestResp};
+use ext_runtime_vm::protocol::{read_bounded_line, ReadLineStatus, MAX_FRAME_BYTES};
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::time::{timeout, Duration};
+use tokio::time::{sleep, timeout, Duration};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -20,42 +21,80 @@ struct Args {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let file = match tokio::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&args.port)
-        .await
-    {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("open {}: {e}", args.port.display());
-            std::process::exit(1);
-        }
-    };
-
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-
     loop {
-        line.clear();
-        let n = match reader.read_until(b'\n', &mut line).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let file = match tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&args.port)
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("open {}: {e} (retrying)", args.port.display());
+                sleep(Duration::from_millis(250)).await;
+                continue;
+            }
         };
-        if n == 0 {
-            break;
-        }
-        let resp = match decode_frame::<GuestReq>(&line) {
-            Ok(req) => handle_req(req).await,
-            Err(e) => GuestResp::Error { message: e },
-        };
-        if let Ok(frame) = encode_frame(&resp) {
-            let w = reader.get_mut();
-            if w.write_all(&frame).await.is_err() || w.flush().await.is_err() {
+
+        let mut reader = BufReader::new(file);
+        loop {
+            let line = match read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
+                Ok(ReadLineStatus::Eof) => {
+                    // Host may disconnect/reconnect on virtio-serial; reopen cleanly.
+                    sleep(Duration::from_millis(100)).await;
+                    break;
+                }
+                Ok(ReadLineStatus::TooLong) => {
+                    let _ = send_resp(
+                        reader.get_mut(),
+                        &GuestResp::Error {
+                            message: "request exceeds max frame size".into(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                Ok(ReadLineStatus::Line(b)) => b,
+                Err(_) => {
+                    sleep(Duration::from_millis(100)).await;
+                    break;
+                }
+            };
+            let resp = match decode_frame::<GuestReq>(&line) {
+                Ok(req) => handle_req(req).await,
+                Err(e) => GuestResp::Error { message: e },
+            };
+            if send_resp(reader.get_mut(), &resp).await.is_err() {
                 break;
             }
         }
     }
+}
+
+async fn send_resp<W: AsyncWriteExt + Unpin>(w: &mut W, resp: &GuestResp) -> std::io::Result<()> {
+    let frame = match encode_frame(resp) {
+        Ok(f) => f,
+        Err(e) => encode_frame(&GuestResp::Error {
+            message: format!("response encoding failed: {e}"),
+        })
+        .unwrap_or_else(|_| b"{\"op\":\"error\",\"message\":\"frame too large\"}\n".to_vec()),
+    };
+    w.write_all(&frame).await?;
+    w.flush().await
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    r: R,
+    cap: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let limit = (cap as u64).saturating_add(1);
+    r.take(limit).read_to_end(&mut buf).await?;
+    let truncated = buf.len() > cap;
+    if truncated {
+        buf.truncate(cap);
+    }
+    Ok((buf, truncated))
 }
 
 async fn handle_req(req: GuestReq) -> GuestResp {
@@ -79,45 +118,66 @@ async fn handle_req(req: GuestReq) -> GuestResp {
             cmd.args(&argv[1..])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
             if let Some(dir) = workdir {
                 cmd.current_dir(dir);
             }
             for (k, v) in env {
                 cmd.env(k, v);
             }
-            let dur = Duration::from_secs(timeout_secs.max(1));
-            match timeout(dur, cmd.output()).await {
-                Ok(Ok(out)) => {
-                    let mut stdout = out.stdout;
-                    let mut stderr = out.stderr;
-                    let mut truncated = false;
-                    if stdout.len() > cap {
-                        stdout.truncate(cap);
-                        truncated = true;
-                    }
-                    if stderr.len() > cap {
-                        stderr.truncate(cap);
-                        truncated = true;
-                    }
-                    GuestResp::ExecResult {
-                        stdout,
-                        stderr,
-                        exit_code: out.status.code().map(i64::from),
-                        truncated,
-                        timed_out: false,
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    return GuestResp::Error {
+                        message: format!("exec failed: {e}"),
                     }
                 }
-                Ok(Err(e)) => GuestResp::Error {
-                    message: format!("exec failed: {e}"),
+            };
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            let dur = Duration::from_secs(timeout_secs.max(1));
+
+            let run = async {
+                let out_fut = async {
+                    match stdout_pipe {
+                        Some(p) => read_capped(p, cap).await.unwrap_or_default(),
+                        None => (Vec::new(), false),
+                    }
+                };
+                let err_fut = async {
+                    match stderr_pipe {
+                        Some(p) => read_capped(p, cap).await.unwrap_or_default(),
+                        None => (Vec::new(), false),
+                    }
+                };
+                let ((stdout, out_trunc), (stderr, err_trunc), status) =
+                    tokio::join!(out_fut, err_fut, child.wait());
+                (stdout, out_trunc, stderr, err_trunc, status)
+            };
+
+            match timeout(dur, run).await {
+                Ok((stdout, out_trunc, stderr, err_trunc, Ok(status))) => GuestResp::ExecResult {
+                    stdout,
+                    stderr,
+                    exit_code: status.code().map(i64::from),
+                    truncated: out_trunc || err_trunc,
+                    timed_out: false,
                 },
-                Err(_) => GuestResp::ExecResult {
-                    stdout: Vec::new(),
-                    stderr: b"timed out".to_vec(),
-                    exit_code: None,
-                    truncated: false,
-                    timed_out: true,
+                Ok((_, _, _, _, Err(e))) => GuestResp::Error {
+                    message: format!("exec wait failed: {e}"),
                 },
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    GuestResp::ExecResult {
+                        stdout: Vec::new(),
+                        stderr: b"timed out".to_vec(),
+                        exit_code: None,
+                        truncated: false,
+                        timed_out: true,
+                    }
+                }
             }
         }
         GuestReq::ArchivePut { dir, tar } => {
@@ -125,7 +185,8 @@ async fn handle_req(req: GuestReq) -> GuestResp {
             cmd.args(["-xf", "-", "-C", &dir])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped());
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
             match cmd.spawn() {
                 Ok(mut child) => {
                     if let Some(mut stdin) = child.stdin.take() {

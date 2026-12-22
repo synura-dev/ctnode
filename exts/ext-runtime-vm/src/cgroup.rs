@@ -49,20 +49,31 @@ impl CgroupHandle {
             return Ok(None);
         }
         let dir = base.join(format!("ctnode-vm-{sandbox_id}"));
-        if std::fs::create_dir_all(&dir).is_err() {
-            return Ok(None);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            // Unprivileged environments without cgroup v2 delegation return PermissionDenied/ReadOnly
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) {
+                return Ok(None);
+            }
+            return Err(format!("create cgroup {}: {e}", dir.display()));
         }
         let handle = Self { path: dir };
-        let _ = handle.apply(limits);
+        handle.apply(limits)?;
         Ok(Some(handle))
     }
 
     pub fn apply(&self, limits: &CgroupLimits) -> Result<(), String> {
-        let _ = std::fs::write(self.path.join("cpu.max"), limits.format_cpu_max());
-        let _ = std::fs::write(self.path.join("memory.max"), limits.format_memory_max());
-        let _ = std::fs::write(self.path.join("pids.max"), limits.format_pids_max());
+        std::fs::write(self.path.join("cpu.max"), limits.format_cpu_max())
+            .map_err(|e| format!("write cpu.max: {e}"))?;
+        std::fs::write(self.path.join("memory.max"), limits.format_memory_max())
+            .map_err(|e| format!("write memory.max: {e}"))?;
+        std::fs::write(self.path.join("pids.max"), limits.format_pids_max())
+            .map_err(|e| format!("write pids.max: {e}"))?;
         if let Some(w) = limits.io_weight {
-            let _ = std::fs::write(self.path.join("io.weight"), format!("default {w}"));
+            std::fs::write(self.path.join("io.weight"), format!("default {w}"))
+                .map_err(|e| format!("write io.weight: {e}"))?;
         }
         Ok(())
     }

@@ -1,7 +1,12 @@
+use crate::protocol::{read_bounded_line, ReadLineStatus, MAX_FRAME_BYTES};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::time::{timeout, Duration};
+
+pub const QMP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_QMP_EVENTS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QmpGreeting {
@@ -69,8 +74,9 @@ pub struct QmpClient {
 
 impl QmpClient {
     pub async fn connect(path: &Path) -> Result<Self, String> {
-        let stream = UnixStream::connect(path)
+        let stream = timeout(QMP_IO_TIMEOUT, UnixStream::connect(path))
             .await
+            .map_err(|_| format!("connect qmp {} timed out", path.display()))?
             .map_err(|e| format!("connect qmp {}: {e}", path.display()))?;
         let (r, w) = stream.into_split();
         let mut client = Self {
@@ -89,16 +95,21 @@ impl QmpClient {
     }
 
     async fn read_message(&mut self) -> Result<QmpMessage, String> {
-        let mut line = String::new();
-        let n = self
-            .reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("qmp read: {e}"))?;
-        if n == 0 {
-            return Err("qmp socket closed".into());
+        let status = timeout(
+            QMP_IO_TIMEOUT,
+            read_bounded_line(&mut self.reader, MAX_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| "qmp read timed out".to_string())?
+        .map_err(|e| format!("qmp read: {e}"))?;
+        match status {
+            ReadLineStatus::Eof => Err("qmp socket closed".into()),
+            ReadLineStatus::TooLong => Err("qmp frame exceeds max size".into()),
+            ReadLineStatus::Line(bytes) => {
+                let line = String::from_utf8(bytes).map_err(|e| format!("qmp utf8: {e}"))?;
+                parse_qmp_line(&line)
+            }
         }
-        parse_qmp_line(&line)
     }
 
     pub async fn execute(
@@ -112,20 +123,27 @@ impl QmpClient {
         }
         let mut bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
-        self.writer
-            .write_all(&bytes)
+        timeout(QMP_IO_TIMEOUT, self.writer.write_all(&bytes))
             .await
+            .map_err(|_| "qmp write timed out".to_string())?
             .map_err(|e| format!("qmp write: {e}"))?;
-        self.writer
-            .flush()
+        timeout(QMP_IO_TIMEOUT, self.writer.flush())
             .await
+            .map_err(|_| "qmp flush timed out".to_string())?
             .map_err(|e| format!("qmp flush: {e}"))?;
 
+        let mut events_seen = 0usize;
         loop {
             match self.read_message().await? {
                 QmpMessage::Return(v) => return Ok(v),
                 QmpMessage::Error(e) => return Err(format!("qmp error {}: {}", e.class, e.desc)),
-                QmpMessage::Event(_) => continue,
+                QmpMessage::Event(_) => {
+                    events_seen += 1;
+                    if events_seen > MAX_QMP_EVENTS {
+                        return Err("qmp exceeded max event limit while awaiting reply".into());
+                    }
+                    continue;
+                }
                 QmpMessage::Greeting(_) => return Err("unexpected QMP greeting".into()),
             }
         }
