@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "ctnode-ext-runtime-vm"
+version = "0.1.0"
+edition = "2021"
+description = "QEMU/KVM microVM runtime driver extension for ctnode"
+
+[lib]
+name = "ext_runtime_vm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ctnode-driver-vm"
+path = "src/main.rs"
+
+[[bin]]
+name = "ctnode-vm-guest-agent"
+path = "src/bin/guest_agent.rs"
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal", "fs"] }
+
+[dev-dependencies]
+tempfile = "3"

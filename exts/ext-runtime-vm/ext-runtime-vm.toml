@@ -1,0 +1,17 @@
+# ctnode runtime extension: QEMU/KVM microVM driver
+id = "ext-runtime-vm"
+version = "0.1.0"
+api = 1
+description = "QEMU/KVM microVM runtime driver extension (rootless, seccomp, cgroup v2)"
+
+[runtime]
+kind = "driver"
+name = "vm"
+binary = "ctnode-driver-vm"
+sig = "ctnode-driver-vm.minisig"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+isolation = "microvm"
+
+[runtime.caps]
+needs_kvm = true
+supports_checkpoint = true
