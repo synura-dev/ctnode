@@ -9,16 +9,18 @@ pub mod volumes;
 use crate::driver::{DriverKind, SandboxDriver};
 use crate::hostmem;
 use crate::layout::HomeLayout;
-use ctcommon::limits::SandboxSpec;
+use crate::wire::SandboxTable;
+use ctcommon::limits::{EgressPolicy, SandboxSpec};
 use ctcommon::runtime::{
     ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState,
 };
 use ctcommon::storage::FEATURE_DATA;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -30,7 +32,7 @@ const DEFAULT_EXEC_CAP: usize = 1024 * 1024;
 const MAX_EXEC_CAP: usize = 4 * 1024 * 1024;
 const MIN_PIDS_LIMIT: u32 = 128;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CrunDirectCfg {
     pub crun_bin: PathBuf,
     pub pasta_bin: Option<PathBuf>,
@@ -41,6 +43,51 @@ pub struct CrunDirectCfg {
     pub layout: Option<HomeLayout>,
     pub node_id: String,
     pub upper_mode: storage::UpperMode,
+    pub egress_table: Option<Arc<SandboxTable>>,
+    pub proxy_port: u16,
+    pub pkgcache_port: Option<u16>,
+    pub pkgcache_routes: Vec<String>,
+    pub pkgcache_cfg_dir: Option<PathBuf>,
+    pub egress_override: Option<net::CrunEgressMode>,
+}
+
+impl std::fmt::Debug for CrunDirectCfg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrunDirectCfg")
+            .field("crun_bin", &self.crun_bin)
+            .field("pasta_bin", &self.pasta_bin)
+            .field("state_root", &self.state_root)
+            .field("rootfs_dir", &self.rootfs_dir)
+            .field("rootless", &self.rootless)
+            .field("cmd_timeout", &self.cmd_timeout)
+            .field("layout", &self.layout)
+            .field("node_id", &self.node_id)
+            .field("upper_mode", &self.upper_mode)
+            .field("has_egress_table", &self.egress_table.is_some())
+            .field("proxy_port", &self.proxy_port)
+            .field("pkgcache_port", &self.pkgcache_port)
+            .field("pkgcache_routes", &self.pkgcache_routes)
+            .field("pkgcache_cfg_dir", &self.pkgcache_cfg_dir)
+            .field("egress_override", &self.egress_override)
+            .finish()
+    }
+}
+
+/// Package cache mount and env configuration passed into `build_oci_spec`.
+#[derive(Debug, Clone)]
+pub struct PkgCacheMountCfg {
+    pub port: u16,
+    pub routes: Vec<String>,
+    pub cfg_dir: PathBuf,
+}
+
+/// Networking context passed into `build_oci_spec` for proxy/pkgcache env and `/etc/hosts`.
+#[derive(Debug, Clone)]
+pub struct CrunDirectNetSpec {
+    pub egress_mode: net::CrunEgressMode,
+    pub proxy_port: u16,
+    pub pkg_cache: Option<PkgCacheMountCfg>,
+    pub etc_hosts_path: Option<PathBuf>,
 }
 
 fn detect_upper_mode_from_env() -> storage::UpperMode {
@@ -72,6 +119,12 @@ impl CrunDirectCfg {
             layout: None,
             node_id: "local".to_string(),
             upper_mode: detect_upper_mode_from_env(),
+            egress_table: None,
+            proxy_port: 3128,
+            pkgcache_port: None,
+            pkgcache_routes: Vec::new(),
+            pkgcache_cfg_dir: None,
+            egress_override: None,
         }
     }
 }
@@ -341,6 +394,7 @@ pub fn build_oci_spec(
     rootless: bool,
     data_mount: Option<&volumes::VolumeHandle>,
     id_map: Option<&uidmap::IdMapPlan>,
+    net_spec: Option<&CrunDirectNetSpec>,
 ) -> RtResult<Value> {
     validate_name(&spec.key)?;
     if spec.memory_bytes == 0 {
@@ -495,16 +549,94 @@ pub fn build_oci_spec(
         mounts.push(vol.oci_data_mount_json());
     }
 
+    let mut env = vec![
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+        "TERM=xterm".to_string(),
+    ];
+
+    if let Some(ns) = net_spec {
+        if ns.egress_mode == net::CrunEgressMode::ProxyAllowlist {
+            let proxy_url = format!("http://127.0.0.1:{}", ns.proxy_port);
+            let no_proxy = if ns.pkg_cache.is_some() {
+                "localhost,127.0.0.1,ctcache"
+            } else {
+                "localhost,127.0.0.1"
+            };
+            for (k, v) in [
+                ("HTTP_PROXY", proxy_url.as_str()),
+                ("HTTPS_PROXY", proxy_url.as_str()),
+                ("http_proxy", proxy_url.as_str()),
+                ("https_proxy", proxy_url.as_str()),
+                ("NO_PROXY", no_proxy),
+                ("no_proxy", no_proxy),
+            ] {
+                env.push(format!("{k}={v}"));
+            }
+        }
+        if ns.egress_mode != net::CrunEgressMode::None {
+            if let Some(ref pk) = ns.pkg_cache {
+                let base = format!("http://ctcache:{}", pk.port);
+                let on = |name: &str| pk.routes.iter().any(|r| r == name);
+                if on("npm") {
+                    env.push(format!("npm_config_registry={base}/npm/"));
+                }
+                if on("pypi") {
+                    env.push(format!("PIP_INDEX_URL={base}/pypi/simple/"));
+                    env.push(format!("PIP_TRUSTED_HOST=ctcache:{}", pk.port));
+                    env.push(format!("UV_DEFAULT_INDEX={base}/pypi/simple/"));
+                    env.push(format!("UV_INDEX_URL={base}/pypi/simple/"));
+                }
+                if on("pbs") {
+                    env.push(format!("UV_PYTHON_INSTALL_MIRROR={base}/pbs"));
+                }
+                if on("node") {
+                    for k in [
+                        "NVM_NODEJS_ORG_MIRROR",
+                        "FNM_NODE_DIST_MIRROR",
+                        "MISE_NODE_MIRROR_URL",
+                    ] {
+                        env.push(format!("{k}={base}/node/dist"));
+                    }
+                }
+                if on("apt") {
+                    env.push("APT_CONFIG=/etc/ctcache/apt.conf".to_string());
+                }
+                if on("go") {
+                    env.push(format!("GOPROXY={base}/go,direct"));
+                }
+                mounts.push(json!({
+                    "destination": "/etc/ctcache",
+                    "type": "bind",
+                    "source": pk.cfg_dir.to_string_lossy(),
+                    "options": ["rbind", "ro", "nosuid", "nodev"]
+                }));
+                if on("crates") {
+                    mounts.push(json!({
+                        "destination": "/.cargo/config.toml",
+                        "type": "bind",
+                        "source": pk.cfg_dir.join("cargo.toml").to_string_lossy(),
+                        "options": ["rbind", "ro", "nosuid", "nodev"]
+                    }));
+                }
+            }
+            if let Some(ref hosts_path) = ns.etc_hosts_path {
+                mounts.push(json!({
+                    "destination": "/etc/hosts",
+                    "type": "bind",
+                    "source": hosts_path.to_string_lossy(),
+                    "options": ["rbind", "ro", "nosuid", "nodev"]
+                }));
+            }
+        }
+    }
+
     Ok(json!({
         "ociVersion": "1.0.2",
         "process": {
             "terminal": false,
             "user": { "uid": 0, "gid": 0 },
             "args": ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 60; done"],
-            "env": [
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                "TERM=xterm"
-            ],
+            "env": env,
             "cwd": "/work",
             "noNewPrivileges": true,
             "rlimits": rlimits,
@@ -572,13 +704,18 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 struct ActiveSandboxGuards {
     rootfs: storage::RootfsMount,
     vol_lock: Option<volumes::VolumeLockGuard>,
+    net_guard: Option<net::NetGuard>,
 }
 
 async fn rollback_create(
     rootfs_mount: storage::RootfsMount,
     vol_lock: Option<volumes::VolumeLockGuard>,
+    net_guard: Option<net::NetGuard>,
     bundle: PathBuf,
 ) {
+    if let Some(mut ng) = net_guard {
+        ng.shutdown().await;
+    }
     let unmount_ok = tokio::task::spawn_blocking(move || match rootfs_mount.unmount() {
         Ok(()) => true,
         Err((mount, e)) => {
@@ -598,6 +735,7 @@ async fn rollback_create(
 
 pub struct CrunDirectDriver {
     cfg: CrunDirectCfg,
+    loopback_pool: Arc<net::LoopbackPool>,
     active_guards: Mutex<HashMap<String, ActiveSandboxGuards>>,
 }
 
@@ -605,8 +743,13 @@ impl CrunDirectDriver {
     pub fn new(cfg: CrunDirectCfg) -> Self {
         Self {
             cfg,
+            loopback_pool: Arc::new(net::LoopbackPool::new()),
             active_guards: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn loopback_pool(&self) -> &Arc<net::LoopbackPool> {
+        &self.loopback_pool
     }
 
     pub fn cfg(&self) -> &CrunDirectCfg {
@@ -653,6 +796,119 @@ impl CrunDirectDriver {
         let v: Value = serde_json::from_slice(&out.stdout)
             .map_err(|e| RtError::Other(format!("parse crun state: {e}")))?;
         Ok(Some(v))
+    }
+
+    /// Attach `pasta` (and `LoopbackForwarder`s + `SandboxTable` in `ProxyAllowlist` mode)
+    /// to a created container PID.
+    async fn attach_network(
+        &self,
+        id: &str,
+        spec: &SandboxSpec,
+        bundle: &Path,
+        egress_mode: net::CrunEgressMode,
+        sandbox_ip: Option<std::net::Ipv4Addr>,
+        container_pid: u32,
+    ) -> RtResult<Option<net::NetGuard>> {
+        if egress_mode == net::CrunEgressMode::None {
+            return Ok(None);
+        }
+        let Some(ref pasta_bin) = self.cfg.pasta_bin else {
+            return Err(RtError::Unavailable(
+                "crun-direct: pasta binary not found for requested egress mode".into(),
+            ));
+        };
+        let pid_file = bundle.join("pasta.pid");
+        match egress_mode {
+            net::CrunEgressMode::None => Ok(None),
+            net::CrunEgressMode::Direct => {
+                let args = net::build_pasta_args_direct(&pid_file, container_pid);
+                let pasta = net::PastaHandle::spawn(
+                    pasta_bin,
+                    &args,
+                    pid_file,
+                    net::DEFAULT_PASTA_READY_TIMEOUT,
+                )
+                .await?;
+                Ok(Some(net::NetGuard::new(
+                    id.to_string(),
+                    Some(pasta),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                )))
+            }
+            net::CrunEgressMode::ProxyAllowlist => {
+                let ip = sandbox_ip.ok_or_else(|| {
+                    RtError::Other("crun-direct: missing loopback IP for ProxyAllowlist".into())
+                })?;
+                if let Some(ref table) = self.cfg.egress_table {
+                    table.set(id, EgressPolicy::ProxyAllowlist, &spec.egress_allow);
+                    table.bind(id, IpAddr::V4(ip));
+                }
+                let mut forwarders = Vec::new();
+                let mut forwards = Vec::new();
+                let fwd_proxy = match net::LoopbackForwarder::start(ip, self.cfg.proxy_port).await
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        if let Some(ref table) = self.cfg.egress_table {
+                            table.forget(id);
+                        }
+                        return Err(e);
+                    }
+                };
+                forwards.push((self.cfg.proxy_port, fwd_proxy.local_port()));
+                forwarders.push(fwd_proxy);
+
+                if let Some(pk_port) = self.cfg.pkgcache_port {
+                    match net::LoopbackForwarder::start(ip, pk_port).await {
+                        Ok(fwd_pk) => {
+                            forwards.push((pk_port, fwd_pk.local_port()));
+                            forwarders.push(fwd_pk);
+                        }
+                        Err(e) => {
+                            for mut f in forwarders {
+                                f.shutdown().await;
+                            }
+                            if let Some(ref table) = self.cfg.egress_table {
+                                table.forget(id);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+
+                let args = net::build_pasta_args_splice(&pid_file, container_pid, &forwards);
+                let pasta = match net::PastaHandle::spawn(
+                    pasta_bin,
+                    &args,
+                    pid_file,
+                    net::DEFAULT_PASTA_READY_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        for mut f in forwarders {
+                            f.shutdown().await;
+                        }
+                        if let Some(ref table) = self.cfg.egress_table {
+                            table.forget(id);
+                        }
+                        return Err(e);
+                    }
+                };
+                Ok(Some(net::NetGuard::new(
+                    id.to_string(),
+                    Some(pasta),
+                    forwarders,
+                    Some(ip),
+                    Some(self.loopback_pool.clone()),
+                    self.cfg.egress_table.clone(),
+                )))
+            }
+        }
     }
 
     /// Freeze an idle sandbox via `crun pause` (cgroup.freeze).
@@ -764,6 +1020,18 @@ impl Runtime for CrunDirectDriver {
             return Err(RtError::Other(format!("create bundle workdir: {e}")));
         }
 
+        let egress_mode = match net::resolve_egress_mode(
+            spec.egress,
+            self.cfg.pasta_bin.as_deref(),
+            self.cfg.egress_override,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = uidmap::remove_dir_all_rootless(&bundle);
+                return Err(e);
+            }
+        };
+
         let mount_cfg = storage::RootfsMountCfg {
             bundle_dir: bundle.clone(),
             lowerdirs,
@@ -788,7 +1056,7 @@ impl Runtime for CrunDirectDriver {
 
         let (vol_handle, vol_lock) = if let Some(ref dm) = spec.data {
             let Some(ref layout) = self.cfg.layout else {
-                rollback_create(rootfs_mount, None, bundle).await;
+                rollback_create(rootfs_mount, None, None, bundle).await;
                 return Err(RtError::Rejected(
                     "crun-direct: persistent /data volume requires HomeLayout".into(),
                 ));
@@ -798,7 +1066,7 @@ impl Runtime for CrunDirectDriver {
             let lock = match volumes::acquire_volume_lock(&volumes_dir, &dm.vol_id) {
                 Ok(l) => l,
                 Err(e) => {
-                    rollback_create(rootfs_mount, None, bundle).await;
+                    rollback_create(rootfs_mount, None, None, bundle).await;
                     return Err(RtError::Rejected(format!(
                         "crun-direct: lock volume {}: {e}",
                         dm.vol_id
@@ -813,7 +1081,7 @@ impl Runtime for CrunDirectDriver {
             ) {
                 Ok(h) => h,
                 Err(e) => {
-                    rollback_create(rootfs_mount, Some(lock), bundle).await;
+                    rollback_create(rootfs_mount, Some(lock), None, bundle).await;
                     return Err(RtError::Rejected(format!(
                         "crun-direct: volume {}: {e}",
                         dm.vol_id
@@ -825,6 +1093,64 @@ impl Runtime for CrunDirectDriver {
             (None, None)
         };
 
+        let sandbox_ip = if egress_mode == net::CrunEgressMode::ProxyAllowlist {
+            match self.loopback_pool.alloc() {
+                Ok(ip) => Some(ip),
+                Err(e) => {
+                    rollback_create(rootfs_mount, vol_lock, None, bundle).await;
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        // Early guard holds the loopback IP lease so any failure before attach_network releases it.
+        let mut net_guard = sandbox_ip.map(|ip| {
+            net::NetGuard::new(
+                id.clone(),
+                None,
+                Vec::new(),
+                Some(ip),
+                Some(self.loopback_pool.clone()),
+                None,
+            )
+        });
+
+        let etc_hosts_path = if egress_mode != net::CrunEgressMode::None {
+            let etc_dir = bundle.join("etc");
+            if let Err(e) = std::fs::create_dir_all(&etc_dir) {
+                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                return Err(RtError::Other(format!("create bundle etc dir: {e}")));
+            }
+            let hosts_path = etc_dir.join("hosts");
+            let hostname = sanitize_hostname(&spec.key);
+            let hosts_content = format!(
+                "127.0.0.1 localhost\n::1 localhost\n127.0.0.1 ctcache\n127.0.1.1 {hostname}\n"
+            );
+            if let Err(e) = std::fs::write(&hosts_path, hosts_content) {
+                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                return Err(RtError::Other(format!("write bundle etc/hosts: {e}")));
+            }
+            Some(hosts_path)
+        } else {
+            None
+        };
+
+        let pkg_cache = match (self.cfg.pkgcache_port, self.cfg.pkgcache_cfg_dir.as_ref()) {
+            (Some(port), Some(cfg_dir)) if cfg_dir.is_dir() => Some(PkgCacheMountCfg {
+                port,
+                routes: self.cfg.pkgcache_routes.clone(),
+                cfg_dir: cfg_dir.clone(),
+            }),
+            _ => None,
+        };
+        let net_spec = CrunDirectNetSpec {
+            egress_mode,
+            proxy_port: self.cfg.proxy_port,
+            pkg_cache,
+            etc_hosts_path,
+        };
+
         let id_map = self.cfg.rootless.then(uidmap::detect_id_map_plan);
         let oci = match build_oci_spec(
             spec,
@@ -833,10 +1159,11 @@ impl Runtime for CrunDirectDriver {
             self.cfg.rootless,
             vol_handle.as_ref(),
             id_map.as_ref(),
+            Some(&net_spec),
         ) {
             Ok(v) => v,
             Err(e) => {
-                rollback_create(rootfs_mount, vol_lock, bundle).await;
+                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
                 return Err(e);
             }
         };
@@ -844,12 +1171,12 @@ impl Runtime for CrunDirectDriver {
         let cfg_bytes = match serde_json::to_vec_pretty(&oci) {
             Ok(b) => b,
             Err(e) => {
-                rollback_create(rootfs_mount, vol_lock, bundle).await;
+                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
                 return Err(RtError::Other(format!("serialize oci config: {e}")));
             }
         };
         if let Err(e) = std::fs::write(&cfg_path, cfg_bytes) {
-            rollback_create(rootfs_mount, vol_lock, bundle).await;
+            rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
             return Err(RtError::Other(format!("write config.json: {e}")));
         }
 
@@ -878,7 +1205,7 @@ impl Runtime for CrunDirectDriver {
                 let _ = self
                     .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                     .await;
-                rollback_create(rootfs_mount, vol_lock, bundle).await;
+                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
                 let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
                 return Err(RtError::Other(format!("crun create failed: {msg}")));
             }
@@ -886,8 +1213,50 @@ impl Runtime for CrunDirectDriver {
                 let _ = self
                     .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                     .await;
-                rollback_create(rootfs_mount, vol_lock, bundle).await;
+                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
                 return Err(e);
+            }
+        }
+
+        if egress_mode != net::CrunEgressMode::None {
+            let container_pid = match self.state_json(&id).await {
+                Ok(Some(st)) => st.get("pid").and_then(Value::as_u64).map(|p| p as u32),
+                Ok(None) => None,
+                Err(e) => {
+                    let _ = self
+                        .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
+                        .await;
+                    rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                    return Err(e);
+                }
+            };
+            let Some(pid) = container_pid.filter(|&p| p > 0) else {
+                let _ = self
+                    .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
+                    .await;
+                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                return Err(RtError::Other(format!(
+                    "crun-direct: container PID unavailable after crun create for {id}"
+                )));
+            };
+            // Attach network; on success, replace the early lease guard (preventing double-release).
+            match self
+                .attach_network(&id, spec, &bundle, egress_mode, sandbox_ip, pid)
+                .await
+            {
+                Ok(attached) => {
+                    if let Some(early) = net_guard.take() {
+                        std::mem::forget(early);
+                    }
+                    net_guard = attached;
+                }
+                Err(e) => {
+                    let _ = self
+                        .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
+                        .await;
+                    rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                    return Err(e);
+                }
             }
         }
 
@@ -895,7 +1264,7 @@ impl Runtime for CrunDirectDriver {
             let _ = self
                 .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                 .await;
-            rollback_create(rootfs_mount, vol_lock, bundle).await;
+            rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
             return Err(e);
         }
 
@@ -904,6 +1273,7 @@ impl Runtime for CrunDirectDriver {
             ActiveSandboxGuards {
                 rootfs: rootfs_mount,
                 vol_lock,
+                net_guard,
             },
         );
         Ok(id)
@@ -925,22 +1295,38 @@ impl Runtime for CrunDirectDriver {
             .run_crun(&["kill", id, "TERM"], self.cfg.cmd_timeout)
             .await;
         let wait_secs = timeout_secs.min(10);
+        let mut stopped = false;
         if wait_secs > 0 {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
             while tokio::time::Instant::now() < deadline {
                 if let Ok(Some(st)) = self.state_json(id).await {
                     if st.get("status").and_then(Value::as_str) != Some("running") {
-                        return Ok(());
+                        stopped = true;
+                        break;
                     }
                 } else {
-                    return Ok(());
+                    stopped = true;
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        let _ = self
-            .run_crun(&["kill", id, "KILL"], self.cfg.cmd_timeout)
-            .await;
+        if !stopped {
+            let _ = self
+                .run_crun(&["kill", id, "KILL"], self.cfg.cmd_timeout)
+                .await;
+        }
+        let net_guard = self
+            .active_guards
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .and_then(|g| g.net_guard.take());
+        if let Some(mut ng) = net_guard {
+            ng.shutdown().await;
+        } else if let Some(ref table) = self.cfg.egress_table {
+            table.forget(id);
+        }
         Ok(())
     }
 
@@ -975,7 +1361,17 @@ impl Runtime for CrunDirectDriver {
             .await;
         let bundle = self.bundle_dir(id);
         let guard = self.active_guards.lock().unwrap().remove(id);
-        if let Some(ActiveSandboxGuards { rootfs, vol_lock }) = guard {
+        if let Some(ActiveSandboxGuards {
+            rootfs,
+            vol_lock,
+            net_guard,
+        }) = guard
+        {
+            if let Some(mut ng) = net_guard {
+                ng.shutdown().await;
+            } else if let Some(ref table) = self.cfg.egress_table {
+                table.forget(id);
+            }
             match tokio::task::spawn_blocking(move || rootfs.unmount()).await {
                 Ok(Ok(())) => {
                     drop(vol_lock);
@@ -986,6 +1382,7 @@ impl Runtime for CrunDirectDriver {
                         ActiveSandboxGuards {
                             rootfs: mount,
                             vol_lock,
+                            net_guard: None,
                         },
                     );
                     return Err(RtError::Other(format!(
@@ -999,6 +1396,9 @@ impl Runtime for CrunDirectDriver {
                 }
             }
         } else {
+            if let Some(ref table) = self.cfg.egress_table {
+                table.forget(id);
+            }
             let bundle_for_unmount = bundle.clone();
             tokio::task::spawn_blocking(move || storage::unmount_and_cleanup(&bundle_for_unmount))
                 .await
@@ -1264,6 +1664,7 @@ mod tests {
             true,
             Some(&vol),
             Some(&plan),
+            None,
         )
         .expect("valid oci spec");
 
@@ -1332,15 +1733,182 @@ mod tests {
     fn build_oci_spec_rejects_invalid_limits_and_keys() {
         let mut bad_mem = sample_spec();
         bad_mem.memory_bytes = 0;
-        assert!(build_oci_spec(&bad_mem, Path::new("/r"), Path::new("/w"), true, None, None).is_err());
+        assert!(build_oci_spec(&bad_mem, Path::new("/r"), Path::new("/w"), true, None, None, None).is_err());
 
         let mut bad_pids = sample_spec();
         bad_pids.pids = 0;
-        assert!(build_oci_spec(&bad_pids, Path::new("/r"), Path::new("/w"), true, None, None).is_err());
+        assert!(build_oci_spec(&bad_pids, Path::new("/r"), Path::new("/w"), true, None, None, None).is_err());
 
         let mut bad_key = sample_spec();
         bad_key.key = "../escape".into();
-        assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true, None, None).is_err());
+        assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true, None, None, None).is_err());
+    }
+
+    #[test]
+    fn build_oci_spec_egress_modes_inject_proxy_pkgcache_and_hosts() {
+        let spec = sample_spec();
+        // None mode: no proxy env, no /etc/ctcache, no /etc/hosts
+        let none_net = CrunDirectNetSpec {
+            egress_mode: net::CrunEgressMode::None,
+            proxy_port: 3128,
+            pkg_cache: Some(PkgCacheMountCfg {
+                port: 3129,
+                routes: vec!["npm".into()],
+                cfg_dir: PathBuf::from("/var/lib/ctnode/pkgcache-cfg"),
+            }),
+            etc_hosts_path: Some(PathBuf::from("/tmp/bundle/etc/hosts")),
+        };
+        let oci_none = build_oci_spec(
+            &spec,
+            Path::new("/r"),
+            Path::new("/w"),
+            true,
+            None,
+            None,
+            Some(&none_net),
+        )
+        .unwrap();
+        let env_none: Vec<&str> = oci_none["process"]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!env_none.iter().any(|e| e.starts_with("HTTP_PROXY=")));
+        assert!(!env_none.iter().any(|e| e.starts_with("npm_config_registry=")));
+        let mounts_none = oci_none["mounts"].as_array().unwrap();
+        assert!(!mounts_none.iter().any(|m| m["destination"] == "/etc/ctcache"));
+        assert!(!mounts_none.iter().any(|m| m["destination"] == "/etc/hosts"));
+
+        // Direct mode: no HTTP_PROXY, but /etc/hosts is mounted
+        let direct_net = CrunDirectNetSpec {
+            egress_mode: net::CrunEgressMode::Direct,
+            proxy_port: 3128,
+            pkg_cache: None,
+            etc_hosts_path: Some(PathBuf::from("/tmp/bundle/etc/hosts")),
+        };
+        let oci_direct = build_oci_spec(
+            &spec,
+            Path::new("/r"),
+            Path::new("/w"),
+            true,
+            None,
+            None,
+            Some(&direct_net),
+        )
+        .unwrap();
+        let env_direct: Vec<&str> = oci_direct["process"]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!env_direct.iter().any(|e| e.starts_with("HTTP_PROXY=")));
+        assert!(oci_direct["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["destination"] == "/etc/hosts"));
+
+        // ProxyAllowlist mode with pkgcache: injects proxy env, pkgcache env, ro /etc/ctcache, /.cargo/config.toml, /etc/hosts
+        let proxy_net = CrunDirectNetSpec {
+            egress_mode: net::CrunEgressMode::ProxyAllowlist,
+            proxy_port: 3128,
+            pkg_cache: Some(PkgCacheMountCfg {
+                port: 3129,
+                routes: vec![
+                    "npm".into(),
+                    "pypi".into(),
+                    "apt".into(),
+                    "go".into(),
+                    "crates".into(),
+                ],
+                cfg_dir: PathBuf::from("/var/lib/ctnode/pkgcache-cfg"),
+            }),
+            etc_hosts_path: Some(PathBuf::from("/tmp/bundle/etc/hosts")),
+        };
+        let oci_proxy = build_oci_spec(
+            &spec,
+            Path::new("/r"),
+            Path::new("/w"),
+            true,
+            None,
+            None,
+            Some(&proxy_net),
+        )
+        .unwrap();
+        let env_proxy: Vec<&str> = oci_proxy["process"]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for expected in [
+            "HTTP_PROXY=http://127.0.0.1:3128",
+            "HTTPS_PROXY=http://127.0.0.1:3128",
+            "http_proxy=http://127.0.0.1:3128",
+            "https_proxy=http://127.0.0.1:3128",
+            "NO_PROXY=localhost,127.0.0.1,ctcache",
+            "no_proxy=localhost,127.0.0.1,ctcache",
+            "npm_config_registry=http://ctcache:3129/npm/",
+            "PIP_INDEX_URL=http://ctcache:3129/pypi/simple/",
+            "APT_CONFIG=/etc/ctcache/apt.conf",
+            "GOPROXY=http://ctcache:3129/go,direct",
+        ] {
+            assert!(
+                env_proxy.contains(&expected),
+                "missing env {expected} in {env_proxy:?}"
+            );
+        }
+        let mounts_proxy = oci_proxy["mounts"].as_array().unwrap();
+        let ctcache_m = mounts_proxy
+            .iter()
+            .find(|m| m["destination"] == "/etc/ctcache")
+            .expect("missing /etc/ctcache mount");
+        assert!(ctcache_m["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o == "ro"));
+        assert!(mounts_proxy
+            .iter()
+            .any(|m| m["destination"] == "/.cargo/config.toml"));
+        assert!(mounts_proxy.iter().any(|m| m["destination"] == "/etc/hosts"));
+    }
+
+    #[tokio::test]
+    async fn stop_and_remove_clean_sandbox_table_and_loopback_pool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let table = Arc::new(SandboxTable::default());
+        let mut cfg = CrunDirectCfg::new(tmp.path().join("crun"), tmp.path().join("rootfs"));
+        cfg.crun_bin = PathBuf::from("/bin/true");
+        cfg.egress_table = Some(table.clone());
+        let driver = CrunDirectDriver::new(cfg);
+
+        // Register a sandbox IP in table and verify stop/remove forgets it cleanly.
+        let ip = driver.loopback_pool().alloc().unwrap();
+        table.set(
+            "sb-net-1",
+            EgressPolicy::ProxyAllowlist,
+            &["example.com".into()],
+        );
+        table.bind("sb-net-1", IpAddr::V4(ip));
+        assert!(crate::egress::proxy::PolicyLookup::policy_for(&*table, IpAddr::V4(ip)).is_some());
+
+        driver.stop("sb-net-1", 0).await.unwrap();
+        assert!(crate::egress::proxy::PolicyLookup::policy_for(&*table, IpAddr::V4(ip)).is_none());
+
+        // Re-bind and verify remove also forgets it.
+        table.set(
+            "sb-net-1",
+            EgressPolicy::ProxyAllowlist,
+            &["example.com".into()],
+        );
+        table.bind("sb-net-1", IpAddr::V4(ip));
+        driver.remove("sb-net-1", true).await.unwrap();
+        assert!(crate::egress::proxy::PolicyLookup::policy_for(&*table, IpAddr::V4(ip)).is_none());
+        driver.loopback_pool().release(ip);
+        assert_eq!(driver.loopback_pool().allocated_count(), 0);
     }
 
     #[tokio::test]

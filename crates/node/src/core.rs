@@ -92,6 +92,7 @@ impl NodeCore {
         cfg: &AgentCfg,
         lp: &Arc<LocalPodman>,
         runtimes: &crate::runtime_ext::RuntimeRegistry,
+        egress_table: Arc<crate::wire::SandboxTable>,
         owner: crate::front::Owner,
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
         let podman: Arc<dyn crate::driver::SandboxDriver> =
@@ -156,6 +157,13 @@ impl NodeCore {
             if !cfg.creds.node_id.is_empty() {
                 ccfg.node_id = cfg.creds.node_id.clone();
             }
+            ccfg.egress_table = Some(egress_table.clone());
+            ccfg.proxy_port = cfg.recipe.proxy_port;
+            if cfg.recipe.pkg_cache.enabled {
+                ccfg.pkgcache_port = Some(cfg.recipe.pkg_cache.port);
+                ccfg.pkgcache_routes = cfg.recipe.pkg_cache.routes.clone();
+                ccfg.pkgcache_cfg_dir = Some(crate::spec::pkgcache_cfg_dir(&cfg.recipe));
+            }
             reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
         } else if cfg.recipe.allow_unsafe_crun {
             if let Some(crun_bin) = crate::crun_direct::detect_crun_bin() {
@@ -167,6 +175,13 @@ impl NodeCore {
                 ccfg.layout = Some(crate::layout::HomeLayout::from_env());
                 if !cfg.creds.node_id.is_empty() {
                     ccfg.node_id = cfg.creds.node_id.clone();
+                }
+                ccfg.egress_table = Some(egress_table.clone());
+                ccfg.proxy_port = cfg.recipe.proxy_port;
+                if cfg.recipe.pkg_cache.enabled {
+                    ccfg.pkgcache_port = Some(cfg.recipe.pkg_cache.port);
+                    ccfg.pkgcache_routes = cfg.recipe.pkg_cache.routes.clone();
+                    ccfg.pkgcache_cfg_dir = Some(crate::spec::pkgcache_cfg_dir(&cfg.recipe));
                 }
                 reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
             }
@@ -209,7 +224,13 @@ impl NodeCore {
         &self,
         owner: crate::front::Owner,
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
-        Self::build_driver_registry(&self.cfg, &self.lp, &self.runtimes, owner)
+        Self::build_driver_registry(
+            &self.cfg,
+            &self.lp,
+            &self.runtimes,
+            Arc::new(crate::wire::SandboxTable::default()),
+            owner,
+        )
     }
 
     /// Resolve a runtime choice against `RuntimeRegistry`.
@@ -465,10 +486,15 @@ impl NodeCore {
             real.outbox.clone(),
             real.gv_changed.clone(),
         );
-        let active_driver =
-            Self::build_driver_registry(&cfg, &lp, &runtime_reg, crate::front::Owner::Server)
-                .and_then(|reg| reg.for_kind(cfg.driver))
-                .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
+        let active_driver = Self::build_driver_registry(
+            &cfg,
+            &lp,
+            &runtime_reg,
+            real.egress.table.clone(),
+            crate::front::Owner::Server,
+        )
+        .and_then(|reg| reg.for_kind(cfg.driver))
+        .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
         real.active_rt = Some(active_driver.clone());
         let pty: Arc<dyn PtyBackend> = Arc::new(PodmanBackend(Arc::new(
             lp.scoped(crate::front::Owner::Server),
@@ -685,12 +711,41 @@ impl RealBoot {
 #[async_trait::async_trait]
 impl Boot for RealBoot {
     async fn net(&self) -> Result<NetState> {
-        if matches!(
-            self.driver,
-            crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::CrunDirect
-        ) {
-            // direct drivers run sandboxes without Podman socket or nft egress
+        if self.driver == crate::driver::DriverKind::RunscDirect {
+            // runsc-direct runs sandboxes without Podman socket or nft egress
             return Ok(NetState { pk: None });
+        }
+        if self.driver == crate::driver::DriverKind::CrunDirect {
+            // crun-direct skips Podman bridge & nftables, but still serves local proxy & pkgcache
+            // for pasta --splice-only loopback forwarders.
+            let mut pc = ProxyCfg::new(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                self.recipe.proxy_port,
+            )));
+            pc.host_public = self.host_public.clone();
+            proxy::serve(pc, self.egress.table.clone());
+            let pk = start_pkgcache(
+                &self.recipe,
+                self.egress.table.clone(),
+                self.host_public.clone(),
+            )
+            .await
+            .map(Arc::new);
+            if let Some(h) = pk.clone() {
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        let st = h.store.clone();
+                        match tokio::task::spawn_blocking(move || st.evict_to_fit()).await {
+                            Ok(n) if n > 0 => tracing::info!("pkgcache evicted {n} objects"),
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!("pkgcache evict task failed: {e}"),
+                        }
+                        Metrics::set(&h.metrics.evictions, h.store.evicted());
+                    }
+                });
+            }
+            return Ok(NetState { pk });
         }
         // (1) gVisor drop-in BEFORE podman is used, so the first boot can run ct-runsc (nested only; host Podman owns ct-runsc in sibling);
         // (2) egress bring_up; (3) proxy, pkgcache, resync, so running sandboxes keep egress.
@@ -1718,6 +1773,42 @@ HELPER_ON = "1"
             resolve_runsc_bin(empty.path(), None),
             std::path::PathBuf::from("runsc")
         );
+    }
+
+    #[tokio::test]
+    async fn real_boot_net_crun_direct_starts_proxy_without_podman_or_nft() {
+        let d = tempfile::tempdir().unwrap();
+        let mut recipe = crate::recipe::NodeRecipe::default();
+        recipe.proxy_port = 0; // ephemeral port so test never collides
+        recipe.pkg_cache.enabled = false;
+        let cfg = AgentCfg {
+            creds: crate::join::NodeCreds {
+                server: "https://s.example/node".parse().unwrap(),
+                node_id: "n".into(),
+                node_token: "t".into(),
+                server_secret: "s".into(),
+            },
+            recipe,
+            sock: d.path().join("nonexistent-podman.sock"),
+            monitor: monitor::MonitorCfg {
+                interval: Duration::from_secs(3600),
+                disk_fails_stop: 3,
+                measure_fails_stop: 6,
+                cpu_hot_secs: 0,
+            },
+            state_dir: d.path().to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            driver: crate::driver::DriverKind::CrunDirect,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: None,
+            ext_trusted_keys: vec![],
+        };
+        let boot = RealBoot::new(&cfg);
+        let net = boot.net().await.expect("CrunDirect RealBoot::net must succeed without podman/nft");
+        assert!(net.pk.is_none());
     }
 }
 
