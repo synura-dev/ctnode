@@ -7,19 +7,24 @@ pub mod volumes;
 
 use crate::driver::{DriverKind, SandboxDriver};
 use crate::hostmem;
+use crate::layout::HomeLayout;
 use ctcommon::limits::SandboxSpec;
 use ctcommon::runtime::{
     ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState,
 };
+use ctcommon::storage::FEATURE_DATA;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 30;
 const TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_RAM_UPPER_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_EXEC_CAP: usize = 1024 * 1024;
 const MAX_EXEC_CAP: usize = 4 * 1024 * 1024;
 const MIN_PIDS_LIMIT: u32 = 128;
@@ -32,6 +37,25 @@ pub struct CrunDirectCfg {
     pub rootfs_dir: PathBuf,
     pub rootless: bool,
     pub cmd_timeout: Duration,
+    pub layout: Option<HomeLayout>,
+    pub node_id: String,
+    pub upper_mode: storage::UpperMode,
+}
+
+fn detect_upper_mode_from_env() -> storage::UpperMode {
+    let is_ram = std::env::var("CTNODE_CRUN_UPPER_MODE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "ram" | "ram_ephemeral" | "tmpfs"))
+        .unwrap_or(false);
+    if is_ram {
+        let max_bytes = std::env::var("CTNODE_CRUN_RAM_UPPER_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&b| b > 0)
+            .unwrap_or(DEFAULT_RAM_UPPER_MAX_BYTES);
+        storage::UpperMode::RamEphemeral { max_bytes }
+    } else {
+        storage::UpperMode::Disk
+    }
 }
 
 impl CrunDirectCfg {
@@ -44,6 +68,9 @@ impl CrunDirectCfg {
             rootfs_dir,
             rootless,
             cmd_timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+            layout: None,
+            node_id: "local".to_string(),
+            upper_mode: detect_upper_mode_from_env(),
         }
     }
 }
@@ -151,12 +178,26 @@ pub fn doctor_lines() -> Vec<String> {
             "runsc",
         )
     });
-    format_runtime_doctor_lines(
+    let mut lines = format_runtime_doctor_lines(
         detect_crun_bin().as_deref(),
         detect_pasta_bin().as_deref(),
         detect_podman_bin().as_deref(),
         runsc.as_deref(),
-    )
+    );
+    lines.push(match storage::detect_backend() {
+        Ok(storage::OverlayBackend::KernelOverlay { userxattr: true }) => {
+            "overlayfs: ok (kernel userxattr)".to_string()
+        }
+        Ok(storage::OverlayBackend::KernelOverlay { userxattr: false }) => {
+            "overlayfs: ok (kernel)".to_string()
+        }
+        Ok(storage::OverlayBackend::FuseOverlayfs { bin }) => {
+            format!("overlayfs: ok (fuse-overlayfs: {})", bin.display())
+        }
+        Err(e) => format!("overlayfs: unavailable ({e})"),
+    });
+    lines.push(uidmap::detect_id_map_plan().doctor_line());
+    lines
 }
 
 pub fn format_doctor_lines(crun: Option<&Path>, pasta: Option<&Path>) -> Vec<String> {
@@ -297,6 +338,8 @@ pub fn build_oci_spec(
     rootfs: &Path,
     workdir: &Path,
     rootless: bool,
+    data_mount: Option<&volumes::VolumeHandle>,
+    id_map: Option<&uidmap::IdMapPlan>,
 ) -> RtResult<Value> {
     validate_name(&spec.key)?;
     if spec.memory_bytes == 0 {
@@ -348,16 +391,16 @@ pub fn build_oci_spec(
     let mut linux = serde_json::Map::new();
     if rootless {
         namespaces.push(json!({ "type": "user" }));
-        let uid = unsafe { libc::geteuid() };
-        let gid = unsafe { libc::getegid() };
-        linux.insert(
-            "uidMappings".into(),
-            json!([{ "containerID": 0, "hostID": uid, "size": 1 }]),
-        );
-        linux.insert(
-            "gidMappings".into(),
-            json!([{ "containerID": 0, "hostID": gid, "size": 1 }]),
-        );
+        let detected;
+        let plan = match id_map {
+            Some(p) => p,
+            None => {
+                detected = uidmap::detect_id_map_plan();
+                &detected
+            }
+        };
+        linux.insert("uidMappings".into(), plan.oci_uid_mappings_json());
+        linux.insert("gidMappings".into(), plan.oci_gid_mappings_json());
     }
     linux.insert("namespaces".into(), Value::Array(namespaces));
 
@@ -409,7 +452,7 @@ pub fn build_oci_spec(
         ]),
     );
 
-    let mounts = vec![
+    let mut mounts = vec![
         json!({
             "destination": "/proc",
             "type": "proc",
@@ -447,6 +490,9 @@ pub fn build_oci_spec(
             "options": ["rbind", "rw", "nosuid", "nodev"]
         }),
     ];
+    if let Some(vol) = data_mount {
+        mounts.push(vol.oci_data_mount_json());
+    }
 
     Ok(json!({
         "ociVersion": "1.0.2",
@@ -471,7 +517,7 @@ pub fn build_oci_spec(
         },
         "root": {
             "path": rootfs.to_string_lossy(),
-            "readonly": true
+            "readonly": false
         },
         "hostname": sanitize_hostname(&spec.key),
         "mounts": mounts,
@@ -522,13 +568,22 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     Ok((buf, truncated))
 }
 
+struct ActiveSandboxGuards {
+    _rootfs: storage::RootfsMount,
+    _vol_lock: Option<volumes::VolumeLockGuard>,
+}
+
 pub struct CrunDirectDriver {
     cfg: CrunDirectCfg,
+    active_guards: Mutex<HashMap<String, ActiveSandboxGuards>>,
 }
 
 impl CrunDirectDriver {
     pub fn new(cfg: CrunDirectCfg) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            active_guards: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn cfg(&self) -> &CrunDirectCfg {
@@ -620,9 +675,52 @@ impl Runtime for CrunDirectDriver {
         false
     }
 
+    fn supports(&self, feature: &str) -> bool {
+        feature == FEATURE_DATA && self.cfg.layout.is_some()
+    }
+
+    async fn data_purge(&self, vol: &str) -> RtResult<()> {
+        let Some(ref layout) = self.cfg.layout else {
+            return Err(RtError::Rejected("data_unsupported".into()));
+        };
+        let volumes_dir = layout.volumes_dir();
+        let vol_id = vol.to_string();
+        tokio::task::spawn_blocking(move || volumes::purge_volume(&volumes_dir, &vol_id))
+            .await
+            .map_err(|e| RtError::Other(format!("crun-direct: data_purge task: {e}")))?
+            .map_err(|e| RtError::Rejected(format!("crun-direct: data_purge: {e}")))
+    }
+
     async fn create(&self, spec: &SandboxSpec) -> RtResult<String> {
         validate_name(&spec.key)?;
-        let rootfs = resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image)?;
+        let lowerdirs = match resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image) {
+            Ok(dir) => vec![dir],
+            Err(local_err) => {
+                let Some(ref layout) = self.cfg.layout else {
+                    return Err(local_err);
+                };
+                let store = image_store::ImageStore::new(layout.clone());
+                let meta = store.pull(&spec.image).await.map_err(|e| {
+                    RtError::Other(format!("crun-direct: pull image {:?}: {e}", spec.image))
+                })?;
+                let mut dirs = Vec::with_capacity(meta.layers.len());
+                // ImageMeta.layers is base -> top; overlayfs lowerdir is top -> base.
+                for hex in meta.layers.iter().rev() {
+                    let d = store.layer_dir(hex).map_err(|e| {
+                        RtError::Other(format!("crun-direct: layer dir {hex}: {e}"))
+                    })?;
+                    dirs.push(d);
+                }
+                if dirs.is_empty() {
+                    return Err(RtError::Rejected(format!(
+                        "crun-direct: image {:?} has no layers",
+                        spec.image
+                    )));
+                }
+                dirs
+            }
+        };
+
         let id = spec.key.clone();
         let bundles_parent = self.cfg.state_root.join("bundles");
         std::fs::create_dir_all(&bundles_parent)
@@ -639,14 +737,87 @@ impl Runtime for CrunDirectDriver {
         }
         let workdir = bundle.join("work");
         if let Err(e) = std::fs::create_dir(&workdir) {
-            let _ = std::fs::remove_dir_all(&bundle);
+            let _ = uidmap::remove_dir_all_rootless(&bundle);
             return Err(RtError::Other(format!("create bundle workdir: {e}")));
         }
 
-        let oci = match build_oci_spec(spec, &rootfs, &workdir, self.cfg.rootless) {
+        let mount_cfg = storage::RootfsMountCfg {
+            bundle_dir: bundle.clone(),
+            lowerdirs,
+            upper_mode: self.cfg.upper_mode,
+            backend: None,
+        };
+        let rootfs_mount =
+            match tokio::task::spawn_blocking(move || storage::mount_rootfs(&mount_cfg)).await {
+                Ok(Ok(m)) => m,
+                Ok(Err(e)) => {
+                    let _ = uidmap::remove_dir_all_rootless(&bundle);
+                    return Err(RtError::Other(format!("crun-direct: mount rootfs: {e}")));
+                }
+                Err(e) => {
+                    let _ = uidmap::remove_dir_all_rootless(&bundle);
+                    return Err(RtError::Other(format!(
+                        "crun-direct: mount rootfs task: {e}"
+                    )));
+                }
+            };
+        let rootfs = rootfs_mount.merged_dir().to_path_buf();
+
+        let (vol_handle, vol_lock) = if let Some(ref dm) = spec.data {
+            let Some(ref layout) = self.cfg.layout else {
+                drop(rootfs_mount);
+                let _ = uidmap::remove_dir_all_rootless(&bundle);
+                return Err(RtError::Rejected(
+                    "crun-direct: persistent /data volume requires HomeLayout".into(),
+                ));
+            };
+            let volumes_dir = layout.volumes_dir();
+            let handle = match volumes::ensure_volume(
+                &volumes_dir,
+                &dm.vol_id,
+                &self.cfg.node_id,
+                dm.quota_bytes,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    drop(rootfs_mount);
+                    let _ = uidmap::remove_dir_all_rootless(&bundle);
+                    return Err(RtError::Rejected(format!(
+                        "crun-direct: volume {}: {e}",
+                        dm.vol_id
+                    )));
+                }
+            };
+            let lock = match volumes::acquire_volume_lock(&volumes_dir, &dm.vol_id) {
+                Ok(l) => l,
+                Err(e) => {
+                    drop(rootfs_mount);
+                    let _ = uidmap::remove_dir_all_rootless(&bundle);
+                    return Err(RtError::Other(format!(
+                        "crun-direct: lock volume {}: {e}",
+                        dm.vol_id
+                    )));
+                }
+            };
+            (Some(handle), Some(lock))
+        } else {
+            (None, None)
+        };
+
+        let id_map = self.cfg.rootless.then(uidmap::detect_id_map_plan);
+        let oci = match build_oci_spec(
+            spec,
+            &rootfs,
+            &workdir,
+            self.cfg.rootless,
+            vol_handle.as_ref(),
+            id_map.as_ref(),
+        ) {
             Ok(v) => v,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&bundle);
+                drop(vol_lock);
+                drop(rootfs_mount);
+                let _ = uidmap::remove_dir_all_rootless(&bundle);
                 return Err(e);
             }
         };
@@ -654,7 +825,9 @@ impl Runtime for CrunDirectDriver {
         let cfg_bytes = serde_json::to_vec_pretty(&oci)
             .map_err(|e| RtError::Other(format!("serialize oci config: {e}")))?;
         if let Err(e) = std::fs::write(&cfg_path, cfg_bytes) {
-            let _ = std::fs::remove_dir_all(&bundle);
+            drop(vol_lock);
+            drop(rootfs_mount);
+            let _ = uidmap::remove_dir_all_rootless(&bundle);
             return Err(RtError::Other(format!("write config.json: {e}")));
         }
 
@@ -680,12 +853,16 @@ impl Runtime for CrunDirectDriver {
         match out {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
-                let _ = std::fs::remove_dir_all(&bundle);
+                drop(vol_lock);
+                drop(rootfs_mount);
+                let _ = uidmap::remove_dir_all_rootless(&bundle);
                 let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
                 return Err(RtError::Other(format!("crun create failed: {msg}")));
             }
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&bundle);
+                drop(vol_lock);
+                drop(rootfs_mount);
+                let _ = uidmap::remove_dir_all_rootless(&bundle);
                 return Err(e);
             }
         }
@@ -694,9 +871,19 @@ impl Runtime for CrunDirectDriver {
             let _ = self
                 .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                 .await;
-            let _ = std::fs::remove_dir_all(&bundle);
+            drop(vol_lock);
+            drop(rootfs_mount);
+            let _ = uidmap::remove_dir_all_rootless(&bundle);
             return Err(e);
         }
+
+        self.active_guards.lock().unwrap().insert(
+            id.clone(),
+            ActiveSandboxGuards {
+                _rootfs: rootfs_mount,
+                _vol_lock: vol_lock,
+            },
+        );
         Ok(id)
     }
 
@@ -764,10 +951,17 @@ impl Runtime for CrunDirectDriver {
         let _ = self
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
+        let guard = self.active_guards.lock().unwrap().remove(id);
+        drop(guard);
         let bundle = self.bundle_dir(id);
+        let bundle_for_unmount = bundle.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            storage::unmount_and_cleanup(&bundle_for_unmount)
+        })
+        .await;
         if bundle.exists() {
             if purge_work {
-                std::fs::remove_dir_all(&bundle)
+                uidmap::remove_dir_all_rootless(&bundle)
                     .map_err(|e| RtError::Other(format!("remove bundle: {e}")))?;
             } else {
                 for file in ["config.json", "meta.json", "console.log"] {
@@ -1000,11 +1194,25 @@ mod tests {
     #[test]
     fn build_oci_spec_generates_valid_rootless_config() {
         let spec = sample_spec();
+        let tmp = tempfile::tempdir().unwrap();
+        let vol_id = "0123456789abcdef0123456789abcdef";
+        let vol = volumes::ensure_volume(tmp.path(), vol_id, "node-1", 128 << 20).unwrap();
+        let plan = uidmap::build_id_map_plan(
+            1000,
+            1000,
+            "alice",
+            Some("alice:100000:65536\n"),
+            Some("alice:100000:65536\n"),
+            Some(PathBuf::from("/usr/bin/newuidmap")),
+            Some(PathBuf::from("/usr/bin/newgidmap")),
+        );
         let oci = build_oci_spec(
             &spec,
             Path::new("/var/lib/ctnode/rootfs/alpine"),
             Path::new("/var/lib/ctnode/crun/bundles/sb-crun-1/work"),
             true,
+            Some(&vol),
+            Some(&plan),
         )
         .expect("valid oci spec");
 
@@ -1012,7 +1220,7 @@ mod tests {
         assert_eq!(oci["process"]["cwd"], "/work");
         assert_eq!(oci["process"]["noNewPrivileges"], true);
         assert_eq!(oci["root"]["path"], "/var/lib/ctnode/rootfs/alpine");
-        assert_eq!(oci["root"]["readonly"], true);
+        assert_eq!(oci["root"]["readonly"], false);
         assert_eq!(oci["hostname"], "sb-crun-1");
 
         let rlimits = oci["process"]["rlimits"].as_array().unwrap();
@@ -1029,8 +1237,15 @@ mod tests {
         for required in ["pid", "ipc", "uts", "mount", "network", "cgroup", "user"] {
             assert!(ns.contains(&required), "missing namespace {required}");
         }
-        assert!(oci["linux"]["uidMappings"].is_array());
-        assert!(oci["linux"]["gidMappings"].is_array());
+        let uid_maps = oci["linux"]["uidMappings"].as_array().unwrap();
+        assert_eq!(uid_maps.len(), 2);
+        assert_eq!(uid_maps[0]["containerID"], 0);
+        assert_eq!(uid_maps[0]["hostID"], 1000);
+        assert_eq!(uid_maps[0]["size"], 1);
+        assert_eq!(uid_maps[1]["containerID"], 1);
+        assert_eq!(uid_maps[1]["hostID"], 100000);
+        assert_eq!(uid_maps[1]["size"], 65536);
+        assert_eq!(oci["linux"]["gidMappings"].as_array().unwrap().len(), 2);
 
         let mounts = oci["mounts"].as_array().unwrap();
         let proc_m = mounts.iter().find(|m| m["destination"] == "/proc").unwrap();
@@ -1053,6 +1268,9 @@ mod tests {
         assert!(tmp_opts.contains(&"noexec"), "missing /tmp noexec");
         assert!(mounts.iter().any(|m| m["destination"] == "/work"
             && m["source"] == "/var/lib/ctnode/crun/bundles/sb-crun-1/work"));
+        let data_m = mounts.iter().find(|m| m["destination"] == "/data").unwrap();
+        assert_eq!(data_m["type"], "bind");
+        assert_eq!(data_m["source"], vol.data_dir.to_string_lossy().as_ref());
 
         assert_eq!(oci["linux"]["resources"]["memory"]["limit"], 256 << 20);
         assert_eq!(oci["linux"]["resources"]["pids"]["limit"], 256);
@@ -1063,15 +1281,45 @@ mod tests {
     fn build_oci_spec_rejects_invalid_limits_and_keys() {
         let mut bad_mem = sample_spec();
         bad_mem.memory_bytes = 0;
-        assert!(build_oci_spec(&bad_mem, Path::new("/r"), Path::new("/w"), true).is_err());
+        assert!(build_oci_spec(&bad_mem, Path::new("/r"), Path::new("/w"), true, None, None).is_err());
 
         let mut bad_pids = sample_spec();
         bad_pids.pids = 0;
-        assert!(build_oci_spec(&bad_pids, Path::new("/r"), Path::new("/w"), true).is_err());
+        assert!(build_oci_spec(&bad_pids, Path::new("/r"), Path::new("/w"), true, None, None).is_err());
 
         let mut bad_key = sample_spec();
         bad_key.key = "../escape".into();
-        assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true).is_err());
+        assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true, None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn supports_feature_data_and_data_purge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_no_layout = CrunDirectCfg::new(tmp.path().join("crun"), tmp.path().join("rootfs"));
+        let driver_no_layout = CrunDirectDriver::new(cfg_no_layout);
+        assert!(!driver_no_layout.supports(FEATURE_DATA));
+        assert!(driver_no_layout
+            .data_purge("0123456789abcdef0123456789abcdef")
+            .await
+            .is_err());
+
+        let layout = HomeLayout::new(
+            tmp.path().join("home"),
+            tmp.path().join("cache"),
+            tmp.path().join("run"),
+        );
+        layout.ensure_base_dirs().unwrap();
+        let mut cfg = CrunDirectCfg::new(tmp.path().join("crun"), tmp.path().join("rootfs"));
+        cfg.layout = Some(layout.clone());
+        let driver = CrunDirectDriver::new(cfg);
+        assert!(driver.supports(FEATURE_DATA));
+        assert!(!driver.supports("unknown_feature"));
+
+        let vol_id = "0123456789abcdef0123456789abcdef";
+        let handle = volumes::ensure_volume(&layout.volumes_dir(), vol_id, "local", 4096).unwrap();
+        assert!(handle.data_dir.is_dir());
+        driver.data_purge(vol_id).await.unwrap();
+        assert!(!handle.root_dir.exists());
     }
 
     #[test]
