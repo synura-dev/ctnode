@@ -2,7 +2,7 @@
 //! Layout under `HomeLayout::volumes_dir()` (`~/.local/share/ctnode/volumes/<vol_id>/`):
 //! - `data/`: bind-mounted directly to `/data` inside the container (native host I/O, no overlayfs)
 //! - `meta.json`: atomic metadata (`vol_id`, `node_id`, `created_at`, `quota_bytes`) for multi-node affinity
-//! - `.use.lock`: advisory `flock` file preventing `purge_volume` while a sandbox is using the volume
+//! - `.locks/<vol_id>.lock`: advisory `flock` file (outside `<vol_id>/`) preventing `purge_volume` while in use
 
 use crate::crun_direct::uidmap::remove_dir_all_rootless;
 use anyhow::{bail, Context, Result};
@@ -48,7 +48,7 @@ impl VolumeHandle {
     }
 }
 
-/// Advisory shared lock (`LOCK_SH`) held on `<volumes_dir>/<vol_id>/.use.lock` while a volume is in use.
+/// Advisory shared lock (`LOCK_SH`) held on `<volumes_dir>/.locks/<vol_id>.lock` while a volume is in use.
 #[derive(Debug)]
 pub struct VolumeLockGuard {
     _file: File,
@@ -76,7 +76,8 @@ pub fn volume_meta_path(volumes_dir: &Path, vol_id: &str) -> Result<PathBuf> {
 }
 
 fn volume_lock_path(volumes_dir: &Path, vol_id: &str) -> Result<PathBuf> {
-    Ok(volume_root_dir(volumes_dir, vol_id)?.join(".use.lock"))
+    validate_vol_id(vol_id)?;
+    Ok(volumes_dir.join(".locks").join(format!("{vol_id}.lock")))
 }
 
 fn now_unix_secs() -> u64 {
@@ -93,8 +94,10 @@ fn write_meta_atomic(meta_path: &Path, meta: &VolumeMeta) -> Result<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".meta.json.tmp.{}.{seq}", std::process::id()));
     let payload = serde_json::to_vec_pretty(meta).context("serialize VolumeMeta")?;
-    std::fs::write(&tmp_path, payload)
-        .with_context(|| format!("write temp volume meta {}", tmp_path.display()))?;
+    std::fs::write(&tmp_path, payload).with_context(|| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("write temp volume meta {}", tmp_path.display())
+    })?;
     std::fs::rename(&tmp_path, meta_path).with_context(|| {
         let _ = std::fs::remove_file(&tmp_path);
         format!(
@@ -178,14 +181,18 @@ pub fn acquire_volume_lock(volumes_dir: &Path, vol_id: &str) -> Result<VolumeLoc
 }
 
 /// Purge `<volumes_dir>/<vol_id>` completely (using `remove_dir_all_rootless`).
-/// Refuses to delete if another holder currently owns a shared/exclusive lock on `.use.lock`.
+/// Uses `<volumes_dir>/.locks/<vol_id>.lock` (outside `<vol_id>/`) so the locked inode is never
+/// unlinked while holding `LOCK_EX`. Refuses to delete if another holder owns a lock.
 pub fn purge_volume(volumes_dir: &Path, vol_id: &str) -> Result<()> {
     let root_dir = volume_root_dir(volumes_dir, vol_id)?;
-    if !root_dir.exists() {
+    if std::fs::symlink_metadata(&root_dir).is_err() {
         return Ok(());
     }
 
-    let lock_path = root_dir.join(".use.lock");
+    let lock_path = volume_lock_path(volumes_dir, vol_id)?;
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let lock_file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -206,8 +213,10 @@ pub fn purge_volume(volumes_dir: &Path, vol_id: &str) -> Result<()> {
         bail!("failed to lock volume {vol_id} for purge: {err}");
     }
 
-    remove_dir_all_rootless(&root_dir)
-        .with_context(|| format!("purge volume dir {}", root_dir.display()))?;
+    if std::fs::symlink_metadata(&root_dir).is_ok() {
+        remove_dir_all_rootless(&root_dir)
+            .with_context(|| format!("purge volume dir {}", root_dir.display()))?;
+    }
     drop(lock_file);
     Ok(())
 }
@@ -274,6 +283,9 @@ mod tests {
         let handle = ensure_volume(tmp.path(), VALID_VOL, "node-a", 4096).unwrap();
 
         let guard = acquire_volume_lock(tmp.path(), VALID_VOL).unwrap();
+        let lock_file = tmp.path().join(".locks").join(format!("{VALID_VOL}.lock"));
+        assert!(lock_file.is_file(), "lock file must live under .locks/");
+
         let err = purge_volume(tmp.path(), VALID_VOL).unwrap_err();
         assert!(
             err.to_string().contains("in use"),
@@ -284,5 +296,7 @@ mod tests {
         drop(guard);
         purge_volume(tmp.path(), VALID_VOL).unwrap();
         assert!(!handle.root_dir.exists());
+        // Lock inode outside <vol_id>/ remains intact (not unlinked during purge)
+        assert!(lock_file.is_file());
     }
 }

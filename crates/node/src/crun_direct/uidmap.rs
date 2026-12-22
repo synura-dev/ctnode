@@ -153,6 +153,23 @@ pub fn detect_newgidmap_bin() -> Option<PathBuf> {
     )
 }
 
+fn subtract_interval(intervals: Vec<(u64, u64)>, cut_start: u64, cut_end: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(intervals.len() + 1);
+    for (s, e) in intervals {
+        if cut_end <= s || cut_start >= e {
+            out.push((s, e));
+        } else {
+            if s < cut_start {
+                out.push((s, cut_start));
+            }
+            if cut_end < e {
+                out.push((cut_end, e));
+            }
+        }
+    }
+    out
+}
+
 fn expand_mappings(host_root_id: u32, ranges: &[SubIdRange]) -> Vec<OciIdMapping> {
     let mut mappings = Vec::with_capacity(1 + ranges.len());
     mappings.push(OciIdMapping {
@@ -160,22 +177,47 @@ fn expand_mappings(host_root_id: u32, ranges: &[SubIdRange]) -> Vec<OciIdMapping
         host_id: host_root_id,
         size: 1,
     });
+    let mut mapped_host: Vec<(u64, u64)> = vec![(
+        u64::from(host_root_id),
+        u64::from(host_root_id) + 1,
+    )];
     let mut next_container_id: u32 = 1;
+
     for r in ranges {
         if r.count == 0 {
             continue;
         }
-        let max_size = u32::MAX.saturating_sub(next_container_id);
-        if max_size == 0 {
-            break;
+        let clamped_host_count = r.count.min(u32::MAX.saturating_sub(r.start));
+        if clamped_host_count == 0 {
+            continue;
         }
-        let size = r.count.min(max_size);
-        mappings.push(OciIdMapping {
-            container_id: next_container_id,
-            host_id: r.start,
-            size,
-        });
-        next_container_id = next_container_id.saturating_add(size);
+        let mut pieces = vec![(
+            u64::from(r.start),
+            u64::from(r.start) + u64::from(clamped_host_count),
+        )];
+        for &(ms, me) in &mapped_host {
+            pieces = subtract_interval(pieces, ms, me);
+            if pieces.is_empty() {
+                break;
+            }
+        }
+        for (s, e) in pieces {
+            let avail_c = u32::MAX.saturating_sub(next_container_id);
+            if avail_c == 0 {
+                return mappings;
+            }
+            let piece_len = (e - s).min(u64::from(avail_c)) as u32;
+            if piece_len == 0 {
+                continue;
+            }
+            mappings.push(OciIdMapping {
+                container_id: next_container_id,
+                host_id: s as u32,
+                size: piece_len,
+            });
+            mapped_host.push((s, s + u64::from(piece_len)));
+            next_container_id = next_container_id.saturating_add(piece_len);
+        }
     }
     mappings
 }
@@ -429,6 +471,58 @@ alice:300000:0
         assert!(line.contains("uidmap: warn"));
         assert!(line.contains("newuidmap"));
         assert!(line.contains("/etc/subuid"));
+    }
+
+    #[test]
+    fn expand_mappings_deduplicates_overlaps_excludes_euid_and_clamps_u32_max() {
+        let ranges = vec![
+            // Contains euid 1000 -> must split around 1000
+            SubIdRange {
+                start: 998,
+                count: 5,
+            },
+            // Overlaps previous [998..1003) -> only [1003..1005) should remain
+            SubIdRange {
+                start: 1001,
+                count: 4,
+            },
+            // Near u32::MAX -> must clamp to u32::MAX - start = 2
+            SubIdRange {
+                start: u32::MAX - 2,
+                count: 100,
+            },
+        ];
+        let mappings = expand_mappings(1000, &ranges);
+        assert_eq!(
+            mappings,
+            vec![
+                OciIdMapping {
+                    container_id: 0,
+                    host_id: 1000,
+                    size: 1
+                },
+                OciIdMapping {
+                    container_id: 1,
+                    host_id: 998,
+                    size: 2
+                },
+                OciIdMapping {
+                    container_id: 3,
+                    host_id: 1001,
+                    size: 2
+                },
+                OciIdMapping {
+                    container_id: 5,
+                    host_id: 1003,
+                    size: 2
+                },
+                OciIdMapping {
+                    container_id: 7,
+                    host_id: u32::MAX - 2,
+                    size: 2
+                },
+            ]
+        );
     }
 
     #[test]
