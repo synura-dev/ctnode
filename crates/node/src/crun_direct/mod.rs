@@ -85,25 +85,47 @@ pub fn detect_pasta_bin() -> Option<PathBuf> {
     )
 }
 
-/// Detect portable `runsc` installed by `ext-runtime-gvisor` at
-/// `$XDG_DATA_HOME/ctnode/runtimes/gvisor/runsc` (or `$HOME/.local/share/...`).
+/// Detect portable `runsc` installed by `ext-runtime-gvisor`.
+/// Prefers `HomeLayout` (`$CTNODE_HOME/store/runtimes/gvisor/{current,<ver>}/runsc`)
+/// and falls back to legacy `<home_dir>/runtimes/gvisor/runsc`.
 pub fn portable_runsc_bin() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".local/share"))
-        })?;
-    let bin = base.join("ctnode/runtimes/gvisor/runsc");
-    let meta = std::fs::metadata(&bin).ok()?;
-    if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
-        Some(bin)
-    } else {
-        None
+    let is_exec = |p: &Path| {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    };
+
+    let layout = crate::layout::HomeLayout::from_env();
+    let gvisor_store = layout.home_dir().join("store/runtimes/gvisor");
+    let current = gvisor_store.join("current/runsc");
+    if is_exec(&current) {
+        return Some(current);
     }
+    if let Ok(rd) = std::fs::read_dir(&gvisor_store) {
+        let mut versions: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let bin = e.path().join("runsc");
+                if is_exec(&bin) {
+                    Some((name, bin))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        versions.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, bin)) = versions.into_iter().next() {
+            return Some(bin);
+        }
+    }
+
+    let legacy = layout.home_dir().join("runtimes/gvisor/runsc");
+    if is_exec(&legacy) {
+        return Some(legacy);
+    }
+    None
 }
 
 /// Detect `podman` binary via `PATH` or standard paths.

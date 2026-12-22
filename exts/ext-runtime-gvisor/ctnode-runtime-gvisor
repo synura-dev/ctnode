@@ -2,10 +2,14 @@
 set -euo pipefail
 
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-INSTALL_DIR="$DATA_HOME/ctnode/runtimes/gvisor"
-RUNSC_BIN="$INSTALL_DIR/runsc"
+CTNODE_HOME="${CTNODE_HOME:-$DATA_HOME/ctnode}"
 ARCH="$(uname -m)"
 GVISOR_VERSION="${CTNODE_GVISOR_VERSION:-20250210.0}"
+GVISOR_ROOT="$CTNODE_HOME/store/runtimes/gvisor"
+INSTALL_DIR="$GVISOR_ROOT/$GVISOR_VERSION"
+RUNSC_BIN="$INSTALL_DIR/runsc"
+CURRENT_LINK="$GVISOR_ROOT/current"
+LEGACY_DIR="$CTNODE_HOME/runtimes/gvisor"
 BASE_URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/${ARCH}"
 
 cmd_install() {
@@ -14,7 +18,7 @@ cmd_install() {
   tmp_dir="$(mktemp -d "${INSTALL_DIR}/.tmp.XXXXXX")"
   trap "rm -rf '${tmp_dir}'" EXIT
 
-  echo "Downloading runsc (${ARCH}) from ${BASE_URL}/runsc ..."
+  echo "Downloading runsc ${GVISOR_VERSION} (${ARCH}) from ${BASE_URL}/runsc ..."
   curl -fsSL "${BASE_URL}/runsc" -o "${tmp_dir}/runsc"
   curl -fsSL "${BASE_URL}/runsc.sha512" -o "${tmp_dir}/runsc.sha512"
 
@@ -23,17 +27,34 @@ cmd_install() {
 
   chmod 755 "${tmp_dir}/runsc"
   mv -f "${tmp_dir}/runsc" "$RUNSC_BIN"
+  ln -sfn "$GVISOR_VERSION" "$CURRENT_LINK"
   rm -rf "$tmp_dir"
   trap - EXIT
-  echo "Installed portable runsc at: $RUNSC_BIN"
+
+  # Clean up legacy path if present
+  if [ -e "$LEGACY_DIR/runsc" ]; then
+    rm -f "$LEGACY_DIR/runsc"
+    rmdir "$LEGACY_DIR" 2>/dev/null || true
+  fi
+
+  echo "Installed portable runsc at: $RUNSC_BIN (current -> $GVISOR_VERSION)"
   "$RUNSC_BIN" --version
 }
 
 cmd_status() {
-  if [ -x "$RUNSC_BIN" ]; then
+  local found=""
+  if [ -x "$CURRENT_LINK/runsc" ]; then
+    found="$CURRENT_LINK/runsc"
+  elif [ -x "$RUNSC_BIN" ]; then
+    found="$RUNSC_BIN"
+  elif [ -x "$LEGACY_DIR/runsc" ]; then
+    found="$LEGACY_DIR/runsc"
+  fi
+
+  if [ -n "$found" ]; then
     local ver
-    ver="$("$RUNSC_BIN" --version 2>/dev/null | head -n 1 || echo unknown)"
-    echo "gvisor-portable: ok ($RUNSC_BIN) [$ver]"
+    ver="$("$found" --version 2>/dev/null | head -n 1 || echo unknown)"
+    echo "gvisor-portable: ok ($found) [$ver]"
     exit 0
   elif command -v runsc >/dev/null 2>&1; then
     local sys_bin
@@ -47,11 +68,23 @@ cmd_status() {
 }
 
 cmd_remove() {
+  local removed=0
   if [ -f "$RUNSC_BIN" ]; then
     rm -f "$RUNSC_BIN"
     rmdir "$INSTALL_DIR" 2>/dev/null || true
+    removed=1
     echo "Removed $RUNSC_BIN"
-  else
+  fi
+  if [ -L "$CURRENT_LINK" ] && [ ! -e "$CURRENT_LINK/runsc" ]; then
+    rm -f "$CURRENT_LINK"
+  fi
+  if [ -f "$LEGACY_DIR/runsc" ]; then
+    rm -f "$LEGACY_DIR/runsc"
+    rmdir "$LEGACY_DIR" 2>/dev/null || true
+    removed=1
+    echo "Removed legacy $LEGACY_DIR/runsc"
+  fi
+  if [ "$removed" -eq 0 ]; then
     echo "Not installed: $RUNSC_BIN"
   fi
 }
