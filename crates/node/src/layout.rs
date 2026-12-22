@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub const CURRENT_LAYOUT_VERSION: u32 = 2;
+pub const CURRENT_LAYOUT_VERSION: u32 = 3;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct LayoutMeta {
@@ -147,7 +147,7 @@ impl HomeLayout {
         self.home_dir.join("layout.json")
     }
 
-    /// Idempotently migrates `$CTNODE_HOME` from layout v1 to v2 (`CURRENT_LAYOUT_VERSION`).
+    /// Idempotently migrates `$CTNODE_HOME` up to `CURRENT_LAYOUT_VERSION` (v1 -> v2 -> v3).
     /// Never overwrites an existing destination path.
     pub fn migrate_if_needed(&self) -> io::Result<u32> {
         let meta_path = self.layout_meta_path();
@@ -164,36 +164,42 @@ impl HomeLayout {
         self.ensure_base_dirs()
             .map_err(|e| io::Error::other(e.to_string()))?;
 
-        let moves = [
-            (
-                self.home_dir.join("runtimes/gvisor"),
-                self.home_dir.join("store/runtimes/gvisor"),
-            ),
-            (
-                self.home_dir.join("apps/runtimes/wine"),
-                self.home_dir.join("store/runtimes/wine"),
-            ),
-            (
-                self.home_dir.join("apps/runtimes/dxvk"),
-                self.home_dir.join("store/runtimes/dxvk"),
-            ),
-            (
-                self.home_dir.join("apps/runtimes/tools"),
-                self.home_dir.join("store/runtimes/tools"),
-            ),
-        ];
-
-        for (src, dst) in moves {
-            if src.exists() && !dst.exists() {
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent)?;
+        // v1 -> v2: move shared runtimes into store/runtimes/
+        if current_ver < 2 {
+            let moves = [
+                (
+                    self.home_dir.join("runtimes/gvisor"),
+                    self.home_dir.join("store/runtimes/gvisor"),
+                ),
+                (
+                    self.home_dir.join("apps/runtimes/wine"),
+                    self.home_dir.join("store/runtimes/wine"),
+                ),
+                (
+                    self.home_dir.join("apps/runtimes/dxvk"),
+                    self.home_dir.join("store/runtimes/dxvk"),
+                ),
+                (
+                    self.home_dir.join("apps/runtimes/tools"),
+                    self.home_dir.join("store/runtimes/tools"),
+                ),
+            ];
+            for (src, dst) in moves {
+                if src.exists() && !dst.exists() {
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let _ = std::fs::rename(&src, &dst);
                 }
-                let _ = std::fs::rename(&src, &dst);
             }
+            let _ = std::fs::remove_dir(self.home_dir.join("runtimes"));
+            let _ = std::fs::remove_dir(self.home_dir.join("apps/runtimes"));
         }
 
-        let _ = std::fs::remove_dir(self.home_dir.join("runtimes"));
-        let _ = std::fs::remove_dir(self.home_dir.join("apps/runtimes"));
+        // v2 -> v3: collapse legacy apps/ into sandboxes/ and cache/
+        if current_ver < 3 {
+            self.migrate_v2_to_v3()?;
+        }
 
         let tmp = self
             .home_dir
@@ -202,6 +208,105 @@ impl HomeLayout {
         std::fs::write(&tmp, payload)?;
         std::fs::rename(&tmp, &meta_path)?;
         Ok(CURRENT_LAYOUT_VERSION)
+    }
+
+    fn migrate_v2_to_v3(&self) -> io::Result<()> {
+        let apps_dir = self.home_dir.join("apps");
+        if !apps_dir.is_dir() {
+            return Ok(());
+        }
+
+        // 1. apps/data/<name> -> sandboxes/<name>/data
+        let apps_data = apps_dir.join("data");
+        if let Ok(rd) = std::fs::read_dir(&apps_data) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let dst = self.home_dir.join("sandboxes").join(&name).join("data");
+                if !dst.exists() {
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let _ = std::fs::rename(entry.path(), &dst);
+                }
+            }
+        }
+
+        // 2. apps/bins/<name> -> sandboxes/<name>/ext-state/app/bin
+        let apps_bins = apps_dir.join("bins");
+        if let Ok(rd) = std::fs::read_dir(&apps_bins) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let dst = self
+                    .home_dir
+                    .join("sandboxes")
+                    .join(&name)
+                    .join("ext-state/app/bin");
+                if !dst.exists() {
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let _ = std::fs::rename(entry.path(), &dst);
+                }
+            }
+        }
+
+        // 3. apps/downloads/* -> cache/downloads/
+        let apps_dl = apps_dir.join("downloads");
+        let cache_dl = self.downloads_dir();
+        if let Ok(rd) = std::fs::read_dir(&apps_dl) {
+            std::fs::create_dir_all(&cache_dl)?;
+            for entry in rd.flatten() {
+                let dst = cache_dl.join(entry.file_name());
+                if !dst.exists() {
+                    let _ = std::fs::rename(entry.path(), &dst);
+                }
+            }
+        }
+
+        // 4. apps/registry.json -> sandboxes/app-registry.json (with path rewrites)
+        let old_reg = apps_dir.join("registry.json");
+        let new_reg = self.home_dir.join("sandboxes/app-registry.json");
+        if old_reg.is_file() && !new_reg.exists() {
+            if let Ok(raw) = std::fs::read_to_string(&old_reg) {
+                let rewritten = rewrite_v2_app_paths(&raw);
+                if let Some(parent) = new_reg.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let tmp = new_reg.with_extension("json.tmp");
+                std::fs::write(&tmp, rewritten)?;
+                std::fs::rename(&tmp, &new_reg)?;
+                let _ = std::fs::remove_file(&old_reg);
+            }
+        }
+
+        // 5. Rewrite Icon= paths in ~/.local/share/applications/ctnode-app-*.desktop
+        if let Some(apps_desktop_dir) = desktop_applications_dir() {
+            if let Ok(rd) = std::fs::read_dir(&apps_desktop_dir) {
+                for entry in rd.flatten() {
+                    let fname = entry.file_name();
+                    let Some(s) = fname.to_str() else { continue };
+                    if s.starts_with("ctnode-app-") && s.ends_with(".desktop") {
+                        let path = entry.path();
+                        if let Ok(content) = std::fs::read_to_string(&path) {
+                            if content.contains("/apps/bins/") || content.contains("/apps/data/") {
+                                let updated = rewrite_v2_app_paths(&content);
+                                let tmp = path.with_extension("desktop.tmp");
+                                if std::fs::write(&tmp, updated).is_ok() {
+                                    let _ = std::fs::rename(&tmp, &path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Clean up empty legacy directories
+        for sub in ["data", "bins", "downloads", "runtime", "runtimes"] {
+            let _ = std::fs::remove_dir(apps_dir.join(sub));
+        }
+        let _ = std::fs::remove_dir(&apps_dir);
+        Ok(())
     }
 
     // Layer 3: Cache & ephemeral runtime
@@ -231,6 +336,47 @@ impl HomeLayout {
         }
         Ok(())
     }
+}
+
+fn desktop_applications_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("applications"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/share/applications"))
+}
+
+/// Rewrites legacy `/apps/data/<name>`, `/apps/bins/<name>`, and `/apps/downloads/`
+/// path segments to the v3 3-layer layout.
+pub fn rewrite_v2_app_paths(input: &str) -> String {
+    fn rewrite_prefix(s: &str, needle: &str, suffix: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(pos) = rest.find(needle) {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + needle.len()..];
+            let end = after
+                .find(|c: char| matches!(c, '/' | '"' | '\'' | '\n' | '\r' | ' ' | '\t'))
+                .unwrap_or(after.len());
+            let name = &after[..end];
+            if !name.is_empty() {
+                out.push_str("/sandboxes/");
+                out.push_str(name);
+                out.push_str(suffix);
+                rest = &after[end..];
+            } else {
+                out.push_str(needle);
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    let step1 = rewrite_prefix(input, "/apps/data/", "/data");
+    let step2 = rewrite_prefix(&step1, "/apps/bins/", "/ext-state/app/bin");
+    step2.replace("/apps/downloads/", "/cache/downloads/")
 }
 
 #[cfg(test)]
@@ -354,5 +500,38 @@ mod tests {
             b"new"
         );
         assert!(home.join("apps/runtimes/tools/7zz").is_file());
+    }
+
+    #[test]
+    fn migrate_v2_to_v3_collapses_apps_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cache = tmp.path().join("cache");
+        let layout = HomeLayout::new(home.clone(), cache.clone(), tmp.path().join("run"));
+
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(layout.layout_meta_path(), "{\"version\": 2}\n").unwrap();
+        std::fs::create_dir_all(home.join("apps/data/demo")).unwrap();
+        std::fs::write(home.join("apps/data/demo/state.txt"), b"ok").unwrap();
+        std::fs::create_dir_all(home.join("apps/bins/demo")).unwrap();
+        std::fs::write(home.join("apps/bins/demo/demo-bin"), b"elf").unwrap();
+        std::fs::create_dir_all(home.join("apps/downloads")).unwrap();
+        std::fs::write(home.join("apps/downloads/demo.tar.gz"), b"gz").unwrap();
+        std::fs::create_dir_all(home.join("apps/runtime")).unwrap();
+        std::fs::write(
+            home.join("apps/registry.json"),
+            r#"{"apps":{"demo":{"data_dir":"/x/apps/data/demo","binary_path":"/x/apps/bins/demo/demo-bin"}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(layout.migrate_if_needed().unwrap(), 3);
+        assert!(home.join("sandboxes/demo/data/state.txt").is_file());
+        assert!(home.join("sandboxes/demo/ext-state/app/bin/demo-bin").is_file());
+        assert!(cache.join("downloads/demo.tar.gz").is_file());
+        assert!(!home.join("apps").exists());
+
+        let reg = std::fs::read_to_string(home.join("sandboxes/app-registry.json")).unwrap();
+        assert!(reg.contains("/x/sandboxes/demo/data"));
+        assert!(reg.contains("/x/sandboxes/demo/ext-state/app/bin/demo-bin"));
     }
 }
