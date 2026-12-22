@@ -809,6 +809,9 @@ async fn amain() -> Result<()> {
             print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
             let kvm = ctnode::kvm::probe_system();
             println!("{}", kvm.doctor_line());
+            for l in ctnode::kvm::probe_vm_deps_system().doctor_lines() {
+                println!("{l}");
+            }
             for l in ctnode::crun_direct::doctor_lines() {
                 println!("{l}");
             }

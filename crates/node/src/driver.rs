@@ -26,6 +26,7 @@ pub enum DriverKind {
     Podman,
     RunscDirect,
     CrunDirect,
+    External,
 }
 
 impl fmt::Display for DriverKind {
@@ -34,6 +35,7 @@ impl fmt::Display for DriverKind {
             DriverKind::Podman => f.write_str("podman"),
             DriverKind::RunscDirect => f.write_str("runsc-direct"),
             DriverKind::CrunDirect => f.write_str("crun"),
+            DriverKind::External => f.write_str("external"),
         }
     }
 }
@@ -46,6 +48,7 @@ impl FromStr for DriverKind {
             "podman" => Ok(DriverKind::Podman),
             "runsc-direct" => Ok(DriverKind::RunscDirect),
             "crun" | "crun-direct" => Ok(DriverKind::CrunDirect),
+            "external" => Ok(DriverKind::External),
             other => Err(format!("unknown driver kind: {other}")),
         }
     }
@@ -334,6 +337,9 @@ impl DriverRegistry {
                 .crun_direct
                 .clone()
                 .ok_or_else(|| RtError::Rejected("unsupported driver: crun".into())),
+            DriverKind::External => Err(RtError::Rejected(
+                "external drivers must be resolved by name".into(),
+            )),
         }
     }
 
@@ -437,6 +443,7 @@ mod tests {
         assert_eq!(DriverKind::Podman.to_string(), "podman");
         assert_eq!(DriverKind::RunscDirect.to_string(), "runsc-direct");
         assert_eq!(DriverKind::CrunDirect.to_string(), "crun");
+        assert_eq!(DriverKind::External.to_string(), "external");
         assert_eq!("podman".parse::<DriverKind>(), Ok(DriverKind::Podman));
         assert_eq!(
             "runsc-direct".parse::<DriverKind>(),
@@ -447,6 +454,7 @@ mod tests {
             "crun-direct".parse::<DriverKind>(),
             Ok(DriverKind::CrunDirect)
         );
+        assert_eq!("external".parse::<DriverKind>(), Ok(DriverKind::External));
         assert!("docker".parse::<DriverKind>().is_err());
         assert!("".parse::<DriverKind>().is_err());
     }

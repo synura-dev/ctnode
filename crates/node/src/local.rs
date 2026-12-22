@@ -1860,6 +1860,8 @@ mod canary_tests {
             path: "/state/runtimes/x/a/x".into(),
             args: vec![],
             verified: L::Gvisor,
+            kind: ctcommon::isolation::RuntimeKind::Oci,
+            caps: ctcommon::isolation::RuntimeCaps::default(),
         };
         let r = NodeRecipe {
             gvisor_ready: false,
@@ -2577,6 +2579,8 @@ mod runtime_tests {
             path: "/state/runtimes/x/a/x".into(),
             args: vec![],
             verified: L::Gvisor,
+            kind: ctcommon::isolation::RuntimeKind::Oci,
+            caps: ctcommon::isolation::RuntimeCaps::default(),
         };
         let r = NodeRecipe {
             gvisor_ready: true,
@@ -2634,6 +2638,8 @@ mod runtime_tests {
             path: "/state/runtimes/x/a/x".into(),
             args: vec!["--a".into()],
             verified: L::Gvisor,
+            kind: ctcommon::isolation::RuntimeKind::Oci,
+            caps: ctcommon::isolation::RuntimeCaps::default(),
         };
         let r = NodeRecipe {
             gvisor_ready: true,

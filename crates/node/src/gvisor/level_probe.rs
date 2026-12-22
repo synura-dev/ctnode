@@ -9,6 +9,7 @@ pub const C_UNSUPPORTED: &str = "probe_unsupported_level";
 pub const C_RUN: &str = "probe_run_failed";
 pub const C_GVISOR: &str = "probe_gvisor_evidence";
 pub const C_USERNS: &str = "probe_userns_evidence";
+pub const C_MICROVM: &str = "probe_microvm_evidence";
 
 /// One script, KEY=value lines: guest facts used by every level's check.
 pub const EVIDENCE_SCRIPT: &str =
@@ -16,6 +17,8 @@ pub const EVIDENCE_SCRIPT: &str =
 echo NPROC=$(nproc 2>/dev/null); echo CPUINFO=$(grep -c '^processor' /proc/cpuinfo); \
 echo DMI=$(cat /sys/class/dmi/id/product_name 2>/dev/null); \
 echo SENTRY=$(dmesg 2>/dev/null | grep -ci gvisor); \
+echo KERNEL=$(uname -r); \
+echo HYPERVISOR=$(grep -ow hypervisor /proc/cpuinfo | head -n1); \
 echo UIDMAP=$(tr -s ' \\t\\n' ' ' </proc/self/uid_map); \
 echo NSPID=$(readlink /proc/self/ns/pid); echo NSUSER=$(readlink /proc/self/ns/user)";
 
@@ -31,6 +34,7 @@ pub struct HostFacts {
     pub uid_map: String,
     pub ns_pid: String,
     pub ns_user: String,
+    pub kernel_release: String,
 }
 
 impl HostFacts {
@@ -51,6 +55,7 @@ impl HostFacts {
             uid_map: rd("/proc/self/uid_map"),
             ns_pid: ln("/proc/self/ns/pid"),
             ns_user: ln("/proc/self/ns/user"),
+            kernel_release: rd("/proc/sys/kernel/osrelease"),
         }
     }
 }
@@ -79,6 +84,17 @@ pub fn userns_ok(out: &str, h: &HostFacts) -> bool {
     differs("UIDMAP", &h.uid_map) && differs("NSPID", &h.ns_pid) && differs("NSUSER", &h.ns_user)
 }
 
+/// microvm: guest CPU advertises `hypervisor`, guest kernel differs from host, AND no mem/cpu leak.
+pub fn microvm_ok(out: &str, h: &HostFacts) -> bool {
+    let hyp = kv(out, "HYPERVISOR") == Some("hypervisor");
+    let kernel_differs =
+        kv(out, "KERNEL").is_some_and(|k| !k.is_empty() && k != h.kernel_release);
+    hyp && kernel_differs
+        && parse_leaks(out, criteria::MEM_LIMIT, criteria::CANARY_CPUS)
+            .iter()
+            .all(|c| *c == "leak-dmi")
+}
+
 pub struct LevelProbe<C: LevelCanary> {
     pub canary: C,
     pub host: HostFacts,
@@ -93,16 +109,22 @@ impl<C: LevelCanary> IsolationProbe for LevelProbe<C> {
             verified,
             codes: vec![code.to_string()],
         };
-        if decl.isolation == IsolationLevel::Microvm {
-            // shortcut: no real microvm runtime yet; kernel/hypervisor evidence is added with the first one.
-            return mk(None, C_UNSUPPORTED);
-        }
         let out = match self.canary.run(bin, EVIDENCE_SCRIPT).await {
             Ok(o) => o,
             Err(_) => return mk(None, C_RUN),
         };
-        let (g, u) = (gvisor_ok(&out), userns_ok(&out, &self.host));
+        let (m, g, u) = (
+            microvm_ok(&out, &self.host),
+            gvisor_ok(&out),
+            userns_ok(&out, &self.host),
+        );
         match decl.isolation {
+            IsolationLevel::Microvm if m => ProbeVerdict {
+                codes: vec![],
+                ..mk(Some(IsolationLevel::Microvm), "")
+            },
+            // fail-closed: never downgrade Microvm
+            IsolationLevel::Microvm => mk(None, C_MICROVM),
             IsolationLevel::Gvisor if g => ProbeVerdict {
                 codes: vec![],
                 ..mk(Some(IsolationLevel::Gvisor), "")
@@ -252,6 +274,68 @@ impl<E: Exec> LevelCanary for PodmanCanary<E> {
     }
 }
 
+/// Canary for `RuntimeKind::Driver`: spawns the verified driver binary on a throwaway `0700`
+/// Unix socket, runs `driver.hello` + `driver.probe_canary`, then shuts down and cleans up.
+pub struct DriverCanary {
+    pub timeout_secs: u64,
+}
+
+impl Default for DriverCanary {
+    fn default() -> Self {
+        Self {
+            timeout_secs: criteria::FORK_SECS,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LevelCanary for DriverCanary {
+    async fn run(&self, bin: &Path, script: &str) -> Result<String, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ctnode-drv-probe-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("create driver probe dir: {e}"))?;
+        let sock = dir.join("probe.sock");
+        let state = dir.join("state");
+        let res = async {
+            let drv = crate::socket_driver::SocketDriver::spawn(
+                bin,
+                sock,
+                &state,
+                None,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let out = drv
+                .probe_canary(
+                    criteria::MEM_LIMIT,
+                    criteria::CANARY_CPUS as f64,
+                    script,
+                    self.timeout_secs,
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = drv.shutdown(2).await;
+            drop(drv);
+            match out {
+                Ok(o) if o.exit_code == Some(0) => Ok(o.stdout),
+                Ok(o) => Err(format!("driver probe exit {:?}", o.exit_code)),
+                Err(e) => Err(e),
+            }
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +357,7 @@ mod tests {
             uid_map: "0 0 4294967295".into(),
             ns_pid: "pid:[4026531836]".into(),
             ns_user: "user:[4026531837]".into(),
+            kernel_release: "6.8.0-host".into(),
         }
     }
     fn decl(l: IsolationLevel) -> RuntimeDecl {
@@ -362,12 +447,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn microvm_unsupported_and_run_failure() {
+    async fn microvm_evidence_and_fail_closed() {
+        // Valid microVM evidence: HYPERVISOR=hypervisor + clean mem/cpu
+        let vm = "MEMTOTAL_KB=65536\nNPROC=1\nCPUINFO=1\nDMI=QEMU\nSENTRY=0\nKERNEL=6.6.0-microvm\nHYPERVISOR=hypervisor\nUIDMAP=0 0 4294967295\nNSPID=pid:[4026531836]\nNSUSER=user:[4026531837]\n";
+        let v = run(Ok(vm.into()), IsolationLevel::Microvm).await;
+        assert_eq!(v.verified, Some(IsolationLevel::Microvm));
+        assert!(v.codes.is_empty());
+
+        // Missing HYPERVISOR (e.g. gVisor output) -> fail-closed None + C_MICROVM
         let v = run(Ok(GV.into()), IsolationLevel::Microvm).await;
-        assert_eq!(
-            (v.verified, v.codes),
-            (None, vec![C_UNSUPPORTED.to_string()])
-        );
+        assert_eq!((v.verified, v.codes), (None, vec![C_MICROVM.to_string()]));
+
+        // Spoofed HYPERVISOR with host memory leak -> fail-closed None + C_MICROVM
+        let spoof = format!("{CRUN}HYPERVISOR=hypervisor\n");
+        let v = run(Ok(spoof), IsolationLevel::Microvm).await;
+        assert_eq!((v.verified, v.codes), (None, vec![C_MICROVM.to_string()]));
+
+        // Same kernel as host (e.g. container running on a VM host) -> fail-closed None + C_MICROVM
+        let same_kernel = vm.replace("KERNEL=6.6.0-microvm", "KERNEL=6.8.0-host");
+        let v = run(Ok(same_kernel), IsolationLevel::Microvm).await;
+        assert_eq!((v.verified, v.codes), (None, vec![C_MICROVM.to_string()]));
+
+        // Run failure
         let v = run(Err("boom".into()), IsolationLevel::Gvisor).await;
         assert_eq!((v.verified, v.codes), (None, vec![C_RUN.to_string()]));
     }
@@ -524,6 +625,7 @@ mod tests {
                     uid_map: g("UIDMAP"),
                     ns_pid: g("NSPID"),
                     ns_user: g("NSUSER"),
+                    kernel_release: String::new(),
                 }
             }
         };
