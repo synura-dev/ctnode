@@ -1,0 +1,634 @@
+//! Rootless networking for `CrunDirectDriver` via `pasta`, `LoopbackPool`, and `LoopbackForwarder`.
+//!
+//! In `ProxyAllowlist` mode, `pasta --splice-only` forwards only the proxy (and optional pkgcache)
+//! ports from the sandbox loopback into per-sandbox `LoopbackForwarder` listeners on the host.
+//! Each forwarder binds its outbound socket to a unique `127.10.x.y` loopback IP so `proxy::serve`
+//! and `pkgcache` identify each sandbox by `peer_addr().ip()` via `SandboxTable`.
+
+use crate::wire::SandboxTable;
+use ctcommon::limits::EgressPolicy;
+use ctcommon::runtime::{RtError, RtResult};
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpSocket};
+use tokio::process::{Child, Command};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+/// Default maximum concurrent connections per `LoopbackForwarder`.
+pub const DEFAULT_MAX_FORWARD_CONNS: usize = 256;
+
+/// Default timeout waiting for `pasta` to write its `--pid` file.
+pub const DEFAULT_PASTA_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Total usable host addresses in `127.10.0.1`..=`127.10.255.254` (skipping `.0` and `.255`).
+const POOL_SUBNETS: u32 = 256;
+const POOL_HOSTS_PER_SUBNET: u32 = 254;
+const POOL_CAPACITY: u32 = POOL_SUBNETS * POOL_HOSTS_PER_SUBNET;
+
+/// Effective networking mode for a `CrunDirectDriver` sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrunEgressMode {
+    /// Isolated network namespace with no `pasta` attachment.
+    None,
+    /// Rootless NAT via `pasta --config-net`.
+    Direct,
+    /// Splice-only loopback forwarding to host proxy/pkgcache via `pasta --splice-only`.
+    ProxyAllowlist,
+}
+
+/// Resolve the effective `CrunEgressMode` from sandbox policy, `pasta` availability, and optional override.
+/// Fail-closed (`RtError::Unavailable`) if networking is required but `pasta` is missing.
+pub fn resolve_egress_mode(
+    policy: EgressPolicy,
+    pasta_bin: Option<&Path>,
+    override_mode: Option<CrunEgressMode>,
+) -> RtResult<CrunEgressMode> {
+    let mode = match override_mode {
+        Some(m) => m,
+        None => match policy {
+            EgressPolicy::Direct => CrunEgressMode::Direct,
+            EgressPolicy::ProxyAllowlist => CrunEgressMode::ProxyAllowlist,
+        },
+    };
+    if mode != CrunEgressMode::None && pasta_bin.is_none() {
+        return Err(RtError::Unavailable(
+            "crun-direct: pasta binary not found for requested egress mode".into(),
+        ));
+    }
+    Ok(mode)
+}
+
+#[derive(Default)]
+struct PoolState {
+    used: HashSet<Ipv4Addr>,
+    cursor: u32,
+}
+
+/// Thread-safe allocator for unique loopback IPv4 addresses in `127.10.0.1`..=`127.10.255.254`.
+/// Skips `.0` and `.255` in every `/24` subnet.
+#[derive(Default)]
+pub struct LoopbackPool {
+    state: Mutex<PoolState>,
+}
+
+impl LoopbackPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn index_to_ip(idx: u32) -> Ipv4Addr {
+        let subnet = (idx / POOL_HOSTS_PER_SUBNET) as u8;
+        let host = ((idx % POOL_HOSTS_PER_SUBNET) + 1) as u8;
+        Ipv4Addr::new(127, 10, subnet, host)
+    }
+
+    /// Returns true if `ip` belongs to the managed `127.10.0.1`..=`127.10.255.254` range (excluding `.0`/`.255`).
+    pub fn in_range(ip: Ipv4Addr) -> bool {
+        let [a, b, _c, d] = ip.octets();
+        a == 127 && b == 10 && (1..=254).contains(&d)
+    }
+
+    /// Allocate the next available unique IPv4 address.
+    pub fn alloc(&self) -> RtResult<Ipv4Addr> {
+        let mut g = self.state.lock().unwrap();
+        if g.used.len() as u32 >= POOL_CAPACITY {
+            return Err(RtError::Unavailable(
+                "crun-direct: loopback IP pool exhausted".into(),
+            ));
+        }
+        for _ in 0..POOL_CAPACITY {
+            let idx = g.cursor;
+            g.cursor = (g.cursor + 1) % POOL_CAPACITY;
+            let ip = Self::index_to_ip(idx);
+            if g.used.insert(ip) {
+                return Ok(ip);
+            }
+        }
+        Err(RtError::Unavailable(
+            "crun-direct: loopback IP pool exhausted".into(),
+        ))
+    }
+
+    /// Release a previously allocated IPv4 address back to the pool.
+    pub fn release(&self, ip: Ipv4Addr) {
+        if !Self::in_range(ip) {
+            return;
+        }
+        let mut g = self.state.lock().unwrap();
+        g.used.remove(&ip);
+    }
+
+    /// Number of currently allocated addresses.
+    pub fn allocated_count(&self) -> usize {
+        self.state.lock().unwrap().used.len()
+    }
+}
+
+/// Build CLI arguments for `pasta` in `Direct` mode (`--config-net`).
+pub fn build_pasta_args_direct(pid_file: &Path, container_pid: u32) -> Vec<String> {
+    vec![
+        "--foreground".into(),
+        "--quiet".into(),
+        "--config-net".into(),
+        "--pid".into(),
+        pid_file.to_string_lossy().into_owned(),
+        container_pid.to_string(),
+    ]
+}
+
+/// Build CLI arguments for `pasta` in `ProxyAllowlist` mode (`--splice-only`).
+/// Each entry in `forwards` is `(ns_port, host_fwd_port)` mapped via `-T 127.0.0.1/<ns_port>:<host_fwd_port>`.
+pub fn build_pasta_args_splice(
+    pid_file: &Path,
+    container_pid: u32,
+    forwards: &[(u16, u16)],
+) -> Vec<String> {
+    let mut args = vec![
+        "--foreground".into(),
+        "--quiet".into(),
+        "--splice-only".into(),
+        "-t".into(),
+        "none".into(),
+        "-u".into(),
+        "none".into(),
+        "-U".into(),
+        "none".into(),
+    ];
+    for &(ns_port, fwd_port) in forwards {
+        args.push("-T".into());
+        args.push(format!("127.0.0.1/{ns_port}:{fwd_port}"));
+    }
+    args.push("--pid".into());
+    args.push(pid_file.to_string_lossy().into_owned());
+    args.push(container_pid.to_string());
+    args
+}
+
+/// Async TCP forwarder that listens on `127.0.0.1:0` and connects outbound to `127.0.0.1:<upstream_port>`
+/// with its source IP bound to `sandbox_ip` (`127.10.x.y`).
+pub struct LoopbackForwarder {
+    local_addr: SocketAddr,
+    sandbox_ip: Ipv4Addr,
+    upstream_port: u16,
+    cancel: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+impl LoopbackForwarder {
+    /// Start a forwarder with the default concurrency limit (`DEFAULT_MAX_FORWARD_CONNS`).
+    pub async fn start(sandbox_ip: Ipv4Addr, upstream_port: u16) -> RtResult<Self> {
+        Self::start_with_limit(sandbox_ip, upstream_port, DEFAULT_MAX_FORWARD_CONNS).await
+    }
+
+    /// Start a forwarder with an explicit maximum concurrent connection limit.
+    pub async fn start_with_limit(
+        sandbox_ip: Ipv4Addr,
+        upstream_port: u16,
+        max_conns: usize,
+    ) -> RtResult<Self> {
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .map_err(|e| RtError::Other(format!("crun-direct: forwarder bind: {e}")))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| RtError::Other(format!("crun-direct: forwarder local_addr: {e}")))?;
+        let cancel = CancellationToken::new();
+        let cancel_loop = cancel.clone();
+        let sem = Arc::new(Semaphore::new(max_conns.max(1)));
+        let upstream = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), upstream_port);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let (mut inbound, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::debug!("crun-direct: forwarder accept error: {e}");
+                        continue;
+                    }
+                };
+                let permit = match sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        tracing::debug!(
+                            "crun-direct: forwarder connection limit reached for {sandbox_ip}"
+                        );
+                        drop(inbound);
+                        continue;
+                    }
+                };
+                let conn_cancel = cancel_loop.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let socket = match TcpSocket::new_v4() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::debug!("crun-direct: forwarder TcpSocket::new_v4: {e}");
+                            return;
+                        }
+                    };
+                    if let Err(e) = socket.bind(SocketAddr::new(IpAddr::V4(sandbox_ip), 0)) {
+                        tracing::debug!(
+                            "crun-direct: forwarder bind source {sandbox_ip}: {e}"
+                        );
+                        return;
+                    }
+                    let mut outbound = tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => return,
+                        res = socket.connect(upstream) => match res {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::debug!(
+                                    "crun-direct: forwarder connect {upstream} from {sandbox_ip}: {e}"
+                                );
+                                return;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => {}
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            sandbox_ip,
+            upstream_port,
+            cancel,
+            task: Some(task),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.local_addr.port()
+    }
+
+    pub fn sandbox_ip(&self) -> Ipv4Addr {
+        self.sandbox_ip
+    }
+
+    pub fn upstream_port(&self) -> u16 {
+        self.upstream_port
+    }
+
+    /// Cancel all active connections and stop the accept loop cleanly.
+    pub async fn shutdown(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for LoopbackForwarder {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Manages a running `pasta` child process with `kill_on_drop(true)` and clean teardown.
+pub struct PastaHandle {
+    child: Child,
+    pid_file: PathBuf,
+}
+
+impl PastaHandle {
+    /// Spawn `pasta` with the given arguments and wait until `pid_file` is written (or timeout).
+    pub async fn spawn(
+        pasta_bin: &Path,
+        args: &[String],
+        pid_file: PathBuf,
+        ready_timeout: Duration,
+    ) -> RtResult<Self> {
+        let _ = std::fs::remove_file(&pid_file);
+        let mut cmd = Command::new(pasta_bin);
+        cmd.kill_on_drop(true)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| RtError::Unavailable(format!("crun-direct: spawn pasta: {e}")))?;
+
+        let deadline = Instant::now() + ready_timeout;
+        loop {
+            if let Ok(meta) = std::fs::metadata(&pid_file) {
+                if meta.len() > 0 {
+                    return Ok(Self { child, pid_file });
+                }
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                let mut err_buf = Vec::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_end(&mut err_buf).await;
+                }
+                let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
+                return Err(RtError::Other(format!(
+                    "crun-direct: pasta exited early ({status}): {msg}"
+                )));
+            }
+            if Instant::now() >= deadline {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let _ = std::fs::remove_file(&pid_file);
+                return Err(RtError::Other(format!(
+                    "crun-direct: pasta did not write pid file within {}ms",
+                    ready_timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Terminate `pasta` and remove its pid file.
+    pub async fn shutdown(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        let _ = std::fs::remove_file(&self.pid_file);
+    }
+}
+
+impl Drop for PastaHandle {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = std::fs::remove_file(&self.pid_file);
+    }
+}
+
+/// Lifecycle guard owning a sandbox's `pasta` process, `LoopbackForwarder`s,
+/// `LoopbackPool` IP lease, and `SandboxTable` registration.
+pub struct SandboxNetGuard {
+    sandbox_id: String,
+    pasta: Option<PastaHandle>,
+    forwarders: Vec<LoopbackForwarder>,
+    sandbox_ip: Option<Ipv4Addr>,
+    pool: Option<Arc<LoopbackPool>>,
+    table: Option<Arc<SandboxTable>>,
+}
+
+/// Alias matching the design plan naming.
+pub type NetGuard = SandboxNetGuard;
+
+impl SandboxNetGuard {
+    pub fn new(
+        sandbox_id: String,
+        pasta: Option<PastaHandle>,
+        forwarders: Vec<LoopbackForwarder>,
+        sandbox_ip: Option<Ipv4Addr>,
+        pool: Option<Arc<LoopbackPool>>,
+        table: Option<Arc<SandboxTable>>,
+    ) -> Self {
+        Self {
+            sandbox_id,
+            pasta,
+            forwarders,
+            sandbox_ip,
+            pool,
+            table,
+        }
+    }
+
+    pub fn sandbox_ip(&self) -> Option<Ipv4Addr> {
+        self.sandbox_ip
+    }
+
+    /// Cleanly stop `pasta` and forwarders, release the loopback IP, and forget from `SandboxTable`.
+    pub async fn shutdown(&mut self) {
+        if let Some(mut pasta) = self.pasta.take() {
+            pasta.shutdown().await;
+        }
+        for mut fwd in self.forwarders.drain(..) {
+            fwd.shutdown().await;
+        }
+        if let (Some(ip), Some(pool)) = (self.sandbox_ip.take(), self.pool.take()) {
+            pool.release(ip);
+        }
+        if let Some(table) = self.table.take() {
+            table.forget(&self.sandbox_id);
+        }
+    }
+}
+
+impl Drop for SandboxNetGuard {
+    fn drop(&mut self) {
+        self.pasta.take();
+        self.forwarders.clear();
+        if let (Some(ip), Some(pool)) = (self.sandbox_ip.take(), self.pool.take()) {
+            pool.release(ip);
+        }
+        if let Some(table) = self.table.take() {
+            table.forget(&self.sandbox_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    #[test]
+    fn loopback_pool_alloc_unique_skips_zero_and_255_and_reuses() {
+        let pool = LoopbackPool::new();
+        let mut seen = HashSet::new();
+        let mut first_batch = Vec::new();
+        for _ in 0..300 {
+            let ip = pool.alloc().expect("alloc should succeed");
+            let [a, b, _c, d] = ip.octets();
+            assert_eq!(a, 127);
+            assert_eq!(b, 10);
+            assert!((1..=254).contains(&d), "unexpected host octet in {ip}");
+            assert!(seen.insert(ip), "duplicate IP allocated: {ip}");
+            first_batch.push(ip);
+        }
+        assert_eq!(first_batch[0], Ipv4Addr::new(127, 10, 0, 1));
+        assert_eq!(first_batch[253], Ipv4Addr::new(127, 10, 0, 254));
+        assert_eq!(first_batch[254], Ipv4Addr::new(127, 10, 1, 1));
+        assert_eq!(pool.allocated_count(), 300);
+
+        // Release and verify count drops cleanly; out-of-range release is a no-op.
+        pool.release(Ipv4Addr::new(127, 0, 0, 1));
+        assert_eq!(pool.allocated_count(), 300);
+
+        for ip in &first_batch {
+            pool.release(*ip);
+        }
+        assert_eq!(pool.allocated_count(), 0);
+    }
+
+    #[test]
+    fn loopback_pool_exhaustion_and_reuse() {
+        let pool = LoopbackPool::new();
+        // Fill the pool's used set to capacity - 1, then verify last alloc + exhaustion + release reuse.
+        {
+            let mut g = pool.state.lock().unwrap();
+            for idx in 1..POOL_CAPACITY {
+                g.used.insert(LoopbackPool::index_to_ip(idx));
+            }
+            g.cursor = 0;
+        }
+        let last = pool.alloc().expect("last slot should allocate");
+        assert_eq!(last, Ipv4Addr::new(127, 10, 0, 1));
+        assert!(pool.alloc().is_err(), "exhausted pool must error");
+
+        pool.release(last);
+        let reused = pool.alloc().expect("released slot should be reused");
+        assert_eq!(reused, last);
+    }
+
+    #[test]
+    fn resolve_egress_mode_fail_closed_without_pasta() {
+        let pasta = Path::new("/usr/bin/pasta");
+        assert_eq!(
+            resolve_egress_mode(EgressPolicy::Direct, Some(pasta), None).unwrap(),
+            CrunEgressMode::Direct
+        );
+        assert_eq!(
+            resolve_egress_mode(EgressPolicy::ProxyAllowlist, Some(pasta), None).unwrap(),
+            CrunEgressMode::ProxyAllowlist
+        );
+        assert_eq!(
+            resolve_egress_mode(
+                EgressPolicy::ProxyAllowlist,
+                None,
+                Some(CrunEgressMode::None)
+            )
+            .unwrap(),
+            CrunEgressMode::None
+        );
+        assert!(matches!(
+            resolve_egress_mode(EgressPolicy::Direct, None, None),
+            Err(RtError::Unavailable(_))
+        ));
+        assert!(matches!(
+            resolve_egress_mode(EgressPolicy::ProxyAllowlist, None, None),
+            Err(RtError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn build_pasta_args_direct_format() {
+        let args = build_pasta_args_direct(Path::new("/tmp/bundle/pasta.pid"), 4242);
+        assert_eq!(
+            args,
+            vec![
+                "--foreground",
+                "--quiet",
+                "--config-net",
+                "--pid",
+                "/tmp/bundle/pasta.pid",
+                "4242",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_pasta_args_splice_format() {
+        let args = build_pasta_args_splice(
+            Path::new("/tmp/bundle/pasta.pid"),
+            4242,
+            &[(3128, 41001), (3129, 41002)],
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--foreground",
+                "--quiet",
+                "--splice-only",
+                "-t",
+                "none",
+                "-u",
+                "none",
+                "-U",
+                "none",
+                "-T",
+                "127.0.0.1/3128:41001",
+                "-T",
+                "127.0.0.1/3129:41002",
+                "--pid",
+                "/tmp/bundle/pasta.pid",
+                "4242",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_forwarder_binds_unique_source_ip_and_relays_data() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, peer) = upstream.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            sock.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            sock.write_all(b"pong").await.unwrap();
+            peer.ip()
+        });
+
+        let sandbox_ip = Ipv4Addr::new(127, 10, 42, 7);
+        let mut fwd = LoopbackForwarder::start(sandbox_ip, upstream_port)
+            .await
+            .unwrap();
+
+        let mut client = TcpStream::connect(fwd.local_addr()).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+
+        let observed_peer_ip = server.await.unwrap();
+        assert_eq!(observed_peer_ip, IpAddr::V4(sandbox_ip));
+
+        fwd.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sandbox_net_guard_drop_releases_ip_and_forgets_table() {
+        let pool = Arc::new(LoopbackPool::new());
+        let table = Arc::new(SandboxTable::default());
+        let ip = pool.alloc().unwrap();
+        table.set("sb-1", EgressPolicy::ProxyAllowlist, &["example.com".into()]);
+        table.bind("sb-1", IpAddr::V4(ip));
+        assert_eq!(pool.allocated_count(), 1);
+        assert!(crate::egress::proxy::PolicyLookup::policy_for(&*table, IpAddr::V4(ip)).is_some());
+
+        let guard = SandboxNetGuard::new(
+            "sb-1".into(),
+            None,
+            Vec::new(),
+            Some(ip),
+            Some(pool.clone()),
+            Some(table.clone()),
+        );
+        drop(guard);
+
+        assert_eq!(pool.allocated_count(), 0);
+        assert!(crate::egress::proxy::PolicyLookup::policy_for(&*table, IpAddr::V4(ip)).is_none());
+    }
+}
