@@ -4,7 +4,16 @@
 //! - Layer 3 (cache & ephemeral runtime): `cache/{downloads,shaders/<driver>}`, `$XDG_RUNTIME_DIR/ctnode`
 
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
+
+pub const CURRENT_LAYOUT_VERSION: u32 = 2;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LayoutMeta {
+    version: u32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeLayout {
@@ -134,6 +143,67 @@ impl HomeLayout {
         self.home_dir.join("state.db")
     }
 
+    pub fn layout_meta_path(&self) -> PathBuf {
+        self.home_dir.join("layout.json")
+    }
+
+    /// Idempotently migrates `$CTNODE_HOME` from layout v1 to v2 (`CURRENT_LAYOUT_VERSION`).
+    /// Never overwrites an existing destination path.
+    pub fn migrate_if_needed(&self) -> io::Result<u32> {
+        let meta_path = self.layout_meta_path();
+        let current_ver = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<LayoutMeta>(&s).ok())
+            .map(|m| m.version)
+            .unwrap_or(1);
+
+        if current_ver >= CURRENT_LAYOUT_VERSION {
+            return Ok(current_ver);
+        }
+
+        self.ensure_base_dirs()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+
+        let moves = [
+            (
+                self.home_dir.join("runtimes/gvisor"),
+                self.home_dir.join("store/runtimes/gvisor"),
+            ),
+            (
+                self.home_dir.join("apps/runtimes/wine"),
+                self.home_dir.join("store/runtimes/wine"),
+            ),
+            (
+                self.home_dir.join("apps/runtimes/dxvk"),
+                self.home_dir.join("store/runtimes/dxvk"),
+            ),
+            (
+                self.home_dir.join("apps/runtimes/tools"),
+                self.home_dir.join("store/runtimes/tools"),
+            ),
+        ];
+
+        for (src, dst) in moves {
+            if src.exists() && !dst.exists() {
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let _ = std::fs::rename(&src, &dst);
+            }
+        }
+
+        let _ = std::fs::remove_dir(self.home_dir.join("runtimes"));
+        let _ = std::fs::remove_dir(self.home_dir.join("apps/runtimes"));
+
+        let tmp = self
+            .home_dir
+            .join(format!("layout.json.tmp.{}", std::process::id()));
+        let payload = format!("{{\"version\": {CURRENT_LAYOUT_VERSION}}}\n");
+        std::fs::write(&tmp, payload)?;
+        std::fs::rename(&tmp, &meta_path)?;
+        Ok(CURRENT_LAYOUT_VERSION)
+    }
+
     // Layer 3: Cache & ephemeral runtime
     pub fn downloads_dir(&self) -> PathBuf {
         self.cache_dir.join("downloads")
@@ -229,5 +299,60 @@ mod tests {
                 "should reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn migrate_v1_to_v2_moves_runtimes_and_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let layout = HomeLayout::new(
+            home.clone(),
+            tmp.path().join("cache"),
+            tmp.path().join("run"),
+        );
+
+        std::fs::create_dir_all(home.join("runtimes/gvisor")).unwrap();
+        std::fs::write(home.join("runtimes/gvisor/runsc"), b"runsc-bin").unwrap();
+        std::fs::create_dir_all(home.join("apps/runtimes/wine/current/bin")).unwrap();
+        std::fs::write(home.join("apps/runtimes/wine/current/bin/wine"), b"wine-bin").unwrap();
+        std::fs::create_dir_all(home.join("apps/runtimes/dxvk/current/x64")).unwrap();
+        std::fs::write(home.join("apps/runtimes/dxvk/current/x64/d3d11.dll"), b"dll").unwrap();
+        std::fs::create_dir_all(home.join("apps/runtimes/tools")).unwrap();
+        std::fs::write(home.join("apps/runtimes/tools/7zz"), b"7zz-bin").unwrap();
+
+        assert_eq!(layout.migrate_if_needed().unwrap(), CURRENT_LAYOUT_VERSION);
+        assert!(home.join("store/runtimes/gvisor/runsc").is_file());
+        assert!(home.join("store/runtimes/wine/current/bin/wine").is_file());
+        assert!(home.join("store/runtimes/dxvk/current/x64/d3d11.dll").is_file());
+        assert!(home.join("store/runtimes/tools/7zz").is_file());
+        assert!(!home.join("runtimes").exists());
+        assert!(!home.join("apps/runtimes").exists());
+        assert!(layout.layout_meta_path().is_file());
+
+        // Idempotent second call
+        assert_eq!(layout.migrate_if_needed().unwrap(), CURRENT_LAYOUT_VERSION);
+    }
+
+    #[test]
+    fn migrate_does_not_overwrite_existing_dest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let layout = HomeLayout::new(
+            home.clone(),
+            tmp.path().join("cache"),
+            tmp.path().join("run"),
+        );
+
+        std::fs::create_dir_all(home.join("apps/runtimes/tools")).unwrap();
+        std::fs::write(home.join("apps/runtimes/tools/7zz"), b"old").unwrap();
+        std::fs::create_dir_all(home.join("store/runtimes/tools")).unwrap();
+        std::fs::write(home.join("store/runtimes/tools/7zz"), b"new").unwrap();
+
+        assert_eq!(layout.migrate_if_needed().unwrap(), CURRENT_LAYOUT_VERSION);
+        assert_eq!(
+            std::fs::read(home.join("store/runtimes/tools/7zz")).unwrap(),
+            b"new"
+        );
+        assert!(home.join("apps/runtimes/tools/7zz").is_file());
     }
 }

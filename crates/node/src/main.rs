@@ -516,6 +516,7 @@ fn main() -> Result<()> {
         eprintln!("runsc-ct: {:#}", ctnode::gvisor::wrap::exec_wrapper());
         std::process::exit(1);
     }
+    let _ = ctnode::layout::HomeLayout::from_env().migrate_if_needed();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
