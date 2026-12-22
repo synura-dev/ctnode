@@ -25,6 +25,7 @@ pub enum DriverKind {
     #[default]
     Podman,
     RunscDirect,
+    CrunDirect,
 }
 
 impl fmt::Display for DriverKind {
@@ -32,6 +33,7 @@ impl fmt::Display for DriverKind {
         match self {
             DriverKind::Podman => f.write_str("podman"),
             DriverKind::RunscDirect => f.write_str("runsc-direct"),
+            DriverKind::CrunDirect => f.write_str("crun"),
         }
     }
 }
@@ -43,6 +45,7 @@ impl FromStr for DriverKind {
         match s {
             "podman" => Ok(DriverKind::Podman),
             "runsc-direct" => Ok(DriverKind::RunscDirect),
+            "crun" | "crun-direct" => Ok(DriverKind::CrunDirect),
             other => Err(format!("unknown driver kind: {other}")),
         }
     }
@@ -236,6 +239,7 @@ impl SandboxDriver for PodmanDriver {
 pub struct DriverRegistry {
     default: Arc<dyn SandboxDriver>,
     fast_lane: Option<Arc<dyn SandboxDriver>>,
+    crun_direct: Option<Arc<dyn SandboxDriver>>,
     extensions: BTreeMap<String, (Arc<dyn SandboxDriver>, RuntimeKind)>,
 }
 
@@ -244,12 +248,18 @@ impl DriverRegistry {
         Self {
             default,
             fast_lane: None,
+            crun_direct: None,
             extensions: BTreeMap::new(),
         }
     }
 
     pub fn with_fast_lane(mut self, driver: Arc<dyn SandboxDriver>) -> Self {
         self.fast_lane = Some(driver);
+        self
+    }
+
+    pub fn with_crun_direct(mut self, driver: Arc<dyn SandboxDriver>) -> Self {
+        self.crun_direct = Some(driver);
         self
     }
 
@@ -306,11 +316,12 @@ impl DriverRegistry {
         match name {
             "podman" | "gvisor" | "ct-runsc" => Some(self.default.runtime_kind()),
             "runsc-direct" => self.fast_lane.as_ref().map(|d| d.runtime_kind()),
+            "crun" | "crun-direct" => self.crun_direct.as_ref().map(|d| d.runtime_kind()),
             other => self.extensions.get(other).map(|(_, kind)| *kind),
         }
     }
 
-    /// Fail-closed: requesting `RunscDirect` when no fast-lane driver is registered returns `Err`,
+    /// Fail-closed: requesting `RunscDirect` or `CrunDirect` when unregistered returns `Err`,
     /// never silently falling back to `Podman`.
     pub fn for_kind(&self, kind: DriverKind) -> RtResult<Arc<dyn SandboxDriver>> {
         match kind {
@@ -319,6 +330,10 @@ impl DriverRegistry {
                 .fast_lane
                 .clone()
                 .ok_or_else(|| RtError::Rejected("unsupported driver: runsc-direct".into())),
+            DriverKind::CrunDirect => self
+                .crun_direct
+                .clone()
+                .ok_or_else(|| RtError::Rejected("unsupported driver: crun".into())),
         }
     }
 
@@ -338,6 +353,7 @@ impl DriverRegistry {
                 Ok(self.default.clone())
             }
             "runsc-direct" => self.for_kind(DriverKind::RunscDirect),
+            "crun" | "crun-direct" => self.for_kind(DriverKind::CrunDirect),
             other => self
                 .extensions
                 .get(other)
@@ -420,13 +436,51 @@ mod tests {
         assert_eq!(DriverKind::default(), DriverKind::Podman);
         assert_eq!(DriverKind::Podman.to_string(), "podman");
         assert_eq!(DriverKind::RunscDirect.to_string(), "runsc-direct");
+        assert_eq!(DriverKind::CrunDirect.to_string(), "crun");
         assert_eq!("podman".parse::<DriverKind>(), Ok(DriverKind::Podman));
         assert_eq!(
             "runsc-direct".parse::<DriverKind>(),
             Ok(DriverKind::RunscDirect)
         );
+        assert_eq!("crun".parse::<DriverKind>(), Ok(DriverKind::CrunDirect));
+        assert_eq!(
+            "crun-direct".parse::<DriverKind>(),
+            Ok(DriverKind::CrunDirect)
+        );
         assert!("docker".parse::<DriverKind>().is_err());
         assert!("".parse::<DriverKind>().is_err());
+    }
+
+    #[test]
+    fn registry_crun_direct_fail_closed_and_registered() {
+        let podman: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::Podman,
+            name: "podman",
+            fast: false,
+        });
+        let reg = DriverRegistry::new(podman.clone());
+        assert!(matches!(
+            reg.for_kind(DriverKind::CrunDirect).err().unwrap(),
+            RtError::Rejected(ref m) if m.contains("crun")
+        ));
+        assert!(reg.for_name("crun").is_err());
+        assert!(reg.for_name("crun-direct").is_err());
+        assert_eq!(reg.runtime_kind_of("crun"), None);
+
+        let crun: Arc<dyn SandboxDriver> = Arc::new(StubDriver {
+            kind: DriverKind::CrunDirect,
+            name: "crun",
+            fast: true,
+        });
+        let reg = DriverRegistry::new(podman).with_crun_direct(crun);
+        assert_eq!(
+            reg.for_kind(DriverKind::CrunDirect).unwrap().name(),
+            "crun"
+        );
+        assert_eq!(reg.for_name("crun").unwrap().name(), "crun");
+        assert_eq!(reg.for_name("crun-direct").unwrap().name(), "crun");
+        assert_eq!(reg.runtime_kind_of("crun"), Some(RuntimeKind::Oci));
+        assert_eq!(reg.runtime_kind_of("crun-direct"), Some(RuntimeKind::Oci));
     }
 
     #[test]

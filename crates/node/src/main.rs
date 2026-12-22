@@ -33,8 +33,13 @@ struct RunOpts {
     /// Node capacity tier: burst | dedicated
     #[arg(global = true, long = "tier", default_value_t = ctcommon::NodeTier::Burst)]
     tier: ctcommon::NodeTier,
-    /// Sandbox runtime driver: podman | runsc-direct
-    #[arg(global = true, long = "driver", default_value_t = ctnode::driver::DriverKind::Podman)]
+    /// Sandbox runtime driver: podman | crun | crun-direct | runsc-direct
+    #[arg(
+        global = true,
+        long = "driver",
+        visible_alias = "runtime",
+        default_value_t = ctnode::driver::DriverKind::Podman
+    )]
     driver: ctnode::driver::DriverKind,
     /// Node container topology: nested (default) | sibling (host Podman socket)
     #[arg(global = true, long = "topology", env = "CTNODE_TOPOLOGY", default_value_t = ctnode::recipe::Topology::Nested)]
@@ -803,6 +808,9 @@ async fn amain() -> Result<()> {
             print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
             let kvm = ctnode::kvm::probe_system();
             println!("{}", kvm.doctor_line());
+            for l in ctnode::crun_direct::doctor_lines() {
+                println!("{l}");
+            }
             {
                 use ctnode::gpu::GpuInventory;
                 let on = !recipe.gpu.devices.is_empty();
@@ -964,6 +972,42 @@ mod tests {
     fn version_flag_parses() {
         let e = Cli::try_parse_from(["ctnode", "--version"]).err().unwrap();
         assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
+    }
+
+    #[test]
+    fn runtime_and_driver_flags_parse() {
+        let c1 = Cli::try_parse_from(["ctnode", "doctor", "--runtime", "crun"]).unwrap();
+        let Cmd::Doctor { run } = c1.cmd else {
+            panic!("expected doctor");
+        };
+        assert_eq!(run.driver, ctnode::driver::DriverKind::CrunDirect);
+
+        let c2 = Cli::try_parse_from(["ctnode", "doctor", "--driver", "crun-direct"]).unwrap();
+        let Cmd::Doctor { run } = c2.cmd else {
+            panic!("expected doctor");
+        };
+        assert_eq!(run.driver, ctnode::driver::DriverKind::CrunDirect);
+
+        let c3 = Cli::try_parse_from([
+            "ctnode",
+            "sb",
+            "create",
+            "demo",
+            "--driver",
+            "crun",
+            "--sb-runtime",
+            "crun",
+        ])
+        .unwrap();
+        let Cmd::Sb { cmd, run } = c3.cmd else {
+            panic!("expected sb");
+        };
+        assert_eq!(run.driver, ctnode::driver::DriverKind::CrunDirect);
+        assert!(matches!(
+            cmd,
+            ctnode::oneshot::SbCmd::Create { ref name, ref runtime, .. }
+                if name == "demo" && runtime.as_deref() == Some("crun")
+        ));
     }
 
     #[test]

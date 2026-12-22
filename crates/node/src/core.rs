@@ -133,6 +133,36 @@ impl NodeCore {
             }
             reg = reg.with_fast_lane(Arc::new(crate::runsc_direct::RunscDirectDriver::new(rcfg)));
         }
+        let crun_rootfs_dir = std::env::var_os("CTNODE_ROOTFS_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| cfg.state_dir.join("rootfs"));
+        if cfg.driver == crate::driver::DriverKind::CrunDirect {
+            if !cfg.recipe.allow_unsafe_crun {
+                return Err(ctcommon::RtError::Rejected(
+                    "crun-direct requires policy allow_unsafe = [\"crun\"]".into(),
+                ));
+            }
+            let Some(crun_bin) = crate::crun_direct::detect_crun_bin() else {
+                return Err(ctcommon::RtError::Rejected(
+                    "crun-direct requires crun binary (not found; install crun or set CTNODE_CRUN_BIN)".into(),
+                ));
+            };
+            let mut ccfg = crate::crun_direct::CrunDirectCfg::new(
+                cfg.state_dir.join("crun"),
+                crun_rootfs_dir,
+            );
+            ccfg.crun_bin = crun_bin;
+            reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
+        } else if cfg.recipe.allow_unsafe_crun {
+            if let Some(crun_bin) = crate::crun_direct::detect_crun_bin() {
+                let mut ccfg = crate::crun_direct::CrunDirectCfg::new(
+                    cfg.state_dir.join("crun"),
+                    crun_rootfs_dir,
+                );
+                ccfg.crun_bin = crun_bin;
+                reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
+            }
+        }
         // Register verified extension runtimes alongside the default driver (never overriding default).
         for rt in runtimes.runtimes() {
             if crate::driver::RESERVED_RUNTIME_NAMES.contains(&rt.name.as_str()) {
@@ -297,7 +327,9 @@ impl NodeCore {
             crate::driver::DriverKind::Podman => {
                 Arc::new(crate::driver::PodmanDriver::new(self.runtime(owner)))
             }
-            crate::driver::DriverKind::RunscDirect => self.active_runtime(),
+            crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::CrunDirect => {
+                self.active_runtime()
+            }
         }
     }
 
@@ -643,8 +675,11 @@ impl RealBoot {
 #[async_trait::async_trait]
 impl Boot for RealBoot {
     async fn net(&self) -> Result<NetState> {
-        if self.driver == crate::driver::DriverKind::RunscDirect {
-            // runsc-direct runs sandboxes with --network=none (no Podman socket, no nft egress)
+        if matches!(
+            self.driver,
+            crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::CrunDirect
+        ) {
+            // direct drivers run sandboxes without Podman socket or nft egress
             return Ok(NetState { pk: None });
         }
         // (1) gVisor drop-in BEFORE podman is used, so the first boot can run ct-runsc (nested only; host Podman owns ct-runsc in sibling);
@@ -724,6 +759,12 @@ impl Boot for RealBoot {
             // runsc binary was already verified fail-closed in NodeCore::new; do not probe podman.sock
             return GvState {
                 gv: Arc::new(RwLock::new(vec!["gvisor".to_string()])),
+            };
+        }
+        if self.driver == crate::driver::DriverKind::CrunDirect {
+            // crun-direct does not use Podman or gVisor; do not probe podman.sock
+            return GvState {
+                gv: Arc::new(RwLock::new(vec![])),
             };
         }
         if self.topology == crate::recipe::Topology::Sibling {
@@ -838,7 +879,10 @@ impl Boot for RealBoot {
     }
 
     async fn has_running(&self) -> Result<bool> {
-        if self.driver == crate::driver::DriverKind::RunscDirect {
+        if matches!(
+            self.driver,
+            crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::CrunDirect
+        ) {
             if let Some(rt) = &self.active_rt {
                 let l = rt
                     .list()
