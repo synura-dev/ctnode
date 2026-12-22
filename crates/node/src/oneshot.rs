@@ -68,6 +68,9 @@ pub enum SbCmd {
         /// GPU device id (must be allowed by the node policy).
         #[arg(long, requires = "gpu")]
         gpu_device: Option<String>,
+        /// Optional runtime override for this sandbox (e.g. podman, crun, runsc-direct).
+        #[arg(long)]
+        runtime: Option<String>,
     },
     /// Needs a daemon (`ctnode serve`).
     Start {
@@ -265,6 +268,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
             gpu,
             gpu_mem,
             gpu_device,
+            runtime,
         } => {
             let Some(key) = local_key(name) else {
                 return Ok(fail(2, "invalid name"));
@@ -277,6 +281,10 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
             } else {
                 None
             };
+            let mut labels = std::collections::BTreeMap::new();
+            if let Some(rt) = runtime.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                labels.insert("ct.runtime".to_string(), rt.to_string());
+            }
             // shortcut: same defaults as the mcp frontend's sandbox_create (0.5 cpu, 512 MiB, 2 GiB); no flags for them yet
             let spec = SandboxSpec {
                 key,
@@ -290,7 +298,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 disk_bytes: 2 << 30,
                 egress: EgressPolicy::ProxyAllowlist,
                 egress_allow: vec![],
-                labels: Default::default(),
+                labels,
                 data: None,
                 cpuset_cpus: None,
                 io_weight: None,
@@ -662,6 +670,7 @@ mod tests {
                 gpu: false,
                 gpu_mem: None,
                 gpu_device: None,
+                runtime: None,
             },
             SbCmd::Start { name: "a".into() },
             SbCmd::Restart { name: "a".into() },

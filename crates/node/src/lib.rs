@@ -1,6 +1,7 @@
 //! Node side: LocalPodman runtime, egress proxy, WS agent (contract stubs; filled by T4/T5/T8).
 pub mod agent;
 pub(crate) mod core;
+pub mod crun_direct;
 pub mod disk_quota;
 pub mod driver;
 pub mod egress;
