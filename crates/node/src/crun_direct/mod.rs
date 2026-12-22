@@ -569,8 +569,30 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 }
 
 struct ActiveSandboxGuards {
-    _rootfs: storage::RootfsMount,
-    _vol_lock: Option<volumes::VolumeLockGuard>,
+    rootfs: storage::RootfsMount,
+    vol_lock: Option<volumes::VolumeLockGuard>,
+}
+
+async fn rollback_create(
+    rootfs_mount: storage::RootfsMount,
+    vol_lock: Option<volumes::VolumeLockGuard>,
+    bundle: PathBuf,
+) {
+    let unmount_ok = tokio::task::spawn_blocking(move || match rootfs_mount.unmount() {
+        Ok(()) => true,
+        Err((mount, e)) => {
+            tracing::warn!("crun-direct: rollback unmount failed: {e}");
+            drop(mount);
+            false
+        }
+    })
+    .await
+    .unwrap_or(false);
+    drop(vol_lock);
+    if unmount_ok {
+        let _ =
+            tokio::task::spawn_blocking(move || uidmap::remove_dir_all_rootless(&bundle)).await;
+    }
 }
 
 pub struct CrunDirectDriver {
@@ -765,13 +787,23 @@ impl Runtime for CrunDirectDriver {
 
         let (vol_handle, vol_lock) = if let Some(ref dm) = spec.data {
             let Some(ref layout) = self.cfg.layout else {
-                drop(rootfs_mount);
-                let _ = uidmap::remove_dir_all_rootless(&bundle);
+                rollback_create(rootfs_mount, None, bundle).await;
                 return Err(RtError::Rejected(
                     "crun-direct: persistent /data volume requires HomeLayout".into(),
                 ));
             };
             let volumes_dir = layout.volumes_dir();
+            // Acquire shared volume lock BEFORE ensure_volume to prevent races with data_purge.
+            let lock = match volumes::acquire_volume_lock(&volumes_dir, &dm.vol_id) {
+                Ok(l) => l,
+                Err(e) => {
+                    rollback_create(rootfs_mount, None, bundle).await;
+                    return Err(RtError::Rejected(format!(
+                        "crun-direct: lock volume {}: {e}",
+                        dm.vol_id
+                    )));
+                }
+            };
             let handle = match volumes::ensure_volume(
                 &volumes_dir,
                 &dm.vol_id,
@@ -780,21 +812,9 @@ impl Runtime for CrunDirectDriver {
             ) {
                 Ok(h) => h,
                 Err(e) => {
-                    drop(rootfs_mount);
-                    let _ = uidmap::remove_dir_all_rootless(&bundle);
+                    rollback_create(rootfs_mount, Some(lock), bundle).await;
                     return Err(RtError::Rejected(format!(
                         "crun-direct: volume {}: {e}",
-                        dm.vol_id
-                    )));
-                }
-            };
-            let lock = match volumes::acquire_volume_lock(&volumes_dir, &dm.vol_id) {
-                Ok(l) => l,
-                Err(e) => {
-                    drop(rootfs_mount);
-                    let _ = uidmap::remove_dir_all_rootless(&bundle);
-                    return Err(RtError::Other(format!(
-                        "crun-direct: lock volume {}: {e}",
                         dm.vol_id
                     )));
                 }
@@ -815,19 +835,20 @@ impl Runtime for CrunDirectDriver {
         ) {
             Ok(v) => v,
             Err(e) => {
-                drop(vol_lock);
-                drop(rootfs_mount);
-                let _ = uidmap::remove_dir_all_rootless(&bundle);
+                rollback_create(rootfs_mount, vol_lock, bundle).await;
                 return Err(e);
             }
         };
         let cfg_path = bundle.join("config.json");
-        let cfg_bytes = serde_json::to_vec_pretty(&oci)
-            .map_err(|e| RtError::Other(format!("serialize oci config: {e}")))?;
+        let cfg_bytes = match serde_json::to_vec_pretty(&oci) {
+            Ok(b) => b,
+            Err(e) => {
+                rollback_create(rootfs_mount, vol_lock, bundle).await;
+                return Err(RtError::Other(format!("serialize oci config: {e}")));
+            }
+        };
         if let Err(e) = std::fs::write(&cfg_path, cfg_bytes) {
-            drop(vol_lock);
-            drop(rootfs_mount);
-            let _ = uidmap::remove_dir_all_rootless(&bundle);
+            rollback_create(rootfs_mount, vol_lock, bundle).await;
             return Err(RtError::Other(format!("write config.json: {e}")));
         }
 
@@ -853,16 +874,18 @@ impl Runtime for CrunDirectDriver {
         match out {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
-                drop(vol_lock);
-                drop(rootfs_mount);
-                let _ = uidmap::remove_dir_all_rootless(&bundle);
+                let _ = self
+                    .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
+                    .await;
+                rollback_create(rootfs_mount, vol_lock, bundle).await;
                 let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
                 return Err(RtError::Other(format!("crun create failed: {msg}")));
             }
             Err(e) => {
-                drop(vol_lock);
-                drop(rootfs_mount);
-                let _ = uidmap::remove_dir_all_rootless(&bundle);
+                let _ = self
+                    .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
+                    .await;
+                rollback_create(rootfs_mount, vol_lock, bundle).await;
                 return Err(e);
             }
         }
@@ -871,17 +894,15 @@ impl Runtime for CrunDirectDriver {
             let _ = self
                 .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                 .await;
-            drop(vol_lock);
-            drop(rootfs_mount);
-            let _ = uidmap::remove_dir_all_rootless(&bundle);
+            rollback_create(rootfs_mount, vol_lock, bundle).await;
             return Err(e);
         }
 
         self.active_guards.lock().unwrap().insert(
             id.clone(),
             ActiveSandboxGuards {
-                _rootfs: rootfs_mount,
-                _vol_lock: vol_lock,
+                rootfs: rootfs_mount,
+                vol_lock,
             },
         );
         Ok(id)
@@ -951,17 +972,46 @@ impl Runtime for CrunDirectDriver {
         let _ = self
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
-        let guard = self.active_guards.lock().unwrap().remove(id);
-        drop(guard);
         let bundle = self.bundle_dir(id);
-        let bundle_for_unmount = bundle.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            storage::unmount_and_cleanup(&bundle_for_unmount)
-        })
-        .await;
+        let guard = self.active_guards.lock().unwrap().remove(id);
+        if let Some(ActiveSandboxGuards { rootfs, vol_lock }) = guard {
+            match tokio::task::spawn_blocking(move || rootfs.unmount()).await {
+                Ok(Ok(())) => {
+                    drop(vol_lock);
+                }
+                Ok(Err((mount, e))) => {
+                    self.active_guards.lock().unwrap().insert(
+                        id.to_string(),
+                        ActiveSandboxGuards {
+                            rootfs: mount,
+                            vol_lock,
+                        },
+                    );
+                    return Err(RtError::Other(format!(
+                        "crun-direct: unmount rootfs for {id}: {e}"
+                    )));
+                }
+                Err(e) => {
+                    return Err(RtError::Other(format!(
+                        "crun-direct: unmount rootfs task for {id}: {e}"
+                    )));
+                }
+            }
+        } else {
+            let bundle_for_unmount = bundle.clone();
+            tokio::task::spawn_blocking(move || storage::unmount_and_cleanup(&bundle_for_unmount))
+                .await
+                .map_err(|e| RtError::Other(format!("crun-direct: unmount task for {id}: {e}")))?
+                .map_err(|e| {
+                    RtError::Other(format!("crun-direct: unmount rootfs for {id}: {e}"))
+                })?;
+        }
         if bundle.exists() {
             if purge_work {
-                uidmap::remove_dir_all_rootless(&bundle)
+                let bundle_rm = bundle.clone();
+                tokio::task::spawn_blocking(move || uidmap::remove_dir_all_rootless(&bundle_rm))
+                    .await
+                    .map_err(|e| RtError::Other(format!("remove bundle task: {e}")))?
                     .map_err(|e| RtError::Other(format!("remove bundle: {e}")))?;
             } else {
                 for file in ["config.json", "meta.json", "console.log"] {

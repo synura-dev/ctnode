@@ -153,6 +153,9 @@ impl NodeCore {
             );
             ccfg.crun_bin = crun_bin;
             ccfg.layout = Some(crate::layout::HomeLayout::from_env());
+            if !cfg.creds.node_id.is_empty() {
+                ccfg.node_id = cfg.creds.node_id.clone();
+            }
             reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
         } else if cfg.recipe.allow_unsafe_crun {
             if let Some(crun_bin) = crate::crun_direct::detect_crun_bin() {
@@ -162,6 +165,9 @@ impl NodeCore {
                 );
                 ccfg.crun_bin = crun_bin;
                 ccfg.layout = Some(crate::layout::HomeLayout::from_env());
+                if !cfg.creds.node_id.is_empty() {
+                    ccfg.node_id = cfg.creds.node_id.clone();
+                }
                 reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
             }
         }
