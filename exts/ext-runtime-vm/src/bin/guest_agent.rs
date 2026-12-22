@@ -1,5 +1,5 @@
 use clap::Parser;
-use ext_runtime_vm::guest_proto::{decode_frame, encode_frame, GuestReq, GuestResp};
+use ext_runtime_vm::guest_proto::{decode_frame, encode_frame, GuestEnvelope, GuestReq, GuestResp};
 use ext_runtime_vm::protocol::{read_bounded_line, ReadLineStatus, MAX_FRAME_BYTES};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -47,6 +47,7 @@ async fn main() {
                 Ok(ReadLineStatus::TooLong) => {
                     let _ = send_resp(
                         reader.get_mut(),
+                        0,
                         &GuestResp::Error {
                             message: "request exceeds max frame size".into(),
                         },
@@ -60,24 +61,38 @@ async fn main() {
                     break;
                 }
             };
-            let resp = match decode_frame::<GuestReq>(&line) {
-                Ok(req) => handle_req(req).await,
-                Err(e) => GuestResp::Error { message: e },
+            let (req_id, resp) = match decode_frame::<GuestEnvelope<GuestReq>>(&line) {
+                Ok(env) => (env.id, handle_req(env.payload).await),
+                Err(e) => (0, GuestResp::Error { message: e }),
             };
-            if send_resp(reader.get_mut(), &resp).await.is_err() {
+            if send_resp(reader.get_mut(), req_id, &resp).await.is_err() {
                 break;
             }
         }
     }
 }
 
-async fn send_resp<W: AsyncWriteExt + Unpin>(w: &mut W, resp: &GuestResp) -> std::io::Result<()> {
-    let frame = match encode_frame(resp) {
+async fn send_resp<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    id: u64,
+    resp: &GuestResp,
+) -> std::io::Result<()> {
+    let env = GuestEnvelope {
+        id,
+        payload: resp.clone(),
+    };
+    let frame = match encode_frame(&env) {
         Ok(f) => f,
-        Err(e) => encode_frame(&GuestResp::Error {
-            message: format!("response encoding failed: {e}"),
+        Err(e) => encode_frame(&GuestEnvelope {
+            id,
+            payload: GuestResp::Error {
+                message: format!("response encoding failed: {e}"),
+            },
         })
-        .unwrap_or_else(|_| b"{\"op\":\"error\",\"message\":\"frame too large\"}\n".to_vec()),
+        .unwrap_or_else(|_| {
+            format!("{{\"id\":{id},\"payload\":{{\"op\":\"error\",\"message\":\"frame too large\"}}}}\n")
+                .into_bytes()
+        }),
     };
     w.write_all(&frame).await?;
     w.flush().await
@@ -189,16 +204,22 @@ async fn handle_req(req: GuestReq) -> GuestResp {
                 .kill_on_drop(true);
             match cmd.spawn() {
                 Ok(mut child) => {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(&tar).await;
-                    }
-                    match child.wait_with_output().await {
-                        Ok(o) if o.status.success() => GuestResp::Ok,
-                        Ok(o) => GuestResp::Error {
+                    let work = async {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(&tar).await;
+                        }
+                        child.wait_with_output().await
+                    };
+                    match timeout(Duration::from_secs(30), work).await {
+                        Ok(Ok(o)) if o.status.success() => GuestResp::Ok,
+                        Ok(Ok(o)) => GuestResp::Error {
                             message: String::from_utf8_lossy(&o.stderr).trim().to_string(),
                         },
-                        Err(e) => GuestResp::Error {
+                        Ok(Err(e)) => GuestResp::Error {
                             message: format!("tar wait failed: {e}"),
+                        },
+                        Err(_) => GuestResp::Error {
+                            message: "tar archive_put timed out".into(),
                         },
                     }
                 }

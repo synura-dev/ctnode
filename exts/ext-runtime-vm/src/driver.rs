@@ -1,5 +1,5 @@
 use crate::cgroup::{CgroupHandle, CgroupLimits};
-use crate::guest_proto::{decode_frame, encode_frame, GuestReq, GuestResp};
+use crate::guest_proto::{decode_frame, encode_frame, GuestEnvelope, GuestReq, GuestResp};
 use crate::protocol::{
     read_bounded_line, DriverError, ExecOut, ExecReq, HealthOut, HelloOut, NodeCapacity,
     ProbeCanaryOut, ProbeCanaryReq, ReadLineStatus, ResourceUpdate, SandboxInfo, SandboxSpec,
@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout, Duration};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_GUEST_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum raw bytes read from console.log so base64 encoding stays well under 16 MiB.
 pub const MAX_LOG_READ_BYTES: u64 = 8 * 1024 * 1024;
@@ -656,12 +657,17 @@ fn read_mem_total_bytes() -> Option<u64> {
 }
 
 async fn guest_rpc(sock: &Path, req: &GuestReq, dur: Duration) -> Result<GuestResp, String> {
+    let req_id = NEXT_GUEST_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let env = GuestEnvelope {
+        id: req_id,
+        payload: req.clone(),
+    };
     timeout(dur, async {
         let stream = UnixStream::connect(sock)
             .await
             .map_err(|e| format!("connect guest agent {}: {e}", sock.display()))?;
         let (r, mut w) = stream.into_split();
-        let frame = encode_frame(req)?;
+        let frame = encode_frame(&env)?;
         w.write_all(&frame)
             .await
             .map_err(|e| format!("write guest agent: {e}"))?;
@@ -669,13 +675,21 @@ async fn guest_rpc(sock: &Path, req: &GuestReq, dur: Duration) -> Result<GuestRe
             .await
             .map_err(|e| format!("flush guest agent: {e}"))?;
         let mut reader = BufReader::new(r);
-        match read_bounded_line(&mut reader, MAX_FRAME_BYTES)
-            .await
-            .map_err(|e| format!("read guest agent: {e}"))?
-        {
-            ReadLineStatus::Eof => Err("guest agent closed connection".into()),
-            ReadLineStatus::TooLong => Err("guest agent frame exceeds max size".into()),
-            ReadLineStatus::Line(line) => decode_frame(&line),
+        loop {
+            match read_bounded_line(&mut reader, MAX_FRAME_BYTES)
+                .await
+                .map_err(|e| format!("read guest agent: {e}"))?
+            {
+                ReadLineStatus::Eof => return Err("guest agent closed connection".into()),
+                ReadLineStatus::TooLong => return Err("guest agent frame exceeds max size".into()),
+                ReadLineStatus::Line(line) => {
+                    let resp: GuestEnvelope<GuestResp> = decode_frame(&line)?;
+                    if resp.id == req_id {
+                        return Ok(resp.payload);
+                    }
+                    // Discard stale/late response from a previous timed-out request
+                }
+            }
         }
     })
     .await

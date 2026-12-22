@@ -1,6 +1,14 @@
 use crate::protocol::{b64_bytes, MAX_FRAME_BYTES};
 use serde::{Deserialize, Serialize};
 
+/// Envelope carrying a monotonic request id so host can discard stale/late replies
+/// on a shared virtio-serial stream.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GuestEnvelope<T> {
+    pub id: u64,
+    pub payload: T,
+}
+
 /// NDJSON protocol between host (`ctnode-driver-vm`) and guest (`ctnode-vm-guest-agent`)
 /// over virtio-serial (`/dev/virtio-ports/org.ctnode.agent`) or virtio-vsock.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,27 +91,33 @@ mod tests {
 
     #[test]
     fn guest_req_resp_roundtrip() {
-        let req = GuestReq::Exec {
-            argv: vec!["/bin/echo".into(), "hello".into()],
-            workdir: Some("/work".into()),
-            env: vec![("K".into(), "V".into())],
-            timeout_secs: 10,
-            cap: 4096,
+        let req = GuestEnvelope {
+            id: 42,
+            payload: GuestReq::Exec {
+                argv: vec!["/bin/echo".into(), "hello".into()],
+                workdir: Some("/work".into()),
+                env: vec![("K".into(), "V".into())],
+                timeout_secs: 10,
+                cap: 4096,
+            },
         };
         let frame = encode_frame(&req).unwrap();
         assert!(frame.ends_with(b"\n"));
-        let decoded: GuestReq = decode_frame(&frame).unwrap();
+        let decoded: GuestEnvelope<GuestReq> = decode_frame(&frame).unwrap();
         assert_eq!(req, decoded);
 
-        let resp = GuestResp::ExecResult {
-            stdout: b"hello\n".to_vec(),
-            stderr: Vec::new(),
-            exit_code: Some(0),
-            truncated: false,
-            timed_out: false,
+        let resp = GuestEnvelope {
+            id: 42,
+            payload: GuestResp::ExecResult {
+                stdout: b"hello\n".to_vec(),
+                stderr: Vec::new(),
+                exit_code: Some(0),
+                truncated: false,
+                timed_out: false,
+            },
         };
         let frame = encode_frame(&resp).unwrap();
-        let decoded: GuestResp = decode_frame(&frame).unwrap();
+        let decoded: GuestEnvelope<GuestResp> = decode_frame(&frame).unwrap();
         assert_eq!(resp, decoded);
     }
 
