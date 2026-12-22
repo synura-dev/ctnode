@@ -614,11 +614,14 @@ fn unescape_mountinfo_path(s: &str) -> String {
 /// Check `/proc/self/mountinfo` to determine whether `target` is currently a mountpoint.
 /// Refuses to follow symlinks.
 fn is_mountpoint(target: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(target) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() {
-        return false;
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => return true,
+        Err(_) => return false,
     }
     let Ok(canon) = fs::canonicalize(target) else {
         return false;
@@ -660,17 +663,36 @@ fn try_fusermount(target: &Path) -> bool {
 }
 
 fn try_umount_target(target: &Path) -> Result<()> {
-    let Ok(meta) = fs::symlink_metadata(target) else {
-        return Ok(());
-    };
-    if meta.file_type().is_symlink() {
-        bail!(
-            "storage: refusing to unmount symlink target: {}",
-            target.display()
-        );
-    }
-    if !is_mountpoint(target) {
-        return Ok(());
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "storage: refusing to unmount symlink target: {}",
+                    target.display()
+                );
+            }
+            if !is_mountpoint(target) {
+                return Ok(());
+            }
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {
+            if try_fusermount(target) {
+                return Ok(());
+            }
+            let c_target = path_to_cstring(target)?;
+            let rc = unsafe { libc::umount2(c_target.as_ptr(), libc::MNT_DETACH) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err2 = io::Error::last_os_error();
+            if matches!(err2.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOENT)) {
+                return Ok(());
+            }
+            return Err(err2).with_context(|| {
+                format!("detach stale ENOTCONN mountpoint {}", target.display())
+            });
+        }
+        Err(_) => return Ok(()),
     }
     let c_target = path_to_cstring(target)?;
     let rc = unsafe { libc::umount2(c_target.as_ptr(), 0) };
@@ -811,6 +833,30 @@ fn copy_file_atomic(src_path: &Path, dst_path: &Path, mode: u32) -> Result<u64> 
     res
 }
 
+fn is_opaque_dir(path: &Path) -> bool {
+    let Ok(c_path) = path_to_cstring(path) else {
+        return false;
+    };
+    for attr in [
+        b"trusted.overlay.opaque\0".as_slice(),
+        b"user.overlay.opaque\0".as_slice(),
+    ] {
+        let mut buf = [0u8; 8];
+        let n = unsafe {
+            libc::lgetxattr(
+                c_path.as_ptr(),
+                attr.as_ptr() as *const libc::c_char,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        if n == 1 && buf[0] == b'y' {
+            return true;
+        }
+    }
+    false
+}
+
 fn commit_dir_recursive(
     base_upper: &Path,
     cur_upper: &Path,
@@ -851,7 +897,9 @@ fn commit_dir_recursive(
             })?;
             stats.symlinks_created += 1;
         } else if ftype.is_dir() {
-            if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
+            if is_opaque_dir(&src_path) {
+                remove_existing_dest(&dst_path)?;
+            } else if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
                 if dst_meta.file_type().is_symlink() || !dst_meta.is_dir() {
                     fs::remove_file(&dst_path)?;
                 } else {
