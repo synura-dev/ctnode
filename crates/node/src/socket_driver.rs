@@ -120,17 +120,26 @@ impl SocketDriver {
         if let Some(parent) = sock_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| RtError::Unavailable(format!("create socket dir: {e}")))?;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| RtError::Unavailable(format!("chmod socket dir 0700: {e}")))?;
         }
         std::fs::create_dir_all(state_dir)
             .map_err(|e| RtError::Unavailable(format!("create driver state dir: {e}")))?;
-        let _ = std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| RtError::Unavailable(format!("chmod driver state dir 0700: {e}")))?;
         let _ = std::fs::remove_file(&sock_path);
 
         let mut cmd = Command::new(bin);
         cmd.env_clear();
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
+        for key in ["PATH", "HOME", "XDG_RUNTIME_DIR"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        for (k, v) in std::env::vars_os() {
+            if k.to_str().is_some_and(|s| s.starts_with("CTNODE_VM_")) {
+                cmd.env(k, v);
+            }
         }
         cmd.arg("--socket")
             .arg(&sock_path)
@@ -147,6 +156,20 @@ impl SocketDriver {
         let deadline = tokio::time::Instant::now() + startup_timeout;
         loop {
             if UnixStream::connect(&sock_path).await.is_ok() {
+                let md = std::fs::metadata(&sock_path).map_err(|e| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    RtError::Unavailable(format!("stat driver socket: {e}"))
+                })?;
+                if md.permissions().mode() & 0o077 != 0 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(RtError::Rejected(format!(
+                        "driver socket {} permissions too open (mode {:o})",
+                        sock_path.display(),
+                        md.permissions().mode() & 0o777
+                    )));
+                }
                 break;
             }
             if let Ok(Some(status)) = child.try_wait() {

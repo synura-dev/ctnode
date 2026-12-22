@@ -34,6 +34,7 @@ pub struct HostFacts {
     pub uid_map: String,
     pub ns_pid: String,
     pub ns_user: String,
+    pub kernel_release: String,
 }
 
 impl HostFacts {
@@ -54,6 +55,7 @@ impl HostFacts {
             uid_map: rd("/proc/self/uid_map"),
             ns_pid: ln("/proc/self/ns/pid"),
             ns_user: ln("/proc/self/ns/user"),
+            kernel_release: rd("/proc/sys/kernel/osrelease"),
         }
     }
 }
@@ -82,12 +84,15 @@ pub fn userns_ok(out: &str, h: &HostFacts) -> bool {
     differs("UIDMAP", &h.uid_map) && differs("NSPID", &h.ns_pid) && differs("NSUSER", &h.ns_user)
 }
 
-/// microvm: guest CPU advertises `hypervisor` flag AND no mem/cpu leak.
-pub fn microvm_ok(out: &str, _h: &HostFacts) -> bool {
+/// microvm: guest CPU advertises `hypervisor`, guest kernel differs from host, AND no mem/cpu leak.
+pub fn microvm_ok(out: &str, h: &HostFacts) -> bool {
     let hyp = kv(out, "HYPERVISOR") == Some("hypervisor");
-    hyp && parse_leaks(out, criteria::MEM_LIMIT, criteria::CANARY_CPUS)
-        .iter()
-        .all(|c| *c == "leak-dmi")
+    let kernel_differs =
+        kv(out, "KERNEL").is_some_and(|k| !k.is_empty() && k != h.kernel_release);
+    hyp && kernel_differs
+        && parse_leaks(out, criteria::MEM_LIMIT, criteria::CANARY_CPUS)
+            .iter()
+            .all(|c| *c == "leak-dmi")
 }
 
 pub struct LevelProbe<C: LevelCanary> {
@@ -320,7 +325,7 @@ impl LevelCanary for DriverCanary {
             let _ = drv.shutdown(2).await;
             drop(drv);
             match out {
-                Ok(o) if o.exit_code.unwrap_or(0) == 0 => Ok(o.stdout),
+                Ok(o) if o.exit_code == Some(0) => Ok(o.stdout),
                 Ok(o) => Err(format!("driver probe exit {:?}", o.exit_code)),
                 Err(e) => Err(e),
             }
@@ -352,6 +357,7 @@ mod tests {
             uid_map: "0 0 4294967295".into(),
             ns_pid: "pid:[4026531836]".into(),
             ns_user: "user:[4026531837]".into(),
+            kernel_release: "6.8.0-host".into(),
         }
     }
     fn decl(l: IsolationLevel) -> RuntimeDecl {
@@ -455,6 +461,11 @@ mod tests {
         // Spoofed HYPERVISOR with host memory leak -> fail-closed None + C_MICROVM
         let spoof = format!("{CRUN}HYPERVISOR=hypervisor\n");
         let v = run(Ok(spoof), IsolationLevel::Microvm).await;
+        assert_eq!((v.verified, v.codes), (None, vec![C_MICROVM.to_string()]));
+
+        // Same kernel as host (e.g. container running on a VM host) -> fail-closed None + C_MICROVM
+        let same_kernel = vm.replace("KERNEL=6.6.0-microvm", "KERNEL=6.8.0-host");
+        let v = run(Ok(same_kernel), IsolationLevel::Microvm).await;
         assert_eq!((v.verified, v.codes), (None, vec![C_MICROVM.to_string()]));
 
         // Run failure
@@ -614,6 +625,7 @@ mod tests {
                     uid_map: g("UIDMAP"),
                     ns_pid: g("NSPID"),
                     ns_user: g("NSUSER"),
+                    kernel_release: String::new(),
                 }
             }
         };
