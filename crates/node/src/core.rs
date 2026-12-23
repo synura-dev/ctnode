@@ -123,6 +123,11 @@ impl Runtime for NoPodman {
     }
 }
 
+/// crun is below every isolation floor unless the owner opted in (`spec::select_runtime`).
+fn crun_refuses_server(r: &crate::recipe::NodeRecipe) -> bool {
+    !(r.allow_unsafe_crun || r.allow_crun_for_tests)
+}
+
 pub(crate) struct NodeCore {
     pub(crate) cfg: AgentCfg,
     #[cfg(feature = "runtime-podman")]
@@ -255,8 +260,7 @@ impl NodeCore {
                 crun_rootfs_dir,
             );
             ccfg.crun_bin = crun_bin;
-            ccfg.refuse_server =
-                !(cfg.recipe.allow_unsafe_crun || cfg.recipe.allow_crun_for_tests);
+            ccfg.refuse_server = crun_refuses_server(&cfg.recipe);
             ccfg.layout = Some(crate::layout::HomeLayout::from_env());
             if !cfg.creds.node_id.is_empty() {
                 ccfg.node_id = cfg.creds.node_id.clone();
@@ -493,6 +497,33 @@ impl NodeCore {
         self.active_driver.clone()
     }
 
+    /// Daemon boot: server sandboxes still running on crun-direct below the floor (created before it was enforced, or
+    /// while the policy allowed crun) are stopped. Not for one-shot CLI calls, whose policy may differ from the daemon's.
+    pub(crate) async fn stop_below_floor(&self) {
+        if self.cfg.driver != crate::driver::DriverKind::CrunDirect
+            || !crun_refuses_server(&self.cfg.recipe)
+        {
+            return;
+        }
+        let rt = self.active_runtime(); // server-scoped
+        let list = match rt.list().await {
+            Ok(l) => l,
+            Err(e) => return tracing::error!("isolation floor: cannot list server sandboxes: {e}"),
+        };
+        for s in list {
+            // a frozen sandbox ignores TERM: kill at once
+            let wait = match s.state.as_str() {
+                "running" => 10,
+                "paused" => 0,
+                _ => continue,
+            };
+            tracing::warn!(target: "audit", "stopping server sandbox {} running below the isolation floor", s.id);
+            if let Err(e) = rt.stop(&s.id, wait).await {
+                tracing::error!("isolation floor: stop {}: {e}", s.id);
+            }
+        }
+    }
+
     /// Active runtime selected at `NodeCore::start` according to `cfg.driver`.
     pub fn active_runtime(&self) -> Arc<dyn ctcommon::runtime::Runtime + Send + Sync> {
         self.active_driver.clone()
@@ -537,10 +568,13 @@ impl NodeCore {
             DriverKind::CrunDirect => {
                 let crun_bin = crate::crun_direct::detect_crun_bin()
                     .unwrap_or_else(|| std::path::PathBuf::from("crun"));
-                Arc::new(crate::pty_table::CrunPtyBackend::new(
-                    crun_bin,
-                    cfg.state_dir.join("crun").join("root"),
-                ))
+                Arc::new(
+                    crate::pty_table::CrunPtyBackend::new(
+                        crun_bin,
+                        cfg.state_dir.join("crun").join("root"),
+                    )
+                    .refusing_server(crun_refuses_server(&cfg.recipe)),
+                )
             }
             #[cfg(feature = "runtime-podman")]
             DriverKind::Podman => Arc::new(PodmanBackend(Arc::new(
@@ -1954,6 +1988,15 @@ mod tests {
         let server = c.active_runtime().capacity().await.unwrap();
         assert_eq!(server.memory_bytes, total.memory_bytes - used.1);
         assert_eq!(server.cpus, (total.cpus - used.0).max(0.0));
+        // free space may move a little between the two calls, far less than the local disk limit
+        assert!(used.2 > 1 << 30, "{used:?}");
+        assert!(
+            server.disk_bytes.abs_diff(total.disk_bytes) < used.2 / 2,
+            "server={} total={} local={}",
+            server.disk_bytes,
+            total.disk_bytes,
+            used.2
+        );
     }
 
     /// Default policy (min_isolation = gvisor, no allow_unsafe): crun-direct refuses server sandboxes (create, start,
@@ -1969,8 +2012,11 @@ mod tests {
             std::fs::create_dir_all(d.path().join("crun/bundles").join(id)).unwrap();
         }
         let (mut c, _) = crun_core(d.path());
-        for allow in [false, true] {
-            Arc::get_mut(&mut c).unwrap().cfg.recipe.allow_unsafe_crun = allow;
+        // (policy allow_unsafe crun, test switch)
+        for (unsafe_crun, for_tests) in [(false, false), (true, false), (false, true)] {
+            let recipe = &mut Arc::get_mut(&mut c).unwrap().cfg.recipe;
+            (recipe.allow_unsafe_crun, recipe.allow_crun_for_tests) = (unsafe_crun, for_tests);
+            let allow = unsafe_crun || for_tests;
             let reg = NodeCore::build_driver_registry(
                 &c.cfg,
                 #[cfg(feature = "runtime-podman")]
@@ -1997,6 +2043,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Server sandboxes left over below the floor: no op runs or feeds them, and daemon boot stops the running ones.
+    #[tokio::test]
+    async fn crun_server_leftovers_below_floor_are_refused_and_stopped() {
+        use crate::front::Owner;
+        use crate::pty_table::PtyBackend as _;
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (mut c, _) = crun_core(d.path());
+        let log = d.path().join("calls");
+        let crun = d.path().join("logging-crun");
+        std::fs::write(
+            &crun,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {}\ncase \"$*\" in *\" state \"*) echo '{{\"status\":\"running\"}}';; esac\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&crun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for allow in [true, false] {
+            std::fs::write(&log, "").unwrap();
+            Arc::get_mut(&mut c).unwrap().cfg.recipe.allow_unsafe_crun = allow;
+            let crun = crun.clone();
+            let mut ccfg = crate::crun_direct::CrunDirectCfg::new(d.path().join("crun"), d.path().join("rootfs"));
+            ccfg.crun_bin = crun;
+            ccfg.refuse_server = !allow;
+            Arc::get_mut(&mut c).unwrap().active_driver = Arc::new(
+                crate::crun_direct::CrunDirectDriver::new(ccfg).scoped_to(Some(Owner::Server)),
+            );
+            c.stop_below_floor().await;
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(calls.contains("kill u1-a"), !allow, "allow={allow}: {calls}");
+            assert!(!calls.contains("l-a"), "local sandboxes are left alone: {calls}");
+
+            let rt = c.active_runtime();
+            let req = ctcommon::ExecReq {
+                argv: vec!["true".into()],
+                env: Default::default(),
+                workdir: None,
+                timeout_secs: 5,
+                cap: 1024,
+            };
+            let results = [
+                ("exec", rt.exec("u1-a", req).await.err()),
+                ("unpause", rt.unpause("u1-a").await.err()),
+                ("archive_put", rt.archive_put("u1-a", "/work", vec![]).await.err()),
+                ("xfer_put_commit", rt.xfer_put_commit("u1-a", "x", "/work/f", false, 1).await.err()),
+                ("xfer_get_open", rt.xfer_get_open("u1-a", "x", "/work/f", false, 1).await.err()),
+            ];
+            for (op, e) in results {
+                let got = e.map(|e| e.to_string()).unwrap_or_default();
+                assert_eq!(got.contains("isolation_below_floor"), !allow, "allow={allow} {op}: {got}");
+            }
+        }
+        let pty = crate::pty_table::CrunPtyBackend::new("/bin/true".into(), d.path().join("crun").join("root"))
+            .refusing_server(true);
+        let e = pty.open("u1-a", 80, 24).await.err().expect("pty must be refused");
+        assert!(e.to_string().contains("isolation_below_floor"), "{e}");
     }
 
     #[tokio::test]

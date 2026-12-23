@@ -99,6 +99,7 @@ pub async fn serve(
     check_modes(modes)?;
     let local = modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp));
     let core = crate::core::NodeCore::start(cfg).await?;
+    core.stop_below_floor().await;
     if local {
         // register the local counter now so a link Hello already excludes it; shortcut: a corrupt standalone.toml leaves it
         // unregistered (creates fail closed anyway) and the server then sees the total

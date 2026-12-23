@@ -1013,6 +1013,9 @@ fn legacy_local_without_owner(state_root: &Path) -> Vec<String> {
     ids
 }
 
+pub(crate) const BELOW_FLOOR: &str =
+    "isolation_below_floor: crun runs below gVisor; set allow_unsafe = [\"crun\"] in policy.toml";
+
 fn key_owner(key: &str) -> Owner {
     if key.starts_with("l-") {
         Owner::Local
@@ -1073,12 +1076,15 @@ impl CrunDirectDriver {
     /// crun is below every isolation floor (`spec::select_runtime`): tenant (server) code never runs on it unasked.
     fn floor(&self, owner: Owner) -> RtResult<()> {
         if self.cfg.refuse_server && owner == Owner::Server {
-            return Err(RtError::Rejected(
-                "isolation_below_floor: crun runs below gVisor; set allow_unsafe = [\"crun\"] in policy.toml"
-                    .into(),
-            ));
+            return Err(RtError::Rejected(BELOW_FLOOR.into()));
         }
         Ok(())
+    }
+
+    /// `check` plus the floor: for ops that run code in, or feed data to, an existing sandbox.
+    fn check_floor(&self, id: &str) -> RtResult<()> {
+        self.check(id)?;
+        self.floor(key_owner(id))
     }
 
     fn owns(&self, id: &str) -> bool {
@@ -1406,6 +1412,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn unpause(&self, id: &str) -> RtResult<()> {
+        self.check_floor(id)?;
         self.thaw_sandbox(id).await
     }
 
@@ -1884,7 +1891,6 @@ impl Runtime for CrunDirectDriver {
 
     async fn start(&self, id: &str) -> RtResult<()> {
         self.check(id)?;
-        // shortcut: `unpause` is not gated (it only thaws an already running process)
         self.floor(key_owner(id))?;
         let out = self.run_crun(&["start", id], self.cfg.cmd_timeout).await?;
         if !out.status.success() {
@@ -2394,7 +2400,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut> {
-        self.check(id)?;
+        self.check_floor(id)?;
         if req.argv.is_empty() {
             return Err(RtError::Rejected("crun-direct: empty argv".into()));
         }
@@ -2459,7 +2465,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn archive_put(&self, id: &str, dir: &str, tar: Vec<u8>) -> RtResult<()> {
-        self.check(id)?;
+        self.check_floor(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2487,7 +2493,7 @@ impl Runtime for CrunDirectDriver {
         archive: bool,
         unpacked_max: u64,
     ) -> RtResult<(u64, u64)> {
-        self.check(id)?;
+        self.check_floor(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2511,7 +2517,7 @@ impl Runtime for CrunDirectDriver {
         archive: bool,
         max: u64,
     ) -> RtResult<u64> {
-        self.check(id)?;
+        self.check_floor(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2552,8 +2558,10 @@ impl Runtime for CrunDirectDriver {
         // as on Podman: the server's view is the total minus what local sandboxes hold
         match (self.owner, self.guards.as_ref().and_then(|g| g.local_use())) {
             (Some(Owner::Server), Some(sa)) => {
-                let used = sa.used(&self.scoped_to(Some(Owner::Local))).await?;
-                Ok(crate::standalone::advertised(total, used))
+                let (cpus, mem, _) = sa.used(&self.scoped_to(Some(Owner::Local))).await?;
+                // disk is free space (statvfs): what local sandboxes wrote is already gone from it
+                // shortcut: their unused disk limits are not held back
+                Ok(crate::standalone::advertised(total, (cpus, mem, 0)))
             }
             _ => Ok(total),
         }
