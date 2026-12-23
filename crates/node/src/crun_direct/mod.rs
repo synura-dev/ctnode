@@ -169,6 +169,31 @@ fn find_binary(env_var: &str, fallbacks: &[&str], name: &str) -> Option<PathBuf>
     None
 }
 
+/// `crun start` returns before the container init has execve'd; until then it is non-dumpable.
+const INIT_EXEC_WAIT: Duration = Duration::from_secs(2);
+const INIT_EXEC_POLL: Duration = Duration::from_millis(5);
+
+/// Poll `probe` while it fails with `PermissionDenied`, at most `limit`.
+/// Any other outcome (including a gone process) ends the wait: it is not this race.
+async fn wait_init_exec(
+    mut probe: impl FnMut() -> std::io::Result<()>,
+    limit: Duration,
+    interval: Duration,
+) -> std::io::Result<()> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match probe() {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+                tokio::time::sleep(interval).await;
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
 /// Detect `crun` binary via `CTNODE_CRUN_BIN`, standard paths, or `PATH`.
 pub fn detect_crun_bin() -> Option<PathBuf> {
     find_binary(
@@ -1831,6 +1856,26 @@ impl Runtime for CrunDirectDriver {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(RtError::Other(format!("crun start failed: {msg}")));
         }
+        let pid = match self.state_json(id).await {
+            Ok(Some(st)) => st.get("pid").and_then(Value::as_u64).unwrap_or(0),
+            _ => 0,
+        };
+        if pid > 0 {
+            // same ptrace access check `crun exec` hits when it opens the init's namespaces
+            let ns = format!("/proc/{pid}/ns/mnt");
+            wait_init_exec(
+                || std::fs::read_link(&ns).map(drop),
+                INIT_EXEC_WAIT,
+                INIT_EXEC_POLL,
+            )
+            .await
+            .map_err(|e| {
+                RtError::Other(format!(
+                    "crun start: init not exec-ready after {}s ({ns}: {e})",
+                    INIT_EXEC_WAIT.as_secs()
+                ))
+            })?;
+        }
         Ok(())
     }
 
@@ -2489,6 +2534,48 @@ mod tests {
             gpu: None,
             secrets: vec![],
         }
+    }
+
+    fn probe_denied(times: usize, calls: &mut usize) -> std::io::Result<()> {
+        *calls += 1;
+        if *calls <= times {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn init_exec_wait_retries_while_denied() {
+        let mut n = 0;
+        let ms = Duration::from_millis;
+        wait_init_exec(|| probe_denied(3, &mut n), ms(2000), ms(1))
+            .await
+            .unwrap();
+        assert_eq!(n, 4);
+    }
+
+    #[tokio::test]
+    async fn init_exec_wait_is_bounded() {
+        let mut n = 0;
+        let ms = Duration::from_millis;
+        let err = wait_init_exec(|| probe_denied(usize::MAX, &mut n), ms(30), ms(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(n > 1);
+    }
+
+    #[tokio::test]
+    async fn init_exec_wait_ignores_gone_process() {
+        let mut n = 0;
+        let ms = Duration::from_millis;
+        let gone = || {
+            n += 1;
+            Err(std::io::ErrorKind::NotFound.into())
+        };
+        wait_init_exec(gone, ms(2000), ms(1)).await.unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]
