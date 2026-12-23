@@ -35,9 +35,9 @@ const TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_RAM_UPPER_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_EXEC_CAP: usize = 1024 * 1024;
 const MAX_EXEC_CAP: usize = 4 * 1024 * 1024;
-/// Lowest pids limit a sandbox is usable with (measured, `real_low_pids`: at 1-2 every `exec` fails to fork).
+/// Lowest pids limit a sandbox is usable with (measured, `real_low_pids`: below 3 every `exec` fails to fork, at 3 it does so intermittently).
 /// A lower request is rejected, never raised: the requested limit is a security bound.
-const MIN_PIDS_LIMIT: u32 = 3;
+const MIN_PIDS_LIMIT: u32 = 4;
 
 #[derive(Clone)]
 pub struct CrunDirectCfg {
@@ -2547,11 +2547,11 @@ mod tests {
             let oci = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).unwrap();
             assert_eq!(oci["linux"]["resources"]["pids"]["limit"], pids, "pids {pids}");
         }
-        for pids in [1u32, 2] {
+        for pids in [1u32, 2, 3] {
             let mut spec = sample_spec();
             spec.pids = pids;
             let err = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).unwrap_err();
-            assert!(format!("{err}").contains(">= 3"), "{err}");
+            assert!(format!("{err}").contains(">= 4"), "{err}");
         }
     }
 
@@ -2568,7 +2568,7 @@ mod tests {
         });
         cfg.egress_override = Some(net::CrunEgressMode::None);
         let drv = CrunDirectDriver::new(cfg);
-        for pids in [1u32, 2, 3, 4, 8, 16, 32] {
+        for pids in [1u32, 2, 3, 4, 4, 4, 4, 4, 8, 32] {
             let mut spec = sample_spec();
             spec.key = format!("l-pids-{}-{pids}", std::process::id());
             spec.pids = pids;
