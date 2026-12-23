@@ -1002,6 +1002,10 @@ fn runtime_table(
     for (name, detail) in exts {
         out += &format!("ext {name}: {detail}\n");
     }
+    if !built_podman && !exts.is_empty() {
+        // conditional wording: doctor probes in a temp state dir, so `<state>/rootfs` is never seen there
+        out += "note: without podman an ext runtime probe may need a busybox rootfs; if it reports probe_image_missing, set CTNODE_ROOTFS_DIR to one\n";
+    }
     out
 }
 
@@ -1087,6 +1091,11 @@ mod tests {
         assert!(lean.contains("podman: not built\n"), "{lean}");
         assert!(lean.contains("gvisor: runsc not found"), "{lean}");
         assert!(lean.contains("NOT CHECKED"), "{lean}");
+        // the rootfs note only matters when an ext runtime will be probed without podman
+        assert!(!lean.contains("CTNODE_ROOTFS_DIR"), "{lean}");
+        let ext = [("gv".to_string(), "runtime runsc".to_string())];
+        let lean = runtime_table(false, None, None, None, &ext);
+        assert!(lean.contains("set CTNODE_ROOTFS_DIR"), "{lean}");
 
         let runsc = Some(PathBuf::from("/opt/runsc"));
         let exts = [("gv".to_string(), "runtime runsc".to_string())];
@@ -1095,6 +1104,7 @@ mod tests {
         assert!(t.contains("podman: ok (socket /s/p.sock)\n"), "{t}");
         assert!(t.contains("gvisor: runsc ok (/opt/runsc)"), "{t}");
         assert!(!t.contains("NOT CHECKED"), "{t}");
+        assert!(!t.contains("CTNODE_ROOTFS_DIR"), "{t}");
         assert!(t.contains("ext gv: runtime runsc\n"), "{t}");
 
         let t = runtime_table(true, None, runsc, None, &[]);
