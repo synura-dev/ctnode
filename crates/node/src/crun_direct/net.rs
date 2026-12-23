@@ -132,12 +132,8 @@ impl LoopbackPool {
 }
 
 /// Shell command executed inside the `pasta`-created user+network namespace to hold it open.
-const PASTA_HOLDER_CMD: [&str; 4] = [
-    "--",
-    "/bin/sh",
-    "-c",
-    "trap 'exit 0' TERM INT; while :; do sleep 60; done",
-];
+/// Uses `exec sleep infinity` so there is no grandchild process left behind on `SIGKILL`.
+const PASTA_HOLDER_CMD: [&str; 4] = ["--", "/bin/sh", "-c", "exec sleep infinity"];
 
 /// Build CLI arguments for `pasta` in `Direct` mode (`--config-net`) attaching to an existing PID.
 pub fn build_pasta_args_direct(pid_file: &Path, container_pid: u32) -> Vec<String> {
@@ -145,6 +141,15 @@ pub fn build_pasta_args_direct(pid_file: &Path, container_pid: u32) -> Vec<Strin
         "--foreground".into(),
         "--quiet".into(),
         "--config-net".into(),
+        "--no-map-gw".into(),
+        "-T".into(),
+        "none".into(),
+        "-t".into(),
+        "none".into(),
+        "-u".into(),
+        "none".into(),
+        "-U".into(),
+        "none".into(),
         "--pid".into(),
         pid_file.to_string_lossy().into_owned(),
         container_pid.to_string(),
@@ -157,6 +162,15 @@ pub fn build_pasta_args_direct_holder(pid_file: &Path) -> Vec<String> {
         "--foreground".into(),
         "--quiet".into(),
         "--config-net".into(),
+        "--no-map-gw".into(),
+        "-T".into(),
+        "none".into(),
+        "-t".into(),
+        "none".into(),
+        "-u".into(),
+        "none".into(),
+        "-U".into(),
+        "none".into(),
         "--pid".into(),
         pid_file.to_string_lossy().into_owned(),
     ];
@@ -298,11 +312,20 @@ impl LoopbackForwarder {
                     let mut outbound = tokio::select! {
                         biased;
                         _ = conn_cancel.cancelled() => return,
-                        res = socket.connect(upstream) => match res {
-                            Ok(s) => s,
-                            Err(e) => {
+                        res = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            socket.connect(upstream),
+                        ) => match res {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(e)) => {
                                 tracing::debug!(
                                     "crun-direct: forwarder connect {upstream} from {sandbox_ip}: {e}"
+                                );
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::debug!(
+                                    "crun-direct: forwarder connect timeout {upstream} from {sandbox_ip}"
                                 );
                                 return;
                             }
@@ -311,7 +334,16 @@ impl LoopbackForwarder {
                     tokio::select! {
                         biased;
                         _ = conn_cancel.cancelled() => {}
-                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        res = tokio::time::timeout(
+                            Duration::from_secs(300),
+                            tokio::io::copy_bidirectional(&mut inbound, &mut outbound),
+                        ) => {
+                            if res.is_err() {
+                                tracing::debug!(
+                                    "crun-direct: forwarder relay timeout {upstream} from {sandbox_ip}"
+                                );
+                            }
+                        }
                     }
                 });
             }
@@ -367,6 +399,7 @@ impl Drop for LoopbackForwarder {
 pub struct PastaHandle {
     child: Child,
     pid_file: PathBuf,
+    pasta_pid: Option<u32>,
     holder_pid: Option<u32>,
 }
 
@@ -374,6 +407,28 @@ fn read_first_child_pid(parent_pid: u32) -> Option<u32> {
     let path = format!("/proc/{parent_pid}/task/{parent_pid}/children");
     let raw = std::fs::read_to_string(path).ok()?;
     raw.split_whitespace().next()?.parse::<u32>().ok()
+}
+
+fn read_ppid(pid: u32) -> Option<u32> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn kill_holder_if_owned(hpid: u32, expected_ppid: Option<u32>) {
+    let Some(ppid) = expected_ppid else {
+        return;
+    };
+    if read_ppid(hpid) != Some(ppid) {
+        return;
+    }
+    unsafe {
+        libc::kill(hpid as libc::pid_t, libc::SIGKILL);
+    }
 }
 
 impl PastaHandle {
@@ -402,6 +457,7 @@ impl PastaHandle {
                     return Ok(Self {
                         child,
                         pid_file,
+                        pasta_pid: None,
                         holder_pid: None,
                     });
                 }
@@ -461,6 +517,7 @@ impl PastaHandle {
                             return Ok(Self {
                                 child,
                                 pid_file,
+                                pasta_pid: Some(pasta_pid),
                                 holder_pid: Some(hpid),
                             });
                         }
@@ -506,9 +563,7 @@ impl PastaHandle {
     /// Terminate `pasta` (and its holder process, if any) and remove its pid file.
     pub async fn shutdown(&mut self) {
         if let Some(hpid) = self.holder_pid.take() {
-            unsafe {
-                libc::kill(hpid as libc::pid_t, libc::SIGKILL);
-            }
+            kill_holder_if_owned(hpid, self.pasta_pid);
         }
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
@@ -519,9 +574,7 @@ impl PastaHandle {
 impl Drop for PastaHandle {
     fn drop(&mut self) {
         if let Some(hpid) = self.holder_pid.take() {
-            unsafe {
-                libc::kill(hpid as libc::pid_t, libc::SIGKILL);
-            }
+            kill_holder_if_owned(hpid, self.pasta_pid);
         }
         let _ = self.child.start_kill();
         let _ = std::fs::remove_file(&self.pid_file);
@@ -701,6 +754,15 @@ mod tests {
                 "--foreground",
                 "--quiet",
                 "--config-net",
+                "--no-map-gw",
+                "-T",
+                "none",
+                "-t",
+                "none",
+                "-u",
+                "none",
+                "-U",
+                "none",
                 "--pid",
                 "/tmp/bundle/pasta.pid",
                 "4242",
@@ -741,15 +803,29 @@ mod tests {
     #[test]
     fn build_pasta_args_holder_formats() {
         let direct = build_pasta_args_direct_holder(Path::new("/tmp/bundle/pasta.pid"));
-        assert!(direct.starts_with(&[
-            "--foreground".to_string(),
-            "--quiet".to_string(),
-            "--config-net".to_string(),
-            "--pid".to_string(),
-            "/tmp/bundle/pasta.pid".to_string(),
-            "--".to_string(),
-            "/bin/sh".to_string(),
-        ]));
+        assert_eq!(
+            direct,
+            vec![
+                "--foreground",
+                "--quiet",
+                "--config-net",
+                "--no-map-gw",
+                "-T",
+                "none",
+                "-t",
+                "none",
+                "-u",
+                "none",
+                "-U",
+                "none",
+                "--pid",
+                "/tmp/bundle/pasta.pid",
+                "--",
+                "/bin/sh",
+                "-c",
+                "exec sleep infinity",
+            ]
+        );
 
         let splice = build_pasta_args_splice_holder(
             Path::new("/tmp/bundle/pasta.pid"),
@@ -759,6 +835,7 @@ mod tests {
         assert!(splice.contains(&"3128:41001".to_string()));
         assert!(splice.contains(&"--".to_string()));
         assert!(splice.contains(&"/bin/sh".to_string()));
+        assert!(splice.contains(&"exec sleep infinity".to_string()));
     }
 
     #[tokio::test]

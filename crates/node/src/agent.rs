@@ -808,21 +808,49 @@ pub fn write_aptroot_cfg(recipe: &NodeRecipe) {
     }
 }
 
-/// Starts the package cache if enabled. None when disabled, or on a setup/bind error (the cache is optional).
+/// Starts the package cache if enabled, binding `0.0.0.0:<port>`. None when disabled, or on a setup/bind error (the cache is optional).
 pub async fn start_pkgcache(
     recipe: &NodeRecipe,
     table: Arc<SandboxTable>,
     host_public: Arc<RwLock<Vec<std::net::IpAddr>>>,
 ) -> Option<PkgCacheHandle> {
-    start_pkgcache_with(recipe, table, host_public, Arc::new(SystemResolver)).await
+    start_pkgcache_on(recipe, table, host_public, [0, 0, 0, 0]).await
+}
+
+/// Starts the package cache if enabled, binding `bind_ip:<port>`.
+pub async fn start_pkgcache_on(
+    recipe: &NodeRecipe,
+    table: Arc<SandboxTable>,
+    host_public: Arc<RwLock<Vec<std::net::IpAddr>>>,
+    bind_ip: [u8; 4],
+) -> Option<PkgCacheHandle> {
+    start_pkgcache_with_bind(
+        recipe,
+        table,
+        host_public,
+        Arc::new(SystemResolver),
+        bind_ip,
+    )
+    .await
 }
 
 /// `start_pkgcache` with an injectable upstream resolver (tests must not touch real DNS/network).
+#[cfg(test)]
 async fn start_pkgcache_with(
     recipe: &NodeRecipe,
     table: Arc<SandboxTable>,
     host_public: Arc<RwLock<Vec<std::net::IpAddr>>>,
     resolver: Arc<dyn crate::egress::proxy::Resolver>,
+) -> Option<PkgCacheHandle> {
+    start_pkgcache_with_bind(recipe, table, host_public, resolver, [0, 0, 0, 0]).await
+}
+
+async fn start_pkgcache_with_bind(
+    recipe: &NodeRecipe,
+    table: Arc<SandboxTable>,
+    host_public: Arc<RwLock<Vec<std::net::IpAddr>>>,
+    resolver: Arc<dyn crate::egress::proxy::Resolver>,
+    bind_ip: [u8; 4],
 ) -> Option<PkgCacheHandle> {
     let pk = recipe.pkg_cache.clone();
     write_aptroot_cfg(recipe);
@@ -850,7 +878,7 @@ async fn start_pkgcache_with(
         let mut up = UpstreamCfg::new(resolver, Arc::new(TcpConnector));
         up.host_public = host_public;
         let metrics = Arc::new(Metrics::default());
-        let scfg = ServerCfg::new(std::net::SocketAddr::from(([0, 0, 0, 0], pk.port)), pk);
+        let scfg = ServerCfg::new(std::net::SocketAddr::from((bind_ip, pk.port)), pk);
         let enabled = scfg.enabled.clone();
         let (addr, serve) = serve_bound(scfg, store.clone(), table, Arc::new(up), metrics.clone())
             .await

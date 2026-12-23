@@ -740,10 +740,11 @@ impl Boot for RealBoot {
             )));
             pc.host_public = self.host_public.clone();
             proxy::serve(pc, self.egress.table.clone());
-            let pk = start_pkgcache(
+            let pk = start_pkgcache_on(
                 &self.recipe,
                 self.egress.table.clone(),
                 self.host_public.clone(),
+                [127, 0, 0, 1],
             )
             .await
             .map(Arc::new);

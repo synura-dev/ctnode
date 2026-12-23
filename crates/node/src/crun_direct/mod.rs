@@ -733,7 +733,7 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 }
 
 struct ActiveSandboxGuards {
-    rootfs: storage::RootfsMount,
+    rootfs: Option<storage::RootfsMount>,
     vol_lock: Option<volumes::VolumeLockGuard>,
     net_guard: Option<net::NetGuard>,
 }
@@ -1704,7 +1704,7 @@ impl Runtime for CrunDirectDriver {
         self.active_guards.lock().unwrap().insert(
             id.clone(),
             ActiveSandboxGuards {
-                rootfs: rootfs_mount,
+                rootfs: Some(rootfs_mount),
                 vol_lock,
                 net_guard,
             },
@@ -1886,6 +1886,40 @@ impl Runtime for CrunDirectDriver {
                     let _ = std::fs::write(&cfg_path, bytes);
                 }
             }
+        } else {
+            let cfg_path = bundle.join("config.json");
+            if let Some(mut cfg_val) = std::fs::read(&cfg_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            {
+                if let Some(linux) = cfg_val.get_mut("linux").and_then(Value::as_object_mut) {
+                    if let Some(ns_arr) = linux.get_mut("namespaces").and_then(Value::as_array_mut)
+                    {
+                        for entry in ns_arr.iter_mut() {
+                            match entry.get("type").and_then(Value::as_str) {
+                                Some("network") => {
+                                    *entry = json!({ "type": "network" });
+                                }
+                                Some("user") if self.cfg.rootless => {
+                                    *entry = json!({ "type": "user" });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if self.cfg.rootless
+                        && (!linux.contains_key("uidMappings")
+                            || !linux.contains_key("gidMappings"))
+                    {
+                        let plan = uidmap::detect_id_map_plan();
+                        linux.insert("uidMappings".into(), plan.oci_uid_mappings_json());
+                        linux.insert("gidMappings".into(), plan.oci_gid_mappings_json());
+                    }
+                }
+                if let Ok(bytes) = serde_json::to_vec_pretty(&cfg_val) {
+                    let _ = std::fs::write(&cfg_path, bytes);
+                }
+            }
         }
 
         let create_status = self.run_crun_create(&bundle, id).await;
@@ -1919,8 +1953,18 @@ impl Runtime for CrunDirectDriver {
         }
 
         if let Some(ng) = net_guard {
-            if let Some(active) = self.active_guards.lock().unwrap().get_mut(id) {
+            let mut guards = self.active_guards.lock().unwrap();
+            if let Some(active) = guards.get_mut(id) {
                 active.net_guard = Some(ng);
+            } else {
+                guards.insert(
+                    id.to_string(),
+                    ActiveSandboxGuards {
+                        rootfs: None,
+                        vol_lock: None,
+                        net_guard: Some(ng),
+                    },
+                );
             }
         }
         Ok(())
@@ -1946,28 +1990,32 @@ impl Runtime for CrunDirectDriver {
             } else if let Some(ref table) = self.cfg.egress_table {
                 table.forget(id);
             }
-            match tokio::task::spawn_blocking(move || rootfs.unmount()).await {
-                Ok(Ok(())) => {
-                    drop(vol_lock);
+            if let Some(rootfs) = rootfs {
+                match tokio::task::spawn_blocking(move || rootfs.unmount()).await {
+                    Ok(Ok(())) => {
+                        drop(vol_lock);
+                    }
+                    Ok(Err((mount, e))) => {
+                        self.active_guards.lock().unwrap().insert(
+                            id.to_string(),
+                            ActiveSandboxGuards {
+                                rootfs: Some(mount),
+                                vol_lock,
+                                net_guard: None,
+                            },
+                        );
+                        return Err(RtError::Other(format!(
+                            "crun-direct: unmount rootfs for {id}: {e}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(RtError::Other(format!(
+                            "crun-direct: unmount rootfs task for {id}: {e}"
+                        )));
+                    }
                 }
-                Ok(Err((mount, e))) => {
-                    self.active_guards.lock().unwrap().insert(
-                        id.to_string(),
-                        ActiveSandboxGuards {
-                            rootfs: mount,
-                            vol_lock,
-                            net_guard: None,
-                        },
-                    );
-                    return Err(RtError::Other(format!(
-                        "crun-direct: unmount rootfs for {id}: {e}"
-                    )));
-                }
-                Err(e) => {
-                    return Err(RtError::Other(format!(
-                        "crun-direct: unmount rootfs task for {id}: {e}"
-                    )));
-                }
+            } else {
+                drop(vol_lock);
             }
         } else {
             if let Some(ref table) = self.cfg.egress_table {
