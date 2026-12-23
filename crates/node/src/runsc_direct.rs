@@ -274,6 +274,7 @@ pub fn build_oci_spec(spec: &SandboxSpec, rootfs: &Path, workdir: &Path) -> RtRe
 }
 
 /// `--platform=<p>` from an extension runtime's (whitelisted) args.
+#[cfg(any(test, not(feature = "runtime-podman")))]
 pub(crate) fn platform_arg(args: &[String]) -> Option<String> {
     args.iter()
         .find_map(|a| a.strip_prefix("--platform=").map(str::to_string))
