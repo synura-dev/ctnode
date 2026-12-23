@@ -105,7 +105,7 @@ impl NodeCore {
     }
 
     /// Builds a `DriverRegistry` for `owner`, attaching verified extension runtimes in parallel
-    /// without overriding the default `gvisor`/Podman driver.
+    /// without overriding the default `gvisor`/Podman driver (built only when `cfg.driver == Podman`).
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
     fn build_driver_registry(
@@ -116,9 +116,12 @@ impl NodeCore {
         pkgcache_ready: Arc<AtomicBool>,
         owner: crate::front::Owner,
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
-        let podman: Arc<dyn crate::driver::SandboxDriver> =
-            Arc::new(crate::driver::PodmanDriver::new(Arc::new(lp.scoped(owner))));
-        let mut reg = crate::driver::DriverRegistry::new(podman);
+        let mut reg = crate::driver::DriverRegistry::empty();
+        if cfg.driver == crate::driver::DriverKind::Podman {
+            reg = reg.with_default(Arc::new(crate::driver::PodmanDriver::new(Arc::new(
+                lp.scoped(owner),
+            ))));
+        }
         if cfg.driver == crate::driver::DriverKind::RunscDirect {
             let rootfs_dir = std::env::var_os("CTNODE_ROOTFS_DIR")
                 .map(std::path::PathBuf::from)
@@ -206,7 +209,7 @@ impl NodeCore {
                 reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
             }
         }
-        // Register verified extension runtimes alongside the default driver (never overriding default).
+        // Register verified extension runtimes alongside the built-in drivers (never overriding them).
         for rt in runtimes.runtimes() {
             if crate::driver::RESERVED_RUNTIME_NAMES.contains(&rt.name.as_str()) {
                 tracing::warn!(
@@ -1263,6 +1266,32 @@ mod tests {
     }
 
     #[test]
+    fn crun_direct_registry_does_not_build_podman_driver() {
+        use crate::driver::DriverKind;
+        use std::os::unix::fs::PermissionsExt;
+        let (d, mut c) = core(Arc::new(Count::default()));
+        Arc::get_mut(&mut c).unwrap().cfg.driver = DriverKind::CrunDirect;
+        // fake crun only when the machine has none, so detection succeeds
+        let fake = d.path().join("crun");
+        let set = crate::crun_direct::detect_crun_bin().is_none();
+        if set {
+            std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::set_var("CTNODE_CRUN_BIN", &fake);
+        }
+        let reg = c.driver_registry(crate::front::Owner::Server);
+        if set {
+            std::env::remove_var("CTNODE_CRUN_BIN");
+        }
+        let reg = reg.unwrap();
+        assert!(reg.for_kind(DriverKind::CrunDirect).is_ok());
+        for r in [reg.for_kind(DriverKind::Podman), reg.for_name("podman")] {
+            let e = r.err().expect("podman must not be built under crun");
+            assert!(e.to_string().contains("unsupported driver: podman"), "{e}");
+        }
+    }
+
+    #[test]
     fn node_core_driver_podman_default() {
         let (_d, c) = core(Arc::new(Count::default()));
         assert_eq!(c.active_driver().kind(), crate::driver::DriverKind::Podman);
@@ -1737,7 +1766,7 @@ HELPER_ON = "1"
         std::fs::write(&fake_kvm, b"").unwrap();
         let reg = core.driver_registry(crate::front::Owner::Server).unwrap();
         assert_eq!(reg.extension_names(), vec!["ct-kvm"]);
-        assert_eq!(reg.default_driver().name(), "podman");
+        assert_eq!(reg.default_driver().unwrap().name(), "podman");
         assert!(core
             .runtime_for_with_kvm_device(crate::front::Owner::Server, Some("ct-kvm"), &fake_kvm,)
             .is_ok());

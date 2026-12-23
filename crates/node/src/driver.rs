@@ -243,20 +243,31 @@ impl SandboxDriver for PodmanDriver {
 }
 
 pub struct DriverRegistry {
-    default: Arc<dyn SandboxDriver>,
+    default: Option<Arc<dyn SandboxDriver>>,
     fast_lane: Option<Arc<dyn SandboxDriver>>,
     crun_direct: Option<Arc<dyn SandboxDriver>>,
     extensions: BTreeMap<String, (Arc<dyn SandboxDriver>, RuntimeKind)>,
 }
 
 impl DriverRegistry {
-    pub fn new(default: Arc<dyn SandboxDriver>) -> Self {
+    /// A registry with no driver at all: `podman`/`gvisor` names fail closed until a default is set.
+    pub fn empty() -> Self {
         Self {
-            default,
+            default: None,
             fast_lane: None,
             crun_direct: None,
             extensions: BTreeMap::new(),
         }
+    }
+
+    /// `empty()` plus the Podman driver as default.
+    pub fn new(default: Arc<dyn SandboxDriver>) -> Self {
+        Self::empty().with_default(default)
+    }
+
+    pub fn with_default(mut self, driver: Arc<dyn SandboxDriver>) -> Self {
+        self.default = Some(driver);
+        self
     }
 
     pub fn with_fast_lane(mut self, driver: Arc<dyn SandboxDriver>) -> Self {
@@ -300,7 +311,8 @@ impl DriverRegistry {
         Ok(())
     }
 
-    pub fn default_driver(&self) -> Arc<dyn SandboxDriver> {
+    /// The Podman driver, when one was built (only with `--driver podman`).
+    pub fn default_driver(&self) -> Option<Arc<dyn SandboxDriver>> {
         self.default.clone()
     }
 
@@ -320,7 +332,7 @@ impl DriverRegistry {
     pub fn runtime_kind_of(&self, name: &str) -> Option<RuntimeKind> {
         let name = name.trim();
         match name {
-            "podman" | "gvisor" | "ct-runsc" => Some(self.default.runtime_kind()),
+            "podman" | "gvisor" | "ct-runsc" => self.default.as_ref().map(|d| d.runtime_kind()),
             "runsc-direct" => self.fast_lane.as_ref().map(|d| d.runtime_kind()),
             "crun" | "crun-direct" => self.crun_direct.as_ref().map(|d| d.runtime_kind()),
             other => self.extensions.get(other).map(|(_, kind)| *kind),
@@ -331,7 +343,10 @@ impl DriverRegistry {
     /// never silently falling back to `Podman`.
     pub fn for_kind(&self, kind: DriverKind) -> RtResult<Arc<dyn SandboxDriver>> {
         match kind {
-            DriverKind::Podman => Ok(self.default.clone()),
+            DriverKind::Podman => self
+                .default
+                .clone()
+                .ok_or_else(|| RtError::Rejected("unsupported driver: podman".into())),
             DriverKind::RunscDirect => self
                 .fast_lane
                 .clone()
@@ -354,13 +369,12 @@ impl DriverRegistry {
             return Err(RtError::Rejected("runtime name is empty".into()));
         }
         match name {
-            "podman" => Ok(self.default.clone()),
-            "gvisor" | "ct-runsc" => {
-                if !self.default.isolated_ready() {
-                    return Err(RtError::Rejected("runtime unavailable: gvisor".into()));
-                }
-                Ok(self.default.clone())
-            }
+            "podman" => self.for_kind(DriverKind::Podman),
+            "gvisor" | "ct-runsc" => self
+                .default
+                .clone()
+                .filter(|d| d.isolated_ready())
+                .ok_or_else(|| RtError::Rejected("runtime unavailable: gvisor".into())),
             "runsc-direct" => self.for_kind(DriverKind::RunscDirect),
             "crun" | "crun-direct" => self.for_kind(DriverKind::CrunDirect),
             other => self
@@ -509,13 +523,34 @@ mod tests {
         assert_eq!(d.kind(), DriverKind::Podman);
         assert_eq!(d.name(), "podman");
         assert!(!d.supports_fast_lane());
-        assert_eq!(reg.default_driver().kind(), DriverKind::Podman);
+        assert_eq!(reg.default_driver().unwrap().kind(), DriverKind::Podman);
 
         let err = reg
             .for_kind(DriverKind::RunscDirect)
             .err()
             .expect("runsc-direct must fail closed");
         assert!(matches!(err, RtError::Rejected(ref m) if m.contains("unsupported")));
+    }
+
+    #[test]
+    fn registry_without_podman_fails_closed_for_podman_names() {
+        let stub = || -> Arc<dyn SandboxDriver> {
+            Arc::new(StubDriver {
+                kind: DriverKind::CrunDirect,
+                name: "crun",
+                fast: false,
+            })
+        };
+        let reg = DriverRegistry::empty().with_crun_direct(stub());
+        assert!(reg.for_kind(DriverKind::CrunDirect).is_ok());
+        let err = reg.for_kind(DriverKind::Podman).err().expect("no podman");
+        assert!(err.to_string().contains("unsupported driver: podman"), "{err}");
+        for name in ["podman", "gvisor", "ct-runsc"] {
+            assert!(reg.for_name(name).is_err(), "{name}");
+            assert_eq!(reg.runtime_kind_of(name), None, "{name}");
+        }
+        assert!(reg.default_driver().is_none());
+        assert!(DriverRegistry::new(stub()).for_kind(DriverKind::Podman).is_ok());
     }
 
     #[test]
@@ -557,7 +592,7 @@ mod tests {
             .expect("register kvm extension");
 
         assert_eq!(reg.extension_names(), vec!["kvm"]);
-        assert_eq!(reg.default_driver().name(), "podman");
+        assert_eq!(reg.default_driver().unwrap().name(), "podman");
         assert_eq!(reg.for_name("gvisor").unwrap().name(), "podman");
         assert_eq!(reg.for_name(" gvisor ").unwrap().name(), "podman");
         assert_eq!(reg.for_name("ct-runsc").unwrap().name(), "podman");
