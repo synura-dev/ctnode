@@ -13,18 +13,20 @@ use crate::layout::HomeLayout;
 use crate::wire::SandboxTable;
 use ctcommon::limits::{EgressPolicy, SandboxSpec};
 use ctcommon::runtime::{
-    ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState,
+    ExecOut, ExecReq, NodeCapacity, ResourceUpdate, RtError, RtResult, Runtime, SandboxInfo,
+    SandboxState,
 };
 use ctcommon::storage::FEATURE_DATA;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 30;
@@ -52,6 +54,7 @@ pub struct CrunDirectCfg {
     pub pkgcache_cfg_dir: Option<PathBuf>,
     pub pkgcache_ready: Arc<AtomicBool>,
     pub egress_override: Option<net::CrunEgressMode>,
+    pub secrets_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for CrunDirectCfg {
@@ -73,6 +76,7 @@ impl std::fmt::Debug for CrunDirectCfg {
             .field("pkgcache_cfg_dir", &self.pkgcache_cfg_dir)
             .field("pkgcache_ready", &self.pkgcache_ready.load(Ordering::Relaxed))
             .field("egress_override", &self.egress_override)
+            .field("secrets_dir", &self.secrets_dir)
             .finish()
     }
 }
@@ -130,6 +134,7 @@ impl CrunDirectCfg {
             pkgcache_cfg_dir: None,
             pkgcache_ready: Arc::new(AtomicBool::new(false)),
             egress_override: None,
+            secrets_dir: None,
         }
     }
 }
@@ -392,6 +397,7 @@ fn sanitize_hostname(key: &str) -> String {
 }
 
 /// Pure helper: builds a hardened OCI runtime spec v1.0.2 `config.json` for `crun`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_oci_spec(
     spec: &SandboxSpec,
     rootfs: &Path,
@@ -400,6 +406,7 @@ pub fn build_oci_spec(
     data_mount: Option<&volumes::VolumeHandle>,
     id_map: Option<&uidmap::IdMapPlan>,
     net_spec: Option<&CrunDirectNetSpec>,
+    staged_secrets: &[(String, PathBuf)],
 ) -> RtResult<Value> {
     validate_name(&spec.key)?;
     if spec.memory_bytes == 0 {
@@ -552,6 +559,14 @@ pub fn build_oci_spec(
     ];
     if let Some(vol) = data_mount {
         mounts.push(vol.oci_data_mount_json());
+    }
+    for (name, host_path) in staged_secrets {
+        mounts.push(json!({
+            "destination": format!("{}/{name}", crate::secrets::SANDBOX_SECRETS_MOUNT),
+            "type": "bind",
+            "source": host_path.to_string_lossy(),
+            "options": ["rbind", "ro", "nosuid", "nodev", "noexec"]
+        }));
     }
 
     let mut env = vec![
@@ -732,25 +747,103 @@ async fn rollback_create(
     .await
     .unwrap_or(false);
     drop(vol_lock);
+    crate::secrets::clean_sandbox_dir(&bundle);
     if unmount_ok {
         let _ =
             tokio::task::spawn_blocking(move || uidmap::remove_dir_all_rootless(&bundle)).await;
     }
 }
 
+fn hex_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn resolve_archive_dest(work_dir: &Path, dir: &str) -> RtResult<PathBuf> {
+    let trimmed = dir
+        .strip_prefix("/work/")
+        .or_else(|| dir.strip_prefix("/work"))
+        .unwrap_or(dir)
+        .trim_start_matches('/');
+    let mut clean = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(c) => clean.push(c),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(RtError::Rejected(format!(
+                    "crun-direct: path traversal in archive_put dest: {dir:?}"
+                )));
+            }
+        }
+    }
+    Ok(if clean.as_os_str().is_empty() {
+        work_dir.to_path_buf()
+    } else {
+        work_dir.join(clean)
+    })
+}
+
+async fn write_url_bytes(url: &str, data: &[u8]) -> RtResult<()> {
+    if let Some(path) = url.strip_prefix("file://") {
+        let p = PathBuf::from(path);
+        let bytes = data.to_vec();
+        tokio::task::spawn_blocking(move || std::fs::write(&p, &bytes))
+            .await
+            .map_err(|e| RtError::Other(format!("crun-direct: write snapshot task: {e}")))?
+            .map_err(|e| RtError::Other(format!("crun-direct: write snapshot file: {e}")))?;
+        return Ok(());
+    }
+    Err(RtError::Rejected(format!(
+        "crun-direct: unsupported snapshot url scheme: {url}"
+    )))
+}
+
+async fn read_url_bytes(url: &str) -> RtResult<Vec<u8>> {
+    if let Some(path) = url.strip_prefix("file://") {
+        let p = PathBuf::from(path);
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p))
+            .await
+            .map_err(|e| RtError::Other(format!("crun-direct: read restore task: {e}")))?
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    RtError::NotFound
+                } else {
+                    RtError::Other(format!("crun-direct: read restore file: {e}"))
+                }
+            })?;
+        return Ok(bytes);
+    }
+    Err(RtError::Rejected(format!(
+        "crun-direct: unsupported restore url scheme: {url}"
+    )))
+}
+
 pub struct CrunDirectDriver {
     cfg: CrunDirectCfg,
     loopback_pool: Arc<net::LoopbackPool>,
     active_guards: Mutex<HashMap<String, ActiveSandboxGuards>>,
+    xfer: ops::XferStore,
 }
 
 impl CrunDirectDriver {
     pub fn new(cfg: CrunDirectCfg) -> Self {
+        let xfer_dir = cfg.state_root.join("xfer");
         Self {
             cfg,
             loopback_pool: Arc::new(net::LoopbackPool::new()),
             active_guards: Mutex::new(HashMap::new()),
+            xfer: ops::XferStore::new(xfer_dir),
         }
+    }
+
+    fn secrets_store_dir(&self) -> PathBuf {
+        self.cfg
+            .secrets_dir
+            .clone()
+            .unwrap_or_else(|| crate::secrets::store_dir(&crate::paths::Paths::current().data))
     }
 
     pub fn loopback_pool(&self) -> &Arc<net::LoopbackPool> {
@@ -789,6 +882,76 @@ impl CrunDirectDriver {
             Err(_) => Err(RtError::Other(format!(
                 "crun timed out after {}s",
                 timeout.as_secs()
+            ))),
+        }
+    }
+
+    async fn run_crun_with_stdin(
+        &self,
+        args: &[&str],
+        stdin_bytes: &[u8],
+        timeout: Duration,
+    ) -> RtResult<std::process::Output> {
+        let root = self.crun_root();
+        let _ = std::fs::create_dir_all(&root);
+        let mut cmd = Command::new(&self.cfg.crun_bin);
+        cmd.kill_on_drop(true)
+            .arg("--root")
+            .arg(&root)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| RtError::Unavailable(format!("spawn crun: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(stdin_bytes)
+                .await
+                .map_err(|e| RtError::Other(format!("crun stdin write: {e}")))?;
+            let _ = stdin.shutdown().await;
+        }
+        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(Ok(out)) => Ok(out),
+            Ok(Err(e)) => Err(RtError::Other(format!("crun wait: {e}"))),
+            Err(_) => Err(RtError::Other(format!(
+                "crun timed out after {}s",
+                timeout.as_secs()
+            ))),
+        }
+    }
+
+    async fn run_crun_create(&self, bundle: &Path, id: &str) -> RtResult<std::process::ExitStatus> {
+        let root = self.crun_root();
+        let _ = std::fs::create_dir_all(&root);
+        let log_path = bundle.join("console.log");
+        let log_out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| RtError::Other(format!("open console.log: {e}")))?;
+        let log_err = log_out
+            .try_clone()
+            .map_err(|e| RtError::Other(format!("clone console.log fd: {e}")))?;
+        let bundle_str = bundle.to_string_lossy().to_string();
+        let mut cmd = Command::new(&self.cfg.crun_bin);
+        cmd.kill_on_drop(true)
+            .arg("--root")
+            .arg(&root)
+            .args(["create", "--bundle", &bundle_str, id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err));
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| RtError::Unavailable(format!("spawn crun create: {e}")))?;
+        match tokio::time::timeout(self.cfg.cmd_timeout, child.wait()).await {
+            Ok(Ok(status)) => Ok(status),
+            Ok(Err(e)) => Err(RtError::Other(format!("crun create wait: {e}"))),
+            Err(_) => Err(RtError::Other(format!(
+                "crun create timed out after {}s",
+                self.cfg.cmd_timeout.as_secs()
             ))),
         }
     }
@@ -962,7 +1125,126 @@ impl Runtime for CrunDirectDriver {
     }
 
     fn supports(&self, feature: &str) -> bool {
-        feature == FEATURE_DATA && self.cfg.layout.is_some()
+        feature == "xfer1" || (feature == FEATURE_DATA && self.cfg.layout.is_some())
+    }
+
+    async fn pause(&self, id: &str) -> RtResult<()> {
+        self.freeze_sandbox(id).await
+    }
+
+    async fn unpause(&self, id: &str) -> RtResult<()> {
+        self.thaw_sandbox(id).await
+    }
+
+    async fn update(&self, id: &str, patch: ResourceUpdate) -> RtResult<()> {
+        validate_name(id)?;
+        if !self.bundle_dir(id).is_dir() {
+            return Err(RtError::NotFound);
+        }
+        patch.validate().map_err(RtError::Rejected)?;
+        if patch.is_empty() {
+            return Ok(());
+        }
+        let mut resources = serde_json::Map::new();
+        if let Some(mem) = patch.memory_bytes {
+            resources.insert("memory".into(), json!({ "limit": mem }));
+        }
+        let mut cpu = serde_json::Map::new();
+        if let Some(cpus) = patch.cpus {
+            let period: u64 = 100_000;
+            let quota = (cpus * period as f64).round().max(1.0) as i64;
+            cpu.insert("quota".into(), json!(quota));
+            cpu.insert("period".into(), json!(period));
+        }
+        if let Some(ref cs) = patch.cpuset_cpus {
+            cpu.insert("cpus".into(), json!(cs));
+        }
+        if let Some(w) = patch.cpu_weight {
+            cpu.insert("shares".into(), json!((w as u64).clamp(2, 262_144)));
+        }
+        if !cpu.is_empty() {
+            resources.insert("cpu".into(), Value::Object(cpu));
+        }
+        if let Some(io_w) = patch.io_weight {
+            resources.insert("blockIO".into(), json!({ "weight": io_w }));
+        }
+        let payload = serde_json::to_vec(&Value::Object(resources))
+            .map_err(|e| RtError::Other(format!("serialize crun update resources: {e}")))?;
+        let out = self
+            .run_crun_with_stdin(&["update", "--resources", "-", id], &payload, self.cfg.cmd_timeout)
+            .await?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(RtError::Other(format!("crun update failed: {msg}")));
+        }
+        Ok(())
+    }
+
+    async fn data_snapshot(
+        &self,
+        id: &str,
+        vol: &str,
+        url: &str,
+        max: u64,
+        pause: bool,
+    ) -> RtResult<(u64, String)> {
+        let Some(ref layout) = self.cfg.layout else {
+            return Err(RtError::Rejected("data_unsupported".into()));
+        };
+        let volumes_dir = layout.volumes_dir();
+        let vol_id = vol.to_string();
+        let data_dir = volumes::volume_data_dir(&volumes_dir, &vol_id)
+            .map_err(|e| RtError::Rejected(format!("crun-direct: data_snapshot: {e}")))?;
+
+        let paused = if pause && !id.is_empty() {
+            self.freeze_sandbox(id).await?;
+            true
+        } else {
+            false
+        };
+
+        let snap_res = tokio::task::spawn_blocking(move || {
+            let _lock = volumes::acquire_volume_lock(&volumes_dir, &vol_id)
+                .map_err(|e| RtError::Rejected(format!("crun-direct: lock volume {vol_id}: {e}")))?;
+            ops::data_snapshot_tar_zstd(&data_dir, max)
+        })
+        .await
+        .map_err(|e| RtError::Other(format!("crun-direct: data_snapshot task: {e}")))?;
+
+        if paused {
+            let _ = self.thaw_sandbox(id).await;
+        }
+
+        let bytes = snap_res?;
+        let sha256 = hex_sha256(&bytes);
+        write_url_bytes(url, &bytes).await?;
+        Ok((bytes.len() as u64, sha256))
+    }
+
+    async fn data_restore(
+        &self,
+        vol: &str,
+        url: &str,
+        unpacked_max: u64,
+    ) -> RtResult<(u64, String)> {
+        let Some(ref layout) = self.cfg.layout else {
+            return Err(RtError::Rejected("data_unsupported".into()));
+        };
+        let archive_bytes = read_url_bytes(url).await?;
+        let sha256 = hex_sha256(&archive_bytes);
+        let volumes_dir = layout.volumes_dir();
+        let vol_id = vol.to_string();
+        let node_id = self.cfg.node_id.clone();
+        let unpacked = tokio::task::spawn_blocking(move || {
+            let _lock = volumes::acquire_volume_lock(&volumes_dir, &vol_id)
+                .map_err(|e| RtError::Rejected(format!("crun-direct: lock volume {vol_id}: {e}")))?;
+            let handle = volumes::ensure_volume(&volumes_dir, &vol_id, &node_id, 0)
+                .map_err(|e| RtError::Rejected(format!("crun-direct: ensure volume {vol_id}: {e}")))?;
+            ops::data_restore_tar_zstd(&handle.data_dir, &archive_bytes, unpacked_max)
+        })
+        .await
+        .map_err(|e| RtError::Other(format!("crun-direct: data_restore task: {e}")))??;
+        Ok((unpacked, sha256))
     }
 
     async fn data_purge(&self, vol: &str) -> RtResult<()> {
@@ -1170,6 +1452,31 @@ impl Runtime for CrunDirectDriver {
         };
 
         let id_map = self.cfg.rootless.then(uidmap::detect_id_map_plan);
+        let staged_secrets = if !spec.secrets.is_empty() {
+            let store_dir = self.secrets_store_dir();
+            match crate::secrets::stage_for_sandbox(&store_dir, &bundle, &spec.secrets) {
+                Ok(staged) => {
+                    if self.cfg.rootless {
+                        let euid = unsafe { libc::geteuid() };
+                        let egid = unsafe { libc::getegid() };
+                        if let Err(e) = crate::secrets::shift_sandbox_dir(&bundle, euid, egid) {
+                            rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                            return Err(RtError::Other(format!(
+                                "crun-direct: shift secrets dir: {e}"
+                            )));
+                        }
+                    }
+                    staged
+                }
+                Err(e) => {
+                    rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                    return Err(RtError::Rejected(format!("crun-direct: stage secrets: {e:?}")));
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         let oci = match build_oci_spec(
             spec,
             &rootfs,
@@ -1178,6 +1485,7 @@ impl Runtime for CrunDirectDriver {
             vol_handle.as_ref(),
             id_map.as_ref(),
             Some(&net_spec),
+            &staged_secrets,
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -1210,27 +1518,24 @@ impl Runtime for CrunDirectDriver {
             "pids": spec.pids,
             "egress": egress_str,
             "egress_allow": spec.egress_allow,
+            "secrets": spec.secrets,
         });
         let _ = std::fs::write(
             bundle.join("meta.json"),
             serde_json::to_vec(&meta).unwrap_or_default(),
         );
 
-        let bundle_str = bundle.to_string_lossy().to_string();
-        let out = self
-            .run_crun(
-                &["create", "--bundle", &bundle_str, &id],
-                self.cfg.cmd_timeout,
-            )
-            .await;
-        match out {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
+        let create_status = self.run_crun_create(&bundle, &id).await;
+        match create_status {
+            Ok(st) if st.success() => {}
+            Ok(_) => {
                 let _ = self
                     .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                     .await;
+                let msg = ops::tail_log_bytes(&bundle.join("console.log"), Some(20))
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                    .unwrap_or_default();
                 rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
-                let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
                 return Err(RtError::Other(format!("crun create failed: {msg}")));
             }
             Err(e) => {
@@ -1405,20 +1710,32 @@ impl Runtime for CrunDirectDriver {
             )
         });
 
-        let bundle_str = bundle.to_string_lossy().to_string();
-        let out = self
-            .run_crun(
-                &["create", "--bundle", &bundle_str, id],
-                self.cfg.cmd_timeout,
-            )
-            .await;
-        match out {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
+        let secret_names: Vec<String> = meta
+            .get("secrets")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !secret_names.is_empty() {
+            let store_dir = self.secrets_store_dir();
+            crate::secrets::ensure_staged_for_sandbox(&store_dir, &bundle, &secret_names)
+                .map_err(|e| RtError::Rejected(format!("crun-direct: ensure secrets: {e:?}")))?;
+        }
+
+        let create_status = self.run_crun_create(&bundle, id).await;
+        match create_status {
+            Ok(st) if st.success() => {}
+            Ok(_) => {
                 if let Some(mut ng) = net_guard {
                     ng.shutdown().await;
                 }
-                let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let msg = ops::tail_log_bytes(&bundle.join("console.log"), Some(20))
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                    .unwrap_or_default();
                 return Err(RtError::Other(format!("crun recreate failed: {msg}")));
             }
             Err(e) => {
@@ -1548,6 +1865,7 @@ impl Runtime for CrunDirectDriver {
                 })?;
         }
         if bundle.exists() {
+            crate::secrets::clean_sandbox_dir(&bundle);
             if purge_work {
                 let bundle_rm = bundle.clone();
                 tokio::task::spawn_blocking(move || uidmap::remove_dir_all_rootless(&bundle_rm))
@@ -1640,13 +1958,23 @@ impl Runtime for CrunDirectDriver {
         })
     }
 
-    async fn logs(&self, id: &str, _tail: u32) -> RtResult<Vec<u8>> {
+    async fn logs(&self, id: &str, tail: u32) -> RtResult<Vec<u8>> {
         validate_name(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
         }
-        Ok(std::fs::read(bundle.join("console.log")).unwrap_or_default())
+        let log_path = bundle.join("console.log");
+        let tail_opt = if tail == 0 {
+            None
+        } else {
+            Some(tail as usize)
+        };
+        match ops::tail_log_bytes(&log_path, tail_opt) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(RtError::Other(format!("crun-direct: read console.log: {e}"))),
+        }
     }
 
     async fn stats(&self, id: &str) -> RtResult<Value> {
@@ -1654,11 +1982,36 @@ impl Runtime for CrunDirectDriver {
         if !self.bundle_dir(id).is_dir() {
             return Err(RtError::NotFound);
         }
-        Ok(json!({ "driver": "crun", "id": id }))
+        let pid = match self.state_json(id).await {
+            Ok(Some(st)) => st.get("pid").and_then(Value::as_u64).map(|p| p as u32),
+            _ => None,
+        };
+        if let Some(p) = pid.filter(|&p| p > 0) {
+            Ok(ops::read_cgroup_stats(p, id))
+        } else {
+            Ok(json!({
+                "driver": "crun",
+                "id": id,
+                "state": "stopped",
+                "available": false
+            }))
+        }
     }
 
-    async fn disk_used(&self, _id: &str) -> RtResult<Option<u64>> {
-        Ok(None)
+    async fn disk_used(&self, id: &str) -> RtResult<Option<u64>> {
+        validate_name(id)?;
+        let bundle = self.bundle_dir(id);
+        if !bundle.is_dir() {
+            return Err(RtError::NotFound);
+        }
+        let work = bundle.join("work");
+        let upper = bundle.join("upper");
+        let used = tokio::task::spawn_blocking(move || {
+            ops::dir_disk_used(&[work.as_path(), upper.as_path()])
+        })
+        .await
+        .map_err(|e| RtError::Other(format!("crun-direct: disk_used task: {e}")))?;
+        Ok(Some(used))
     }
 
     async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut> {
@@ -1726,14 +2079,67 @@ impl Runtime for CrunDirectDriver {
         }
     }
 
-    async fn archive_put(&self, id: &str, dir: &str, _tar: Vec<u8>) -> RtResult<()> {
+    async fn archive_put(&self, id: &str, dir: &str, tar: Vec<u8>) -> RtResult<()> {
         validate_name(id)?;
-        if !self.bundle_dir(id).is_dir() {
+        let bundle = self.bundle_dir(id);
+        if !bundle.is_dir() {
             return Err(RtError::NotFound);
         }
-        Err(RtError::Rejected(format!(
-            "crun-direct: archive_put to {dir} not implemented"
-        )))
+        let dest = resolve_archive_dest(&bundle.join("work"), dir)?;
+        tokio::task::spawn_blocking(move || ops::archive_put_tar(&dest, &tar))
+            .await
+            .map_err(|e| RtError::Other(format!("crun-direct: archive_put task: {e}")))??;
+        Ok(())
+    }
+
+    async fn xfer_put_open(&self, xfer: &str, max: u64) -> RtResult<()> {
+        self.xfer.put_open(xfer, max)
+    }
+
+    async fn xfer_put_chunk(&self, xfer: &str, seq: u32, data: Vec<u8>) -> RtResult<()> {
+        self.xfer.put_chunk(xfer, seq, &data)
+    }
+
+    async fn xfer_put_commit(
+        &self,
+        id: &str,
+        xfer: &str,
+        path: &str,
+        archive: bool,
+        unpacked_max: u64,
+    ) -> RtResult<(u64, u64)> {
+        validate_name(id)?;
+        let bundle = self.bundle_dir(id);
+        if !bundle.is_dir() {
+            return Err(RtError::NotFound);
+        }
+        self.xfer
+            .put_commit(xfer, &bundle.join("work"), path, archive, unpacked_max)
+    }
+
+    async fn xfer_get_open(
+        &self,
+        id: &str,
+        xfer: &str,
+        path: &str,
+        archive: bool,
+        max: u64,
+    ) -> RtResult<u64> {
+        validate_name(id)?;
+        let bundle = self.bundle_dir(id);
+        if !bundle.is_dir() {
+            return Err(RtError::NotFound);
+        }
+        self.xfer
+            .get_open(xfer, &bundle.join("work"), path, archive, max)
+    }
+
+    async fn xfer_get_read(&self, xfer: &str, offset: u64, len: u32) -> RtResult<Vec<u8>> {
+        self.xfer.get_read(xfer, offset, len)
+    }
+
+    async fn xfer_close(&self, xfer: &str) -> RtResult<()> {
+        self.xfer.close(xfer)
     }
 
     async fn capacity(&self) -> RtResult<NodeCapacity> {
@@ -1805,6 +2211,7 @@ mod tests {
             Some(&vol),
             Some(&plan),
             None,
+            &[],
         )
         .expect("valid oci spec");
 
@@ -1873,15 +2280,15 @@ mod tests {
     fn build_oci_spec_rejects_invalid_limits_and_keys() {
         let mut bad_mem = sample_spec();
         bad_mem.memory_bytes = 0;
-        assert!(build_oci_spec(&bad_mem, Path::new("/r"), Path::new("/w"), true, None, None, None).is_err());
+        assert!(build_oci_spec(&bad_mem, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).is_err());
 
         let mut bad_pids = sample_spec();
         bad_pids.pids = 0;
-        assert!(build_oci_spec(&bad_pids, Path::new("/r"), Path::new("/w"), true, None, None, None).is_err());
+        assert!(build_oci_spec(&bad_pids, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).is_err());
 
         let mut bad_key = sample_spec();
         bad_key.key = "../escape".into();
-        assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true, None, None, None).is_err());
+        assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).is_err());
     }
 
     #[test]
@@ -1906,6 +2313,7 @@ mod tests {
             None,
             None,
             Some(&none_net),
+            &[],
         )
         .unwrap();
         let env_none: Vec<&str> = oci_none["process"]["env"]
@@ -1935,6 +2343,7 @@ mod tests {
             None,
             None,
             Some(&direct_net),
+            &[],
         )
         .unwrap();
         let env_direct: Vec<&str> = oci_direct["process"]["env"]
@@ -1975,6 +2384,7 @@ mod tests {
             None,
             None,
             Some(&proxy_net),
+            &[],
         )
         .unwrap();
         let env_proxy: Vec<&str> = oci_proxy["process"]["env"]
@@ -2178,5 +2588,140 @@ mod tests {
 
         driver.remove("sb-keep", true).await.unwrap();
         assert!(!bundle.exists(), "bundle must be removed when purge_work=true");
+    }
+
+    #[test]
+    fn build_oci_spec_mounts_staged_secrets_read_only() {
+        let spec = sample_spec();
+        let staged = vec![
+            (
+                "API_KEY".to_string(),
+                PathBuf::from("/tmp/bundle/secrets/API_KEY"),
+            ),
+            (
+                "DB_PASS".to_string(),
+                PathBuf::from("/tmp/bundle/secrets/DB_PASS"),
+            ),
+        ];
+        let oci = build_oci_spec(
+            &spec,
+            Path::new("/r"),
+            Path::new("/w"),
+            true,
+            None,
+            None,
+            None,
+            &staged,
+        )
+        .unwrap();
+        let mounts = oci["mounts"].as_array().unwrap();
+        for (name, src) in &staged {
+            let dest = format!("/run/secrets/{name}");
+            let m = mounts
+                .iter()
+                .find(|m| m["destination"] == dest)
+                .unwrap_or_else(|| panic!("missing secret mount {dest}"));
+            assert_eq!(m["type"], "bind");
+            assert_eq!(m["source"], src.to_string_lossy().as_ref());
+            let opts: Vec<&str> = m["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            for req in ["rbind", "ro", "nosuid", "nodev", "noexec"] {
+                assert!(opts.contains(&req), "secret mount missing {req}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_tail_and_disk_used_work_on_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("crun");
+        let bundle = state_root.join("bundles").join("sb-ops");
+        std::fs::create_dir_all(bundle.join("work")).unwrap();
+        std::fs::create_dir_all(bundle.join("upper")).unwrap();
+        std::fs::write(bundle.join("console.log"), b"l1\nl2\nl3\nl4\n").unwrap();
+        std::fs::write(bundle.join("work/a.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(bundle.join("upper/b.bin"), vec![2u8; 250]).unwrap();
+
+        let cfg = CrunDirectCfg::new(state_root, tmp.path().join("rootfs"));
+        let driver = CrunDirectDriver::new(cfg);
+
+        assert_eq!(driver.logs("sb-ops", 2).await.unwrap(), b"l3\nl4\n");
+        assert_eq!(driver.logs("sb-ops", 0).await.unwrap(), b"l1\nl2\nl3\nl4\n");
+        assert_eq!(driver.disk_used("sb-ops").await.unwrap(), Some(350));
+    }
+
+    #[tokio::test]
+    async fn xfer_put_and_get_roundtrip_on_driver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("crun");
+        let bundle = state_root.join("bundles").join("sb-xfer");
+        std::fs::create_dir_all(bundle.join("work")).unwrap();
+
+        let cfg = CrunDirectCfg::new(state_root, tmp.path().join("rootfs"));
+        let driver = CrunDirectDriver::new(cfg);
+        assert!(driver.supports("xfer1"));
+
+        driver.xfer_put_open("x1", 1024).await.unwrap();
+        driver.xfer_put_chunk("x1", 0, b"hello ".to_vec()).await.unwrap();
+        driver.xfer_put_chunk("x1", 1, b"crun!".to_vec()).await.unwrap();
+        let (written, unpacked) = driver
+            .xfer_put_commit("sb-xfer", "x1", "sub/msg.txt", false, 0)
+            .await
+            .unwrap();
+        assert_eq!(written, 11);
+        assert_eq!(unpacked, 11);
+
+        let sz = driver
+            .xfer_get_open("sb-xfer", "g1", "sub/msg.txt", false, 1024)
+            .await
+            .unwrap();
+        assert_eq!(sz, 11);
+        let data = driver.xfer_get_read("g1", 0, 64).await.unwrap();
+        assert_eq!(data, b"hello crun!");
+        driver.xfer_close("g1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn data_snapshot_and_restore_roundtrip_on_driver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = HomeLayout::new(
+            tmp.path().join("home"),
+            tmp.path().join("cache"),
+            tmp.path().join("run"),
+        );
+        layout.ensure_base_dirs().unwrap();
+        let mut cfg = CrunDirectCfg::new(tmp.path().join("crun"), tmp.path().join("rootfs"));
+        cfg.layout = Some(layout.clone());
+        let driver = CrunDirectDriver::new(cfg);
+
+        let vol_src = "0123456789abcdef0123456789abcdef";
+        let vol_dst = "fedcba9876543210fedcba9876543210";
+        let h_src = volumes::ensure_volume(&layout.volumes_dir(), vol_src, "local", 0).unwrap();
+        std::fs::write(h_src.data_dir.join("state.txt"), b"persisted-data").unwrap();
+
+        let snap_file = tmp.path().join("snap.tar.gz");
+        let snap_url = format!("file://{}", snap_file.display());
+        let (snap_bytes, snap_sha) = driver
+            .data_snapshot("", vol_src, &snap_url, 1024 * 1024, false)
+            .await
+            .unwrap();
+        assert!(snap_bytes > 0);
+        assert_eq!(snap_sha.len(), 64);
+
+        let (unpacked, restore_sha) = driver
+            .data_restore(vol_dst, &snap_url, 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(restore_sha, snap_sha);
+        assert_eq!(unpacked, 14);
+        let dst_data = volumes::volume_data_dir(&layout.volumes_dir(), vol_dst).unwrap();
+        assert_eq!(
+            std::fs::read(dst_data.join("state.txt")).unwrap(),
+            b"persisted-data"
+        );
     }
 }
