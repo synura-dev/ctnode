@@ -55,8 +55,18 @@ struct DiscoveredCliExt {
     path: PathBuf,
 }
 
+type RunnerSlot = Arc<tokio::sync::Mutex<Option<UnixSocketAppRunner>>>;
+
+async fn shutdown_slot(slot: &RunnerSlot) {
+    if let Some(mut runner) = slot.lock().await.take() {
+        runner.shutdown();
+    }
+}
+
 struct RunningExt {
-    runner: UnixSocketAppRunner,
+    /// Own lock so a probe never holds the map; `None` once shut down (dropped right there, never later by a probe).
+    runner: RunnerSlot,
+    pid: u32,
     started_at: Instant,
 }
 
@@ -279,7 +289,7 @@ impl ExtensionManager {
         let (status, pid, uptime_secs) = match runners.get(&ext.name) {
             Some(r) => (
                 "running".to_string(),
-                Some(r.runner.child_pid()),
+                Some(r.pid),
                 Some(r.started_at.elapsed().as_secs()),
             ),
             None => (
@@ -385,13 +395,14 @@ impl ExtensionManager {
         }
         let pid = runner.child_pid();
         let mut runners = self.runners.lock().await;
-        if let Some(mut old) = runners.remove(&ext.name) {
-            old.runner.shutdown();
+        if let Some(old) = runners.remove(&ext.name) {
+            shutdown_slot(&old.runner).await;
         }
         runners.insert(
             ext.name.clone(),
             RunningExt {
-                runner,
+                runner: Arc::new(tokio::sync::Mutex::new(Some(runner))),
+                pid,
                 started_at: Instant::now(),
             },
         );
@@ -402,9 +413,9 @@ impl ExtensionManager {
     async fn stop_runner(&self, id: &str) {
         self.mark_start_failed(id, false);
         let mut runners = self.runners.lock().await;
-        if let Some(mut old) = runners.remove(id) {
-            let pid = old.runner.child_pid();
-            old.runner.shutdown();
+        if let Some(old) = runners.remove(id) {
+            let pid = old.pid;
+            shutdown_slot(&old.runner).await;
             self.push_log(id, format!("stopped (pid={pid})"));
         }
     }
@@ -548,20 +559,33 @@ impl ExtensionManager {
             .iter()
             .map(|id| (id.clone(), Some("failed to start".to_string())))
             .collect();
-        // shortcut: the map stays locked during the probes (each bounded to 500 ms by `health`)
-        let runners = self.runners.lock().await;
-        for (id, r) in runners.iter() {
-            // the error is exit status or connect failure, never child output
-            let reason = r.runner.health().await.err().map(|e| e.to_string());
-            out.push((id.clone(), reason));
+        // snapshot, then probe unlocked (each probe is bounded to 500 ms by `health`)
+        let slots: Vec<(String, RunnerSlot)> = self
+            .runners
+            .lock()
+            .await
+            .iter()
+            .map(|(id, r)| (id.clone(), r.runner.clone()))
+            .collect();
+        for (id, slot) in slots {
+            let reason = match slot.lock().await.as_ref() {
+                // the error is exit status or connect failure, never child output
+                Some(runner) => runner.health().await.err().map(|e| e.to_string()),
+                None => continue,
+            };
+            // stopped or replaced while probing: the result is about a child nobody wants
+            let current = self.runners.lock().await;
+            if current.get(&id).is_some_and(|r| Arc::ptr_eq(&r.runner, &slot)) {
+                out.push((id, reason));
+            }
         }
         out
     }
 
     pub async fn shutdown_all(&self) {
         let mut runners = self.runners.lock().await;
-        for (_, mut r) in std::mem::take(&mut *runners) {
-            r.runner.shutdown();
+        for (_, r) in std::mem::take(&mut *runners) {
+            shutdown_slot(&r.runner).await;
         }
     }
 }

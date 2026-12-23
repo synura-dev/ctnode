@@ -2070,7 +2070,11 @@ mod tests {
         u.be.store
             .lock()
             .unwrap()
-            .push(("u1-x".into(), Owner::Server));
+            .extend([
+                ("u1-x".into(), Owner::Server),
+                // same key `local_key("y")` yields: only the owner filter can refuse it
+                ("l-y".into(), Owner::Server),
+            ]);
         let base = serde_json::json!({"task": "t", "status": "ok"});
         for (k, v) in [
             ("task", serde_json::json!("")),
@@ -2086,7 +2090,7 @@ mod tests {
             let (err, t) = call(&u, "task_report", args.clone()).await.unwrap();
             assert!(err && t.starts_with("invalid "), "{args}: {t}");
         }
-        for name in ["nope", "u1-x"] {
+        for name in ["nope", "u1-x", "y"] {
             let mut args = base.clone();
             args["sandbox"] = name.into();
             let (err, t) = call(&u, "task_report", args).await.unwrap();
