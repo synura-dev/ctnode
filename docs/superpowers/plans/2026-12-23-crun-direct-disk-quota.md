@@ -99,3 +99,9 @@ Giới hạn còn lại (ghi rõ trong doctor): vượt trần trong khoảng 1 
 - Giả định: hành động khi vượt = `stop` (giống Podman), không `freeze`.
 - Giả định: ngưỡng host = max(2 GiB, 5 % tổng fs của `CTNODE_HOME`), áp cho create của mọi owner.
 - Chưa có: helper root cho project quota ngoài Podman, migration meta cho bundle cũ (xử lý bằng mặc định 2 GiB), tag `disk-soft` (không thêm vì server chưa đọc).
+
+## Quyết định người dùng (2026-12-23)
+- Volume `quota_bytes == 0`: áp mặc định 2 GiB (fail closed), không còn "không giới hạn".
+- Dự trữ host khi create: max(2 GiB, 5%), áp mọi owner.
+- Vượt trần: stop (như podman).
+- Host: util-linux 2.41.3 (Ubuntu 26.04) nên `unshare --map-auto` có sẵn.
