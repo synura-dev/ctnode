@@ -5,6 +5,7 @@ pub mod crun_direct;
 pub mod disk_quota;
 pub mod driver;
 pub mod egress;
+pub(crate) mod events;
 pub mod export;
 pub mod ext_host;
 pub mod ext_mgr;

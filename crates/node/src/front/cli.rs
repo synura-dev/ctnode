@@ -54,6 +54,16 @@ pub(crate) trait Backend: Send + Sync {
     fn standalone(&self) -> Result<Option<Arc<Standalone>>, String> {
         Ok(None)
     }
+    /// Usage event sink of this node (default: discard).
+    #[allow(dead_code)] // shortcut: called from T2
+    fn events(&self) -> Arc<dyn crate::events::EventSink> {
+        Arc::new(crate::events::NoopSink)
+    }
+    /// Actor label recorded in usage events.
+    #[allow(dead_code)] // shortcut: called from T2
+    fn actor(&self) -> &'static str {
+        "cli"
+    }
 }
 
 /// Why `run_local` did not produce a runtime answer.
