@@ -3,8 +3,10 @@
 use ctcommon::proto::NodeEvent;
 use ctcommon::Runtime;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -80,16 +82,10 @@ fn on_path(bin: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
 }
 
-/// One `du -c` over `paths` (no shell; `--` ends the options), inside a user namespace when
-/// `userns` is an `unshare` binary. niced when `nice` / `ionice` exist.
-async fn du_run(paths: &[&PathBuf], userns: Option<&Path>) -> std::io::Result<Output> {
-    let mut argv: Vec<&OsStr> = vec![];
-    if let Some(u) = userns {
-        argv.push(u.as_os_str());
-        // map-root-user keeps our own uid mapped (as 0, with capabilities over the sub-uids);
-        // --map-auto alone leaves us as nobody, unable to read anything more.
-        argv.extend(["--user", "--map-root-user", "--map-auto", "--"].map(OsStr::new));
-    }
+/// One `du -c` over `paths` (no shell; `--` ends the options), behind the command `prefix` (empty =
+/// plain). niced when `nice` / `ionice` exist.
+async fn du_run(paths: &[&PathBuf], prefix: &[OsString]) -> std::io::Result<Output> {
+    let mut argv: Vec<&OsStr> = prefix.iter().map(OsString::as_os_str).collect();
     for wrap in [["nice", "-n19"], ["ionice", "-c3"]] {
         if on_path(wrap[0]) {
             argv.extend(wrap.map(OsStr::new));
@@ -115,12 +111,12 @@ fn denied(stderr: &[u8]) -> Option<String> {
 
 /// Allocated bytes of all `paths` together (a hardlink counts once, symlinks are not followed, other
 /// filesystems are not entered). Missing paths are skipped. On "Permission denied" it runs once more
-/// through `userns_retry` (`unshare`), to read what the sandbox's sub-uids own. Any remaining failure
+/// behind the `enter` command prefix (`nsenter` into the sandbox's user namespace). Any remaining failure
 /// is an Err: a partial total is never returned. `timeout` covers both runs.
 pub async fn du_bytes_multi(
     paths: &[PathBuf],
     timeout: Duration,
-    userns_retry: Option<&Path>,
+    enter: Option<&[OsString]>,
 ) -> Result<u64, String> {
     // only NotFound is skipped: a path we may not stat must reach du and fail there
     let paths: Vec<&PathBuf> = paths
@@ -133,10 +129,10 @@ pub async fn du_bytes_multi(
         return Ok(0);
     };
     let run = async {
-        let o = du_run(&paths, None).await?;
-        match userns_retry {
-            Some(u) if !o.status.success() && denied(&o.stderr).is_some() => {
-                du_run(&paths, Some(u)).await
+        let o = du_run(&paths, &[]).await?;
+        match enter {
+            Some(pre) if !o.status.success() && denied(&o.stderr).is_some() => {
+                du_run(&paths, pre).await
             }
             _ => Ok(o),
         }
@@ -162,6 +158,19 @@ pub enum MeterPaths {
     Dirs(Arc<dyn Fn(&str) -> Vec<PathBuf> + Send + Sync>),
 }
 
+/// How the bytes of one key can be measured right now.
+pub enum DuAccess {
+    /// Running: `du`, run once more behind this command prefix on "Permission denied".
+    Run(Vec<OsString>),
+    /// Not running, so it cannot grow: no `du`. The last measured value stands, else `ceiling`.
+    Stopped { ceiling: u64 },
+}
+
+/// Asks the runtime for the `DuAccess` of a key; Err counts as a failed measurement.
+pub type AccessFn = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<DuAccess, String>> + Send>> + Send + Sync,
+>;
+
 #[derive(Default)]
 struct MeterState {
     last: HashMap<String, (u64, Instant)>,
@@ -184,8 +193,8 @@ impl Drop for Inflight<'_> {
 /// measurement per key at a time. Owned by the node agent and shared with `LocalPodman` (no global state).
 pub struct WorkMeter {
     paths: MeterPaths,
-    /// `unshare` binary for the permission retry of `MeterPaths::Dirs`
-    userns_retry: Option<PathBuf>,
+    /// Only for `MeterPaths::Dirs`; unset = always a plain `du`.
+    access: Option<AccessFn>,
     ttl: Duration,
     timeout: Duration,
     st: Mutex<MeterState>,
@@ -211,15 +220,15 @@ impl WorkMeter {
     fn build(paths: MeterPaths, ttl: Duration, timeout: Duration) -> Self {
         Self {
             paths,
-            userns_retry: None,
+            access: None,
             ttl,
             timeout,
             st: Default::default(),
         }
     }
-    /// Retry unreadable `Dirs` through this `unshare` binary.
-    pub fn with_userns_retry(mut self, unshare: PathBuf) -> Self {
-        self.userns_retry = Some(unshare);
+    /// Ask `access` how to measure each key of `Dirs`.
+    pub fn with_access(mut self, access: AccessFn) -> Self {
+        self.access = Some(access);
         self
     }
     fn st(&self) -> std::sync::MutexGuard<'_, MeterState> {
@@ -263,7 +272,28 @@ impl WorkMeter {
                 du_bytes(&p, self.timeout).await
             }
             MeterPaths::Dirs(dirs) => {
-                du_bytes_multi(&dirs(key), self.timeout, self.userns_retry.as_deref()).await
+                let access = match &self.access {
+                    Some(f) => tokio::time::timeout(self.timeout, f(key.to_string()))
+                        .await
+                        .unwrap_or_else(|_| Err(format!("state of {key} timed out"))),
+                    None => Ok(DuAccess::Run(vec![])),
+                };
+                match access {
+                    Ok(DuAccess::Run(pre)) => {
+                        let enter = (!pre.is_empty()).then_some(pre.as_slice());
+                        du_bytes_multi(&dirs(key), self.timeout, enter).await
+                    }
+                    Ok(DuAccess::Stopped { ceiling }) => {
+                        let mut s = self.st();
+                        s.errs.remove(key);
+                        s.alerted.remove(key);
+                        // `ceiling` is a reservation, not a measurement: never cached.
+                        // shortcut: bytes written between the last pass and the stop stay uncounted;
+                        // a `du` helper for stopped sandboxes can come if that ever matters
+                        return Ok(s.last.get(key).map_or(ceiling, |l| l.0));
+                    }
+                    Err(e) => Err(e),
+                }
             }
         };
         let mut s = self.st();
@@ -735,9 +765,9 @@ mod tests {
         assert!((4 << 20..6 << 20).contains(&n), "{n}");
     }
 
-    /// Fake `unshare` that logs its args and runs `body`. Written by a child process so this
+    /// Fake `nsenter` that logs its args and runs `body`. Written by a child process so this
     /// process never holds it open for writing (ETXTBSY).
-    fn fake_unshare(bin: &std::path::Path, body: &str) {
+    fn fake_enter(bin: &std::path::Path, body: &str) {
         let ok = std::process::Command::new("sh")
             .args([
                 "-c",
@@ -757,7 +787,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn du_multi_unreadable_dir_is_an_error_unless_userns_retry_succeeds() {
+    async fn du_multi_unreadable_dir_is_an_error_unless_the_enter_retry_succeeds() {
         if unsafe { libc::geteuid() } == 0 {
             return; // root reads everything
         }
@@ -765,24 +795,57 @@ mod tests {
         let locked = d.path().join("tree/locked");
         std::fs::create_dir_all(&locked).unwrap();
         let (good, bad) = (d.path().join("good"), d.path().join("bad"));
-        fake_unshare(&good, "printf '4096\\ttotal\\n'");
+        fake_enter(&good, "printf '4096\\ttotal\\n'");
         // a retry that fails with a total on stdout is still an error
-        fake_unshare(&bad, "printf '1\\ttotal\\n'; exit 1");
+        fake_enter(&bad, "printf '1\\ttotal\\n'; exit 1");
         chmod(&locked, 0);
         let paths = [d.path().join("tree")];
         let denied = du_bytes_multi(&paths, T, None).await;
-        let retried = du_bytes_multi(&paths, T, Some(&good)).await;
-        let failed = du_bytes_multi(&paths, T, Some(&bad)).await;
+        let pre = |b: &PathBuf| vec![b.clone().into_os_string(), "-t".into(), "7".into()];
+        let retried = du_bytes_multi(&paths, T, Some(&pre(&good))).await;
+        let failed = du_bytes_multi(&paths, T, Some(&pre(&bad))).await;
         chmod(&locked, 0o700);
         let e = denied.unwrap_err();
         assert!(e.contains("Permission denied"), "{e}");
         assert_eq!(retried, Ok(4096));
         let args = std::fs::read_to_string(d.path().join("good.args")).unwrap();
-        assert!(
-            args.starts_with("--user --map-root-user --map-auto -- "),
-            "{args}"
-        );
+        assert!(args.starts_with("-t 7 "), "{args}");
+        assert!(args.contains(" du -sB1 -c -x -P -- "), "{args}");
         assert!(failed.is_err(), "{failed:?}");
+    }
+
+    #[tokio::test]
+    async fn meter_does_not_measure_a_stopped_key_and_fails_when_state_is_unknown() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("f"), vec![7u8; 100_000]).unwrap();
+        let state = Arc::new(Mutex::new(Some(false))); // Some(running) | None = unknown
+        let st = state.clone();
+        let access: AccessFn = Arc::new(move |_| {
+            let st = *st.lock().unwrap();
+            Box::pin(async move {
+                match st {
+                    Some(true) => Ok(DuAccess::Run(vec![])),
+                    Some(false) => Ok(DuAccess::Stopped { ceiling: 77 }),
+                    None => Err("no state".into()),
+                }
+            })
+        });
+        let dir = d.path().to_path_buf();
+        let m = WorkMeter::with_paths(
+            MeterPaths::Dirs(Arc::new(move |_| vec![dir.clone()])),
+            Duration::ZERO,
+        )
+        .with_access(access);
+        assert_eq!(m.work("k1").await, Ok(77), "never measured: the ceiling");
+        *state.lock().unwrap() = Some(true);
+        let n = m.work("k1").await.unwrap();
+        assert!(n >= 100_000, "{n}");
+        *state.lock().unwrap() = Some(false);
+        std::fs::write(d.path().join("g"), vec![7u8; 100_000]).unwrap();
+        assert_eq!(m.work("k1").await, Ok(n), "stopped: last value, no du");
+        *state.lock().unwrap() = None;
+        assert_eq!(m.work("k2").await, Err("no state".into()));
+        assert_eq!(m.fail_count("k2"), 1);
     }
 
     #[test]
