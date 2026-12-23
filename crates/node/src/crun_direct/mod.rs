@@ -34,7 +34,9 @@ const TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_RAM_UPPER_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_EXEC_CAP: usize = 1024 * 1024;
 const MAX_EXEC_CAP: usize = 4 * 1024 * 1024;
-const MIN_PIDS_LIMIT: u32 = 128;
+/// Lowest pids limit a sandbox is usable with (measured, `real_low_pids`: at 1-2 every `exec` fails to fork).
+/// A lower request is rejected, never raised: the requested limit is a security bound.
+const MIN_PIDS_LIMIT: u32 = 3;
 
 #[derive(Clone)]
 pub struct CrunDirectCfg {
@@ -417,8 +419,11 @@ pub fn build_oci_spec(
             "crun-direct: memory_bytes must be > 0".into(),
         ));
     }
-    if spec.pids == 0 {
-        return Err(RtError::Rejected("crun-direct: pids must be > 0".into()));
+    if spec.pids < MIN_PIDS_LIMIT {
+        return Err(RtError::Rejected(format!(
+            "crun-direct: pids must be >= {MIN_PIDS_LIMIT} (requested {})",
+            spec.pids
+        )));
     }
     if !spec.cpus.is_finite() || spec.cpus <= 0.0 {
         return Err(RtError::Rejected(
@@ -501,7 +506,7 @@ pub fn build_oci_spec(
     );
     resources.insert(
         "pids".into(),
-        json!({ "limit": spec.pids.max(MIN_PIDS_LIMIT) }),
+        json!({ "limit": spec.pids }),
     );
     resources.insert("cpu".into(), Value::Object(cpu));
     linux.insert("resources".into(), Value::Object(resources));
@@ -2465,6 +2470,64 @@ mod tests {
         assert_eq!(oci["linux"]["resources"]["memory"]["limit"], 256 << 20);
         assert_eq!(oci["linux"]["resources"]["pids"]["limit"], 256);
         assert_eq!(oci["linux"]["resources"]["cpu"]["quota"], 150_000);
+    }
+
+    #[test]
+    fn build_oci_spec_never_loosens_requested_pids() {
+        for pids in [8u32, 32, 127, 128, 512] {
+            let mut spec = sample_spec();
+            spec.pids = pids;
+            let oci = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).unwrap();
+            assert_eq!(oci["linux"]["resources"]["pids"]["limit"], pids, "pids {pids}");
+        }
+        for pids in [1u32, 2] {
+            let mut spec = sample_spec();
+            spec.pids = pids;
+            let err = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).unwrap_err();
+            assert!(format!("{err}").contains(">= 3"), "{err}");
+        }
+    }
+
+    /// Host only: `<test bin> real_low_pids --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs real crun, cgroup delegation and network (image pull)"]
+    async fn real_low_pids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = CrunDirectCfg::new(tmp.path().join("crun"), tmp.path().join("rootfs"));
+        cfg.layout = Some(HomeLayout {
+            home_dir: tmp.path().join("home"),
+            cache_dir: tmp.path().join("home/cache"),
+            runtime_dir: tmp.path().join("run"),
+        });
+        cfg.egress_override = Some(net::CrunEgressMode::None);
+        let drv = CrunDirectDriver::new(cfg);
+        for pids in [1u32, 2, 3, 4, 8, 16, 32] {
+            let mut spec = sample_spec();
+            spec.key = format!("l-pids-{}-{pids}", std::process::id());
+            spec.pids = pids;
+            let id = match drv.create(&spec).await {
+                Ok(id) => id,
+                Err(e) => {
+                    println!("pids={pids} create ERR {e}");
+                    continue;
+                }
+            };
+            let max = match drv.cgroup_dir(&id).await {
+                Some(d) => std::fs::read_to_string(d.join("pids.max")).unwrap_or_default(),
+                None => "no-cgroup".into(),
+            };
+            let req = ExecReq {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
+                env: Default::default(),
+                workdir: None,
+                timeout_secs: 10,
+                cap: 0,
+            };
+            let out = drv.exec(&id, req).await.map(|o| (o.exit_code, String::from_utf8_lossy(&o.stderr).to_string()));
+            println!("pids={pids} create ok, pids.max={} exec={out:?}", max.trim());
+            let _ = drv.stop(&id, 2).await;
+            drv.remove(&id, true).await.unwrap();
+        }
     }
 
     #[test]
