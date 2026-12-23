@@ -236,7 +236,9 @@ impl NodeCore {
                 tracing::warn!("CTNODE_RUNSC_IGNORE_CGROUPS enabled: runsc-direct will pass --ignore-cgroups (cgroup resource limits disabled)");
                 rcfg.ignore_cgroups = true;
             }
-            reg = reg.with_fast_lane(Arc::new(crate::runsc_direct::RunscDirectDriver::new(rcfg)));
+            reg = reg.with_fast_lane(Arc::new(
+                crate::runsc_direct::RunscDirectDriver::new(rcfg).scoped_to(Some(owner)),
+            ));
         }
         let crun_rootfs_dir = rootfs_env
             .clone()
@@ -488,7 +490,7 @@ impl NodeCore {
         self.active_driver.clone()
     }
 
-    /// Owner-scoped runtime for frontends: preserves `Owner` isolation on Podman and crun, uses `active_driver` on `RunscDirect`.
+    /// Owner-scoped runtime for frontends: preserves `Owner` isolation on Podman, crun and runsc.
     pub(crate) fn active_runtime_for(
         &self,
         owner: crate::front::Owner,
@@ -500,13 +502,13 @@ impl NodeCore {
             }
             #[cfg(not(feature = "runtime-podman"))]
             crate::driver::DriverKind::Podman => Arc::new(NoPodman),
-            crate::driver::DriverKind::CrunDirect => match self.active_driver.scoped(Some(owner)) {
-                Some(d) => d,
-                None => self.active_runtime(),
-            },
-            crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::External => {
-                self.active_runtime()
+            crate::driver::DriverKind::CrunDirect | crate::driver::DriverKind::RunscDirect => {
+                match self.active_driver.scoped(Some(owner)) {
+                    Some(d) => d,
+                    None => self.active_runtime(),
+                }
             }
+            crate::driver::DriverKind::External => self.active_runtime(),
         }
     }
 
@@ -1636,6 +1638,53 @@ mod tests {
         let id = drv.create(&sample_spec("u1-a", "alpine")).await.unwrap();
         assert_eq!(id, "u1-a");
         assert!(drv.create(&sample_spec("l-a", "alpine")).await.is_err());
+    }
+
+    /// `--driver runsc-direct`: the link handle is Server-scoped, the local frontend gets its own Local scope.
+    #[tokio::test]
+    async fn runsc_direct_handles_are_owner_scoped() {
+        use crate::driver::DriverKind;
+        use crate::front::Owner;
+        use crate::runsc_direct::tests::{sample_spec, write_fake_runsc};
+        let (_d, mut c) = core(Arc::new(Count::default()));
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("gvisor").join("1");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::rename(write_fake_runsc(tmp.path()), bin_dir.join("runsc")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("rootfs/alpine")).unwrap();
+        let core_mut = Arc::get_mut(&mut c).unwrap();
+        core_mut.cfg.driver = DriverKind::RunscDirect;
+        core_mut.cfg.state_dir = tmp.path().to_path_buf();
+        let reg = NodeCore::build_driver_registry(
+            &core_mut.cfg,
+            #[cfg(feature = "runtime-podman")]
+            &core_mut.lp,
+            &Default::default(),
+            Default::default(),
+            Default::default(),
+            Owner::Server,
+            || None,
+            None,
+        )
+        .unwrap();
+        core_mut.active_driver = reg.for_kind(DriverKind::RunscDirect).unwrap();
+
+        let link = c.active_runtime();
+        let local = c.active_runtime_for(Owner::Local);
+        link.create(&sample_spec("u1-a", "alpine")).await.unwrap();
+        assert!(link.create(&sample_spec("l-a", "alpine")).await.is_err());
+        local.create(&sample_spec("l-b", "alpine")).await.unwrap();
+        let keys = |v: Vec<ctcommon::runtime::SandboxState>| {
+            v.into_iter().map(|s| s.key).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(local.list().await.unwrap()), ["l-b"]);
+        assert_eq!(keys(link.list().await.unwrap()), ["u1-a"]);
+        let server = c.active_runtime_for(Owner::Server);
+        assert_eq!(keys(server.list().await.unwrap()), ["u1-a"]);
+        assert!(local.remove("u1-a", true).await.is_err());
+        // `has_running` sees both owners
+        let boot = NodeCore::boot_runtime(&c.active_driver);
+        assert_eq!(boot.list().await.unwrap().len(), 2);
     }
 
     /// Without a direct path (VM, driver protocol, below gVisor) the refusal says why.
