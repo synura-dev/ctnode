@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 const FILE: &str = "events.jsonl";
 const FLUSH_LINES: u32 = 64;
@@ -96,15 +97,51 @@ pub fn open_sink(dir: &Path, cfg: LogCfg) -> io::Result<Arc<dyn EventSink>> {
     open_with(dir, cfg, std::env::var("CTNODE_EVENTS").ok().as_deref())
 }
 
+/// Same as `open_sink`, plus a handle that drains the writer at exit.
+pub fn open_sink_with_shutdown(
+    dir: &Path,
+    cfg: LogCfg,
+) -> io::Result<(Arc<dyn EventSink>, LogHandle)> {
+    open_parts(dir, cfg, std::env::var("CTNODE_EVENTS").ok().as_deref())
+}
+
+/// Stops the writer. Dropping it without `shutdown` leaves the writer running.
+pub struct LogHandle {
+    writer: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+}
+
+impl LogHandle {
+    /// Refuses new events (they count as dropped), then waits for the queued ones to be flushed.
+    pub async fn shutdown(self, timeout: Duration) -> io::Result<()> {
+        let Some((stop, task)) = self.writer else {
+            return Ok(());
+        };
+        let _ = stop.send(());
+        match tokio::time::timeout(timeout, task).await {
+            Ok(joined) => joined.map_err(io::Error::other),
+            Err(_) => Err(ErrorKind::TimedOut.into()),
+        }
+    }
+}
+
 fn open_with(dir: &Path, cfg: LogCfg, switch: Option<&str>) -> io::Result<Arc<dyn EventSink>> {
+    open_parts(dir, cfg, switch).map(|(sink, _)| sink)
+}
+
+fn open_parts(
+    dir: &Path,
+    cfg: LogCfg,
+    switch: Option<&str>,
+) -> io::Result<(Arc<dyn EventSink>, LogHandle)> {
     if switch == Some("off") {
-        return Ok(Arc::new(super::NoopSink));
+        return Ok((Arc::new(super::NoopSink), LogHandle { writer: None }));
     }
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    prune(dir, cfg.keep.max(1))?;
     let mut writer = Writer {
         dir: dir.to_path_buf(),
         max_bytes: cfg.max_bytes,
@@ -120,12 +157,31 @@ fn open_with(dir: &Path, cfg: LogCfg, switch: Option<&str>) -> io::Result<Arc<dy
     writer.reopen()?;
     let (tx, rx) = mpsc::channel(cfg.chan_cap.max(1));
     let dropped = Arc::new(AtomicU64::new(0));
-    tokio::spawn(writer.run(rx, dropped.clone(), Duration::from_millis(cfg.flush_ms.max(1))));
-    Ok(Arc::new(LogSink { tx, dropped }))
+    let (stop, stopped) = oneshot::channel();
+    let every = Duration::from_millis(cfg.flush_ms.max(1));
+    let task = tokio::spawn(writer.run(rx, stopped, dropped.clone(), every));
+    let handle = LogHandle {
+        writer: Some((stop, task)),
+    };
+    Ok((Arc::new(LogSink { tx, dropped }), handle))
 }
 
 fn rotated(dir: &Path, n: u32) -> PathBuf {
     dir.join(format!("{FILE}.{n}"))
+}
+
+/// Removes rotated files left over from a larger `keep`.
+fn prune(dir: &Path, keep: u32) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let n = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(FILE)?.strip_prefix('.')?.parse::<u32>().ok());
+        if let Some(n) = n.filter(|&n| n > keep) {
+            fs::remove_file(rotated(dir, n))?;
+        }
+    }
+    Ok(())
 }
 
 /// Owns the file and assigns `seq`, so seq order is always file order.
@@ -145,14 +201,24 @@ impl Writer {
     async fn run(
         mut self,
         mut rx: mpsc::Receiver<UsageEvent>,
+        mut stopped: oneshot::Receiver<()>,
         dropped: Arc<AtomicU64>,
         every: Duration,
     ) {
         let mut tick = tokio::time::interval(every);
         let mut reported = 0;
+        let mut listening = true;
         loop {
             let ev = tokio::select! {
                 ev = rx.recv() => ev,
+                asked = &mut stopped, if listening => {
+                    listening = false;
+                    // Err = the handle was dropped: keep running
+                    if asked.is_ok() {
+                        rx.close();
+                    }
+                    continue;
+                }
                 _ = tick.tick() => {
                     self.report_dropped(&dropped, &mut reported);
                     self.flush();
@@ -314,10 +380,15 @@ fn seek_after(file: &mut File, len: u64, after: u64) -> io::Result<u64> {
         let buf = read_at(file, mid, PROBE_BYTES)?;
         let mut pieces = buf.split_inclusive(|&b| b == b'\n');
         // the first piece is the rest of the line `mid` landed in
-        let skipped = pieces.next().map_or(0, <[u8]>::len);
-        let next = pieces.next().filter(|l| l.ends_with(b"\n"));
-        match next.and_then(parse) {
-            Some(ev) if ev.seq <= after => lo = mid + skipped as u64,
+        let mut at = pieces.next().map_or(0, <[u8]>::len);
+        // first readable line in the window, stepping over broken ones
+        let next = pieces.filter(|l| l.ends_with(b"\n")).find_map(|l| {
+            let start = at;
+            at += l.len();
+            parse(l).map(|ev| (start, ev.seq))
+        });
+        match next {
+            Some((start, seq)) if seq <= after => lo = mid + start as u64,
             _ => hi = mid,
         }
     }
@@ -332,6 +403,7 @@ pub struct Tail {
 
 /// Events with seq > after_seq from `events.jsonl.1` + `events.jsonl`, at most `limit` (<=500), read cap 2 MiB.
 /// `next_seq` also passes over events `kinds` filtered out; empty `kinds` = all.
+/// `truncated` implies `next_seq > after_seq`: the cap is exceeded until something new is read.
 // shortcut: a rotation between the two opens can hide the older file for one call.
 pub fn tail(dir: &Path, after_seq: u64, limit: usize, kinds: &[EventKind]) -> io::Result<Tail> {
     let limit = limit.clamp(1, MAX_TAIL_EVENTS);
@@ -346,26 +418,41 @@ pub fn tail(dir: &Path, after_seq: u64, limit: usize, kinds: &[EventKind]) -> io
     let mut budget = TAIL_READ_CAP;
     for mut file in [older, current].into_iter().flatten() {
         let len = file.metadata()?.len();
-        let start = seek_after(&mut file, len, t.next_seq)?;
-        let buf = read_at(&mut file, start, budget)?;
-        budget -= buf.len() as u64;
-        for ev in full_lines(&buf).filter_map(parse) {
-            if ev.seq <= t.next_seq {
-                continue;
+        let mut pos = seek_after(&mut file, len, t.next_seq)?;
+        while pos < len {
+            // too little left to be sure of holding one whole line
+            if budget < PROBE_BYTES {
+                if t.next_seq > after_seq {
+                    t.truncated = true;
+                    return Ok(t);
+                }
+                // nothing new yet: a cursor that cannot move would be polled forever
+                budget = TAIL_READ_CAP;
             }
-            let wanted = kinds.is_empty() || kinds.contains(&ev.kind);
-            if wanted && t.events.len() == limit {
-                t.truncated = true;
-                return Ok(t);
+            let buf = read_at(&mut file, pos, budget)?;
+            if buf.is_empty() {
+                break;
             }
-            t.next_seq = ev.seq;
-            if wanted {
-                t.events.push(ev);
+            budget = budget.saturating_sub(buf.len() as u64);
+            for ev in full_lines(&buf).filter_map(parse) {
+                if ev.seq <= t.next_seq {
+                    continue;
+                }
+                let wanted = kinds.is_empty() || kinds.contains(&ev.kind);
+                if wanted && t.events.len() == limit {
+                    t.truncated = true;
+                    return Ok(t);
+                }
+                t.next_seq = ev.seq;
+                if wanted {
+                    t.events.push(ev);
+                }
             }
-        }
-        if budget == 0 && start + (buf.len() as u64) < len {
-            t.truncated = true;
-            break;
+            match buf.iter().rposition(|&b| b == b'\n') {
+                Some(end) => pos += end as u64 + 1,
+                // no line end in the whole chunk: junk, or the unfinished last line
+                None => pos += buf.len() as u64,
+            }
         }
     }
     Ok(t)
@@ -553,6 +640,78 @@ mod tests {
         let second = tail(dir, first.next_seq, 500, &[EventKind::Audit]).unwrap();
         assert_eq!(second.events.len(), 1);
         assert_eq!((second.next_seq, second.truncated), (8001, false));
+    }
+
+    /// Junk right after the middle of the file (where the first probe looks), then poll to the end.
+    fn poll_past_junk(junk: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut cur, mut seq) = (String::new(), 0);
+        while cur.len() < 9 << 19 {
+            seq += 1;
+            cur.push_str(&line(seq, EventKind::Exec, 400));
+        }
+        let head = cur.len();
+        let one = line(seq, EventKind::Exec, 400).len();
+        cur.push_str(junk);
+        while cur.len() + one <= 2 * head - one {
+            seq += 1;
+            cur.push_str(&line(seq, EventKind::Exec, 400));
+        }
+        std::fs::write(dir.join("events.jsonl"), cur).unwrap();
+
+        let mut after = 0;
+        for _ in 0..50 {
+            let t = tail(dir, after, 500, &[EventKind::Audit]).unwrap();
+            if !t.truncated {
+                assert_eq!(t.next_seq, seq);
+                return;
+            }
+            assert!(t.next_seq > after, "cursor stuck at {after}");
+            after = t.next_seq;
+        }
+        panic!("tail did not reach the end of the file");
+    }
+
+    #[test]
+    fn tail_passes_a_broken_line_in_the_middle() {
+        poll_past_junk("{\"v\":1,\"seq\":9\n");
+    }
+
+    #[test]
+    fn tail_passes_junk_longer_than_a_probe() {
+        poll_past_junk(&format!("{}\n", "x".repeat(1000)).repeat(20));
+    }
+
+    #[tokio::test]
+    async fn shutdown_writes_everything_queued() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("events");
+        let (sink, handle) = open_sink_with_shutdown(&dir, cfg(1 << 20, 2000)).unwrap();
+        for _ in 0..1000 {
+            sink.emit(UsageEvent::new(EventKind::Exec));
+        }
+        handle.shutdown(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(lines(&dir.join("events.jsonl")).len(), 1000);
+        // callers still hold the sink: later events are counted, not queued
+        sink.emit(UsageEvent::new(EventKind::Exec));
+        assert_eq!(sink.dropped(), 1);
+    }
+
+    #[tokio::test]
+    async fn open_removes_files_beyond_keep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for n in 1..=5 {
+            std::fs::write(dir.join(format!("events.jsonl.{n}")), "").unwrap();
+        }
+        let mut c = cfg(1 << 20, 16);
+        c.keep = 2;
+        let _sink = open_sink(dir, c).unwrap();
+        let left: Vec<u32> = (1..=5)
+            .filter(|n| dir.join(format!("events.jsonl.{n}")).exists())
+            .collect();
+        assert_eq!(left, [1, 2]);
     }
 
     #[tokio::test]
