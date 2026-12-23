@@ -110,10 +110,10 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 5: Server link + NodeCore dùng `NodeGuards`, không cần `LocalPodman`
 **Files:** `crates/node/src/agent.rs`, `crates/node/src/core.rs`, `crates/node/src/front/cli.rs`.
-- [ ] Test đỏ `agent.rs`: `NodeHooks` dựng với `guards` + `rt: Arc<dyn Runtime>` stub (không LocalPodman); `features()` có `xfer1` khi guards có staging, `disk-hard` khi quota ready; `after(Remove)` gọi `rt.list()` của stub.
-- [ ] `NodeHooks.lp` → `guards: NodeGuards`; `rt` thành bắt buộc (bỏ fallback `self.lp.list()` ở `agent.rs:734`). `with_recipe` (`:643-647`) chuyển vào `#[cfg(test)]`.
-- [ ] `NodeCore`: thêm `guards`; `standalone()` gọi `guards.set_local_use`; xfer sweeper (`core.rs:985`) lấy staging từ guards; `hooks()` truyền guards. `front/cli.rs:324` theo đó.
-- [ ] Commit.
+- [x] Test đỏ `agent.rs`: `NodeHooks` dựng với `guards` + `rt: Arc<dyn Runtime>` stub (không LocalPodman); `features()` có `xfer1` khi guards có staging, `disk-hard` khi quota ready; `after(Remove)` gọi `rt.list()` của stub.
+- [x] `NodeHooks.lp` → `guards: NodeGuards`; `rt` thành bắt buộc (bỏ fallback `self.lp.list()` ở `agent.rs:734`). `with_recipe` (`:643-647`) chuyển vào `#[cfg(test)]`.
+- [x] `NodeCore`: thêm `guards`; `standalone()` gọi `guards.set_local_use`; xfer sweeper (`core.rs:985`) lấy staging từ guards; `hooks()` truyền guards. `front/cli.rs:324` theo đó.
+- [x] Commit.
 - Done-when: `cargo test -p ctnode --lib agent::`, `core::`, `front::` pass.
 
 ### Task 6: Cargo feature `runtime-podman`

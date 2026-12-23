@@ -6,6 +6,7 @@
 use crate::agent::*;
 use crate::events::{clean_text, from_node_event, EventKind, EventSink, NoopSink, UsageEvent};
 use crate::egress::proxy::{self, ProxyCfg};
+use crate::guards::NodeGuards;
 use crate::local::LocalPodman;
 use crate::monitor::{self, LimitStore, WorkMeter};
 use crate::pkgcache::metrics::Metrics;
@@ -58,6 +59,8 @@ pub(crate) fn report_rejected(sink: &dyn EventSink, rejected: &[(String, &'stati
 pub(crate) struct NodeCore {
     pub(crate) cfg: AgentCfg,
     pub(crate) lp: Arc<LocalPodman>,
+    /// Safety state shared with `lp` and its scoped copies.
+    pub(crate) guards: NodeGuards,
     pub(crate) active_driver: Arc<dyn crate::driver::SandboxDriver>,
     pub(crate) limits: Arc<LimitStore>,
     pub(crate) gv_changed: Arc<tokio::sync::Notify>,
@@ -90,7 +93,7 @@ impl NodeCore {
             &self.cfg.state_dir,
         )?);
         *g = Some(s.clone());
-        self.lp.set_local_use(s.clone());
+        self.guards.set_local_use(s.clone());
         Ok(s)
     }
 
@@ -442,6 +445,7 @@ impl NodeCore {
         ));
         Arc::new(NodeCore {
             cfg,
+            guards: lp.guards().clone(),
             lp,
             active_driver,
             limits,
@@ -562,6 +566,7 @@ impl NodeCore {
         let pty = Self::make_pty_backend(&cfg, &lp);
         let core = Arc::new(NodeCore {
             cfg,
+            guards: lp.guards().clone(),
             lp,
             active_driver,
             limits,
@@ -674,8 +679,8 @@ impl NodeCore {
         let pk = self.net().await?.pk.clone();
         let gv = self.gvisor().await.gv.clone();
         Ok(Arc::new(NodeHooks {
-            lp: self.lp.clone(),
-            rt: Some(self.active_runtime()),
+            guards: self.guards.clone(),
+            rt: self.active_runtime(),
             limits: self.limits.clone(),
             pk,
             gv,
@@ -701,6 +706,7 @@ struct RealBoot {
     egress: Arc<Egress>,
     pkgcache_ready: Arc<AtomicBool>,
     work: Arc<WorkMeter>,
+    guards: NodeGuards,
     lp: Arc<LocalPodman>,
     lp_mon: Arc<LocalPodman>,
     limits: Arc<LimitStore>,
@@ -761,6 +767,7 @@ impl RealBoot {
             egress,
             pkgcache_ready: Arc::new(AtomicBool::new(false)),
             work,
+            guards: lp.guards().clone(),
             lp,
             lp_mon,
             limits,
@@ -1008,7 +1015,7 @@ impl Boot for RealBoot {
 
     fn xfer(&self) {
         // the sweeper drops abandoned staging files
-        if let Some(st) = self.lp.staging().cloned() {
+        if let Some(st) = self.guards.staging().cloned() {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(300)).await;
@@ -1430,7 +1437,7 @@ mod tests {
         let link = c.active_runtime();
         assert_eq!(keys(&link).await, ["u1-a"]);
         let hooks = c.hooks().await.unwrap();
-        assert_eq!(keys(hooks.rt.as_ref().unwrap()).await, ["u1-a"]);
+        assert_eq!(keys(&hooks.rt).await, ["u1-a"]);
         for bad in ["u1-junk", "l-odd"] {
             for rt in [&local, &link] {
                 assert!(matches!(rt.inspect(bad).await, Err(ctcommon::runtime::RtError::NotFound)));
