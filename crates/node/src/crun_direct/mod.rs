@@ -63,6 +63,8 @@ pub struct CrunDirectCfg {
     pub refuse_server: bool,
     /// `nsenter` used to read, inside a running sandbox's user namespace, what `du` is denied.
     pub nsenter_bin: PathBuf,
+    /// This process's own namespace links; a netns holder must never resolve to one of them.
+    pub own_ns_dir: PathBuf,
     /// `(total, available)` bytes of the filesystem holding a path; None = unreadable (create is refused).
     pub host_disk: fn(&Path) -> Option<(u64, u64)>,
     /// Monitor interval: freshness and `du` timeout of the disk meters.
@@ -136,6 +138,7 @@ impl CrunDirectCfg {
             crun_bin: detect_crun_bin().unwrap_or_else(|| PathBuf::from("crun")),
             pasta_bin: detect_pasta_bin(),
             nsenter_bin: PathBuf::from("nsenter"),
+            own_ns_dir: PathBuf::from("/proc/self/ns"),
             state_root,
             rootfs_dir,
             rootless,
@@ -185,6 +188,86 @@ fn find_binary(env_var: &str, fallbacks: &[&str], name: &str) -> Option<PathBuf>
 /// `crun start` returns before the container init has execve'd; until then it is non-dumpable.
 const INIT_EXEC_WAIT: Duration = Duration::from_secs(2);
 const INIT_EXEC_POLL: Duration = Duration::from_millis(5);
+
+fn is_same_file(open: &std::fs::File, other: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (open.metadata()?, std::fs::metadata(other)?);
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+/// Replace `<bundle>/config.json` atomically: `crun` must never see a previous run's namespace paths.
+fn write_config(bundle: &Path, cfg: &Value) -> RtResult<()> {
+    let tmp = bundle.join("config.json.tmp");
+    serde_json::to_vec_pretty(cfg)
+        .map_err(std::io::Error::from)
+        .and_then(|bytes| std::fs::write(&tmp, bytes))
+        .and_then(|()| std::fs::rename(&tmp, bundle.join("config.json")))
+        .map_err(|e| RtError::Other(format!("write config.json: {e}")))
+}
+
+/// Point the bundle's network/user namespaces at `ns` (`(net, user)`), or make them fresh ones.
+fn rewrite_namespaces(bundle: &Path, ns: Option<&(PathBuf, PathBuf)>, rootless: bool) -> RtResult<()> {
+    let bad = || RtError::Other("crun-direct: read bundle config.json for recreate".into());
+    let mut cfg: Value = std::fs::read(bundle.join("config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(bad)?;
+    let linux = cfg.get_mut("linux").and_then(Value::as_object_mut).ok_or_else(bad)?;
+    let entries = linux.get_mut("namespaces").and_then(Value::as_array_mut).ok_or_else(bad)?;
+    for entry in entries.iter_mut() {
+        let (kind, path) = match entry.get("type").and_then(Value::as_str) {
+            Some("network") => ("network", ns.map(|(net, _)| net)),
+            Some("user") if rootless => ("user", ns.map(|(_, user)| user)),
+            _ => continue,
+        };
+        *entry = match path {
+            Some(p) => json!({ "type": kind, "path": p.to_string_lossy() }),
+            None => json!({ "type": kind }),
+        };
+    }
+    if rootless {
+        if ns.is_some() {
+            linux.remove("uidMappings");
+            linux.remove("gidMappings");
+        } else if !linux.contains_key("uidMappings") || !linux.contains_key("gidMappings") {
+            let plan = uidmap::detect_id_map_plan();
+            linux.insert("uidMappings".into(), plan.oci_uid_mappings_json());
+            linux.insert("gidMappings".into(), plan.oci_gid_mappings_json());
+        }
+    }
+    write_config(bundle, &cfg)
+}
+
+/// Delete netns holders and `netholder` dirs a killed daemon or a cancelled create left behind.
+/// Only call while holding the state-dir lock, before any sandbox is created.
+pub async fn sweep_netns_holders(state_root: &Path, crun_bin: &Path) {
+    let root = state_root.join("netns-root");
+    for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with("-netns") {
+            continue;
+        }
+        let mut cmd = Command::new(crun_bin);
+        cmd.kill_on_drop(true)
+            .arg("--root")
+            .arg(&root)
+            .args(["delete", "--force"])
+            .arg(&name)
+            .stdin(Stdio::null());
+        let done = tokio::time::timeout(Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS), cmd.output()).await;
+        if !matches!(done, Ok(Ok(ref out)) if out.status.success()) {
+            tracing::warn!("crun-direct: stale netns holder {name:?} not deleted");
+        }
+    }
+    for entry in std::fs::read_dir(state_root.join("bundles")).into_iter().flatten().flatten() {
+        let dir = entry.path().join("netholder");
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                tracing::warn!("crun-direct: remove {}: {e}", dir.display());
+            }
+        }
+    }
+}
 
 /// Poll `probe` while it fails with `PermissionDenied`, at most `limit`.
 /// Any other outcome (including a gone process) ends the wait: it is not this race.
@@ -1571,7 +1654,15 @@ impl CrunDirectDriver {
                     .map_err(|e| RtError::Other(format!("crun-direct: open {}: {e}", p.display())))
             };
             let (user_ns, net_ns) = (open(&user_path)?, open(&net_path)?);
-            let args = net::build_pasta_args_attach(holder_args, &user_path, &net_path);
+            // a holder that died early can leave its pid to an unrelated process
+            for (ns, name) in [(&user_ns, "user"), (&net_ns, "net")] {
+                if is_same_file(ns, &self.cfg.own_ns_dir.join(name)).unwrap_or(true) {
+                    return Err(RtError::Other(format!(
+                        "crun-direct: netns holder did not get its own {name} namespace"
+                    )));
+                }
+            }
+            let args = net::build_pasta_args_attach(holder_args, &user_path, &net_path)?;
             let mut pasta = net::PastaHandle::spawn(pasta_bin, &args, pid_file, ready).await?;
             pasta.pin_namespaces(user_ns, net_ns);
             Ok(pasta)
@@ -2206,17 +2297,9 @@ impl Runtime for CrunDirectDriver {
                 return Err(e);
             }
         };
-        let cfg_path = bundle.join("config.json");
-        let cfg_bytes = match serde_json::to_vec_pretty(&oci) {
-            Ok(b) => b,
-            Err(e) => {
-                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
-                return Err(RtError::Other(format!("serialize oci config: {e}")));
-            }
-        };
-        if let Err(e) = std::fs::write(&cfg_path, cfg_bytes) {
+        if let Err(e) = write_config(&bundle, &oci) {
             rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
-            return Err(RtError::Other(format!("write config.json: {e}")));
+            return Err(e);
         }
 
         let owner = self.owner.unwrap_or_else(|| key_owner(&spec.key));
@@ -2444,78 +2527,13 @@ impl Runtime for CrunDirectDriver {
                     return Err(e);
                 }
             }
-            if let Some((net_ns, user_ns)) = net_guard.as_ref().and_then(net::NetGuard::ns_paths) {
-                let cfg_path = bundle.join("config.json");
-                let mut cfg_val: Value = std::fs::read(&cfg_path)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                    .ok_or_else(|| {
-                        RtError::Other("crun-direct: read bundle config.json for recreate".into())
-                    })?;
-                if let Some(linux) = cfg_val.get_mut("linux").and_then(Value::as_object_mut) {
-                    if let Some(ns_arr) = linux.get_mut("namespaces").and_then(Value::as_array_mut)
-                    {
-                        for entry in ns_arr.iter_mut() {
-                            match entry.get("type").and_then(Value::as_str) {
-                                Some("network") => {
-                                    *entry = json!({
-                                        "type": "network",
-                                        "path": net_ns.to_string_lossy()
-                                    });
-                                }
-                                Some("user") if self.cfg.rootless => {
-                                    *entry = json!({
-                                        "type": "user",
-                                        "path": user_ns.to_string_lossy()
-                                    });
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if self.cfg.rootless {
-                        linux.remove("uidMappings");
-                        linux.remove("gidMappings");
-                    }
-                }
-                if let Ok(bytes) = serde_json::to_vec_pretty(&cfg_val) {
-                    let _ = std::fs::write(&cfg_path, bytes);
-                }
+        }
+        let ns = net_guard.as_ref().and_then(net::NetGuard::ns_paths);
+        if let Err(e) = rewrite_namespaces(&bundle, ns.as_ref(), self.cfg.rootless) {
+            if let Some(mut ng) = net_guard {
+                ng.shutdown().await;
             }
-        } else {
-            let cfg_path = bundle.join("config.json");
-            if let Some(mut cfg_val) = std::fs::read(&cfg_path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            {
-                if let Some(linux) = cfg_val.get_mut("linux").and_then(Value::as_object_mut) {
-                    if let Some(ns_arr) = linux.get_mut("namespaces").and_then(Value::as_array_mut)
-                    {
-                        for entry in ns_arr.iter_mut() {
-                            match entry.get("type").and_then(Value::as_str) {
-                                Some("network") => {
-                                    *entry = json!({ "type": "network" });
-                                }
-                                Some("user") if self.cfg.rootless => {
-                                    *entry = json!({ "type": "user" });
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if self.cfg.rootless
-                        && (!linux.contains_key("uidMappings")
-                            || !linux.contains_key("gidMappings"))
-                    {
-                        let plan = uidmap::detect_id_map_plan();
-                        linux.insert("uidMappings".into(), plan.oci_uid_mappings_json());
-                        linux.insert("gidMappings".into(), plan.oci_gid_mappings_json());
-                    }
-                }
-                if let Ok(bytes) = serde_json::to_vec_pretty(&cfg_val) {
-                    let _ = std::fs::write(&cfg_path, bytes);
-                }
-            }
+            return Err(e);
         }
 
         let create_status = self.run_crun_create(&bundle, id).await;
@@ -3843,6 +3861,10 @@ mod tests {
         let mut cfg = CrunDirectCfg::new(tmp.path().join("state"), tmp.path().join("rootfs"));
         cfg.crun_bin = tmp.path().join("crun-fake");
         cfg.pasta_bin = Some(tmp.path().join("pasta-fake"));
+        // the fake holder is this process, so "our own" namespaces are stand-in files
+        cfg.own_ns_dir = tmp.path().to_path_buf();
+        std::fs::write(tmp.path().join("user"), b"").unwrap();
+        std::fs::write(tmp.path().join("net"), b"").unwrap();
         let pid = std::process::id();
         fake_bin(
             &cfg.crun_bin,
@@ -3899,6 +3921,129 @@ exec sleep 30"#,
         assert!(log.lines().last().unwrap().ends_with("delete --force u1-a-netns"), "{log}");
         assert!(!bundle.join("netholder").exists());
         guard.shutdown().await;
+    }
+
+    /// `start_network_holder` with a multi-uid plan against fake binaries; returns the error and crun log.
+    async fn failing_holder(tmp: &Path, crun_case: &str, own_ns: bool) -> (String, String) {
+        let bundle = tmp.join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let mut cfg = CrunDirectCfg::new(tmp.join("state"), tmp.join("rootfs"));
+        cfg.crun_bin = tmp.join("crun-fake");
+        cfg.pasta_bin = Some(tmp.join("pasta-fake"));
+        if !own_ns {
+            cfg.own_ns_dir = tmp.to_path_buf();
+            std::fs::write(tmp.join("user"), b"").unwrap();
+            std::fs::write(tmp.join("net"), b"").unwrap();
+        }
+        let pid = std::process::id();
+        fake_bin(
+            &cfg.crun_bin,
+            &format!(
+                r#"echo "$@" >> "$0.log"
+case "$3" in {crun_case} state) echo '{{"pid":{pid}}}';; esac"#
+            ),
+        );
+        fake_bin(cfg.pasta_bin.as_deref().unwrap(), r#"echo ran > "$0.args"; exit 1"#);
+        let plan = uidmap::build_id_map_plan(
+            1000,
+            1000,
+            "alice",
+            Some("alice:100000:65536\n"),
+            Some("alice:100000:65536\n"),
+            Some(PathBuf::from("/usr/bin/newuidmap")),
+            Some(PathBuf::from("/usr/bin/newgidmap")),
+        );
+        let driver = CrunDirectDriver::new(cfg);
+        let err = driver
+            .start_network_holder("u1-a", &[], &bundle, net::CrunEgressMode::Direct, None, Some(&plan))
+            .await
+            .err()
+            .expect("must fail")
+            .to_string();
+        assert!(!bundle.join("netholder").exists());
+        let log = std::fs::read_to_string(tmp.join("crun-fake.log")).unwrap();
+        assert!(log.lines().last().unwrap().ends_with("delete --force u1-a-netns"), "{log}");
+        (err, log)
+    }
+
+    #[tokio::test]
+    async fn netns_holder_and_pasta_failures_roll_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (err, _) = failing_holder(tmp.path(), "create) exit 1;;", false).await;
+        assert!(err.contains("netns holder create"), "{err}");
+        assert!(!tmp.path().join("pasta-fake.args").exists());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (err, _) = failing_holder(tmp.path(), "", false).await;
+        assert!(err.contains("pasta exited early"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn netns_holder_sharing_our_namespaces_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (err, _) = failing_holder(tmp.path(), "", true).await;
+        assert!(err.contains("its own user namespace"), "{err}");
+        assert!(!tmp.path().join("pasta-fake.args").exists());
+    }
+
+    #[tokio::test]
+    async fn restart_fails_closed_when_config_cannot_be_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let bundle = bundle_with_meta(&state, "l-a", r#"{"owner":"local","egress":"direct"}"#);
+        std::fs::write(
+            bundle.join("config.json"),
+            r#"{"linux":{"namespaces":[{"type":"network","path":"/proc/1/fd/9"}]}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir(bundle.join("config.json.tmp")).unwrap(); // injected write failure
+        let mut cfg = CrunDirectCfg::new(state, tmp.path().join("rootfs"));
+        cfg.rootless = false;
+        cfg.crun_bin = tmp.path().join("crun-fake");
+        cfg.pasta_bin = Some(tmp.path().join("pasta-fake"));
+        let pid = std::process::id();
+        fake_bin(
+            &cfg.crun_bin,
+            &format!(
+                r#"echo "$@" >> "$0.log"
+case "$3" in state) echo '{{"pid":{pid}}}';; esac"#
+            ),
+        );
+        fake_bin(
+            cfg.pasta_bin.as_deref().unwrap(),
+            r#"sleep 30 &
+echo $$ > "$0.pid"
+while [ "$1" != --pid ]; do shift; done
+echo $$ > "$2"
+wait"#,
+        );
+        let err = CrunDirectDriver::new(cfg)
+            .restart("l-a")
+            .await
+            .expect_err("stale config must not be recreated")
+            .to_string();
+        assert!(err.contains("write config.json"), "{err}");
+        let log = std::fs::read_to_string(tmp.path().join("crun-fake.log")).unwrap();
+        assert!(!log.contains("create"), "{log}");
+        let pasta = std::fs::read_to_string(tmp.path().join("pasta-fake.pid")).unwrap();
+        assert!(!Path::new("/proc").join(pasta.trim()).exists(), "pasta left running");
+    }
+
+    #[tokio::test]
+    async fn startup_sweep_removes_only_leftover_netns_holders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        for d in ["netns-root/u1-a-netns", "netns-root/other", "bundles/u1-a/netholder/rootfs", "bundles/u1-a/work"] {
+            std::fs::create_dir_all(state.join(d)).unwrap();
+        }
+        let crun = tmp.path().join("crun-fake");
+        fake_bin(&crun, r#"echo "$@" >> "$0.log""#);
+        sweep_netns_holders(&state, &crun).await;
+        let log = std::fs::read_to_string(tmp.path().join("crun-fake.log")).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("delete --force u1-a-netns"), "{log}");
+        assert!(!state.join("bundles/u1-a/netholder").exists());
+        assert!(state.join("bundles/u1-a/work").exists());
     }
 
     fn bundle_with_meta(state_root: &Path, id: &str, meta: &str) -> PathBuf {

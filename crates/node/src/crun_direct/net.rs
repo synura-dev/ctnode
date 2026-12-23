@@ -139,14 +139,27 @@ const PASTA_HOLDER_CMD: [&str; 4] = ["--", "/bin/sh", "-c", "exec sleep infinity
 
 /// Turn holder-mode arguments into arguments attaching `pasta` to existing user+network namespaces.
 /// The namespace paths vanish once their transient holder exits, hence `--no-netns-quit`.
-pub fn build_pasta_args_attach(holder_args: &[String], user_ns: &Path, net_ns: &Path) -> Vec<String> {
-    let mut args = holder_args[..holder_args.len() - PASTA_HOLDER_CMD.len()].to_vec();
+pub fn build_pasta_args_attach(
+    holder_args: &[String],
+    user_ns: &Path,
+    net_ns: &Path,
+) -> RtResult<Vec<String>> {
+    let Some(base) = holder_args
+        .len()
+        .checked_sub(PASTA_HOLDER_CMD.len())
+        .filter(|&n| holder_args[n..].iter().eq(PASTA_HOLDER_CMD.iter()))
+    else {
+        return Err(RtError::Other(
+            "crun-direct: pasta arguments are not holder-mode arguments".into(),
+        ));
+    };
+    let mut args = holder_args[..base].to_vec();
     args.push("--no-netns-quit".into());
     args.push("--userns".into());
     args.push(user_ns.to_string_lossy().into_owned());
     args.push("--netns".into());
     args.push(net_ns.to_string_lossy().into_owned());
-    args
+    Ok(args)
 }
 
 /// Build CLI arguments for `pasta` in `Direct` mode (`--config-net`) attaching to an existing PID.
@@ -828,6 +841,15 @@ mod tests {
                 "4242",
             ]
         );
+    }
+
+    #[test]
+    fn build_pasta_args_attach_rejects_non_holder_args() {
+        let attach = |a: &[String]| build_pasta_args_attach(a, Path::new("/u"), Path::new("/n"));
+        assert!(attach(&build_pasta_args_direct(Path::new("/p"), 4242)).is_err());
+        assert!(attach(&[]).is_err());
+        let args = attach(&build_pasta_args_direct_holder(Path::new("/p"))).unwrap();
+        assert!(!args.contains(&"--".to_string()), "{args:?}");
     }
 
     #[test]
