@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-CTNODE_HOME="${CTNODE_HOME:-$DATA_HOME/ctnode}"
+CTNODE_HOME="${CTNODE_HOME:-$HOME/.local/share/ctnode}"
 ARCH="$(uname -m)"
 GVISOR_VERSION="${CTNODE_GVISOR_VERSION:-20250210.0}"
+if [[ ! "$GVISOR_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "Invalid CTNODE_GVISOR_VERSION: $GVISOR_VERSION" >&2
+  exit 1
+fi
 GVISOR_ROOT="$CTNODE_HOME/store/runtimes/gvisor"
 INSTALL_DIR="$GVISOR_ROOT/$GVISOR_VERSION"
 RUNSC_BIN="$INSTALL_DIR/runsc"
@@ -12,11 +15,78 @@ CURRENT_LINK="$GVISOR_ROOT/current"
 LEGACY_DIR="$CTNODE_HOME/runtimes/gvisor"
 BASE_URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/${ARCH}"
 
+is_exec() {
+  [ -f "$1" ] && [ -x "$1" ]
+}
+
+# Same order as the core's portable_runsc_in: current, highest version dir, flat, legacy.
+find_runsc() {
+  FOUND=""
+  SOURCE=""
+  if is_exec "$GVISOR_ROOT/current/runsc"; then
+    FOUND="$GVISOR_ROOT/current/runsc"
+    SOURCE="current"
+    return
+  fi
+  local LC_ALL=C dir name best="" restore
+  restore="$(shopt -p nullglob dotglob || true)"
+  shopt -s nullglob dotglob
+  for dir in "$GVISOR_ROOT"/*/; do
+    name="${dir%/}"
+    name="${name##*/}"
+    # Compare bare names like the core does; glob order includes the trailing slash.
+    if is_exec "${dir}runsc" && [[ -z "$best" || "$name" > "$best" ]]; then
+      best="$name"
+      FOUND="${dir}runsc"
+      SOURCE="version $name"
+    fi
+  done
+  eval "$restore"
+  if [ -n "$FOUND" ]; then
+    return
+  fi
+  if is_exec "$GVISOR_ROOT/runsc"; then
+    FOUND="$GVISOR_ROOT/runsc"
+    SOURCE="flat file from layout migration"
+  elif is_exec "$LEGACY_DIR/runsc"; then
+    FOUND="$LEGACY_DIR/runsc"
+    SOURCE="legacy"
+  fi
+}
+
+# Nothing may be written or deleted through a symlink below CTNODE_HOME
+# (CTNODE_HOME itself may be one).
+check_store() {
+  local real_home real_root
+  real_home="$(realpath -m -- "$CTNODE_HOME")"
+  real_root="$(realpath -m -- "$GVISOR_ROOT")"
+  if [ "$real_root" != "${real_home%/}/store/runtimes/gvisor" ]; then
+    echo "Refusing: $GVISOR_ROOT resolves to $real_root" >&2
+    exit 1
+  fi
+}
+
+# Removes the flat runsc (and its checksum/signature files) left by the v1->v2 migration.
+# Returns 0 if removed, 1 if there is none, 2 if failed. Callers run check_store first.
+remove_flat() {
+  local flat="$GVISOR_ROOT/runsc" name
+  if [ ! -f "$flat" ] && [ ! -L "$flat" ]; then
+    return 1
+  fi
+  # rm on a symlink removes the link only, never its target.
+  for name in runsc runsc.sha256 runsc.sha512 runsc.sig runsc.asc; do
+    if [ -f "$GVISOR_ROOT/$name" ] || [ -L "$GVISOR_ROOT/$name" ]; then
+      rm -f -- "$GVISOR_ROOT/$name" || return 2
+    fi
+  done
+  echo "Removed flat $flat"
+}
+
 cmd_install() {
+  check_store
   mkdir -p "$INSTALL_DIR"
-  local tmp_dir
   tmp_dir="$(mktemp -d "${INSTALL_DIR}/.tmp.XXXXXX")"
-  trap "rm -rf '${tmp_dir}'" EXIT
+  trap 'rm -rf -- "$tmp_dir"' EXIT
 
   echo "Downloading runsc ${GVISOR_VERSION} (${ARCH}) from ${BASE_URL}/runsc ..."
   curl -fsSL "${BASE_URL}/runsc" -o "${tmp_dir}/runsc"
@@ -37,24 +107,29 @@ cmd_install() {
     rmdir "$LEGACY_DIR" 2>/dev/null || true
   fi
 
+  # The new version supersedes any migrated flat copy
+  local rc=0
+  remove_flat || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "Warning: old runsc left at $GVISOR_ROOT/runsc" >&2
+  fi
+
   echo "Installed portable runsc at: $RUNSC_BIN (current -> $GVISOR_VERSION)"
   "$RUNSC_BIN" --version
 }
 
 cmd_status() {
-  local found=""
-  if [ -x "$CURRENT_LINK/runsc" ]; then
-    found="$CURRENT_LINK/runsc"
-  elif [ -x "$RUNSC_BIN" ]; then
-    found="$RUNSC_BIN"
-  elif [ -x "$LEGACY_DIR/runsc" ]; then
-    found="$LEGACY_DIR/runsc"
+  find_runsc
+  local found="$FOUND"
+
+  if [ -n "${CTNODE_RUNSC_BIN:-}" ]; then
+    echo "note: CTNODE_RUNSC_BIN=$CTNODE_RUNSC_BIN overrides the runsc-direct driver"
   fi
 
   if [ -n "$found" ]; then
     local ver
     ver="$("$found" --version 2>/dev/null | head -n 1 || echo unknown)"
-    echo "gvisor-portable: ok ($found) [$ver]"
+    echo "gvisor-portable: ok ($found) [$ver] source: $SOURCE"
     exit 0
   elif command -v runsc >/dev/null 2>&1; then
     local sys_bin
@@ -68,6 +143,7 @@ cmd_status() {
 }
 
 cmd_remove() {
+  check_store
   local removed=0
   if [ -f "$RUNSC_BIN" ]; then
     rm -f "$RUNSC_BIN"
@@ -84,6 +160,12 @@ cmd_remove() {
     removed=1
     echo "Removed legacy $LEGACY_DIR/runsc"
   fi
+  local rc=0
+  remove_flat || rc=$?
+  case "$rc" in
+    0) removed=1 ;;
+    2) return 1 ;;
+  esac
   if [ "$removed" -eq 0 ]; then
     echo "Not installed: $RUNSC_BIN"
   fi
