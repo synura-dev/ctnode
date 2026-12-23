@@ -286,6 +286,7 @@ impl NodeCore {
                     crun_rootfs_dir,
                 );
                 ccfg.crun_bin = crun_bin;
+                ccfg.monitor_interval = cfg.monitor.interval;
                 ccfg.layout = Some(crate::layout::HomeLayout::from_env());
                 if !cfg.creds.node_id.is_empty() {
                     ccfg.node_id = cfg.creds.node_id.clone();
@@ -752,11 +753,12 @@ impl NodeCore {
             std::env::var_os("CTNODE_ROOTFS_DIR").map(std::path::PathBuf::from),
             &real.guards,
         )
-        .and_then(|reg| reg.for_kind(cfg.driver))
+        .and_then(|reg| Ok((reg.for_kind(cfg.driver)?, crun_monitor_handle(&reg))))
         .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
+        let (active_driver, crun_mon) = active_driver;
         // unscoped: `has_running` must also see local sandboxes
         real.active_rt = Some(Self::boot_runtime(&active_driver));
-        real.crun_mon = active_driver.crun_unscoped();
+        real.crun_mon = crun_mon;
         let events = real.events.clone();
         let pty = Self::make_pty_backend(
             &cfg,
@@ -921,8 +923,8 @@ async fn crun_disk_pass(
         ..cfg.clone()
     };
     // each sandbox has its own `du` timeout, so a slow one holds one of the 4 slots and no more
-    let mut ev = monitor::refresh(crun, &crun.disk_meter, &all, 4, cfg.measure_fails_stop).await;
-    ev.extend(monitor::tick(crun, &all, &mut fails.sandbox, cfg).await);
+    let sandboxes =
+        monitor::refresh_and_tick(crun, &crun.disk_meter, &all, 4, &mut fails.sandbox, cfg);
     let vols: Vec<_> = all
         .keys()
         .filter_map(|id| {
@@ -931,15 +933,28 @@ async fn crun_disk_pass(
         })
         .collect();
     let meter = &crun.volume_meter;
-    ev.extend(
-        crate::crun_direct::volumes::volume_pass(crun, &vols, meter, &mut fails.volume, cfg).await,
-    );
+    // side by side: a slow sandbox `du` must not hold back a volume stop.
+    // shortcut: one over both caps at once can be reported twice; and `volume_pass` still waits for the
+    // slowest volume, as does the next pass for the slowest measurement.
+    let volumes =
+        crate::crun_direct::volumes::volume_pass(crun, &vols, meter, &mut fails.volume, cfg);
+    let (mut ev, vol_ev) = tokio::join!(sandboxes, volumes);
+    ev.extend(vol_ev);
     tracing::debug!(
         "crun disk pass: n={} took={}ms",
         all.len(),
         t.elapsed().as_millis()
     );
     ev
+}
+
+/// The handle the disk monitor uses: any registry with a crun-direct driver, whatever the default driver is.
+fn crun_monitor_handle(
+    reg: &crate::driver::DriverRegistry,
+) -> Option<Arc<crate::crun_direct::CrunDirectDriver>> {
+    reg.for_kind(crate::driver::DriverKind::CrunDirect)
+        .ok()?
+        .crun_unscoped()
 }
 
 /// The usage log gets every event; the server never hears about local (`l-`) sandboxes.
@@ -962,7 +977,7 @@ struct RealBoot {
     driver: crate::driver::DriverKind,
     topology: crate::recipe::Topology,
     active_rt: Option<Arc<dyn Runtime>>,
-    /// Unscoped crun-direct handle for the disk monitor; None for other drivers.
+    /// Unscoped crun-direct handle for the disk monitor; None without a crun-direct driver.
     crun_mon: Option<Arc<crate::crun_direct::CrunDirectDriver>>,
     cfg_sock: std::path::PathBuf,
     state_dir: std::path::PathBuf,
@@ -1250,13 +1265,9 @@ impl Boot for RealBoot {
     }
 
     fn monitor(&self) {
-        if self.driver == crate::driver::DriverKind::CrunDirect {
+        if let Some(crun) = self.crun_mon.clone() {
             // shortcut: soft cap only (a sandbox can overshoot until the next pass). A hard per-sandbox quota needs
             // project quota (CAP_SYS_ADMIN); the root helper in `disk_quota` only covers podman's storage.
-            let Some(crun) = self.crun_mon.clone() else {
-                tracing::error!("crun-direct: no driver handle, disk limits are not enforced");
-                return;
-            };
             let (limits, outbox, events, mcfg) = (
                 self.limits.clone(),
                 self.outbox.clone(),
@@ -1281,6 +1292,11 @@ impl Boot for RealBoot {
                     report_node_events(ev, &*sink_of(&events), &outbox);
                 }
             });
+        }
+        if self.driver == crate::driver::DriverKind::CrunDirect {
+            if self.crun_mon.is_none() {
+                tracing::error!("crun-direct: no driver handle, disk limits are not enforced");
+            }
             return;
         }
         // shortcut: the disk monitor and quota bring-up only cover podman containers.
@@ -1348,6 +1364,18 @@ impl Boot for RealBoot {
     }
 
     async fn has_running(&self) -> Result<bool> {
+        // crun sandboxes beside another default driver need the disk monitor too
+        if self.driver != crate::driver::DriverKind::CrunDirect {
+            if let Some(crun) = &self.crun_mon {
+                let l = crun
+                    .list()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("startup list: {e}"))?;
+                if l.iter().any(|s| s.state == "running") {
+                    return Ok(true);
+                }
+            }
+        }
         if matches!(
             self.driver,
             crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::CrunDirect
@@ -2214,6 +2242,100 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         assert_eq!(after_first, (true, false));
         assert!(dead("u1-slow"));
         assert!(first < Duration::from_secs(8), "du timeout must follow the interval: {first:?}");
+    }
+
+    /// A podman node with `allow_unsafe = ["crun"]` also has crun sandboxes: they keep their soft cap, and a
+    /// daemon restart finds them running.
+    #[tokio::test]
+    async fn crun_sandboxes_are_capped_when_the_default_driver_is_podman() {
+        let d = tempfile::tempdir().unwrap();
+        let ccfg = disk_fixture(d.path(), &[("u1-a", r#"{"owner":"server","disk_bytes":4096}"#)]);
+        std::fs::write(ccfg.state_root.join("bundles/u1-a/upper/f"), vec![7u8; 100_000]).unwrap();
+        let mut cfg = joint_cfg(d.path(), crate::driver::DriverKind::Podman);
+        cfg.monitor.interval = Duration::from_millis(50);
+        let mut boot = RealBoot::new(&cfg);
+        boot.crun_mon = Some(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
+        assert!(boot.has_running().await.unwrap(), "running crun sandbox needs the monitor");
+        boot.monitor();
+        let dead = d.path().join("u1-a.dead");
+        for _ in 0..100 {
+            if dead.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(dead.exists(), "over-cap crun sandbox must be stopped on a podman node");
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    #[test]
+    fn a_podman_registry_that_allows_crun_has_a_monitor_handle() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = joint_cfg(d.path(), crate::driver::DriverKind::Podman);
+        let handle = |cfg: &AgentCfg| {
+            let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
+            let reg = NodeCore::build_driver_registry(
+                cfg,
+                &lp,
+                &crate::runtime_ext::RuntimeRegistry::default(),
+                Arc::new(crate::wire::SandboxTable::default()),
+                Arc::new(AtomicBool::new(false)),
+                crate::front::Owner::Server,
+                || Some("/bin/true".into()),
+                None,
+                &RealBoot::new(cfg).guards,
+            )
+            .unwrap();
+            crun_monitor_handle(&reg)
+        };
+        assert!(handle(&cfg).is_none());
+        cfg.recipe.allow_unsafe_crun = true;
+        assert!(handle(&cfg).is_some());
+    }
+
+    /// The over-cap sandbox is stopped when its own `du` returns, not when the slowest one does.
+    #[tokio::test]
+    async fn crun_disk_pass_stops_each_sandbox_without_waiting_for_the_slowest() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads everything
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mut ccfg = disk_fixture(
+            d.path(),
+            &[
+                ("u1-slow", r#"{"owner":"server"}"#),
+                ("u1-big", r#"{"owner":"server","disk_bytes":4096}"#),
+            ],
+        );
+        ccfg.monitor_interval = Duration::from_secs(5);
+        std::fs::write(&ccfg.nsenter_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::write(ccfg.state_root.join("bundles/u1-big/upper/f"), vec![7u8; 100_000]).unwrap();
+        let locked = ccfg.state_root.join("bundles/u1-slow/upper/locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        let crun = crate::crun_direct::CrunDirectDriver::new(ccfg);
+        let limits = LimitStore::open(d.path().join("l.json"));
+        let cfg = monitor::MonitorCfg::default();
+        let mut fails = CrunFails::default();
+        let dead = d.path().join("u1-big.dead");
+        let t = std::time::Instant::now();
+        let pass = async {
+            crun_disk_pass(&crun, &limits, &mut fails, &cfg).await;
+            t.elapsed()
+        };
+        let watch = async {
+            while !dead.exists() && t.elapsed() < Duration::from_secs(20) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            t.elapsed()
+        };
+        let (total, stopped) = tokio::join!(pass, watch);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            stopped + Duration::from_secs(1) < total,
+            "stopped at {stopped:?}, pass took {total:?}"
+        );
     }
 
     /// `console.log` counts against `disk_bytes` and is rotated, so a long log does not stop the sandbox.
