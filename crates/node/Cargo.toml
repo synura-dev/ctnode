@@ -45,7 +45,8 @@ rmcp = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
 
 [features]
-default = ["front-mcp", "front-link"]
+default = ["front-mcp", "front-link", "runtime-podman"]
+runtime-podman = [] # declared for plan thin-core; gates no code yet
 embed-gvisor = []
 test-crun = [] # honour CTNODE_ALLOW_CRUN in release builds (tests only)
 front-mcp = ["dep:axum", "dep:rmcp"]
