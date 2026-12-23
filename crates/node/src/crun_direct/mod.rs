@@ -1865,16 +1865,26 @@ impl Runtime for CrunDirectDriver {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(RtError::Other(format!("crun start failed: {msg}")));
         }
-        let pid = match self.state_json(id).await {
-            Ok(Some(st)) => st.get("pid").and_then(Value::as_u64).unwrap_or(0),
-            _ => 0,
+        let deadline = tokio::time::Instant::now() + INIT_EXEC_WAIT;
+        let pid = loop {
+            let why = match tokio::time::timeout_at(deadline, self.state_json(id)).await {
+                Ok(Ok(Some(st))) => break st.get("pid").and_then(Value::as_u64).unwrap_or(0),
+                Ok(Ok(None)) => "crun state failed".to_string(),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "crun state timed out".to_string(),
+            };
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!("crun start {id}: init exec wait skipped: {why}");
+                break 0;
+            }
+            tokio::time::sleep(INIT_EXEC_POLL).await;
         };
         if pid > 0 {
             // same ptrace access check `crun exec` hits when it opens the init's namespaces
             let ns = format!("/proc/{pid}/ns/mnt");
             wait_init_exec(
                 || std::fs::read_link(&ns).map(drop),
-                INIT_EXEC_WAIT,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
                 INIT_EXEC_POLL,
             )
             .await

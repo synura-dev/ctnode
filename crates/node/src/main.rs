@@ -919,7 +919,7 @@ async fn amain() -> Result<()> {
                                 Ok(tmp) => {
                                     let rr = ctnode::runtime_ext::load_extension_runtimes(reg.extensions(), dir, &run.ext_trusted_keys, &tmp, &ctnode::runtime_ext::real_probe()).await;
                                     print!("{}", rr.report());
-                                    verified = verified.max(rr.best().map(|(_, l)| l));
+                                    verified = verified.max(ctnode::usable_ext_level(&recipe, rr.runtimes()));
                                     ctnode::runtime_ext::remove_state_tree(&tmp);
                                 }
                                 Err(e) => println!("warning: doctor cannot create its temp dir under {}: {e}; extension runtimes not probed", run.state.display()),
@@ -1237,6 +1237,32 @@ mod tests {
         assert_eq!(doctor_floor(0, L::Gvisor, true, CrunDirect, false, None), (0, None));
         assert_eq!(doctor_floor(0, L::None, false, CrunDirect, false, None), (0, None));
         assert_eq!(doctor_floor(2, L::Gvisor, false, CrunDirect, false, None).0, 2);
+    }
+
+    #[test]
+    fn doctor_floor_ignores_runtimes_the_node_cannot_use() {
+        use ctcommon::isolation::{IsolationLevel as L, RuntimeKind};
+        use ctnode::driver::DriverKind::CrunDirect;
+        let recipe = NodeRecipe::default();
+        let mut rt = ctnode::runtime_ext::RegisteredRuntime {
+            name: "ct-gv".into(),
+            path: "/nonexistent/rt".into(),
+            args: vec![],
+            verified: L::Gvisor,
+            kind: RuntimeKind::Oci,
+            caps: Default::default(),
+        };
+        let exit = |rt: &ctnode::runtime_ext::RegisteredRuntime| {
+            let v = ctnode::usable_ext_level(&recipe, std::slice::from_ref(rt));
+            doctor_floor(0, L::Gvisor, false, CrunDirect, false, v).0
+        };
+        assert_eq!(exit(&rt), 0);
+        rt.args = vec!["--platform=kvm".into()];
+        assert_eq!(exit(&rt), 1);
+        // without podman only a direct OCI runsc runs
+        rt.args = vec![];
+        rt.kind = RuntimeKind::Driver;
+        assert_eq!(exit(&rt), i32::from(!cfg!(feature = "runtime-podman")));
     }
 
     #[test]
