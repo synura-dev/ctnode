@@ -85,19 +85,19 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 2: `DriverRegistry` dựng default theo `DriverKind`
 **Files:** `crates/node/src/driver.rs`, `crates/node/src/core.rs` (chỉ `build_driver_registry`, dòng 111-237).
-- [ ] Test đỏ trong `driver.rs` `mod tests`: (a) `DriverRegistry::empty().with_crun_direct(stub)`: `for_kind(CrunDirect)` Ok; `for_kind(Podman)` Err chứa `"unsupported driver: podman"`; `for_name("podman")`, `for_name("gvisor")` Err; `runtime_kind_of("podman") == None`. (b) `DriverRegistry::new(stub)` giữ hành vi cũ (`for_kind(Podman)` Ok).
-- [ ] `default: Option<Arc<dyn SandboxDriver>>`; thêm `empty()`; giữ `new(default)` = `empty()` + gán podman (để `crun_direct/mod.rs:2697-2701` không đổi); `default_driver()` trả `Option` hoặc đổi tên `podman_driver()` (grep mọi call site, sửa trong file set).
-- [ ] Test đỏ trong `core.rs` tests: cfg `driver=CrunDirect` + crun giả (`CTNODE_CRUN_BIN` trỏ file thực thi tạm) → `driver_registry(Owner::Server)?.for_kind(Podman)` là Err (chứng minh không dựng PodmanDriver).
-- [ ] `build_driver_registry`: chỉ dựng `PodmanDriver` khi `cfg.driver == Podman`; ext runtime giữ nguyên `PodmanDriver` (Task 7 xử lý).
-- [ ] Commit.
+- [x] Test đỏ trong `driver.rs` `mod tests`: (a) `DriverRegistry::empty().with_crun_direct(stub)`: `for_kind(CrunDirect)` Ok; `for_kind(Podman)` Err chứa `"unsupported driver: podman"`; `for_name("podman")`, `for_name("gvisor")` Err; `runtime_kind_of("podman") == None`. (b) `DriverRegistry::new(stub)` giữ hành vi cũ (`for_kind(Podman)` Ok).
+- [x] `default: Option<Arc<dyn SandboxDriver>>`; thêm `empty()`; giữ `new(default)` = `empty()` + gán podman (để `crun_direct/mod.rs:2697-2701` không đổi); `default_driver()` trả `Option` hoặc đổi tên `podman_driver()` (grep mọi call site, sửa trong file set).
+- [x] Test đỏ trong `core.rs` tests: cfg `driver=CrunDirect` + crun giả (`CTNODE_CRUN_BIN` trỏ file thực thi tạm) → `driver_registry(Owner::Server)?.for_kind(Podman)` là Err (chứng minh không dựng PodmanDriver).
+- [x] `build_driver_registry`: chỉ dựng `PodmanDriver` khi `cfg.driver == Podman`; ext runtime giữ nguyên `PodmanDriver` (Task 7 xử lý).
+- [x] Commit.
 - Done-when: `timeout 900 devbox env CARGO_TARGET_DIR=<slot> cargo test -p ctnode --lib driver::` và `... --lib core::` pass; trích dòng `test result: ok`.
 
 ### Task 3: PTY backend theo driver, fail closed
 **Files:** `crates/node/src/pty_table.rs`, `crates/node/src/core.rs` (chỉ `make_pty_backend`, dòng 388-401).
-- [ ] Test đỏ `pty_table.rs`: `UnsupportedPty::new("runsc-direct")` mở phiên trả Err chứa `"pty unsupported: runsc-direct"`.
-- [ ] Test đỏ `core.rs`: `make_pty_backend` với `driver=RunscDirect` và `External` không trả `PodmanBackend` (kiểm bằng lỗi khi open).
-- [ ] Thêm `UnsupportedPty` impl `PtyBackend`; `make_pty_backend` = `match cfg.driver { CrunDirect => Crun, Podman => Podman, RunscDirect | External => UnsupportedPty }`. shortcut: PTY runsc-direct (dùng `runsc exec -t`) để việc sau.
-- [ ] Commit.
+- [x] Test đỏ `pty_table.rs`: `UnsupportedPty::new("runsc-direct")` mở phiên trả `Rejected("terminal_unsupported")` (mã trong allowlist của server); tên driver chỉ ghi vào log node.
+- [x] Test đỏ `core.rs`: `make_pty_backend` với `driver=RunscDirect` và `External` không trả `PodmanBackend` (kiểm bằng lỗi khi open).
+- [x] Thêm `UnsupportedPty` impl `PtyBackend`; `make_pty_backend` = `match cfg.driver { CrunDirect => Crun, Podman => Podman, RunscDirect | External => UnsupportedPty }`. shortcut: PTY runsc-direct (dùng `runsc exec -t`) để việc sau.
+- [x] Commit.
 - Done-when: `cargo test -p ctnode --lib pty_table::` và `--lib core::` pass (devbox, timeout 900).
 
 ### Task 4: Tách `NodeGuards` khỏi `LocalPodman` (không đổi hành vi) — sau khi r2-gvisor-ext merge
