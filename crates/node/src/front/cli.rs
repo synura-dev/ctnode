@@ -62,8 +62,37 @@ pub(crate) trait Backend: Send + Sync {
         Arc::new(crate::events::NoopSink)
     }
     /// Actor label recorded in usage events.
-    fn actor(&self) -> &'static str {
+    fn actor(&self) -> &str {
         "cli"
+    }
+}
+
+/// `inner` with another event sink (one-shot cli) and/or actor label (MCP token id).
+pub(crate) struct Tagged {
+    pub(crate) inner: Arc<dyn Backend>,
+    pub(crate) sink: Option<Arc<dyn EventSink>>,
+    pub(crate) actor: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Backend for Tagged {
+    async fn ensure(&self, op: &RpcOp) -> Result<()> {
+        self.inner.ensure(op).await
+    }
+    fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
+        self.inner.rt(owner)
+    }
+    async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
+        self.inner.after(op, res).await
+    }
+    fn standalone(&self) -> Result<Option<Arc<Standalone>>, String> {
+        self.inner.standalone()
+    }
+    fn events(&self) -> Arc<dyn EventSink> {
+        self.sink.clone().unwrap_or_else(|| self.inner.events())
+    }
+    fn actor(&self) -> &str {
+        self.actor.as_deref().unwrap_or_else(|| self.inner.actor())
     }
 }
 
@@ -94,7 +123,7 @@ fn learn_id(op: &RpcOp, res: &Result<RpcOk, RtError>) {
 /// The one usage event of a logged op; holds only kind, sandbox and actor (never argv/env/output/error text).
 struct Rec {
     sink: Arc<dyn EventSink>,
-    actor: &'static str,
+    actor: String,
     kind: EventKind,
     sb: Option<String>,
     start: Instant,
@@ -121,7 +150,7 @@ impl Rec {
         };
         Some(Rec {
             sink: be.events(),
-            actor: be.actor(),
+            actor: be.actor().to_string(),
             kind,
             sb,
             start: Instant::now(),
@@ -294,7 +323,6 @@ impl Backend for NodeCore {
     fn standalone(&self) -> Result<Option<Arc<Standalone>>, String> {
         NodeCore::standalone(self).map(Some)
     }
-    // shortcut: cli and mcp share this impl, so MCP ops are recorded as "cli"; a per-frontend label needs mcp.rs
     fn events(&self) -> Arc<dyn EventSink> {
         NodeCore::events(self)
     }
