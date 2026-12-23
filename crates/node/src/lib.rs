@@ -11,6 +11,7 @@ pub mod ext_host;
 pub mod ext_mgr;
 pub(crate) mod front;
 pub mod gpu;
+pub mod guards;
 pub mod gvisor;
 pub mod hostmem;
 pub mod install;
