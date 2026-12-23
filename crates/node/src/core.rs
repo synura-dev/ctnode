@@ -255,7 +255,7 @@ impl NodeCore {
                 crun_rootfs_dir,
             );
             ccfg.crun_bin = crun_bin;
-            ccfg.refuse_create =
+            ccfg.refuse_server =
                 !(cfg.recipe.allow_unsafe_crun || cfg.recipe.allow_crun_for_tests);
             ccfg.layout = Some(crate::layout::HomeLayout::from_env());
             if !cfg.creds.node_id.is_empty() {
@@ -1681,6 +1681,7 @@ mod tests {
             Owner::Server,
             || None,
             None,
+            &core_mut.guards,
         )
         .unwrap();
         core_mut.active_driver = reg.for_kind(DriverKind::RunscDirect).unwrap();
@@ -1955,9 +1956,10 @@ mod tests {
         assert_eq!(server.cpus, (total.cpus - used.0).max(0.0));
     }
 
-    /// Default policy (min_isolation = gvisor, no allow_unsafe) refuses crun-direct creates, link and local alike.
+    /// Default policy (min_isolation = gvisor, no allow_unsafe): crun-direct refuses server sandboxes (create, start,
+    /// restart) and still runs local ones.
     #[tokio::test]
-    async fn crun_direct_create_honours_isolation_floor() {
+    async fn crun_direct_server_honours_isolation_floor() {
         use crate::front::Owner;
         use crate::runsc_direct::tests::sample_spec;
         let d = tempfile::tempdir().unwrap();
@@ -1986,8 +1988,13 @@ mod tests {
             let local = link.scoped(Some(Owner::Local)).unwrap();
             for (rt, id) in [(link.scoped(Some(Owner::Server)).unwrap(), "u1-new"), (local, "l-new")] {
                 let e = rt.create(&sample_spec(id, "alpine")).await.unwrap_err();
-                let want = if allow { "already exists" } else { "isolation_below_floor" };
+                let refused = !allow && id == "u1-new";
+                let want = if refused { "isolation_below_floor" } else { "already exists" };
                 assert!(e.to_string().contains(want), "allow={allow} {id}: {e}");
+                for r in [rt.start(id).await, rt.restart(id).await] {
+                    let got = r.err().map(|e| e.to_string()).unwrap_or_default();
+                    assert_eq!(got.contains("isolation_below_floor"), refused, "allow={allow} {id}: {got}");
+                }
             }
         }
     }

@@ -953,6 +953,7 @@ async fn amain() -> Result<()> {
                 run.driver,
                 runsc.is_some(),
                 verified,
+                join::NodeCreds::load(&run.state).is_ok(),
             );
             if let Some(why) = why {
                 println!("{why}");
@@ -1073,6 +1074,7 @@ fn doctor_exit(
 }
 
 /// The policy floor needs a verified runtime: exit 0 becomes 1, with a line saying why.
+/// crun-direct runs local sandboxes anyway and refuses server ones, so it only fails a `linked` (joined) node.
 fn doctor_floor(
     exit: i32,
     min: ctcommon::isolation::IsolationLevel,
@@ -1080,22 +1082,32 @@ fn doctor_floor(
     driver: ctnode::driver::DriverKind,
     runsc: bool,
     verified: Option<ctcommon::isolation::IsolationLevel>,
+    linked: bool,
 ) -> (i32, Option<String>) {
     use ctcommon::isolation::IsolationLevel as L;
     use ctnode::driver::DriverKind;
+    let level = serde_json::to_string(&min).unwrap_or_default();
+    let level = level.trim_matches('"');
+    if driver == DriverKind::CrunDirect {
+        // extension runtimes do not count: the active driver is crun
+        if allow_unsafe_crun || min == L::None {
+            return (exit, None);
+        }
+        let why = format!(
+            "doctor: local sandboxes: crun (no gVisor); server sandboxes: need gVisor (policy min_isolation={level}), refused on crun-direct (use --driver runsc-direct or podman, or allow_unsafe = [\"crun\"])"
+        );
+        return (if linked && exit == 0 { 1 } else { exit }, Some(why));
+    }
     let met = min < L::Gvisor
         || verified.is_some_and(|v| v >= min)
-        // the owner opted crun in below the floor
-        || (allow_unsafe_crun && driver == DriverKind::CrunDirect)
         // runsc-direct runs every sandbox under that runsc
         || (driver == DriverKind::RunscDirect && runsc && min == L::Gvisor);
     if met {
         return (exit, None);
     }
-    let level = serde_json::to_string(&min).unwrap_or_default();
     let why = format!(
         "doctor: not ready: policy min_isolation={} but no verified runtime reaches it (install the gVisor runtime extension and pass --ext-dir)",
-        level.trim_matches('"')
+        level
     );
     (if exit == 0 { 1 } else { exit }, Some(why))
 }
@@ -1221,28 +1233,37 @@ mod tests {
     fn doctor_floor_needs_verified_gvisor() {
         use ctcommon::isolation::IsolationLevel as L;
         use ctnode::driver::DriverKind::*;
-        // (exit, min_isolation, allow_unsafe crun, driver, runsc found, verified)
-        let (code, why) = doctor_floor(0, L::Gvisor, false, CrunDirect, false, None);
-        assert_eq!(code, 1);
-        assert!(why.unwrap().contains("min_isolation"));
-        // a runsc binary that nothing probed does not count for another driver
-        assert_eq!(doctor_floor(0, L::Gvisor, false, CrunDirect, true, None).0, 1);
-        let weak = Some(L::UsernsContainer);
-        assert_eq!(doctor_floor(0, L::Gvisor, false, CrunDirect, true, weak).0, 1);
         let gv = Some(L::Gvisor);
-        assert_eq!(doctor_floor(0, L::Gvisor, false, CrunDirect, false, gv), (0, None));
-        assert_eq!(doctor_floor(0, L::Microvm, false, CrunDirect, true, gv).0, 1);
-        assert_eq!(doctor_floor(0, L::Gvisor, false, RunscDirect, true, None), (0, None));
-        assert_eq!(doctor_floor(0, L::Gvisor, false, RunscDirect, false, None).0, 1);
-        assert_eq!(doctor_floor(0, L::Gvisor, true, CrunDirect, false, None), (0, None));
-        assert_eq!(doctor_floor(0, L::None, false, CrunDirect, false, None), (0, None));
-        assert_eq!(doctor_floor(2, L::Gvisor, false, CrunDirect, false, None).0, 2);
+        // (exit, min_isolation, allow_unsafe crun, driver, runsc found, verified, linked)
+        // crun-direct, joined: server sandboxes are refused, whatever is installed or verified
+        for (runsc, verified) in [(false, None), (true, None), (true, gv)] {
+            let (code, why) = doctor_floor(0, L::Gvisor, false, CrunDirect, runsc, verified, true);
+            assert_eq!(code, 1);
+            assert!(why.unwrap().contains("min_isolation"));
+        }
+        // not joined: local crun works, so only say what the node does
+        let (code, why) = doctor_floor(0, L::Gvisor, false, CrunDirect, false, None, false);
+        assert_eq!(code, 0);
+        let why = why.unwrap();
+        assert!(why.contains("local sandboxes: crun (no gVisor)"), "{why}");
+        assert!(why.contains("server sandboxes: need gVisor"), "{why}");
+        // podman: a verified runtime is needed, linked or not
+        assert_eq!(doctor_floor(0, L::Gvisor, false, Podman, true, None, false).0, 1);
+        let weak = Some(L::UsernsContainer);
+        assert_eq!(doctor_floor(0, L::Gvisor, false, Podman, true, weak, false).0, 1);
+        assert_eq!(doctor_floor(0, L::Gvisor, false, Podman, false, gv, false), (0, None));
+        assert_eq!(doctor_floor(0, L::Microvm, false, Podman, true, gv, false).0, 1);
+        assert_eq!(doctor_floor(0, L::Gvisor, false, RunscDirect, true, None, true), (0, None));
+        assert_eq!(doctor_floor(0, L::Gvisor, false, RunscDirect, false, None, false).0, 1);
+        assert_eq!(doctor_floor(0, L::Gvisor, true, CrunDirect, false, None, true), (0, None));
+        assert_eq!(doctor_floor(0, L::None, false, CrunDirect, false, None, true), (0, None));
+        assert_eq!(doctor_floor(2, L::Gvisor, false, CrunDirect, false, None, true).0, 2);
     }
 
     #[test]
     fn doctor_floor_ignores_runtimes_the_node_cannot_use() {
         use ctcommon::isolation::{IsolationLevel as L, RuntimeKind};
-        use ctnode::driver::DriverKind::CrunDirect;
+        use ctnode::driver::DriverKind::Podman;
         let recipe = NodeRecipe::default();
         let mut rt = ctnode::runtime_ext::RegisteredRuntime {
             name: "ct-gv".into(),
@@ -1254,7 +1275,7 @@ mod tests {
         };
         let exit = |rt: &ctnode::runtime_ext::RegisteredRuntime| {
             let v = ctnode::usable_ext_level(&recipe, std::slice::from_ref(rt));
-            doctor_floor(0, L::Gvisor, false, CrunDirect, false, v).0
+            doctor_floor(0, L::Gvisor, false, Podman, false, v, false).0
         };
         assert_eq!(exit(&rt), 0);
         rt.args = vec!["--platform=kvm".into()];

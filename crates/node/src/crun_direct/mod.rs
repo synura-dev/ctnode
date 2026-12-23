@@ -58,8 +58,8 @@ pub struct CrunDirectCfg {
     pub pkgcache_ready: Arc<AtomicBool>,
     pub egress_override: Option<net::CrunEgressMode>,
     pub secrets_dir: Option<PathBuf>,
-    /// Owner policy does not allow crun (no `allow_unsafe = ["crun"]`): every create is refused.
-    pub refuse_create: bool,
+    /// Owner policy does not allow crun (no `allow_unsafe = ["crun"]`): server sandboxes are refused (local ones run).
+    pub refuse_server: bool,
 }
 
 impl std::fmt::Debug for CrunDirectCfg {
@@ -143,7 +143,7 @@ impl CrunDirectCfg {
             pkgcache_ready: Arc::new(AtomicBool::new(false)),
             egress_override: None,
             secrets_dir: None,
-            refuse_create: false,
+            refuse_server: false,
         }
     }
 }
@@ -1070,6 +1070,17 @@ impl CrunDirectDriver {
         }
     }
 
+    /// crun is below every isolation floor (`spec::select_runtime`): tenant (server) code never runs on it unasked.
+    fn floor(&self, owner: Owner) -> RtResult<()> {
+        if self.cfg.refuse_server && owner == Owner::Server {
+            return Err(RtError::Rejected(
+                "isolation_below_floor: crun runs below gVisor; set allow_unsafe = [\"crun\"] in policy.toml"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn owns(&self, id: &str) -> bool {
         sandbox_owner(&self.cfg.state_root, id)
             .is_some_and(|actual| self.owner.is_none_or(|o| o == actual))
@@ -1537,13 +1548,7 @@ impl Runtime for CrunDirectDriver {
         if self.owner == Some(Owner::Local) && spec.data.is_some() {
             return Err(RtError::Rejected("data_unsupported".into()));
         }
-        // crun is below every isolation floor (`spec::select_runtime`): link and local creates both end here
-        if self.cfg.refuse_create {
-            return Err(RtError::Rejected(
-                "isolation_below_floor: crun runs below gVisor; set allow_unsafe = [\"crun\"] in policy.toml"
-                    .into(),
-            ));
-        }
+        self.floor(key_owner(&spec.key))?;
         let lowerdirs = match resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image) {
             Ok(dir) => vec![dir],
             Err(local_err) => {
@@ -1879,6 +1884,8 @@ impl Runtime for CrunDirectDriver {
 
     async fn start(&self, id: &str) -> RtResult<()> {
         self.check(id)?;
+        // shortcut: `unpause` is not gated (it only thaws an already running process)
+        self.floor(key_owner(id))?;
         let out = self.run_crun(&["start", id], self.cfg.cmd_timeout).await?;
         if !out.status.success() {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1960,6 +1967,8 @@ impl Runtime for CrunDirectDriver {
 
     async fn restart(&self, id: &str) -> RtResult<()> {
         self.check(id)?;
+        // before `stop`: a refused restart leaves the sandbox as it is
+        self.floor(key_owner(id))?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);

@@ -10,7 +10,7 @@
 
 ## Why ctnode?
 
-- **Fail-closed isolation:** Runs untrusted agent workloads in gVisor (`runsc`) sandboxes under rootless Podman. If gVisor is not ready, `ctnode` refuses to create sandboxes (`isolation_below_floor`) rather than falling back to a weaker runtime.
+- **Fail-closed isolation:** Runs untrusted agent workloads in gVisor (`runsc`) sandboxes under rootless Podman. The default `crun-direct` driver runs your local sandboxes with crun (no gVisor) and refuses server-created ones (`isolation_below_floor`) unless the owner policy sets `allow_unsafe = ["crun"]`; the `podman` and `runsc-direct` drivers run sandboxes under gVisor and refuse to create them when it is not ready.
 - **Zero-port MCP integration:** `ctnode mcp stdio` forwards MCP tool calls over a local Unix socket (`podman exec -i ctnode ctnode mcp stdio`) — no open TCP ports, no tokens required on the host.
 - **Network & resource guardrails:** Built-in nftables egress allowlist, package cache, and per-sandbox CPU/RAM/PID/disk limits (default: 512 MiB RAM, 0.5 CPU, 512 pids, no swap, 2 GiB soft disk).
 - **Signed native extensions (`ext v1`):** Extend the node with isolated, minisign-verified processes over Unix domain sockets without bloating the core binary.
@@ -69,9 +69,9 @@ podman run -d --name ctnode --init --privileged --device /dev/fuse \
 
 **4. Verify & run your first sandbox:**
 ```bash
-podman exec ctnode ctnode doctor                                     # expect: gvisor: ready
+podman exec ctnode ctnode doctor                                     # default driver: local sandboxes: crun (no gVisor)
 podman exec ctnode ctnode sb create demo
-podman exec ctnode ctnode sb exec demo -- sh -c 'dmesg | head -3'    # "Starting gVisor..."
+podman exec ctnode ctnode sb exec demo -- sh -c 'uname -r'            # local default is crun-direct: the host kernel
 podman exec ctnode ctnode sb ls
 podman exec ctnode ctnode sb rm demo
 ```
@@ -110,7 +110,7 @@ Exposed MCP tools: `node_info`, `sandbox_create`, `sandbox_list`, `sandbox_exec`
 
 | Layer | Mechanism |
 | --- | --- |
-| **Runtime floor** | Fail-closed gVisor (`runsc`); never falls back to weaker runtimes |
+| **Runtime floor** | Server sandboxes need gVisor (fail closed); local ones run on crun by default |
 | **Network** | nftables egress allowlist + local package cache |
 | **Resource caps** | Per-sandbox RAM (512 MiB), CPU (0.5), PIDs (512), no swap, disk cap (2 GiB soft; hard XFS via `ctnode install --disk-quota`) |
 | **Extensions (`ext v1`)** | `minisign`-verified manifests & binaries (`--ext-trusted-key` / `CTNODE_EXT_TRUSTED_KEYS`), `O_NOFOLLOW`, `RLIMIT_AS`/`RLIMIT_CPU`, `peer_cred` (`uid`+`pid`) on every UDS connection |
