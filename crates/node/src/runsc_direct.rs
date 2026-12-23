@@ -286,7 +286,8 @@ pub(crate) fn platform_arg(args: &[String]) -> Option<String> {
 
 pub struct RunscDirectDriver {
     cfg: RunscDirectCfg,
-    /// None = sees every sandbox (fast lane, probe); Some = only that owner's key namespace.
+    /// None = both owners (boot `has_running`, runtime probe); Some = only that owner's key namespace.
+    /// Either way a sandbox with a corrupt or mismatched `meta.json` belongs to nobody.
     owner: Option<Owner>,
 }
 
@@ -302,9 +303,8 @@ impl RunscDirectDriver {
     }
 
     fn owns(&self, id: &str) -> bool {
-        self.owner.is_none_or(|o| {
-            crate::crun_direct::sandbox_owner(&self.cfg.state_root, id) == Some(o)
-        })
+        crate::crun_direct::sandbox_owner(&self.cfg.state_root, id)
+            .is_some_and(|actual| self.owner.is_none_or(|o| o == actual))
     }
 
     /// Gate of every per-sandbox operation: valid name and visible to this handle's owner.
@@ -1137,6 +1137,35 @@ esac
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
         script
+    }
+
+    /// Corrupt or foreign `meta.json` = nobody's sandbox, for scoped and unscoped handles alike.
+    #[tokio::test]
+    async fn corrupt_or_mismatched_meta_belongs_to_nobody() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let mut cfg = RunscDirectCfg::new(state.clone(), tmp.path().join("rootfs"));
+        cfg.runsc_bin = write_fake_runsc(tmp.path());
+        std::fs::create_dir_all(state.join("root/state")).unwrap();
+        for (id, meta) in [
+            ("u1-junk", "not json"),
+            ("l-odd", r#"{"owner":"Local"}"#),
+            ("u1-cross", r#"{"owner":"local"}"#),
+        ] {
+            std::fs::create_dir_all(state.join("bundles").join(id)).unwrap();
+            std::fs::write(state.join("bundles").join(id).join("meta.json"), meta).unwrap();
+            std::fs::write(state.join("root/state").join(id), "running").unwrap();
+        }
+        for owner in [None, Some(Owner::Server), Some(Owner::Local)] {
+            let d = RunscDirectDriver::new(cfg.clone()).scoped_to(owner);
+            assert!(d.list().await.unwrap().is_empty(), "{owner:?}");
+            for id in ["u1-junk", "l-odd", "u1-cross"] {
+                let r = d.inspect(id).await.map(|_| ());
+                assert!(matches!(r, Err(RtError::NotFound)), "{owner:?} {id}: {r:?}");
+                let r = d.remove(id, true).await;
+                assert!(matches!(r, Err(RtError::NotFound)), "{owner:?} {id}: {r:?}");
+            }
+        }
     }
 
     #[tokio::test]
