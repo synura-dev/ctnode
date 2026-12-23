@@ -120,6 +120,19 @@ fn learn_id(op: &RpcOp, res: &Result<RpcOk, RtError>) {
     m.insert(id.clone(), key.clone());
 }
 
+/// Test probe: ns spent building and emitting usage events on the op path (`real_g2_interleaved`).
+#[cfg(test)]
+pub(crate) static TELEMETRY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+struct Probe(Instant);
+#[cfg(test)]
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let ns = self.0.elapsed().as_nanos() as u64;
+        TELEMETRY_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The one usage event of a logged op; holds only kind, sandbox and actor (never argv/env/output/error text).
 struct Rec {
     sink: Arc<dyn EventSink>,
@@ -132,6 +145,8 @@ struct Rec {
 impl Rec {
     /// `None` for read-only ops.
     fn new(be: &dyn Backend, op: &RpcOp) -> Option<Rec> {
+        #[cfg(test)]
+        let _probe = Probe(Instant::now());
         let kind = kind_of_op(op)?;
         let sb = match op {
             RpcOp::Create { spec } => local_key(&spec.key),
@@ -176,6 +191,8 @@ impl Rec {
     }
 
     fn done(self, res: &Result<RpcOk, RtError>) {
+        #[cfg(test)]
+        let _probe = Probe(Instant::now());
         let data = match res {
             Ok(RpcOk::Exec { out }) => json!({
                 "exit_code": out.exit_code,
