@@ -188,14 +188,14 @@ pub fn spawn(probe: std::sync::Arc<dyn HealthProbe>, sink: std::sync::Arc<dyn su
 
 **Files:** `crates/node/src/front/cli.rs` (`run_local` `cli.rs:69-133`, `impl Backend for NodeCore` `cli.rs:135+`), `crates/node/src/core.rs`, `crates/node/src/egress/stats.rs` (+ file nối health nếu khác, xem bảng).
 
-- [ ] Test đỏ (fake Backend kiểu `cli.rs:392` trả `VecSink`): Create/Remove/Pause/Exec qua `run_local` => mỗi op đúng 1 sự kiện, `ok` đúng, `dur_ms` có; Exec ghi `exit_code/timed_out/truncated/out_bytes`, KHÔNG có argv/env/stdout (assert chuỗi marker vắng trong `serde_json::to_string`); lỗi `RtError` => `op_error{class}` không chứa thông điệp; List/Find/Logs/Stats => 0 sự kiện; op bị standalone từ chối trước dispatch => `op_error`.
-- [ ] `run_local`: `Instant` quanh `dispatch` (`cli.rs:115`), phát sau `after` (dùng kết quả cuối), `actor = be.actor()`; `out_bytes = stdout.len()+stderr.len()`.
-- [ ] `NodeCore`: thêm field `events: Arc<dyn EventSink>` (mặc định Noop trong `assemble*`), mở `log::open_sink(state_dir/events, LogCfg::from_env())` trong `start`/`start_with_probe` (`core.rs:438-442`), `events::set_global(...)`; phát `ext_rejected` cho từng `registry().rejected()` một lần lúc khởi động; `impl Backend for NodeCore` trả `self.events`, actor `"cli"`; MCP backend trả `"mcp"` (nếu MCP dùng chung impl, thêm field actor — ghi lại lựa chọn).
-- [ ] Tee monitor: tại `core.rs:942,946` thêm `events.emit(from_node_event(&ev))` trước `outbox.push(ev)`.
-- [ ] Nối health tick: tìm nơi có `Arc<NodeCore>` + stop token sống suốt daemon (kiểm `front/mod.rs:59 supervise`, nơi gọi `monitor()`); gọi `health::spawn(Arc::new(CoreProbe::new(core)), core.events.clone(), HealthCfg::from_env(), stop)`. Ghi file:dòng đã chọn trong commit message.
-- [ ] `egress/stats.rs::record_block` (`stats.rs:39`): `emit_global(EgressBlocked{host,port,reason}, sb=key)` với khử lặp (key,host) 60 s qua map giới hạn 1024 mục, đếm `suppressed` đưa vào sự kiện kế tiếp. Test khử lặp với clock tiêm được.
-- [ ] Done-when: `T(front::cli)` và `T(egress::stats)` và `T(core::)` pass; test hiện có không đổi kết quả.
-- [ ] Commit: `feat(events): emit lifecycle/exec/monitor/egress events`.
+- [x] Test đỏ (fake Backend kiểu `cli.rs:392` trả `VecSink`): Create/Remove/Pause/Exec qua `run_local` => mỗi op đúng 1 sự kiện, `ok` đúng, `dur_ms` có; Exec ghi `exit_code/timed_out/truncated/out_bytes`, KHÔNG có argv/env/stdout (assert chuỗi marker vắng trong `serde_json::to_string`); lỗi `RtError` => `op_error{class}` không chứa thông điệp; List/Find/Logs/Stats => 0 sự kiện; op bị standalone từ chối trước dispatch => `op_error`.
+- [x] `run_local`: `Instant` quanh `dispatch` (`cli.rs:115`), phát sau `after` (dùng kết quả cuối), `actor = be.actor()`; `out_bytes = stdout.len()+stderr.len()`.
+- [x] `NodeCore`: thêm field `events: Arc<dyn EventSink>` (mặc định Noop trong `assemble*`), mở `log::open_sink(state_dir/events, LogCfg::from_env())` trong `start`/`start_with_probe` (`core.rs:438-442`), `events::set_global(...)`; phát `ext_rejected` cho từng `registry().rejected()` một lần lúc khởi động; `impl Backend for NodeCore` trả `self.events`, actor `"cli"`; MCP backend trả `"mcp"` (nếu MCP dùng chung impl, thêm field actor — ghi lại lựa chọn).
+- [x] Tee monitor: tại `core.rs:942,946` thêm `events.emit(from_node_event(&ev))` trước `outbox.push(ev)`.
+- [x] Nối health tick: tìm nơi có `Arc<NodeCore>` + stop token sống suốt daemon (kiểm `front/mod.rs:59 supervise`, nơi gọi `monitor()`); gọi `health::spawn(Arc::new(CoreProbe::new(core)), core.events.clone(), HealthCfg::from_env(), stop)`. Ghi file:dòng đã chọn trong commit message.
+- [x] `egress/stats.rs::record_block` (`stats.rs:39`): `emit_global(EgressBlocked{host,port,reason}, sb=key)` với khử lặp (key,host) 60 s qua map giới hạn 1024 mục, đếm `suppressed` đưa vào sự kiện kế tiếp. Test khử lặp với clock tiêm được.
+- [x] Done-when: `T(front::cli)` và `T(egress::stats)` và `T(core::)` pass; test hiện có không đổi kết quả.
+- [x] Commit: `feat(events): emit lifecycle/exec/monitor/egress events`.
 
 ## Task 3: MCP tool `task_report`
 
