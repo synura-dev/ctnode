@@ -2472,6 +2472,23 @@ HELPER_ON = "1"
     }
 }
 
+/// Highest verified level among the extension runtimes this node can register and select (used by `doctor`).
+pub fn usable_ext_level(
+    recipe: &crate::recipe::NodeRecipe,
+    runtimes: &[crate::runtime_ext::RegisteredRuntime],
+) -> Option<ctcommon::isolation::IsolationLevel> {
+    runtimes
+        .iter()
+        .filter(|rt| {
+            !crate::driver::RESERVED_RUNTIME_NAMES.contains(&rt.name.as_str())
+                && ext_policy_refusal(recipe, rt).is_none()
+                // without podman only the direct path registers a runtime
+                && (cfg!(feature = "runtime-podman") || ext_direct_refusal(rt).is_none())
+        })
+        .map(|rt| rt.verified)
+        .max()
+}
+
 /// Same filter as `spec::select_runtime` for extension runtimes: isolation floor, and no args.
 fn ext_policy_refusal(
     recipe: &crate::recipe::NodeRecipe,
@@ -2481,6 +2498,22 @@ fn ext_policy_refusal(
         Some("isolation_below_floor")
     } else if !rt.args.is_empty() {
         Some("args not supported yet")
+    } else {
+        None
+    }
+}
+
+/// Why a runtime cannot run through the direct (no Podman) path, whatever the policy.
+fn ext_direct_refusal(rt: &crate::runtime_ext::RegisteredRuntime) -> Option<&'static str> {
+    use ctcommon::isolation::{IsolationLevel, RuntimeKind};
+    if crate::kvm::is_vm_runtime_name(&rt.name) {
+        Some("vm runtime needs driver socket")
+    } else if rt.kind == RuntimeKind::Driver {
+        // shortcut: driver-protocol runtimes are not wired to SocketDriver (needs async spawn + child lifetime).
+        Some("driver runtime needs driver socket")
+    } else if rt.verified != IsolationLevel::Gvisor || crate::kvm::is_kvm_runtime_name(&rt.name) {
+        // shortcut: arbitrary OCI runtimes do not run through crun-direct yet.
+        Some("needs_podman: only gVisor-level OCI runtimes run without podman")
     } else {
         None
     }
@@ -2497,20 +2530,8 @@ fn ext_direct_driver(
     rootfs_env: Option<&std::path::Path>,
     owner: crate::front::Owner,
 ) -> Result<Arc<dyn crate::driver::SandboxDriver>, ctcommon::RtError> {
-    use ctcommon::isolation::{IsolationLevel, RuntimeKind};
     let refuse = |m: &str| Err(ctcommon::RtError::Rejected(m.into()));
-    if crate::kvm::is_vm_runtime_name(&rt.name) {
-        return refuse("vm runtime needs driver socket");
-    }
-    // shortcut: driver-protocol runtimes are not wired to SocketDriver (needs async spawn + child lifetime).
-    if rt.kind == RuntimeKind::Driver {
-        return refuse("driver runtime needs driver socket");
-    }
-    // shortcut: arbitrary OCI runtimes do not run through crun-direct yet.
-    if rt.verified != IsolationLevel::Gvisor || crate::kvm::is_kvm_runtime_name(&rt.name) {
-        return refuse("needs_podman: only gVisor-level OCI runtimes run without podman");
-    }
-    if let Some(why) = ext_policy_refusal(&cfg.recipe, rt) {
+    if let Some(why) = ext_direct_refusal(rt).or_else(|| ext_policy_refusal(&cfg.recipe, rt)) {
         return refuse(why);
     }
     let rootfs_dir = rootfs_env

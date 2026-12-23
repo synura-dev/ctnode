@@ -169,6 +169,31 @@ fn find_binary(env_var: &str, fallbacks: &[&str], name: &str) -> Option<PathBuf>
     None
 }
 
+/// `crun start` returns before the container init has execve'd; until then it is non-dumpable.
+const INIT_EXEC_WAIT: Duration = Duration::from_secs(2);
+const INIT_EXEC_POLL: Duration = Duration::from_millis(5);
+
+/// Poll `probe` while it fails with `PermissionDenied`, at most `limit`.
+/// Any other outcome (including a gone process) ends the wait: it is not this race.
+async fn wait_init_exec(
+    mut probe: impl FnMut() -> std::io::Result<()>,
+    limit: Duration,
+    interval: Duration,
+) -> std::io::Result<()> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match probe() {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+                tokio::time::sleep(interval).await;
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
 /// Detect `crun` binary via `CTNODE_CRUN_BIN`, standard paths, or `PATH`.
 pub fn detect_crun_bin() -> Option<PathBuf> {
     find_binary(
@@ -188,9 +213,13 @@ pub fn detect_pasta_bin() -> Option<PathBuf> {
 }
 
 /// Detect portable `runsc` installed by `ext-runtime-gvisor`.
-/// Prefers `HomeLayout` (`$CTNODE_HOME/store/runtimes/gvisor/{current,<ver>}/runsc`)
-/// and falls back to legacy `<home_dir>/runtimes/gvisor/runsc`.
+/// Prefers `HomeLayout` (`$CTNODE_HOME/store/runtimes/gvisor/{current,<ver>}/runsc`,
+/// then the migrated flat `store/runtimes/gvisor/runsc`) and falls back to legacy `<home_dir>/runtimes/gvisor/runsc`.
 pub fn portable_runsc_bin() -> Option<PathBuf> {
+    portable_runsc_in(&crate::layout::HomeLayout::from_env())
+}
+
+fn portable_runsc_in(layout: &crate::layout::HomeLayout) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let is_exec = |p: &Path| {
         std::fs::metadata(p)
@@ -198,7 +227,6 @@ pub fn portable_runsc_bin() -> Option<PathBuf> {
             .unwrap_or(false)
     };
 
-    let layout = crate::layout::HomeLayout::from_env();
     let gvisor_store = layout.home_dir().join("store/runtimes/gvisor");
     let current = gvisor_store.join("current/runsc");
     if is_exec(&current) {
@@ -221,6 +249,12 @@ pub fn portable_runsc_bin() -> Option<PathBuf> {
         if let Some((_, bin)) = versions.into_iter().next() {
             return Some(bin);
         }
+    }
+
+    // v1 -> v2 layout migration moves a flat `runtimes/gvisor/runsc` here
+    let flat = gvisor_store.join("runsc");
+    if is_exec(&flat) {
+        return Some(flat);
     }
 
     let legacy = layout.home_dir().join("runtimes/gvisor/runsc");
@@ -1831,6 +1865,36 @@ impl Runtime for CrunDirectDriver {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(RtError::Other(format!("crun start failed: {msg}")));
         }
+        let deadline = tokio::time::Instant::now() + INIT_EXEC_WAIT;
+        let pid = loop {
+            let why = match tokio::time::timeout_at(deadline, self.state_json(id)).await {
+                Ok(Ok(Some(st))) => break st.get("pid").and_then(Value::as_u64).unwrap_or(0),
+                Ok(Ok(None)) => "crun state failed".to_string(),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "crun state timed out".to_string(),
+            };
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!("crun start {id}: init exec wait skipped: {why}");
+                break 0;
+            }
+            tokio::time::sleep(INIT_EXEC_POLL).await;
+        };
+        if pid > 0 {
+            // same ptrace access check `crun exec` hits when it opens the init's namespaces
+            let ns = format!("/proc/{pid}/ns/mnt");
+            wait_init_exec(
+                || std::fs::read_link(&ns).map(drop),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                INIT_EXEC_POLL,
+            )
+            .await
+            .map_err(|e| {
+                RtError::Other(format!(
+                    "crun start: init not exec-ready after {}s ({ns}: {e})",
+                    INIT_EXEC_WAIT.as_secs()
+                ))
+            })?;
+        }
         Ok(())
     }
 
@@ -2489,6 +2553,72 @@ mod tests {
             gpu: None,
             secrets: vec![],
         }
+    }
+
+    fn probe_denied(times: usize, calls: &mut usize) -> std::io::Result<()> {
+        *calls += 1;
+        if *calls <= times {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn init_exec_wait_retries_while_denied() {
+        let mut n = 0;
+        let ms = Duration::from_millis;
+        wait_init_exec(|| probe_denied(3, &mut n), ms(2000), ms(1))
+            .await
+            .unwrap();
+        assert_eq!(n, 4);
+    }
+
+    #[tokio::test]
+    async fn init_exec_wait_is_bounded() {
+        let mut n = 0;
+        let ms = Duration::from_millis;
+        let err = wait_init_exec(|| probe_denied(usize::MAX, &mut n), ms(30), ms(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(n > 1);
+    }
+
+    #[tokio::test]
+    async fn init_exec_wait_ignores_gone_process() {
+        let mut n = 0;
+        let ms = Duration::from_millis;
+        let gone = || {
+            n += 1;
+            Err(std::io::ErrorKind::NotFound.into())
+        };
+        wait_init_exec(gone, ms(2000), ms(1)).await.unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn portable_runsc_order_includes_migrated_flat_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let layout = crate::layout::HomeLayout::new(home.clone(), home.join("cache"), home.join("run"));
+        let put = |rel: &str| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        assert_eq!(portable_runsc_in(&layout), None);
+        let legacy = put("runtimes/gvisor/runsc");
+        assert_eq!(portable_runsc_in(&layout), Some(legacy));
+        let flat = put("store/runtimes/gvisor/runsc");
+        assert_eq!(portable_runsc_in(&layout), Some(flat));
+        let ver = put("store/runtimes/gvisor/20260101/runsc");
+        assert_eq!(portable_runsc_in(&layout), Some(ver));
+        let cur = put("store/runtimes/gvisor/current/runsc");
+        assert_eq!(portable_runsc_in(&layout), Some(cur));
     }
 
     #[test]

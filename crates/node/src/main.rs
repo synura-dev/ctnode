@@ -824,6 +824,9 @@ async fn amain() -> Result<()> {
             };
             #[cfg(not(feature = "runtime-podman"))]
             let (code, hard) = (0, doctor_hard_cap(&recipe.disk_quota).await);
+            // highest isolation a probe actually verified (host gVisor canary, then extension runtimes)
+            let mut verified = (cfg!(feature = "runtime-podman") && code == 0)
+                .then_some(ctcommon::isolation::IsolationLevel::Gvisor);
             let kvm = ctnode::kvm::probe_system();
             println!("{}", kvm.doctor_line());
             for l in ctnode::kvm::probe_vm_deps_system().doctor_lines() {
@@ -916,6 +919,7 @@ async fn amain() -> Result<()> {
                                 Ok(tmp) => {
                                     let rr = ctnode::runtime_ext::load_extension_runtimes(reg.extensions(), dir, &run.ext_trusted_keys, &tmp, &ctnode::runtime_ext::real_probe()).await;
                                     print!("{}", rr.report());
+                                    verified = verified.max(ctnode::usable_ext_level(&recipe, rr.runtimes()));
                                     ctnode::runtime_ext::remove_state_tree(&tmp);
                                 }
                                 Err(e) => println!("warning: doctor cannot create its temp dir under {}: {e}; extension runtimes not probed", run.state.display()),
@@ -934,14 +938,26 @@ async fn amain() -> Result<()> {
                 eprintln!("doctor: driver podman not built (enable feature runtime-podman)");
             }
             let built = cfg!(feature = "runtime-podman");
-            std::process::exit(doctor_exit(
+            let exit = doctor_exit(
                 code,
                 bad,
                 run.driver,
                 built,
                 crun.is_some(),
                 runsc.is_some(),
-            ));
+            );
+            let (exit, why) = doctor_floor(
+                exit,
+                recipe.min_isolation,
+                recipe.allow_unsafe_crun,
+                run.driver,
+                runsc.is_some(),
+                verified,
+            );
+            if let Some(why) = why {
+                println!("{why}");
+            }
+            std::process::exit(exit);
         }
         Cmd::Sb { cmd, run } => {
             if run.dial.is_some() {
@@ -1054,6 +1070,34 @@ fn doctor_exit(
     } else {
         code
     }
+}
+
+/// The policy floor needs a verified runtime: exit 0 becomes 1, with a line saying why.
+fn doctor_floor(
+    exit: i32,
+    min: ctcommon::isolation::IsolationLevel,
+    allow_unsafe_crun: bool,
+    driver: ctnode::driver::DriverKind,
+    runsc: bool,
+    verified: Option<ctcommon::isolation::IsolationLevel>,
+) -> (i32, Option<String>) {
+    use ctcommon::isolation::IsolationLevel as L;
+    use ctnode::driver::DriverKind;
+    let met = min < L::Gvisor
+        || verified.is_some_and(|v| v >= min)
+        // the owner opted crun in below the floor
+        || (allow_unsafe_crun && driver == DriverKind::CrunDirect)
+        // runsc-direct runs every sandbox under that runsc
+        || (driver == DriverKind::RunscDirect && runsc && min == L::Gvisor);
+    if met {
+        return (exit, None);
+    }
+    let level = serde_json::to_string(&min).unwrap_or_default();
+    let why = format!(
+        "doctor: not ready: policy min_isolation={} but no verified runtime reaches it (install the gVisor runtime extension and pass --ext-dir)",
+        level.trim_matches('"')
+    );
+    (if exit == 0 { 1 } else { exit }, Some(why))
 }
 
 fn driver_not_built(driver: ctnode::driver::DriverKind, built_podman: bool) -> bool {
@@ -1171,6 +1215,54 @@ mod tests {
         assert_eq!(doctor_exit(0, false, Podman, true, false, false), 0);
         assert_eq!(doctor_exit(0, true, CrunDirect, true, true, true), 1);
         assert_eq!(doctor_exit(2, true, CrunDirect, true, false, true), 2);
+    }
+
+    #[test]
+    fn doctor_floor_needs_verified_gvisor() {
+        use ctcommon::isolation::IsolationLevel as L;
+        use ctnode::driver::DriverKind::*;
+        // (exit, min_isolation, allow_unsafe crun, driver, runsc found, verified)
+        let (code, why) = doctor_floor(0, L::Gvisor, false, CrunDirect, false, None);
+        assert_eq!(code, 1);
+        assert!(why.unwrap().contains("min_isolation"));
+        // a runsc binary that nothing probed does not count for another driver
+        assert_eq!(doctor_floor(0, L::Gvisor, false, CrunDirect, true, None).0, 1);
+        let weak = Some(L::UsernsContainer);
+        assert_eq!(doctor_floor(0, L::Gvisor, false, CrunDirect, true, weak).0, 1);
+        let gv = Some(L::Gvisor);
+        assert_eq!(doctor_floor(0, L::Gvisor, false, CrunDirect, false, gv), (0, None));
+        assert_eq!(doctor_floor(0, L::Microvm, false, CrunDirect, true, gv).0, 1);
+        assert_eq!(doctor_floor(0, L::Gvisor, false, RunscDirect, true, None), (0, None));
+        assert_eq!(doctor_floor(0, L::Gvisor, false, RunscDirect, false, None).0, 1);
+        assert_eq!(doctor_floor(0, L::Gvisor, true, CrunDirect, false, None), (0, None));
+        assert_eq!(doctor_floor(0, L::None, false, CrunDirect, false, None), (0, None));
+        assert_eq!(doctor_floor(2, L::Gvisor, false, CrunDirect, false, None).0, 2);
+    }
+
+    #[test]
+    fn doctor_floor_ignores_runtimes_the_node_cannot_use() {
+        use ctcommon::isolation::{IsolationLevel as L, RuntimeKind};
+        use ctnode::driver::DriverKind::CrunDirect;
+        let recipe = NodeRecipe::default();
+        let mut rt = ctnode::runtime_ext::RegisteredRuntime {
+            name: "ct-gv".into(),
+            path: "/nonexistent/rt".into(),
+            args: vec![],
+            verified: L::Gvisor,
+            kind: RuntimeKind::Oci,
+            caps: Default::default(),
+        };
+        let exit = |rt: &ctnode::runtime_ext::RegisteredRuntime| {
+            let v = ctnode::usable_ext_level(&recipe, std::slice::from_ref(rt));
+            doctor_floor(0, L::Gvisor, false, CrunDirect, false, v).0
+        };
+        assert_eq!(exit(&rt), 0);
+        rt.args = vec!["--platform=kvm".into()];
+        assert_eq!(exit(&rt), 1);
+        // without podman only a direct OCI runsc runs
+        rt.args = vec![];
+        rt.kind = RuntimeKind::Driver;
+        assert_eq!(exit(&rt), i32::from(!cfg!(feature = "runtime-podman")));
     }
 
     #[test]
