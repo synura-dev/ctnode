@@ -729,6 +729,8 @@ impl Hooks for NodeHooks {
                 }
             }
             (RpcOp::Remove { id, .. }, Ok(_)) => {
+                // shortcut: `rt` is the server-owner list, so limits of local sandboxes (crun, Podman server view)
+                // are dropped here too; predates the owner filter. Fix: diff against an unscoped list.
                 let listed = match &self.rt {
                     Some(rt) => rt.list().await,
                     None => self.lp.list().await,

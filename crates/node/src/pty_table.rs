@@ -572,7 +572,7 @@ impl PtyBackend for CrunPtyBackend {
         crate::crun_direct::validate_name(id)?;
         // bypasses the driver; only the server link opens PTYs, so local sandboxes are invisible here
         let state_root = self.crun_root.parent().unwrap_or(&self.crun_root);
-        if crate::crun_direct::sandbox_owner(state_root, id) != crate::front::Owner::Server {
+        if crate::crun_direct::sandbox_owner(state_root, id) != Some(crate::front::Owner::Server) {
             return Err(RtError::NotFound);
         }
 

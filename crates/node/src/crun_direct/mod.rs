@@ -937,14 +937,43 @@ async fn read_url_bytes(allowed_dir: &Path, url: &str) -> RtResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Owner of sandbox `id`, stored in `meta.json` at create. No stored owner (sandbox from before the field,
-/// or meta removed by `remove` without purge): derived from the key namespace (`l-*` = local, as `create` enforces).
-pub(crate) fn sandbox_owner(state_root: &Path, id: &str) -> Owner {
-    std::fs::read(state_root.join("bundles").join(id).join("meta.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|m| m.get("owner").and_then(Value::as_str).map(|o| Owner::of(Some(o))))
-        .unwrap_or_else(|| key_owner(id))
+/// Owner of sandbox `id`: its `l-` key namespace, which the owner stored in `meta.json` must agree with.
+/// `None` (hidden from every handle, fail closed): meta unreadable or unparsable, or an owner value that is not
+/// exactly `local`/`server` or contradicts the key. No meta or no field: see the migration note on
+/// [`legacy_local_without_owner`].
+pub(crate) fn sandbox_owner(state_root: &Path, id: &str) -> Option<Owner> {
+    let by_key = key_owner(id);
+    let bytes = match std::fs::read(state_root.join("bundles").join(id).join("meta.json")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(by_key),
+        Err(_) => return None,
+    };
+    let meta: serde_json::Map<String, Value> = serde_json::from_slice(&bytes).ok()?;
+    match meta.get("owner") {
+        None => Some(by_key),
+        Some(o) => (o.as_str() == Some(by_key.as_str())).then_some(by_key),
+    }
+}
+
+/// Migration note: sandboxes created before `meta.json` stored the owner are attributed by key, so an `l-*` one that
+/// the server created before that change is now treated as local. Listed for the operator; nothing is changed.
+fn legacy_local_without_owner(state_root: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(state_root.join("bundles")) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|id| id.starts_with("l-"))
+        .filter(|id| {
+            std::fs::read(state_root.join("bundles").join(id).join("meta.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Map<String, Value>>(&b).ok())
+                .is_some_and(|m| !m.contains_key("owner"))
+        })
+        .collect();
+    ids.sort();
+    ids
 }
 
 fn key_owner(key: &str) -> Owner {
@@ -968,6 +997,13 @@ pub struct CrunDirectDriver {
 impl CrunDirectDriver {
     pub fn new(cfg: CrunDirectCfg) -> Self {
         let xfers = ["xfer", "xfer-local"].map(|d| Arc::new(ops::XferStore::new(cfg.state_root.join(d))));
+        let legacy = legacy_local_without_owner(&cfg.state_root);
+        if !legacy.is_empty() {
+            tracing::warn!(
+                sandboxes = ?legacy,
+                "crun-direct: l-* sandboxes with no owner in meta.json are treated as local; check none was created by the server"
+            );
+        }
         Self {
             cfg,
             loopback_pool: Arc::new(net::LoopbackPool::new()),
@@ -989,8 +1025,8 @@ impl CrunDirectDriver {
     }
 
     fn owns(&self, id: &str) -> bool {
-        self.owner
-            .is_none_or(|o| sandbox_owner(&self.cfg.state_root, id) == o)
+        sandbox_owner(&self.cfg.state_root, id)
+            .is_some_and(|actual| self.owner.is_none_or(|o| o == actual))
     }
 
     /// Gate of every per-sandbox operation: valid name and visible to this handle's owner.
@@ -1450,6 +1486,10 @@ impl Runtime for CrunDirectDriver {
         // as on Podman: local keys are `l-*`, server keys never are; unscoped handles are unchecked
         if self.owner.is_some_and(|o| key_owner(&spec.key) != o) {
             return Err(RtError::Rejected("key prefix does not match owner".into()));
+        }
+        // volumes carry no owner (see `data_layout`)
+        if self.owner == Some(Owner::Local) && spec.data.is_some() {
+            return Err(RtError::Rejected("data_unsupported".into()));
         }
         let lowerdirs = match resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image) {
             Ok(dir) => vec![dir],
@@ -2900,6 +2940,58 @@ mod tests {
             runtime_dir: tmp.path().join("run"),
         });
         (tmp, CrunDirectDriver::new(cfg))
+    }
+
+    #[tokio::test]
+    async fn bad_meta_owner_is_not_found_for_every_handle() {
+        let (tmp, all) = owner_fixture();
+        let bad = [
+            ("l-case", r#"{"owner":"Local"}"#),
+            ("l-mism", r#"{"owner":"server"}"#),
+            ("u1-mism", r#"{"owner":"local"}"#),
+            ("u1-type", r#"{"owner":5}"#),
+            ("u1-junk", "not json"),
+        ];
+        for (id, meta) in bad {
+            let b = tmp.path().join("crun/bundles").join(id);
+            std::fs::create_dir_all(b.join("work")).unwrap();
+            std::fs::write(b.join("meta.json"), meta).unwrap();
+        }
+        let server = all.scoped_to(Some(Owner::Server));
+        let local = all.scoped_to(Some(Owner::Local));
+        for h in [&all, &server, &local] {
+            let listed: Vec<_> = h.list().await.unwrap().into_iter().map(|s| s.key).collect();
+            for (id, _) in bad {
+                assert!(!listed.iter().any(|k| k == id), "{id} listed");
+                assert!(matches!(h.inspect(id).await, Err(RtError::NotFound)), "{id}");
+                assert!(matches!(h.remove(id, true).await, Err(RtError::NotFound)), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_local_bundles_without_owner_are_reported() {
+        let (tmp, _all) = owner_fixture();
+        assert_eq!(
+            legacy_local_without_owner(&tmp.path().join("crun")),
+            ["l-old"]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_handle_create_with_a_volume_is_rejected() {
+        let (_tmp, all) = owner_fixture();
+        let mut spec = sample_spec();
+        spec.key = "l-vol".into();
+        spec.data = Some(ctcommon::storage::DataMount {
+            vol_id: "v1".into(),
+            quota_bytes: 1 << 20,
+        });
+        let e = all.scoped_to(Some(Owner::Local)).create(&spec).await;
+        assert!(
+            matches!(&e, Err(RtError::Rejected(m)) if m == "data_unsupported"),
+            "{e:?}"
+        );
     }
 
     #[tokio::test]

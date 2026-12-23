@@ -638,6 +638,8 @@ impl Standalone {
         {
             return Err(rej("cpus/memory/disk outside the per-sandbox limits"));
         }
+        // shortcut: admission does not know the driver, so pids 1..3 pass here and crun-direct rejects them at create
+        // ("pids must be >= 4"). Reject early once the driver is part of this config.
         if !(1..=MAX_PIDS).contains(&s.pids) || !(1..=MAX_NOFILE).contains(&s.nofile) {
             return Err(rej("pids/nofile outside the per-sandbox limits"));
         }
