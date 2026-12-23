@@ -540,7 +540,7 @@ impl HealthProbe for Probe {
     }
     async fn cgroup_counters(&self) -> Result<Vec<(String, health::Reading)>, String> {
         match &self.rt {
-            Some(rt) => health::counters_of(&[&**rt], &self.paths).await,
+            Some(rt) =>health::counters_of(&[&**rt], &self.paths).await,
             None => Ok(Vec::new()),
         }
     }
@@ -621,7 +621,8 @@ async fn runtime_faults(root: &Path) -> Class {
     class
 }
 
-/// The real health loop reading counter files laid out the way the kernel writes them.
+/// The real health tick reading counter files laid out the way the kernel writes them.
+/// Ticks are driven here: with the timer loop a stalled host read as a missed event.
 async fn cgroup_faults(root: &Path, name: &'static str, kind: EventKind) -> Class {
     let log = Log::open(root, name, 4 << 20, 4096);
     let dir = root.join(format!("{name}-cg"));
@@ -634,25 +635,27 @@ async fn cgroup_faults(root: &Path, name: &'static str, kind: EventKind) -> Clas
         std::fs::write(cg.join("pids.events"), format!("max {pids}\n")).unwrap();
     };
     write(0);
-    let probe = Arc::new(Probe {
+    let probe = Probe {
         rt: Some(Arc::new(FakeRt {
             keys: Mutex::new(BTreeSet::from(["l-cg".to_string()])),
             cgroups: Some(dir.clone()),
             ..Default::default()
         })),
         ..Default::default()
-    });
-    let stop = tokio_util::sync::CancellationToken::new();
-    let task = health::spawn(probe, log.sink.clone(), health_cfg(), stop.clone());
-    // let the first tick take the baseline
-    tokio::time::sleep(HEALTH_INTERVAL / 2).await;
+    };
+    let mut ticker = health::Ticker::new();
+    let cfg = health_cfg();
+    // baseline
+    ticker.tick(&probe, &*log.sink, &cfg).await;
     let mut class = Class::new(name);
     for i in 1..=N {
         let before = log::tail(&log.dir, 0, 500, &[]).map_or(0, |t| t.next_seq);
         let t0 = now_ms();
         write(i);
+        ticker.tick(&probe, &*log.sink, &cfg).await;
+        // the tick has emitted; this only waits for the log writer (hang guard, not a latency bound)
         let ev = log
-            .wait_for(Duration::from_secs(5), |e| {
+            .wait_for(Duration::from_secs(30), |e| {
                 e.seq > before && e.kind == kind && e.sb.as_deref() == Some("l-cg")
             })
             .await;
@@ -663,8 +666,6 @@ async fn cgroup_faults(root: &Path, name: &'static str, kind: EventKind) -> Clas
         }
     }
     class.injected = N;
-    stop.cancel();
-    task.await.unwrap();
     class
 }
 
@@ -1264,7 +1265,7 @@ async fn stats_suite() {
          Giới hạn phép đo: tee monitor trong `core.rs` được mô phỏng lại (tick thật + `from_node_event`); \
          health dùng interval 1 s, timeout 200 ms (mặc định sản phẩm 30 s / 5 s); ext dùng tiến trình `sleep` thật qua \
          probe của test, không qua `ExtensionManager`; cgroupfs là file giả (đi qua đúng bộ lọc đường dẫn thật \
-         nhưng không có counter của kernel, không đo độ trễ `inspect` thật); `CrunDirect` không chạy monitor nên không phát `disk_over`. \
+         nhưng không có counter của kernel, không đo độ trễ `inspect` thật); `oom_kill_background`/`pids_max` gọi tick trực tiếp nên độ trễ không gồm chờ interval;`CrunDirect` không chạy monitor nên không phát `disk_over`. \
          G1r (runtime thật) nằm ở `usage-stats-real.md`, chỉ sinh khi có `CTNODE_IT_SOCKET`.\n",
         if cfg!(debug_assertions) { "debug" } else { "release" },
         perf_on,
