@@ -382,45 +382,6 @@ pub fn remove_state_tree(root: &Path) {
     }
 }
 
-/// Make sure the pinned canary image exists locally (pull by digest, bounded). Returns a doctor line.
-/// Probe time never pulls (`--pull=never`), so doctor is where the image arrives.
-pub async fn ensure_canary_image(
-    exec: &dyn crate::gvisor::level_probe::Exec,
-    prefix: &[String],
-    image: &str,
-    pull_secs: u64,
-) -> String {
-    let argv = |tail: &[&str]| {
-        prefix
-            .iter()
-            .cloned()
-            .chain(tail.iter().map(|s| s.to_string()))
-            .collect::<Vec<_>>()
-    };
-    match exec.exec(&argv(&["image", "exists", image]), 30).await {
-        Ok((Some(0), _)) => return format!("canary image ok: {image}\n"),
-        Ok((Some(1), _)) => {}
-        Ok((c, _)) => {
-            return format!(
-                "warning: canary image check failed (exit {c:?}); run `podman pull {image}`\n"
-            )
-        }
-        Err(e) => {
-            return format!("warning: canary image check failed ({e}); run `podman pull {image}`\n")
-        }
-    }
-    match exec
-        .exec(&argv(&["pull", "--quiet", image]), pull_secs)
-        .await
-    {
-        Ok((Some(0), _)) => format!("canary image pulled: {image}\n"),
-        Ok((c, _)) => {
-            format!("warning: canary image pull failed (exit {c:?}); run `podman pull {image}`\n")
-        }
-        Err(e) => format!("warning: canary image pull failed ({e}); run `podman pull {image}`\n"),
-    }
-}
-
 /// Real probe dispatching `RuntimeKind::Oci` to `PodmanCanary` (lean build: runsc-direct canary) and `RuntimeKind::Driver` to `DriverCanary`.
 pub struct RealProbe {
     #[cfg(feature = "runtime-podman")]
@@ -865,45 +826,8 @@ pub(crate) mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    struct FakeExec(
-        std::sync::Mutex<Vec<String>>,
-        Vec<Result<(Option<i32>, String), String>>,
-    );
-    #[async_trait::async_trait]
-    impl crate::gvisor::level_probe::Exec for FakeExec {
-        async fn exec(&self, argv: &[String], _secs: u64) -> Result<(Option<i32>, String), String> {
-            let mut l = self.0.lock().unwrap();
-            l.push(argv.join(" "));
-            self.1[l.len() - 1].clone()
-        }
-    }
-
     #[tokio::test]
-    async fn doctor_pulls_missing_canary_image_and_reports_runtimes() {
-        let pre = vec!["podman".to_string()];
-        let fx = FakeExec(
-            Default::default(),
-            vec![Ok((Some(1), String::new())), Ok((Some(0), String::new()))],
-        );
-        let l = ensure_canary_image(&fx, &pre, "img@sha256:ab", 5).await;
-        assert!(l.contains("pulled"), "{l}");
-        assert_eq!(
-            *fx.0.lock().unwrap(),
-            vec![
-                "podman image exists img@sha256:ab",
-                "podman pull --quiet img@sha256:ab"
-            ]
-        );
-        let fx = FakeExec(
-            Default::default(),
-            vec![Ok((Some(1), String::new())), Err("timeout".into())],
-        );
-        let l = ensure_canary_image(&fx, &pre, "img@sha256:ab", 5).await;
-        assert!(
-            l.contains("pull failed") && l.contains("podman pull img@sha256:ab"),
-            "{l}"
-        );
-
+    async fn doctor_reports_runtimes() {
         let (d, decl) = signed_dir();
         let st = tempfile::tempdir().unwrap();
         let mut reg = RuntimeRegistry::default();

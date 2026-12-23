@@ -1562,6 +1562,8 @@ pub struct PodmanCanary {
     podman: Podman,
     image: String,
     recipe: NodeRecipe,
+    /// false = `ctnode doctor`: never download the canary image.
+    pull: bool,
 }
 
 const CANARY_LABEL: &str = "ct.canary";
@@ -1654,6 +1656,15 @@ impl PodmanCanary {
                 .clone()
                 .unwrap_or_else(|| c::DEFAULT_IMAGE.into()),
             recipe: recipe.clone(),
+            pull: true,
+        }
+    }
+
+    /// Canary for `ctnode doctor`: a missing image is an error with the pull command, never a download.
+    pub fn for_doctor(sock: PathBuf, recipe: &NodeRecipe) -> Self {
+        Self {
+            pull: false,
+            ..Self::new(sock, recipe)
         }
     }
 
@@ -1712,6 +1723,12 @@ impl PodmanCanary {
                 .await
                 .map_err(|e| e.to_string())?
             {
+                if !self.pull {
+                    return Err(format!(
+                        "canary image missing (doctor never downloads); run `podman pull {}`",
+                        self.image
+                    ));
+                }
                 self.podman
                     .pull(&self.image)
                     .await
@@ -2042,6 +2059,24 @@ impl crate::gvisor::probe::Canary for PodmanCanary {
 
 #[cfg(test)]
 mod runtime_tests {
+    #[tokio::test]
+    async fn doctor_canary_reports_a_missing_image_without_pulling() {
+        use crate::gvisor::probe::Canary;
+        let (_d, sock, log) = fake_podman(|_, p, _| {
+            if p.ends_with("/exists") {
+                (404, String::new())
+            } else {
+                (200, "{}".into())
+            }
+        });
+        let c = super::PodmanCanary::for_doctor(sock, &recipe());
+        let e = c.mem_hog().await.unwrap_err();
+        assert!(e.contains("podman pull "), "{e}");
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|l| l.ends_with("/exists")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("/images/pull")), "{log:?}");
+    }
+
     use super::*;
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

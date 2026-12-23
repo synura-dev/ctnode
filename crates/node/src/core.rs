@@ -2526,7 +2526,7 @@ fn ext_direct_driver(
     ))
 }
 
-fn resolve_runsc_bin(
+pub fn resolve_runsc_bin(
     state_dir: &std::path::Path,
     env_override: Option<std::ffi::OsString>,
 ) -> std::path::PathBuf {
