@@ -112,7 +112,7 @@ Exposed MCP tools: `node_info`, `sandbox_create`, `sandbox_list`, `sandbox_exec`
 | --- | --- |
 | **Runtime floor** | Server sandboxes need gVisor (fail closed); local ones run on crun by default |
 | **Network** | nftables egress allowlist + local package cache |
-| **Resource caps** | Per-sandbox RAM (512 MiB), CPU (0.5), PIDs (512), no swap, disk cap (2 GiB soft; hard XFS via `ctnode install --disk-quota`) |
+| **Resource caps** | Per-sandbox RAM (512 MiB), CPU (0.5), PIDs (512), no swap, disk cap (2 GiB soft; hard XFS via `ctnode install --disk-quota`). On crun the soft disk cap enforced only while daemon runs: sandboxes left running after it stops are not measured until it starts again |
 | **Extensions (`ext v1`)** | `minisign`-verified manifests & binaries (`--ext-trusted-key` / `CTNODE_EXT_TRUSTED_KEYS`), `O_NOFOLLOW`, `RLIMIT_AS`/`RLIMIT_CPU`, `peer_cred` (`uid`+`pid`) on every UDS connection |
 
 ## Extensions (`ext v1`)
