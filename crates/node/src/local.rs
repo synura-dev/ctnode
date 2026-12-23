@@ -200,11 +200,6 @@ impl LocalPodman {
         lp
     }
 
-    /// Registers the local-sandbox counter once (first one wins).
-    pub(crate) fn set_local_use(&self, sa: Arc<crate::standalone::Standalone>) {
-        self.guards.set_local_use(sa);
-    }
-
     /// `scoped = false`: any owner counts (a key is one namespace across owners).
     async fn find_by(&self, key: &str, scoped: bool) -> RtResult<Option<String>> {
         let l = self
@@ -253,6 +248,11 @@ impl LocalPodman {
         } else {
             Ok(())
         }
+    }
+
+    /// Node safety state shared with this handle and its `scoped*` copies.
+    pub(crate) fn guards(&self) -> &NodeGuards {
+        &self.guards
     }
 
     /// Share the node's /work meter (cache filled by the disk task).

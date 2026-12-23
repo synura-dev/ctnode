@@ -1,6 +1,7 @@
 //! Node agent: WS client (two-way auth), RPC dispatch onto a `Runtime`, monitor + egress wiring.
 use crate::egress::proxy::{SystemResolver, TcpConnector};
 use crate::join::NodeCreds;
+use crate::guards::NodeGuards;
 use crate::local::LocalPodman;
 use crate::monitor::{LimitStore, MonitorCfg};
 use crate::pkgcache::{
@@ -640,7 +641,7 @@ pub fn gate_direct(recipe: &mut NodeRecipe, applied: bool) {
 }
 
 /// The creating handle must carry the probed recipe (gvisor_ready gate used by check_create).
-#[allow(dead_code)] // shortcut: core now opens the gate with `set_gvisor`; kept for the agent tests
+#[cfg(test)]
 pub(crate) fn with_recipe(mut lp: LocalPodman, recipe: &NodeRecipe) -> Arc<LocalPodman> {
     lp.recipe = recipe.clone();
     Arc::new(lp)
@@ -669,8 +670,9 @@ pub(crate) fn start_disk_quota(lp: Arc<LocalPodman>, changed: Arc<tokio::sync::N
 
 /// Per-sandbox limits bookkeeping (egress state lives in `Egress`, driven by LocalPodman).
 pub(crate) struct NodeHooks {
-    pub(crate) lp: Arc<LocalPodman>,
-    pub(crate) rt: Option<Arc<dyn Runtime>>,
+    pub(crate) guards: NodeGuards,
+    /// Runtime of the active driver, already owner-scoped by the caller; there is no unscoped fallback.
+    pub(crate) rt: Arc<dyn Runtime>,
     pub(crate) limits: Arc<LimitStore>,
     pub(crate) pk: Option<Arc<PkgCacheHandle>>,
     /// gVisor probe tags (`gvisor` or `gvisor-err:<code>`); replaced by a late PASS.
@@ -689,12 +691,12 @@ impl Hooks for NodeHooks {
     }
     fn features(&self) -> Vec<String> {
         let mut f = pkgcache_features(self.pk.as_deref());
-        if self.lp.staging().is_some() {
+        if self.guards.staging().is_some() {
             f.push("xfer1".to_string());
         }
         f.extend(self.gv.read().unwrap().clone());
         // only after a ping answered prjquota=true (see `start_disk_quota`)
-        if self.lp.quota_state().is_ready() {
+        if self.guards.quota_state().is_ready() {
             f.push("disk-hard".to_string());
         }
         for tag in ctcommon::capability_tags(&self.roles, self.tier) {
@@ -731,11 +733,7 @@ impl Hooks for NodeHooks {
             (RpcOp::Remove { id, .. }, Ok(_)) => {
                 // shortcut: `rt` is the server-owner list, so limits of local sandboxes (crun, Podman server view)
                 // are dropped here too; predates the owner filter. Fix: diff against an unscoped list.
-                let listed = match &self.rt {
-                    Some(rt) => rt.list().await,
-                    None => self.lp.list().await,
-                };
-                match listed {
+                match self.rt.list().await {
                     Ok(l) => {
                         let live: Vec<_> = l.iter().map(|s| s.key.clone()).collect();
                         for k in self.limits.snapshot().keys().filter(|k| !live.contains(k)) {
@@ -756,6 +754,7 @@ impl Hooks for NodeHooks {
 }
 
 /// Startup egress: state from container labels first, then ONE apply; on failure nothing was applied.
+// shortcut: still Podman-only (egress rebuild reads container labels); Task 6 gates it with `runtime-podman`.
 pub async fn bring_up(egress: &Egress, lp: &LocalPodman) -> Result<Vec<wire::Found>> {
     egress
         .rebuild(lp)
@@ -1154,12 +1153,52 @@ mod tests {
         assert!(matches!(dispatch(&f, bad).await, Err(RtError::Rejected(_))));
     }
 
+    fn test_guards() -> NodeGuards {
+        NodeGuards::new(Arc::new(crate::monitor::WorkMeter::new(
+            "/nonexistent".into(),
+            Duration::from_secs(10),
+        )))
+    }
+
+    #[tokio::test]
+    async fn hooks_run_on_guards_and_any_runtime() {
+        let d = tempfile::tempdir().unwrap();
+        let qs = Arc::new(crate::disk_quota::QuotaState::open(d.path().join("q.json")));
+        let rt = Arc::new(Fake(Default::default()));
+        let hooks = NodeHooks {
+            guards: test_guards()
+                .with_staging(d.path().join("xfer"))
+                .with_quota_state(qs.clone()),
+            rt: rt.clone(),
+            limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
+            pk: None,
+            gv: Default::default(),
+            gv_changed: Default::default(),
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            topology: crate::recipe::Topology::Nested,
+            ext_features: vec![],
+        };
+        let has = |t: &str| hooks.features().iter().any(|f| f == t);
+        assert!(has("xfer1") && !has("disk-hard"));
+        qs.set_ready(true);
+        assert!(has("disk-hard"));
+        hooks.limits.set("gone", 1, false);
+        let rm = RpcOp::Remove {
+            id: "c1".into(),
+            purge_work: false,
+        };
+        hooks.after(&rm, Ok(RpcOk::Unit {})).await.unwrap();
+        assert_eq!(*rt.0.lock().unwrap(), ["list"]);
+        assert!(!hooks.limits.snapshot().contains_key("gone"));
+    }
+
     #[tokio::test]
     async fn hello_features_xfer1_only_with_staging() {
         let d = tempfile::tempdir().unwrap();
         let mk = |lp: LocalPodman| NodeHooks {
-            lp: Arc::new(lp),
-            rt: None,
+            guards: lp.guards().clone(),
+            rt: Arc::new(Fake(Default::default())),
             limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
             pk: None,
             gv: Arc::new(RwLock::new(vec![])),
@@ -1534,9 +1573,10 @@ mod tests {
         for (ok, want) in [(true, "gvisor"), (false, "gvisor-err:hash")] {
             let mut r = NodeRecipe::default();
             let gv = crate::gvisor::startup(&mut r, Arc::new(V(ok)), &C).await;
+            let lp = with_recipe(LocalPodman::new("/x".into(), NodeRecipe::default()), &r);
             let hooks = NodeHooks {
-                lp: with_recipe(LocalPodman::new("/x".into(), NodeRecipe::default()), &r),
-                rt: None,
+                guards: lp.guards().clone(),
+                rt: Arc::new(Fake(Default::default())),
                 limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
                 pk: h.clone(),
                 gv: Arc::new(RwLock::new(gv)),
@@ -1551,8 +1591,8 @@ mod tests {
             // the recipe LocalPodman uses for check_create carries the gate (fails if with_recipe stops assigning)
             let mut s = spec();
             s.egress = EgressPolicy::ProxyAllowlist;
-            assert_eq!(hooks.lp.recipe.gvisor_ready, ok);
-            assert_eq!(crate::spec::check_create(&s, &hooks.lp.recipe).is_ok(), ok);
+            assert_eq!(lp.recipe.gvisor_ready, ok);
+            assert_eq!(crate::spec::check_create(&s, &lp.recipe).is_ok(), ok);
         }
         h.unwrap().serve.abort();
     }
@@ -1664,8 +1704,8 @@ mod tests {
     fn hooks_features_advertise_topology_and_extensions() {
         let d = tempfile::tempdir().unwrap();
         let hooks = NodeHooks {
-            lp: Arc::new(LocalPodman::new("/x".into(), NodeRecipe::default())),
-            rt: None,
+            guards: test_guards(),
+            rt: Arc::new(Fake(Default::default())),
             limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
             pk: None,
             gv: Arc::new(RwLock::new(vec!["gvisor".into()])),
@@ -1782,8 +1822,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gv_changed = Arc::new(Notify::new());
         let hooks = NodeHooks {
-            lp: Arc::new(LocalPodman::new("/x".into(), NodeRecipe::default())),
-            rt: Some(rt),
+            guards: test_guards(),
+            rt,
             limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
             pk: None,
             gv: Default::default(),

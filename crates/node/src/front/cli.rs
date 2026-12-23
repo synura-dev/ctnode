@@ -319,10 +319,10 @@ impl Backend for NodeCore {
     }
     async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
         // same `NodeHooks::after` as the link. Built here without `hooks()`: that would start the proxy/gvisor on a
-        // remove; `after` only reads `lp` + `limits` (pk/gv unused).
+        // remove; `after` only reads `rt` + `limits` (pk/gv unused).
         let h = NodeHooks {
-            lp: self.lp.clone(),
-            rt: Some(self.active_runtime_for(Owner::Local)),
+            guards: self.guards.clone(),
+            rt: self.active_runtime_for(Owner::Local),
             limits: self.limits.clone(),
             pk: None,
             gv: Default::default(),
