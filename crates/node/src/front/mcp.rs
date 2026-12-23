@@ -6,6 +6,7 @@
 use super::cli::{run_local, Backend, LocalErr};
 use super::{Frontend, Owner};
 use crate::core::NodeCore;
+use crate::events::{clean_text, EventKind, UsageEvent, MAX_DATA_BYTES, MAX_NOTE_CHARS};
 use crate::mcp_token::TokenStore;
 use crate::standalone::{local_key, valid_image, MAX_CPUS, MAX_DISK, MAX_MEM, MIN_DISK, MIN_MEM};
 use axum::extract::{ConnectInfo, Request, State};
@@ -18,6 +19,7 @@ use ctcommon::{EgressPolicy, ExecReq, RtError, SandboxSpec};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler};
@@ -280,8 +282,14 @@ async fn gate(
     } else {
         req
     };
+    let mut req = req;
+    req.extensions_mut().insert(TokenId(id));
     next.run(req).await
 }
+
+/// Id of the verified token, attached by `gate` for tools that record who called.
+#[derive(Clone)]
+struct TokenId(String);
 
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -413,6 +421,28 @@ pub struct UpdateArg {
     pub io_weight: Option<u16>,
     /// Memory limit in bytes (> 0).
     pub memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReportArg {
+    /// Task id, 1..=64 of `[A-Za-z0-9._:-]`.
+    pub task: String,
+    /// `ok`, `fail` or `partial`.
+    pub status: String,
+    /// Local sandbox the task ran in (name as given to `sandbox_create`).
+    pub sandbox: Option<String>,
+    /// What the sandbox was used for, 1..=32 of `[A-Za-z0-9._:-]`.
+    pub purpose: Option<String>,
+    /// Short free text, max 200 characters; no secrets.
+    pub note: Option<String>,
+}
+
+/// 1..=max of `[A-Za-z0-9._:-]`.
+fn label(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 
 fn text(ok: bool, s: String) -> CallToolResult {
@@ -795,6 +825,70 @@ impl NodeTools {
             Err(m) => text(false, m),
         })
     }
+
+    #[tool(description = "Report the outcome of a task you ran on this node (no secrets in note).")]
+    async fn task_report(
+        &self,
+        Parameters(a): Parameters<ReportArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Res {
+        // shortcut: stdio has no RpcOp to hand the event to the daemon; add one if stdio clients need reports
+        let Some(be) = self.be.clone() else {
+            return Ok(text(
+                false,
+                "task_report needs the HTTP MCP frontend".into(),
+            ));
+        };
+        if !label(&a.task, 64) {
+            return Ok(text(false, "invalid task".into()));
+        }
+        if !["ok", "fail", "partial"].contains(&a.status.as_str()) {
+            return Ok(text(false, "invalid status".into()));
+        }
+        if a.purpose.as_deref().is_some_and(|p| !label(p, 32)) {
+            return Ok(text(false, "invalid purpose".into()));
+        }
+        if a.note
+            .as_deref()
+            .is_some_and(|n| n.chars().count() > MAX_NOTE_CHARS)
+        {
+            return Ok(text(false, "invalid note".into()));
+        }
+        let sb = match &a.sandbox {
+            Some(name) => match self.id_of(name).await {
+                Ok(_) => local_key(name),
+                Err(m) => return Ok(text(false, m)),
+            },
+            None => None,
+        };
+        let mut data = serde_json::json!({"task": a.task, "status": a.status});
+        if let Some(p) = a.purpose {
+            data["purpose"] = p.into();
+        }
+        if let Some(n) = a.note {
+            let mut n = clean_text(&n, MAX_NOTE_CHARS);
+            data["note"] = n.as_str().into();
+            // over the event data cap the whole object would become a cut string: shorten the note instead
+            while data.to_string().len() > MAX_DATA_BYTES && n.pop().is_some() {
+                data["note"] = n.as_str().into();
+            }
+        }
+        let actor = ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<TokenId>())
+            .map_or_else(|| be.actor().to_string(), |t| t.0.clone());
+        let mut ev = UsageEvent::new(EventKind::Outcome).actor(actor).data(data);
+        if let Some(sb) = sb {
+            ev = ev.sb(sb);
+        }
+        // no seq in the reply: the sink assigns it later, on its writer task
+        be.events().emit(ev);
+        Ok(text(
+            true,
+            serde_json::json!({"recorded": true}).to_string(),
+        ))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -912,6 +1006,7 @@ impl Frontend for McpFront {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{EventKind, UsageEvent, VecSink};
     use std::io::Write;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -939,6 +1034,7 @@ mod tests {
         gate: Arc<Semaphore>,
         /// real limits resolved for a fake 16 GiB / 8 cpu / 100 GiB machine (the production branch, not the MAX_* fallback)
         sa: Arc<crate::standalone::Standalone>,
+        sink: Arc<VecSink>,
     }
     impl Default for FakeBe {
         fn default() -> Self {
@@ -960,6 +1056,7 @@ mod tests {
                 entered: Default::default(),
                 gate: Arc::new(Semaphore::new(0)),
                 sa: crate::standalone::Standalone::new(cfg),
+                sink: Default::default(),
             }
         }
     }
@@ -972,6 +1069,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Backend for FakeBe {
+        fn events(&self) -> Arc<dyn crate::events::EventSink> {
+            self.sink.clone()
+        }
         async fn ensure(&self, op: &RpcOp) -> anyhow::Result<()> {
             if let RpcOp::Create { spec } = op {
                 self.ensured.lock().unwrap().push(spec.key.clone());
@@ -1924,5 +2024,117 @@ mod tests {
             out.contains("items") && !out.contains("\"isError\":true"),
             "{out}"
         );
+    }
+
+    fn outcomes(u: &Up) -> Vec<UsageEvent> {
+        let all = u.be.sink.0.lock().unwrap();
+        all.iter()
+            .filter(|e| e.kind == EventKind::Outcome)
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn task_report_records_outcome_with_token_id_and_clean_note() {
+        let u = up().await;
+        call(&u, "sandbox_create", serde_json::json!({"name": "x"}))
+            .await
+            .unwrap();
+        let args = serde_json::json!({"task": "ctnode-0021.t3", "status": "ok", "sandbox": "x", "purpose": "build", "note": "a\nb\u{1b}c"});
+        let (err, t) = call(&u, "task_report", args).await.unwrap();
+        assert!(!err, "{t}");
+        assert_eq!(jv(&t), serde_json::json!({"recorded": true}));
+        // the longest multibyte note must not push task/status out of the bounded data
+        let task = "t".repeat(64);
+        let args = serde_json::json!({"task": task, "status": "partial", "note": "ệ".repeat(200)});
+        let (err, t) = call(&u, "task_report", args).await.unwrap();
+        assert!(!err, "{t}");
+        let got = outcomes(&u);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].sb.as_deref(), Some("l-x"));
+        assert_eq!(got[0].actor.as_deref(), Some(u.id.as_str()));
+        assert_eq!(
+            got[0].data,
+            serde_json::json!({"task": "ctnode-0021.t3", "status": "ok", "purpose": "build", "note": "abc"})
+        );
+        assert_eq!(got[1].sb, None);
+        assert_eq!(got[1].data["task"], task.as_str());
+        assert_eq!(got[1].data["status"], "partial");
+        assert!(got[1].data["note"].as_str().unwrap().starts_with('ệ'));
+        u.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn task_report_rejects_bad_input_and_foreign_sandboxes() {
+        let u = up().await;
+        u.be.store
+            .lock()
+            .unwrap()
+            .push(("u1-x".into(), Owner::Server));
+        let base = serde_json::json!({"task": "t", "status": "ok"});
+        for (k, v) in [
+            ("task", serde_json::json!("")),
+            ("task", serde_json::json!("a b")),
+            ("task", serde_json::json!("t".repeat(65))),
+            ("status", serde_json::json!("done")),
+            ("purpose", serde_json::json!("")),
+            ("purpose", serde_json::json!("p".repeat(33))),
+            ("note", serde_json::json!("n".repeat(201))),
+        ] {
+            let mut args = base.clone();
+            args[k] = v;
+            let (err, t) = call(&u, "task_report", args.clone()).await.unwrap();
+            assert!(err && t.starts_with("invalid "), "{args}: {t}");
+        }
+        for name in ["nope", "u1-x"] {
+            let mut args = base.clone();
+            args["sandbox"] = name.into();
+            let (err, t) = call(&u, "task_report", args).await.unwrap();
+            assert_eq!((err, t.as_str()), (true, "not found"), "{name}");
+        }
+        assert!(outcomes(&u).is_empty());
+        u.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn task_report_spends_the_call_budget() {
+        let u = up().await;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_report","arguments":{"task":"t","status":"ok"}}}"#;
+        let mut codes = vec![];
+        for _ in 0..=RATE_BURST as usize {
+            codes.push(post(u.addr, &u.addr.to_string(), Some(&u.tok), body).await.0);
+        }
+        assert_eq!(codes.pop(), Some(429));
+        assert!(codes.iter().all(|c| *c == 200), "{codes:?}");
+        assert_eq!(outcomes(&u).len(), RATE_BURST as usize);
+        u.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn stdio_lists_eleven_tools_and_refuses_task_report() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let state = tempfile::tempdir().unwrap();
+        let (cr, sw) = tokio::io::duplex(65536);
+        let (sr, mut cw) = tokio::io::duplex(65536);
+        tokio::spawn(serve_rw(NodeTools::remote(state.path()), sr, sw));
+        let mut cr = BufReader::new(cr);
+        let mut out = String::new();
+        for m in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        ] {
+            cw.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+            if m.contains("\"id\"") {
+                out.clear();
+                cr.read_line(&mut out).await.unwrap();
+            }
+        }
+        assert_eq!(jv(&out)["result"]["tools"].as_array().unwrap().len(), 11);
+        let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_report","arguments":{"task":"t","status":"ok"}}}"#;
+        cw.write_all(format!("{call}\n").as_bytes()).await.unwrap();
+        out.clear();
+        cr.read_line(&mut out).await.unwrap();
+        assert!(out.contains("needs the HTTP MCP frontend"), "{out}");
     }
 }
