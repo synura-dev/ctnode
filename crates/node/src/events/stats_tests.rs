@@ -273,6 +273,11 @@ fn ratio_pct(part: usize, whole: usize) -> Option<f64> {
     (whole > 0).then(|| part as f64 * 100.0 / whole as f64)
 }
 
+/// None on an empty sample: it must FAIL, not average to 0.
+fn mean(total: u64, n: usize) -> Option<f64> {
+    (n > 0).then(|| total as f64 / n as f64)
+}
+
 fn overhead_pct(off: u64, on: u64) -> Option<f64> {
     (off > 0).then(|| (on as f64 - off as f64) * 100.0 / off as f64)
 }
@@ -286,6 +291,8 @@ fn pct_cell(v: Option<f64>, digits: usize) -> String {
 fn empty_samples_report_n0_and_never_pass() {
     assert_eq!((ratio_pct(0, 0), overhead_pct(0, 7)), (None, None));
     assert_eq!(pct_cell(ratio_pct(0, 0), 1), "n=0");
+    assert_eq!(mean(0, 0), None);
+    assert_eq!(mean(10, 4), Some(2.5));
     assert!(!ratio_pct(0, 0).is_some_and(|p| p >= 95.0));
     assert_eq!(pct_cell(overhead_pct(100, 103), 2), "3.00%");
     assert_eq!(ratio_pct(19, 20), Some(95.0));
@@ -819,7 +826,7 @@ struct Complete {
     dropped: u64,
     outcomes: usize,
     joined: usize,
-    bytes_per_event: f64,
+    bytes_per_event: Option<f64>,
     max_line: usize,
 }
 
@@ -945,7 +952,7 @@ async fn completeness(root: &Path) -> Complete {
         dropped: log.sink.dropped(),
         outcomes: outcomes.len(),
         joined,
-        bytes_per_event: bytes as f64 / evs.len().max(1) as f64,
+        bytes_per_event: mean(bytes, evs.len()),
         max_line: evs
             .iter()
             .map(|e| serde_json::to_string(e).unwrap().len() + 1)
@@ -1151,9 +1158,13 @@ async fn stats_suite() {
     t.row(
         "G3",
         "byte/sự kiện trung bình (mẫu op trộn)",
-        format!("{:.0} B (dòng lớn nhất {} B)", done.bytes_per_event, done.max_line),
+        format!(
+            "{} (dòng lớn nhất {} B)",
+            done.bytes_per_event.map_or("n=0".into(), |b| format!("{b:.0} B")),
+            done.max_line
+        ),
         "<= 300 B",
-        Some(done.bytes_per_event <= 300.0),
+        Some(done.bytes_per_event.is_some_and(|b| b <= 300.0)),
         done.logged + done.outcomes,
     );
     t.row(
