@@ -953,7 +953,7 @@ async fn amain() -> Result<()> {
                 run.driver,
                 runsc.is_some(),
                 verified,
-                join::NodeCreds::load(&run.state).is_ok(),
+                is_linked(&run.state),
             );
             if let Some(why) = why {
                 println!("{why}");
@@ -1071,6 +1071,11 @@ fn doctor_exit(
     } else {
         code
     }
+}
+
+/// Joined = the creds file is there, readable or not.
+fn is_linked(state: &std::path::Path) -> bool {
+    state.join("creds.json").try_exists().unwrap_or(true)
 }
 
 /// The policy floor needs a verified runtime: exit 0 becomes 1, with a line saying why.
@@ -1227,6 +1232,14 @@ mod tests {
         assert_eq!(doctor_exit(0, false, Podman, true, false, false), 0);
         assert_eq!(doctor_exit(0, true, CrunDirect, true, true, true), 1);
         assert_eq!(doctor_exit(2, true, CrunDirect, true, false, true), 2);
+    }
+
+    #[test]
+    fn unreadable_or_broken_creds_still_count_as_linked() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!is_linked(d.path()));
+        std::fs::write(d.path().join("creds.json"), "not json").unwrap();
+        assert!(is_linked(d.path()));
     }
 
     #[test]
