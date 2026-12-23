@@ -231,6 +231,7 @@ impl LocalPodman {
     }
 
     /// Node safety state shared with this handle and its `scoped*` copies.
+    #[cfg(test)]
     pub(crate) fn guards(&self) -> &NodeGuards {
         &self.guards
     }
