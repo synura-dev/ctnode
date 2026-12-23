@@ -236,16 +236,17 @@ pub fn spawn(probe: std::sync::Arc<dyn HealthProbe>, sink: std::sync::Arc<dyn su
 - [x] Báo cáo: ghi `usage-stats.json` (khoá: `detection{class:{injected,detected,p50_ms,p95_ms}}`, `overhead{exec_p50_us_off,exec_p50_us_on,exec_p95_us_off,exec_p95_us_on,overhead_p95_pct,emit_p50_ns,emit_p95_ns,cpu_us_per_event}`, `size{events,bytes_total,bytes_per_event,files}`, `completeness{ops,logged,dropped,join_rate}`, `privacy{marker_hits}`, `verdict{G1..G5: pass|fail}`) + `usage-stats.md` (bảng) vào `$CTNODE_STATS_OUT` (mặc định `$CARGO_TARGET_DIR/usage-stats/`).
 - [x] Assert G1, G3, G4, G5 luôn; G2 chỉ khi `CTNODE_STATS_PERF=1` (chạy `--release`, debug quá nhiễu).
 - [ ] Runtime thật `tests/it_usage_faults.rs` theo mẫu `tests/it_local.rs:13-20` (skip trừ khi `CTNODE_IT_SOCKET`; `CTNODE_IT_REQUIRE=1` thì bắt buộc): pids, OOM, disk, egress, exec timeout + overhead `true` x 200. Nếu API cần không public từ `tests/`, đặt trong `stats_tests.rs` với cùng cổng env.
-- [ ] Done-when (không root):
+- [x] Done-when (không root): đạt 2026-12-23, release + PERF, 5/5 pass, G1-G5 `pass`.
+  Lệnh:
   `timeout 1200 devbox env CARGO_TARGET_DIR=$SLOT CARGO_BUILD_JOBS=4 CTNODE_STATS_OUT=$SLOT/usage-stats CTNODE_STATS_PERF=1 cargo test -p ctnode --release --lib events::stats_tests -- --nocapture --test-threads=1 2>&1 | tail -60`
   => pass, `usage-stats.md` có đủ 5 nhóm, `verdict` toàn `pass`. Trích bảng vào báo cáo.
-- [ ] Runtime thật (cần podman socket, main/người dùng quyết chạy ở đâu): `CTNODE_IT_SOCKET=<sock> CTNODE_IT_REQUIRE=1 ... cargo test -p ctnode --test it_usage_faults -- --nocapture`.
+- [x] Runtime thật (đã chạy `events::stats_tests::real_runtime_faults` trên host: G1r 4/5 đạt, G2 4.13% FAIL; lệnh gốc bên dưới không còn file `it_usage_faults`) (cần podman socket, main/người dùng quyết chạy ở đâu): `CTNODE_IT_SOCKET=<sock> CTNODE_IT_REQUIRE=1 ... cargo test -p ctnode --test it_usage_faults -- --nocapture`.
 - [x] Commit: `test(events): usage stats suite with go/no-go report`.
 
 ## Task 7: Full suite một lần + kết luận
 
-- [ ] Trong worktree đã merge T0..T6: `df -h`, rồi `timeout 2400 devbox env CARGO_TARGET_DIR=$SLOT CARGO_BUILD_JOBS=4 cargo test --workspace > $SLOT/ut-full.log 2>&1` (chạy nền, không poll; đọc `tail -60` khi xong).
-- [ ] Kết luận go/no-go theo spec 5.3; no-go => đổi mặc định `CTNODE_EVENTS=off`, báo người dùng kèm `usage-stats.md`.
+- [x] Trong worktree đã merge T0..T6: `df -h`, rồi `timeout 2400 devbox env CARGO_TARGET_DIR=$SLOT CARGO_BUILD_JOBS=4 cargo test --workspace > $SLOT/ut-full.log 2>&1` (chạy nền, không poll; đọc `tail -60` khi xong).
+- [ ] (Kết luận 2026-12-23: **NO-GO** do G2 runtime thật 4.13% > 3%; G1, G1r, G3-G5 đạt. Chưa đổi mặc định, chờ main/người dùng.) Kết luận go/no-go theo spec 5.3; no-go => đổi mặc định `CTNODE_EVENTS=off`, báo người dùng kèm `usage-stats.md`.
 - [ ] Main: `mem_task update ctnode-0021`, chắt bài học, xoá spec/plan theo quy ước hub khi xong.
 
 ## Rủi ro bắt buộc (tóm tắt, chi tiết spec mục 6)
