@@ -137,9 +137,9 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 8: `ctnode doctor` bảng runtime
 **Files:** `crates/node/src/main.rs`.
-- [ ] Test đỏ (test CLI trong `main.rs`, cạnh `runtime_and_driver_flags_parse` `:982`): hàm thuần `runtime_table(built_podman: bool, crun: Option<PathBuf>, runsc: Option<PathBuf>, exts: &[...]) -> String` cho các dòng `crun: ok (<path>) [core]`, `podman: not built` hoặc `podman: ok/missing socket`, `gvisor: ...`, mỗi ext một dòng.
-- [ ] Nối vào `doctor`; driver Podman mà build không có feature: in `podman: not built` và exit != 0.
-- [ ] Commit.
+- [x] Test đỏ (test CLI trong `main.rs`, cạnh `runtime_and_driver_flags_parse` `:982`): hàm thuần `runtime_table(built_podman: bool, crun: Option<PathBuf>, runsc: Option<PathBuf>, exts: &[...]) -> String` cho các dòng `crun: ok (<path>) [core]`, `podman: not built` hoặc `podman: ok/missing socket`, `gvisor: ...`, mỗi ext một dòng.
+- [x] Nối vào `doctor`; driver Podman mà build không có feature: in `podman: not built` và exit != 0.
+- [x] Commit.
 - Done-when: `cargo test -p ctnode --bin ctnode` pass ở cả 2 cấu hình feature.
 
 ### Task 9a: Integration test 3 runtime (viết sớm, chạy ở T10)
