@@ -260,6 +260,7 @@ impl NodeCore {
             );
             ccfg.crun_bin = crun_bin;
             ccfg.refuse_server = crun_refuses_server(&cfg.recipe);
+            ccfg.monitor_interval = cfg.monitor.interval;
             ccfg.layout = Some(crate::layout::HomeLayout::from_env());
             if !cfg.creds.node_id.is_empty() {
                 ccfg.node_id = cfg.creds.node_id.clone();
@@ -892,6 +893,9 @@ impl NodeCore {
     }
 }
 
+/// Failed measurements in a row after which a running crun-direct sandbox is stopped.
+const CRUN_MEASURE_FAILS_STOP: u32 = 2;
+
 /// Over-limit counters carried between crun-direct disk passes: by sandbox key and by `vol_id`.
 #[derive(Default)]
 struct CrunFails {
@@ -910,7 +914,14 @@ async fn crun_disk_pass(
     let t = std::time::Instant::now();
     let mut all = limits.snapshot();
     all.extend(crun.disk_limits()); // the bundle's meta.json wins
-    let mut ev = monitor::refresh(crun, &crun.disk_meter, &all, 2, cfg.measure_fails_stop).await;
+    crun.rotate_logs(&all).await;
+    // unmeasurable = over the cap: a tree that outlasts the `du` timeout must not write on for long
+    let cfg = &monitor::MonitorCfg {
+        measure_fails_stop: cfg.measure_fails_stop.min(CRUN_MEASURE_FAILS_STOP),
+        ..cfg.clone()
+    };
+    // each sandbox has its own `du` timeout, so a slow one holds one of the 4 slots and no more
+    let mut ev = monitor::refresh(crun, &crun.disk_meter, &all, 4, cfg.measure_fails_stop).await;
     ev.extend(monitor::tick(crun, &all, &mut fails.sandbox, cfg).await);
     let vols: Vec<_> = all
         .keys()
@@ -932,7 +943,7 @@ async fn crun_disk_pass(
 }
 
 /// The usage log gets every event; the server never hears about local (`l-`) sandboxes.
-fn report_crun_events(ev: Vec<NodeEvent>, sink: &dyn EventSink, outbox: &Outbox) {
+fn report_node_events(ev: Vec<NodeEvent>, sink: &dyn EventSink, outbox: &Outbox) {
     for ev in ev {
         sink.emit(from_node_event(&ev));
         let (NodeEvent::DiskOver { key }
@@ -1267,7 +1278,7 @@ impl Boot for RealBoot {
                             mcfg.interval.as_millis()
                         );
                     }
-                    report_crun_events(ev, &*sink_of(&events), &outbox);
+                    report_node_events(ev, &*sink_of(&events), &outbox);
                 }
             });
             return;
@@ -1302,7 +1313,7 @@ impl Boot for RealBoot {
                         .map(|(k, v)| (k.clone(), *v))
                         .collect();
                     if !skip_work_du {
-                        for ev in monitor::refresh_except(
+                        let ev = monitor::refresh_except(
                             &*lp,
                             &work,
                             &all,
@@ -1310,16 +1321,11 @@ impl Boot for RealBoot {
                             mcfg.measure_fails_stop,
                             &capped,
                         )
-                        .await
-                        {
-                            sink_of(&events).emit(from_node_event(&ev));
-                            outbox.push(ev);
-                        }
+                        .await;
+                        report_node_events(ev, &*sink_of(&events), &outbox);
                     }
-                    for ev in monitor::tick(&*lp, &soft, &mut fails, &mcfg).await {
-                        sink_of(&events).emit(from_node_event(&ev));
-                        outbox.push(ev);
-                    }
+                    let ev = monitor::tick(&*lp, &soft, &mut fails, &mcfg).await;
+                    report_node_events(ev, &*sink_of(&events), &outbox);
                 }
             });
         }
@@ -2154,14 +2160,12 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
         let crun = crate::crun_direct::CrunDirectDriver::new(ccfg);
         let limits = LimitStore::open(d.path().join("l.json"));
-        let cfg = monitor::MonitorCfg {
-            measure_fails_stop: 3,
-            ..Default::default()
-        };
+        // the node-wide default (6) does not apply to crun-direct
+        let cfg = monitor::MonitorCfg::default();
         let mut fails = CrunFails::default();
         let dead = d.path().join("u1-a.dead");
         let mut ev = vec![];
-        for _ in 0..3 {
+        for _ in 0..2 {
             assert!(!dead.exists(), "stopped too early: {ev:?}");
             ev.extend(crun_disk_pass(&crun, &limits, &mut fails, &cfg).await);
         }
@@ -2171,6 +2175,85 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
             ev.iter().any(|e| matches!(e, NodeEvent::DiskUnmeasurable { .. })),
             "{ev:?}"
         );
+    }
+
+    /// One sandbox whose `du` never returns: its own timeout (from the configured interval) ends it, the
+    /// over-cap one is stopped in that same pass, and the slow one in the next.
+    #[tokio::test]
+    async fn crun_disk_pass_treats_a_du_timeout_as_over_cap() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads everything
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mut ccfg = disk_fixture(
+            d.path(),
+            &[
+                ("u1-slow", r#"{"owner":"server"}"#),
+                ("u1-big", r#"{"owner":"server","disk_bytes":4096}"#),
+            ],
+        );
+        ccfg.monitor_interval = Duration::from_secs(5);
+        std::fs::write(&ccfg.nsenter_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::write(ccfg.state_root.join("bundles/u1-big/upper/f"), vec![7u8; 100_000]).unwrap();
+        let locked = ccfg.state_root.join("bundles/u1-slow/upper/locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        let crun = crate::crun_direct::CrunDirectDriver::new(ccfg);
+        let limits = LimitStore::open(d.path().join("l.json"));
+        let cfg = monitor::MonitorCfg::default();
+        let mut fails = CrunFails::default();
+        let dead = |id: &str| d.path().join(format!("{id}.dead")).exists();
+
+        let t = std::time::Instant::now();
+        crun_disk_pass(&crun, &limits, &mut fails, &cfg).await;
+        let first = t.elapsed();
+        let after_first = (dead("u1-big"), dead("u1-slow"));
+        crun_disk_pass(&crun, &limits, &mut fails, &cfg).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(after_first, (true, false));
+        assert!(dead("u1-slow"));
+        assert!(first < Duration::from_secs(8), "du timeout must follow the interval: {first:?}");
+    }
+
+    /// `console.log` counts against `disk_bytes` and is rotated, so a long log does not stop the sandbox.
+    #[tokio::test]
+    async fn crun_disk_pass_rotates_the_console_log_and_counts_it() {
+        let d = tempfile::tempdir().unwrap();
+        let meta = r#"{"owner":"server","disk_bytes":400000}"#;
+        let ccfg = disk_fixture(d.path(), &[("u1-a", meta)]);
+        let bundle = ccfg.state_root.join("bundles/u1-a");
+        std::fs::write(bundle.join("console.log"), vec![7u8; 1_000_000]).unwrap();
+        let crun = crate::crun_direct::CrunDirectDriver::new(ccfg);
+        let limits = LimitStore::open(d.path().join("l.json"));
+        let ev = crun_disk_pass(&crun, &limits, &mut CrunFails::default(), &Default::default()).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(std::fs::metadata(bundle.join("console.log")).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(bundle.join("console.log.1")).unwrap().len(), 100_000);
+        assert!(crun.disk_meter.work("u1-a").await.unwrap() >= 100_000);
+    }
+
+    #[test]
+    fn local_events_never_reach_the_outbox() {
+        let sink = crate::events::VecSink::default();
+        let outbox = Outbox::default();
+        let ev = ["l-a", "u1-a"]
+            .into_iter()
+            .flat_map(|k| {
+                let key = k.to_string();
+                [
+                    NodeEvent::DiskOver { key: key.clone() },
+                    NodeEvent::CpuHot { key: key.clone() },
+                    NodeEvent::Stopped { key: key.clone() },
+                    NodeEvent::MeasureFailed { key: key.clone() },
+                    NodeEvent::DiskUnmeasurable { key },
+                ]
+            })
+            .collect();
+        report_node_events(ev, &sink, &outbox);
+        assert_eq!(sink.0.lock().unwrap().len(), 10);
+        let sent = format!("{:?}", outbox.drain());
+        assert!(sent.contains("u1-a") && !sent.contains("l-a"), "{sent}");
     }
 
     /// A linked node that also runs local sandboxes must not advertise what they hold to the server.

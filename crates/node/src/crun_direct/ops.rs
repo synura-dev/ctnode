@@ -154,11 +154,16 @@ pub fn tail_log_bytes(path: &Path, tail: Option<usize>) -> io::Result<Vec<u8>> {
     }
     let mut data = Vec::with_capacity(len.min(MAX_LOG_READ_BYTES) as usize);
     f.take(MAX_LOG_READ_BYTES).read_to_end(&mut data)?;
+    Ok(last_lines(data, tail))
+}
+
+/// The last `tail` lines of `data` (None = all of it).
+fn last_lines(data: Vec<u8>, tail: Option<usize>) -> Vec<u8> {
     let Some(n) = tail else {
-        return Ok(data);
+        return data;
     };
     if n == 0 || data.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
     // Walk backwards counting '\n'. Ignore a single trailing '\n' so `tail=1`
@@ -179,7 +184,57 @@ pub fn tail_log_bytes(path: &Path, tail: Option<usize>) -> io::Result<Vec<u8>> {
             }
         }
     }
-    Ok(data[start..].to_vec())
+    data[start..].to_vec()
+}
+
+/// Where `rotate_log` keeps the previous part of `path`.
+fn rotated(path: &Path) -> PathBuf {
+    path.with_extension("log.1")
+}
+
+/// Copy-truncate of a log its writer holds open with O_APPEND: once over `cap` bytes, the last `cap` bytes
+/// replace the one old copy and the file restarts empty. It is emptied even when the copy fails (full disk).
+pub fn rotate_log(path: &Path, cap: u64) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path);
+    let mut f = match opened {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let len = f.metadata()?.len();
+    if len <= cap {
+        return Ok(());
+    }
+    let tmp = path.with_extension("log.tmp");
+    let copied = (|| {
+        f.seek(SeekFrom::Start(len - cap))?;
+        io::copy(&mut (&mut f).take(cap), &mut File::create(&tmp)?)?;
+        fs::rename(&tmp, rotated(path))
+    })();
+    if copied.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    f.set_len(0)?;
+    copied
+}
+
+/// `tail_log_bytes` over the old copy followed by the live log.
+pub fn tail_rotated_log(path: &Path, tail: Option<usize>) -> io::Result<Vec<u8>> {
+    let live = tail_log_bytes(path, None)?;
+    let mut data = match tail_log_bytes(&rotated(path), None) {
+        Ok(old) => old,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let keep = (MAX_LOG_READ_BYTES as usize).saturating_sub(live.len());
+    data.drain(..data.len().saturating_sub(keep));
+    data.extend(live);
+    Ok(last_lines(data, tail))
 }
 
 // ---------------------------------------------------------------------------
@@ -995,6 +1050,24 @@ mod tests {
             tail_log_bytes(&log, Some(10)).unwrap(),
             b"line1\nline2\nline3\nline4\n"
         );
+    }
+
+    #[test]
+    fn rotate_log_keeps_one_capped_copy_and_the_writer_goes_on() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("console.log");
+        let mut w = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        w.write_all(b"aaaa\nbbbb\n").unwrap();
+        rotate_log(&log, 100).unwrap();
+        assert!(!tmp.path().join("console.log.1").exists(), "under the cap");
+        rotate_log(&log, 5).unwrap();
+        assert_eq!(fs::read(tmp.path().join("console.log.1")).unwrap(), b"bbbb\n");
+        w.write_all(b"cccc\n").unwrap();
+        assert_eq!(fs::read(&log).unwrap(), b"cccc\n", "O_APPEND writer restarts at 0");
+        assert_eq!(tail_rotated_log(&log, None).unwrap(), b"bbbb\ncccc\n");
+        assert_eq!(tail_rotated_log(&log, Some(1)).unwrap(), b"cccc\n");
+        rotate_log(&tmp.path().join("missing"), 5).unwrap();
     }
 
     fn make_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {

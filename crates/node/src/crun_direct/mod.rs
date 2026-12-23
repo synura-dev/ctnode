@@ -65,6 +65,8 @@ pub struct CrunDirectCfg {
     pub nsenter_bin: PathBuf,
     /// `(total, available)` bytes of the filesystem holding a path; None = unreadable (create is refused).
     pub host_disk: fn(&Path) -> Option<(u64, u64)>,
+    /// Monitor interval: freshness and `du` timeout of the disk meters.
+    pub monitor_interval: Duration,
 }
 
 impl std::fmt::Debug for CrunDirectCfg {
@@ -149,6 +151,7 @@ impl CrunDirectCfg {
             pkgcache_ready: Arc::new(AtomicBool::new(false)),
             egress_override: None,
             secrets_dir: None,
+            monitor_interval: monitor::MonitorCfg::default().interval,
             refuse_server: false,
             host_disk: statvfs_total_avail,
         }
@@ -1057,6 +1060,9 @@ fn key_owner(key: &str) -> Owner {
     }
 }
 
+/// Largest `console.log` (and largest rotated copy) kept per sandbox.
+const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Disk ceiling of a sandbox or `/data` volume that names none (missing or 0).
 const DEFAULT_DISK: u64 = ctcommon::sbspec::DEFAULT_DISK_BYTES as u64;
 
@@ -1169,25 +1175,27 @@ async fn du_access(cfg: Arc<CrunDirectCfg>, id: String) -> Result<monitor::DuAcc
 
 /// Meter over everything a sandbox writes in its bundle. Paths are built here from the validated key.
 fn disk_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
+    let cfg_interval = cfg.monitor_interval;
     let cfg = Arc::new(cfg.clone());
     let bundles = cfg.state_root.join("bundles");
     let dirs = monitor::MeterPaths::Dirs(Arc::new(move |key: &str| {
         let bundle = bundles.join(key);
-        ["upper", "ovl_work", "work", "ram"]
+        ["upper", "ovl_work", "work", "ram", "console.log", "console.log.1"]
             .map(|d| bundle.join(d))
             .to_vec()
     }));
     let access: monitor::AccessFn = Arc::new(move |id| Box::pin(du_access(cfg.clone(), id)));
-    let interval = monitor::MonitorCfg::default().interval;
+    let interval = cfg_interval;
     Arc::new(WorkMeter::with_paths(dirs, interval).with_access(access))
 }
 
 /// Meter over the `/data` volumes. A volume is read through any running sandbox that mounts it.
 fn volume_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
     let volumes_dir = cfg.layout.as_ref().map(|l| l.volumes_dir());
+    let interval = cfg.monitor_interval;
     let cfg = Arc::new(cfg.clone());
     let access: monitor::AccessFn = Arc::new(move |vol| Box::pin(volume_access(cfg.clone(), vol)));
-    volumes::volume_meter(volumes_dir, access, monitor::MonitorCfg::default().interval)
+    volumes::volume_meter(volumes_dir, access, interval)
 }
 
 /// `du_access` of the first running sandbox mounting `vol_id`; none running = it cannot grow.
@@ -1560,6 +1568,26 @@ impl CrunDirectDriver {
                 (id, limit)
             })
             .collect()
+    }
+
+    /// Rotates the `console.log` of every sandbox in `limits`: the log counts against `disk_bytes`, so it
+    /// is held to min(64 MiB, a quarter of it) per copy and a chatty sandbox is not stopped for it.
+    pub(crate) async fn rotate_logs(&self, limits: &HashMap<String, (u64, bool)>) {
+        let logs: Vec<(PathBuf, u64)> = limits
+            .iter()
+            .filter(|(id, _)| self.check(id).is_ok())
+            .map(|(id, &(disk, _))| {
+                (self.bundle_dir(id).join("console.log"), (disk / 4).min(MAX_LOG_BYTES))
+            })
+            .collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (log, cap) in logs {
+                if let Err(e) = ops::rotate_log(&log, cap) {
+                    tracing::warn!("rotate {}: {e}", log.display());
+                }
+            }
+        })
+        .await;
     }
 
     /// `/data` volume of a sandbox and its ceiling.
@@ -2457,7 +2485,7 @@ impl Runtime for CrunDirectDriver {
                     .map_err(|e| RtError::Other(format!("remove bundle task: {e}")))?
                     .map_err(|e| RtError::Other(format!("remove bundle: {e}")))?;
             } else {
-                for file in ["config.json", "meta.json", "console.log"] {
+                for file in ["config.json", "meta.json", "console.log", "console.log.1"] {
                     let p = bundle.join(file);
                     if p.exists() {
                         let _ = std::fs::remove_file(&p);
@@ -2554,7 +2582,7 @@ impl Runtime for CrunDirectDriver {
         } else {
             Some(tail as usize)
         };
-        tokio::task::spawn_blocking(move || match ops::tail_log_bytes(&log_path, tail_opt) {
+        tokio::task::spawn_blocking(move || match ops::tail_rotated_log(&log_path, tail_opt) {
             Ok(bytes) => Ok(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(RtError::Other(format!("crun-direct: read console.log: {e}"))),
