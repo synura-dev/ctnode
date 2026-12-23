@@ -3,6 +3,7 @@
 use super::{clean_text, EventKind, EventSink, UsageEvent, MAX_NOTE_CHARS};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -79,11 +80,45 @@ impl HealthProbe for CoreProbe {
         statvfs_free_total(&self.core.cfg.state_dir)
     }
     async fn cgroup_counters(&self) -> Vec<(String, u64, u64)> {
-        // shortcut: `Runtime` exposes no host cgroup path per sandbox (podman/runsc hide it; crun-direct only
-        // reaches it through a private pid that is gone after an OOM), so oom_kill/pids_max stay silent until
-        // the runtime contract can return the path.
-        Vec::new()
+        use crate::front::Owner;
+        // podman lists are owner-scoped; the other drivers return the same list twice (deduped by key)
+        let mut out = counters_of(&*self.core.active_runtime_for(Owner::Server)).await;
+        for c in counters_of(&*self.core.active_runtime_for(Owner::Local)).await {
+            if !out.iter().any(|o| o.0 == c.0) {
+                out.push(c);
+            }
+        }
+        out
     }
+}
+
+/// (sandbox key, oom_kill, pids max) for every sandbox whose cgroup the runtime exposes and that is readable.
+pub(crate) async fn counters_of(rt: &dyn ctcommon::runtime::Runtime) -> Vec<(String, u64, u64)> {
+    let mut out = Vec::new();
+    for sb in rt.list().await.unwrap_or_default() {
+        if let Some((oom, pids)) = rt.cgroup_dir(&sb.id).await.and_then(|d| read_counters(&d)) {
+            out.push((sb.key, oom, pids));
+        }
+    }
+    out
+}
+
+/// `memory.events:oom_kill` and `pids.events:max`; None if either is unreadable (cgroup gone).
+fn read_counters(dir: &Path) -> Option<(u64, u64)> {
+    let field = |file: &str, key: &str| -> Option<u64> {
+        let body = std::fs::read_to_string(dir.join(file)).ok()?;
+        body.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok())
+    };
+    Some((field("memory.events", "oom_kill")?, field("pids.events", "max")?))
+}
+
+/// `/sys/fs/cgroup` + a runtime-reported cgroup path. The path must be this sandbox's own group
+/// (last component names `id`), never a shared parent whose counters belong to others.
+pub(crate) fn sandbox_cgroup_dir(reported: &str, id: &str) -> Option<PathBuf> {
+    let rel = Path::new(reported.strip_prefix('/')?);
+    let own = !id.is_empty() && rel.file_name()?.to_str()?.contains(id);
+    let plain = rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    (own && plain).then(|| Path::new("/sys/fs/cgroup").join(rel))
 }
 
 fn statvfs_free_total(dir: &std::path::Path) -> Option<(u64, u64)> {
@@ -186,7 +221,10 @@ impl Watch {
         }
 
         let mut counters = HashMap::new();
-        for (sb, oom, pids) in probe.cgroup_counters().await {
+        // a stuck runtime must not stall the tick; a timed-out reading keeps the previous baselines
+        let read = tokio::time::timeout(cfg.runtime_timeout, probe.cgroup_counters()).await;
+        let timed_out = read.is_err();
+        for (sb, oom, pids) in read.unwrap_or_default() {
             // the first reading is the baseline; a lower value means a new cgroup
             if let Some(&(old_oom, old_pids)) = self.counters.get(&sb) {
                 for (kind, old, new) in [
@@ -205,7 +243,9 @@ impl Watch {
             }
             counters.insert(sb, (oom, pids));
         }
-        self.counters = counters;
+        if !timed_out {
+            self.counters = counters;
+        }
 
         self.ticks += 1;
         self.events += out.len() as u64;
@@ -255,6 +295,7 @@ pub fn spawn(
 mod tests {
     use super::super::VecSink;
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -262,6 +303,7 @@ mod tests {
         exts: Mutex<Vec<(String, Option<String>)>>,
         rt_err: Mutex<Option<String>>,
         rt_hang: bool,
+        cg_hang: AtomicBool,
         disk: Mutex<Option<(u64, u64)>>,
         cg: Mutex<Vec<(String, u64, u64)>>,
     }
@@ -284,6 +326,9 @@ mod tests {
             *self.disk.lock().unwrap()
         }
         async fn cgroup_counters(&self) -> Vec<(String, u64, u64)> {
+            if self.cg_hang.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             self.cg.lock().unwrap().clone()
         }
     }
@@ -386,6 +431,45 @@ mod tests {
         set(1, 0);
         run(&mut w, &p, &s, 1).await;
         assert_eq!(kinds(&s), [EventKind::OomKill]);
+    }
+
+    #[tokio::test]
+    async fn hung_cgroup_read_keeps_the_baseline() {
+        let (p, s) = (FakeProbe::default(), VecSink::default());
+        let mut w = Watch::new(Instant::now());
+        *p.cg.lock().unwrap() = vec![("l-a".into(), 0, 0)];
+        run(&mut w, &p, &s, 1).await;
+        p.cg_hang.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(1), run(&mut w, &p, &s, 1))
+            .await
+            .expect("tick is bounded");
+        p.cg_hang.store(false, Ordering::SeqCst);
+        *p.cg.lock().unwrap() = vec![("l-a".into(), 1, 0)];
+        run(&mut w, &p, &s, 1).await;
+        assert_eq!(kinds(&s), [EventKind::OomKill]);
+    }
+
+    #[test]
+    fn counters_come_from_the_events_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let put = |f: &str, body: &str| std::fs::write(tmp.path().join(f), body).unwrap();
+        assert_eq!(read_counters(tmp.path()), None);
+        put("memory.events", "low 0\nmax 44\noom 5\noom_kill 2\noom_group_kill 0\n");
+        assert_eq!(read_counters(tmp.path()), None, "pids.events missing");
+        put("pids.events", "max 3\n");
+        assert_eq!(read_counters(tmp.path()), Some((2, 3)));
+    }
+
+    #[test]
+    fn only_the_sandbox_own_cgroup_is_accepted() {
+        assert_eq!(
+            sandbox_cgroup_dir("/user.slice/libpod-abc.scope", "abc"),
+            Some("/sys/fs/cgroup/user.slice/libpod-abc.scope".into())
+        );
+        for bad in ["", "/", "/user.slice/app.slice", "abc", "/a/../abc"] {
+            assert_eq!(sandbox_cgroup_dir(bad, "abc"), None, "{bad}");
+        }
+        assert_eq!(sandbox_cgroup_dir("/user.slice/x", ""), None);
     }
 
     #[tokio::test]

@@ -184,6 +184,11 @@ pub trait Runtime: Send + Sync {
     async fn logs(&self, id: &str, tail: u32) -> RtResult<Vec<u8>>;
     async fn stats(&self, id: &str) -> RtResult<serde_json::Value>;
     async fn disk_used(&self, id: &str) -> RtResult<Option<u64>>;
+    /// Host cgroup v2 directory of the sandbox, derived without a live pid. Default None: the driver
+    /// cannot expose it (OOM / pids.max then go undetected).
+    async fn cgroup_dir(&self, _id: &str) -> Option<std::path::PathBuf> {
+        None
+    }
     async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut>;
     async fn archive_put(&self, id: &str, dir: &str, tar: Vec<u8>) -> RtResult<()>;
     async fn capacity(&self) -> RtResult<NodeCapacity>;

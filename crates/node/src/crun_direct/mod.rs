@@ -2165,6 +2165,14 @@ impl Runtime for CrunDirectDriver {
         }
     }
 
+    async fn cgroup_dir(&self, id: &str) -> Option<PathBuf> {
+        validate_name(id).ok()?;
+        // written by `crun create`, kept until `crun delete`: independent of the init pid
+        let status = std::fs::read(self.crun_root().join(id).join("status")).ok()?;
+        let status: Value = serde_json::from_slice(&status).ok()?;
+        crate::events::health::sandbox_cgroup_dir(status.get("cgroup-path")?.as_str()?, id)
+    }
+
     async fn disk_used(&self, id: &str) -> RtResult<Option<u64>> {
         validate_name(id)?;
         let bundle = self.bundle_dir(id);
@@ -2872,6 +2880,22 @@ mod tests {
         let data = driver.xfer_get_read("g1", 0, 64).await.unwrap();
         assert_eq!(data, b"hello crun!");
         driver.xfer_close("g1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cgroup_dir_comes_from_the_crun_status_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = CrunDirectCfg::new(tmp.path().join("crun"), tmp.path().join("rootfs"));
+        let driver = CrunDirectDriver::new(cfg);
+        assert_eq!(driver.cgroup_dir("sb-1").await, None);
+        let state = tmp.path().join("crun/root/sb-1");
+        std::fs::create_dir_all(&state).unwrap();
+        // shape written by crun 1.21
+        std::fs::write(state.join("status"), br#"{"pid":1,"cgroup-path":"/user.slice/app.slice/sb-1","scope":""}"#).unwrap();
+        assert_eq!(
+            driver.cgroup_dir("sb-1").await,
+            Some("/sys/fs/cgroup/user.slice/app.slice/sb-1".into())
+        );
     }
 
     #[tokio::test]
