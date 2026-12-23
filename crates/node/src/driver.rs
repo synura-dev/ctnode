@@ -22,9 +22,9 @@ pub const RESERVED_RUNTIME_NAMES: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DriverKind {
-    #[default]
     Podman,
     RunscDirect,
+    #[default]
     CrunDirect,
     External,
 }
@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn driver_kind_parse_and_display() {
-        assert_eq!(DriverKind::default(), DriverKind::Podman);
+        assert_eq!(DriverKind::default(), DriverKind::CrunDirect);
         assert_eq!(DriverKind::Podman.to_string(), "podman");
         assert_eq!(DriverKind::RunscDirect.to_string(), "runsc-direct");
         assert_eq!(DriverKind::CrunDirect.to_string(), "crun");

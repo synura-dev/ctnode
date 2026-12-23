@@ -33,12 +33,12 @@ struct RunOpts {
     /// Node capacity tier: burst | dedicated
     #[arg(global = true, long = "tier", default_value_t = ctcommon::NodeTier::Burst)]
     tier: ctcommon::NodeTier,
-    /// Sandbox runtime driver: podman | crun | crun-direct | runsc-direct
+    /// Sandbox runtime driver: crun-direct (default) | crun | podman | runsc-direct
     #[arg(
         global = true,
         long = "driver",
         visible_alias = "runtime",
-        default_value_t = ctnode::driver::DriverKind::Podman
+        default_value_t = ctnode::driver::DriverKind::CrunDirect
     )]
     driver: ctnode::driver::DriverKind,
     /// Node container topology: nested (default) | sibling (host Podman socket)
@@ -980,6 +980,18 @@ mod tests {
 
     #[test]
     fn runtime_and_driver_flags_parse() {
+        let c0 = Cli::try_parse_from(["ctnode", "doctor"]).unwrap();
+        let Cmd::Doctor { run } = c0.cmd else {
+            panic!("expected doctor");
+        };
+        assert_eq!(run.driver, ctnode::driver::DriverKind::CrunDirect);
+
+        let c_pod = Cli::try_parse_from(["ctnode", "doctor", "--driver", "podman"]).unwrap();
+        let Cmd::Doctor { run } = c_pod.cmd else {
+            panic!("expected doctor");
+        };
+        assert_eq!(run.driver, ctnode::driver::DriverKind::Podman);
+
         let c1 = Cli::try_parse_from(["ctnode", "doctor", "--runtime", "crun"]).unwrap();
         let Cmd::Doctor { run } = c1.cmd else {
             panic!("expected doctor");
