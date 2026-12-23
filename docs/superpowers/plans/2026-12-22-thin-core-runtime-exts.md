@@ -129,10 +129,10 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 7: Ext runtime OCI chạy không qua Podman
 **Files:** `crates/node/src/core.rs` (vòng ext trong `build_driver_registry`), `crates/node/src/runtime_ext.rs` (level probe).
-- [ ] Test đỏ `core.rs`: registry với `driver=CrunDirect`, 1 ext runtime `verified=Gvisor`, kind Oci → `for_name(<ext>)` trả driver `kind()==RunscDirect` (dùng `RunscDirectDriver` với `runsc_bin = rt.path`), không phải Podman; ext kind Vm không có podman → Err rõ "vm runtime needs driver socket" (hoặc `SocketDriver` nếu manifest có socket; xác nhận với `kvm.rs`/`socket_driver.rs` trước khi chọn).
-- [ ] Test đỏ `runtime_ext.rs`: khi không có podman, probe OCI dùng canary qua driver trực tiếp (không gọi `PodmanCanary`); ext không probe được → rejected (fail closed), không nâng mức.
-- [ ] Ext OCI dưới mức gVisor (vd crun-krun) khi không podman: từ chối kèm mã `needs_podman` (shortcut: chưa chạy OCI tuỳ ý qua crun-direct).
-- [ ] Commit.
+- [x] Test đỏ `core.rs`: registry với `driver=CrunDirect`, 1 ext runtime `verified=Gvisor`, kind Oci → `for_name(<ext>)` trả driver `kind()==RunscDirect` (dùng `RunscDirectDriver` với `runsc_bin = rt.path`), không phải Podman; ext kind Vm không có podman → Err rõ "vm runtime needs driver socket" (hoặc `SocketDriver` nếu manifest có socket; xác nhận với `kvm.rs`/`socket_driver.rs` trước khi chọn).
+- [x] Test đỏ `runtime_ext.rs`: khi không có podman, probe OCI dùng canary qua driver trực tiếp (không gọi `PodmanCanary`); ext không probe được → rejected (fail closed), không nâng mức.
+- [x] Ext OCI dưới mức gVisor (vd crun-krun) khi không podman: từ chối kèm mã `needs_podman` (shortcut: chưa chạy OCI tuỳ ý qua crun-direct).
+- [x] Commit.
 - Done-when: `cargo test -p ctnode --lib runtime_ext::` và `core::` pass ở cả build default và `--no-default-features --features front-mcp,front-link`.
 
 ### Task 8: `ctnode doctor` bảng runtime
