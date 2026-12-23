@@ -64,12 +64,15 @@ Người dùng muốn dùng ctnode lâu dài: cần (a) xác nhận vấn đề 
   3. `EgressMetrics::record_block` (`egress/stats.rs:39`): `egress_blocked{host,port,reason}` với khử lặp theo (sb,host) 60 s, đếm `suppressed`.
   4. `record_audit` (`admin.rs:66`): tee `kind=audit` (action, actor, detail đã giới hạn).
   5. Ext: `rejected` lúc load (một lần khi khởi động), start lỗi/child thoát (health tick).
+- Trường thêm khi triển khai: khi dừng, số sự kiện bỏ được ghi ở lần mở sau là `events_dropped{n, reason:"shutdown"}`; `egress_blocked` chỉ báo tối đa 20 host mới/phút/sandbox, phần vượt gộp thành một sự kiện `{suppressed:n}` (không có host).
 
 ### 4.3 Health tick (B)
 
 - Chu kỳ mặc định 30 s (kẹp 5..300 s, env `CTNODE_HEALTH_SECS`), chạy cho mọi driver (kể cả `CrunDirect`, nơi monitor đang tắt).
 - Kiểm: (1) mỗi ext đang chạy: `try_wait` child — thoát => `ext_unhealthy{id,reason}`; (2) `rt.list()` với timeout 5 s — quá hạn/lỗi => `runtime_unresponsive`; (3) `statvfs(state_dir)` free < 10% hoặc < 1 GiB => `host_disk_low`; (4) có điều kiện: cgroup v2 `memory.events:oom_kill` và `pids.events:max` tăng so với lần trước => `oom_kill` / `pids_max` (cần xác định đường dẫn cgroup theo driver — Task 4 bước 1 spike; không xác định được thì bỏ (4) và ghi rõ trong báo cáo thống kê).
 - Phát theo chuyển trạng thái (edge-triggered): chỉ ghi khi đổi từ ok -> lỗi và lỗi -> ok (`*_recovered`), tránh rác mỗi chu kỳ. `health_tick` tổng hợp 1 dòng mỗi 10 phút (đếm, không chi tiết) để biết watchdog còn sống.
+- Mất/hồi tín hiệu cgroup: `health_tick` với `data.cgroup_read` = lý do lỗi (`ok:false`) hoặc `"recovered"` (`ok:true`), chỉ ghi khi đổi trạng thái.
+- Phát hiện OOM/pids qua cgroup chỉ có ở driver podman và crun-direct; runsc và external chưa hỗ trợ.
 
 ### 4.4 MCP `task_report` (C)
 
