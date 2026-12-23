@@ -30,6 +30,11 @@ struct FakeRt {
     disk: Mutex<HashMap<String, u64>>,
     /// fake cgroupfs: `<dir>/<id>/{memory.events,pids.events}`
     cgroups: Option<PathBuf>,
+    /// sandbox state reported by `list` (empty = running)
+    state: Mutex<String>,
+    lookup_delay: Duration,
+    /// `cgroup_dir`: (calls, running now, peak)
+    lookups: Mutex<(usize, usize, usize)>,
 }
 
 impl FakeRt {
@@ -86,7 +91,10 @@ impl Runtime for FakeRt {
             .map(|k| ctcommon::SandboxState {
                 key: k.clone(),
                 id: format!("id-{k}"),
-                state: "running".into(),
+                state: match self.state.lock().unwrap().as_str() {
+                    "" => "running".into(),
+                    s => s.into(),
+                },
             })
             .collect())
     }
@@ -103,7 +111,18 @@ impl Runtime for FakeRt {
         Ok(self.disk.lock().unwrap().get(id).copied())
     }
     async fn cgroup_dir(&self, id: &str) -> Option<PathBuf> {
-        self.cgroups.as_ref().map(|d| d.join(id))
+        {
+            let mut l = self.lookups.lock().unwrap();
+            *l = (l.0 + 1, l.1 + 1, l.2.max(l.1 + 1));
+        }
+        if !self.lookup_delay.is_zero() {
+            tokio::time::sleep(self.lookup_delay).await;
+        }
+        self.lookups.lock().unwrap().1 -= 1;
+        // same own-group filter as the real drivers, rooted at the fake cgroupfs
+        let reported = format!("/{id}");
+        let rel = health::own_cgroup_rel(&reported, id)?;
+        self.cgroups.as_ref().map(|d| d.join(rel))
     }
     async fn exec(&self, id: &str, r: ExecReq) -> Result<ExecOut, RtError> {
         self.known(id)?;
@@ -247,6 +266,85 @@ fn pct(v: &mut [u64], p: usize) -> u64 {
     }
     v.sort_unstable();
     v[(v.len() * p).div_ceil(100).clamp(1, v.len()) - 1]
+}
+
+/// part/whole as a percentage; None on an empty sample.
+fn ratio_pct(part: usize, whole: usize) -> Option<f64> {
+    (whole > 0).then(|| part as f64 * 100.0 / whole as f64)
+}
+
+fn overhead_pct(off: u64, on: u64) -> Option<f64> {
+    (off > 0).then(|| (on as f64 - off as f64) * 100.0 / off as f64)
+}
+
+/// Report cell for a percentage that may have no sample.
+fn pct_cell(v: Option<f64>, digits: usize) -> String {
+    v.map_or("n=0".into(), |v| format!("{v:.digits$}%"))
+}
+
+#[test]
+fn empty_samples_report_n0_and_never_pass() {
+    assert_eq!((ratio_pct(0, 0), overhead_pct(0, 7)), (None, None));
+    assert_eq!(pct_cell(ratio_pct(0, 0), 1), "n=0");
+    assert!(!ratio_pct(0, 0).is_some_and(|p| p >= 95.0));
+    assert_eq!(pct_cell(overhead_pct(100, 103), 2), "3.00%");
+    assert_eq!(ratio_pct(19, 20), Some(95.0));
+}
+
+/// Rows of `counters_of` for one fake runtime, sorted by key.
+async fn rows(rt: &FakeRt, paths: &health::PathCache) -> Vec<(String, health::Reading)> {
+    let mut r = health::counters_of(&[rt], paths).await.unwrap();
+    r.sort_by(|a, b| a.0.cmp(&b.0));
+    r
+}
+
+fn put_counters(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("memory.events"), "oom_kill 1\n").unwrap();
+    std::fs::write(dir.join("pids.events"), "max 2\n").unwrap();
+}
+
+#[tokio::test]
+async fn cgroup_lookups_are_bounded_parallel_and_cached() {
+    let d = tempfile::tempdir().unwrap();
+    let keys: BTreeSet<String> = (0..40).map(|i| format!("k{i:02}")).collect();
+    keys.iter().for_each(|k| put_counters(&d.path().join(format!("id-{k}"))));
+    let rt = FakeRt {
+        keys: Mutex::new(keys),
+        cgroups: Some(d.path().into()),
+        lookup_delay: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let paths = health::PathCache::default();
+    // 40 sequential lookups would take 4 s
+    let first = tokio::time::timeout(Duration::from_secs(2), rows(&rt, &paths)).await.unwrap();
+    assert_eq!(first.len(), 40);
+    assert!(first.iter().all(|r| r.1 == health::Reading::Counters(1, 2)));
+    assert_eq!(rows(&rt, &paths).await, first);
+    assert_eq!(*rt.lookups.lock().unwrap(), (40, 0, 8));
+}
+
+#[tokio::test]
+async fn unreadable_cgroup_is_told_apart_from_stopped_and_gone() {
+    use health::Reading::{Counters, Stopped, Unreadable};
+    let d = tempfile::tempdir().unwrap();
+    let cg = d.path().join("id-a");
+    put_counters(&cg);
+    let rt = FakeRt {
+        keys: Mutex::new(BTreeSet::from(["a".to_string()])),
+        cgroups: Some(d.path().into()),
+        ..Default::default()
+    };
+    let paths = health::PathCache::default();
+    let one = |r| vec![("a".to_string(), r)];
+    assert_eq!(rows(&rt, &paths).await, one(Counters(1, 2)));
+    std::fs::remove_dir_all(&cg).unwrap();
+    assert_eq!(rows(&rt, &paths).await, one(Unreadable));
+    *rt.state.lock().unwrap() = "exited".into();
+    assert_eq!(rows(&rt, &paths).await, one(Stopped));
+    rt.keys.lock().unwrap().clear();
+    assert!(rows(&rt, &paths).await.is_empty());
+    assert!(paths.lock().unwrap().is_empty(), "gone sandboxes leave the cache");
 }
 
 fn op(v: Value) -> RpcOp {
@@ -408,6 +506,7 @@ struct Probe {
     children: Mutex<Vec<(String, std::process::Child)>>,
     hang: AtomicBool,
     rt: Option<Arc<dyn Runtime>>,
+    paths: health::PathCache,
 }
 
 #[async_trait::async_trait]
@@ -432,10 +531,10 @@ impl HealthProbe for Probe {
     fn host_disk(&self) -> Option<(u64, u64)> {
         None
     }
-    async fn cgroup_counters(&self) -> Vec<(String, u64, u64)> {
+    async fn cgroup_counters(&self) -> Result<Vec<(String, health::Reading)>, String> {
         match &self.rt {
-            Some(rt) => health::counters_of(&**rt).await,
-            None => Vec::new(),
+            Some(rt) => health::counters_of(&[&**rt], &self.paths).await,
+            None => Ok(Vec::new()),
         }
     }
 }
@@ -567,7 +666,8 @@ async fn cgroup_faults(root: &Path, name: &'static str, kind: EventKind) -> Clas
 struct Perf {
     off_us: (u64, u64),
     on_us: (u64, u64),
-    overhead_p95_pct: f64,
+    /// None = no sample to divide by
+    overhead_p95_pct: Option<f64>,
     emit_ns: (u64, u64),
     cpu_us_per_event: f64,
     execs: usize,
@@ -646,7 +746,7 @@ async fn overhead(root: &Path) -> Perf {
     Perf {
         off_us,
         on_us,
-        overhead_p95_pct: (on_us.1 as f64 - off_us.1 as f64) * 100.0 / off_us.1 as f64,
+        overhead_p95_pct: overhead_pct(off_us.1, on_us.1),
         emit_ns: (pct(&mut ns, 50), pct(&mut ns, 95)),
         cpu_us_per_event,
         execs,
@@ -974,7 +1074,7 @@ async fn stats_suite() {
             supported_ok &= c.rate() >= 90.0;
         }
         if matches!(c.name, "ext_child_dead" | "runtime_hung") {
-            let ok = p95 <= health_limit;
+            let ok = detected > 0 && p95 <= health_limit;
             supported_ok &= ok;
             t.row(
                 "G1",
@@ -996,23 +1096,23 @@ async fn stats_suite() {
             .iter()
             .filter(|c| !only_supported || c.unsupported.is_none());
         let (d, i) = it.fold((0, 0), |a, c| (a.0 + c.lat_ms.len(), a.1 + c.injected));
-        (d as f64 * 100.0 / i as f64, i)
+        (ratio_pct(d, i), i)
     };
     let (all, all_n) = total(false);
     let (sup, sup_n) = total(true);
-    supported_ok &= sup >= 95.0;
+    supported_ok &= sup.is_some_and(|p| p >= 95.0);
     t.row(
         "G1",
         "tổng phát hiện, TÍNH lớp không hỗ trợ",
-        format!("{all:.1}%"),
+        pct_cell(all, 1),
         ">= 95%",
-        Some(all >= 95.0),
+        Some(all.is_some_and(|p| p >= 95.0)),
         all_n,
     );
     t.row(
         "G1",
         "tổng phát hiện, không tính lớp không hỗ trợ (tham khảo)",
-        format!("{sup:.1}%"),
+        pct_cell(sup, 1),
         ">= 95%",
         None,
         sup_n,
@@ -1024,11 +1124,11 @@ async fn stats_suite() {
         "G2",
         &format!("overhead exec p95, fake 5 ms{note}"),
         format!(
-            "{:.2}% (tắt {} us, bật {} us)",
-            perf.overhead_p95_pct, perf.off_us.1, perf.on_us.1
+            "{} (tắt {} us, bật {} us)",
+            pct_cell(perf.overhead_p95_pct, 2), perf.off_us.1, perf.on_us.1
         ),
         "<= 3%",
-        gate(perf.overhead_p95_pct <= 3.0),
+        gate(perf.overhead_p95_pct.is_some_and(|p| p <= 3.0)),
         perf.execs,
     );
     t.row(
@@ -1152,7 +1252,8 @@ async fn stats_suite() {
          | Nhóm | Chỉ tiêu | Giá trị | Ngưỡng | Kết quả | n |\n| --- | --- | --- | --- | --- | ---: |\n{}\n\
          Giới hạn phép đo: tee monitor trong `core.rs` được mô phỏng lại (tick thật + `from_node_event`); \
          health dùng interval 1 s, timeout 200 ms (mặc định sản phẩm 30 s / 5 s); ext dùng tiến trình `sleep` thật qua \
-         probe của test, không qua `ExtensionManager`; `CrunDirect` không chạy monitor nên không phát `disk_over`. \
+         probe của test, không qua `ExtensionManager`; cgroupfs là file giả (đi qua đúng bộ lọc đường dẫn thật \
+         nhưng không có counter của kernel, không đo độ trễ `inspect` thật); `CrunDirect` không chạy monitor nên không phát `disk_over`. \
          G1r (runtime thật) nằm ở `usage-stats-real.md`, chỉ sinh khi có `CTNODE_IT_SOCKET`.\n",
         if cfg!(debug_assertions) { "debug" } else { "release" },
         perf_on,

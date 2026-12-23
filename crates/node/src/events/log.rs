@@ -5,7 +5,7 @@ use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -78,16 +78,39 @@ impl LogCfg {
 struct LogSink {
     tx: mpsc::Sender<UsageEvent>,
     dropped: Arc<AtomicU64>,
+    /// marker file and the count of events refused after the writer closed
+    closed: (PathBuf, Mutex<u64>),
 }
 
 impl EventSink for LogSink {
     fn emit(&self, ev: UsageEvent) {
-        if self.tx.try_send(ev).is_err() {
+        if let Err(e) = self.tx.try_send(ev) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                self.note_closed();
+            }
         }
     }
     fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Holds the number of events dropped after shutdown until the next open logs it.
+const DROPPED_FILE: &str = "dropped_on_shutdown";
+
+impl LogSink {
+    /// No writer is left to report these: persist the count. Best effort.
+    fn note_closed(&self) {
+        let mut n = self.closed.1.lock().unwrap_or_else(|e| e.into_inner());
+        *n += 1;
+        let _ = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&self.closed.0)
+            .and_then(|mut f| write!(f, "{n}"));
     }
 }
 
@@ -155,6 +178,17 @@ fn open_parts(
         warned: None,
     };
     writer.reopen()?;
+    let marker = dir.join(DROPPED_FILE);
+    if let Ok(body) = fs::read_to_string(&marker) {
+        if let Ok(n) = body.trim().parse::<u64>() {
+            writer.write(
+                UsageEvent::new(EventKind::EventsDropped)
+                    .data(serde_json::json!({"n": n, "reason": "shutdown"})),
+            );
+            writer.flush();
+        }
+        let _ = fs::remove_file(&marker);
+    }
     let (tx, rx) = mpsc::channel(cfg.chan_cap.max(1));
     let dropped = Arc::new(AtomicU64::new(0));
     let (stop, stopped) = oneshot::channel();
@@ -163,7 +197,8 @@ fn open_parts(
     let handle = LogHandle {
         writer: Some((stop, task)),
     };
-    Ok((Arc::new(LogSink { tx, dropped }), handle))
+    let closed = (marker, Mutex::new(0));
+    Ok((Arc::new(LogSink { tx, dropped, closed }), handle))
 }
 
 fn rotated(dir: &Path, n: u32) -> PathBuf {
@@ -696,6 +731,25 @@ mod tests {
         // callers still hold the sink: later events are counted, not queued
         sink.emit(UsageEvent::new(EventKind::Exec));
         assert_eq!(sink.dropped(), 1);
+    }
+
+    #[tokio::test]
+    async fn drops_after_shutdown_are_logged_by_the_next_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("events");
+        let (sink, handle) = open_sink_with_shutdown(&dir, cfg(1 << 20, 16)).unwrap();
+        handle.shutdown(Duration::from_secs(5)).await.unwrap();
+        sink.emit(UsageEvent::new(EventKind::Exec));
+        sink.emit(UsageEvent::new(EventKind::Exec));
+        for _ in 0..2 {
+            let (_, handle) = open_sink_with_shutdown(&dir, cfg(1 << 20, 16)).unwrap();
+            handle.shutdown(Duration::from_secs(5)).await.unwrap();
+        }
+        let all = lines(&dir.join("events.jsonl"));
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].kind, EventKind::EventsDropped);
+        assert_eq!(all[0].data, json!({"n": 2, "reason": "shutdown"}));
+        assert!(!dir.join("dropped_on_shutdown").exists());
     }
 
     #[tokio::test]
