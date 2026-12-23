@@ -93,6 +93,10 @@ pub trait SandboxDriver: Runtime + Send + Sync {
     fn supports_fast_lane(&self) -> bool {
         false
     }
+    /// Handle that only sees `owner`'s sandboxes (None = all). None = this driver cannot be scoped this way.
+    fn scoped(&self, _owner: Option<crate::front::Owner>) -> Option<Arc<dyn SandboxDriver>> {
+        None
+    }
 }
 
 pub struct PodmanDriver {

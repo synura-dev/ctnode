@@ -570,6 +570,11 @@ impl PtyBackend for CrunPtyBackend {
         use std::os::unix::process::CommandExt;
 
         crate::crun_direct::validate_name(id)?;
+        // bypasses the driver; only the server link opens PTYs, so local sandboxes are invisible here
+        let state_root = self.crun_root.parent().unwrap_or(&self.crun_root);
+        if crate::crun_direct::sandbox_owner(state_root, id) != Some(crate::front::Owner::Server) {
+            return Err(RtError::NotFound);
+        }
 
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
