@@ -2332,7 +2332,7 @@ HELPER_ON = "1"
     }
 }
 
-fn resolve_runsc_bin(
+pub fn resolve_runsc_bin(
     state_dir: &std::path::Path,
     env_override: Option<std::ffi::OsString>,
 ) -> std::path::PathBuf {

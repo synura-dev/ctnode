@@ -230,17 +230,6 @@ pub fn portable_runsc_bin() -> Option<PathBuf> {
     None
 }
 
-/// Portable runsc first, then `CTNODE_RUNSC_BIN` / system paths.
-pub fn detect_runsc_bin() -> Option<PathBuf> {
-    portable_runsc_bin().or_else(|| {
-        find_binary(
-            "CTNODE_RUNSC_BIN",
-            &["/usr/bin/runsc", "/usr/local/bin/runsc"],
-            "runsc",
-        )
-    })
-}
-
 /// Detect `podman` binary via `PATH` or standard paths.
 pub fn detect_podman_bin() -> Option<PathBuf> {
     find_binary(
@@ -252,7 +241,13 @@ pub fn detect_podman_bin() -> Option<PathBuf> {
 
 /// Diagnostic lines for `ctnode doctor` reporting core (`crun`, `pasta`) and extension (`podman`, `gvisor` portable) runtimes.
 pub fn doctor_lines() -> Vec<String> {
-    let runsc = detect_runsc_bin();
+    let runsc = portable_runsc_bin().or_else(|| {
+        find_binary(
+            "CTNODE_RUNSC_BIN",
+            &["/usr/bin/runsc", "/usr/local/bin/runsc"],
+            "runsc",
+        )
+    });
     let mut lines = format_runtime_doctor_lines(
         detect_crun_bin().as_deref(),
         detect_pasta_bin().as_deref(),
