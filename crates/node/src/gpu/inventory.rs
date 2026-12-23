@@ -5,6 +5,7 @@ use tokio::io::AsyncReadExt;
 
 const MAX_OUT: u64 = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
+const TIMED_OUT: &str = "nvidia-smi timeout";
 
 fn parse_cap(s: &str) -> Option<(u32, u32)> {
     let (a, b) = s.split_once('.')?;
@@ -53,10 +54,12 @@ impl Default for NvidiaSmi {
 
 impl NvidiaSmi {
     /// 6-column query; older drivers reject `compute_cap`/`persistence_mode` (exit != 0): retry with 4 columns.
+    /// A timed-out probe is not retried: it fails closed after one TIMEOUT, not two.
     async fn run(&self) -> Result<String, String> {
         match self.run_query("index,uuid,memory.total,memory.free,persistence_mode,compute_cap").await {
             Ok(s) => Ok(s),
-            Err(_) => self.run_query("index,uuid,memory.total,memory.free").await,
+            Err(e) if e != TIMED_OUT => self.run_query("index,uuid,memory.total,memory.free").await,
+            Err(e) => Err(e),
         }
     }
 
@@ -82,7 +85,7 @@ impl NvidiaSmi {
             }
             String::from_utf8(buf).map_err(|_| "non-utf8 output".to_string())
         };
-        tokio::time::timeout(TIMEOUT, fut).await.map_err(|_| "nvidia-smi timeout".to_string())?
+        tokio::time::timeout(TIMEOUT, fut).await.map_err(|_| TIMED_OUT.to_string())?
     }
 }
 
@@ -159,6 +162,16 @@ mod tests {
         let (_d, s) = script("case \"$1\" in *compute_cap*) exit 2;; esac\necho '0, GPU-a, 3072, 3007'");
         let r = s.read(0).await.unwrap();
         assert_eq!((r.free_mb, r.persistence_enabled, r.compute_cap), (3007, false, (0, 0)));
+    }
+    // A hung probe must not be retried: the 4-column query here would answer, so a retry turns into Ok.
+    #[tokio::test]
+    async fn timeout_is_not_retried() {
+        let (_d, s) = script("[ \"$1\" = probe ] && exit 0\ncase \"$1\" in *compute_cap*) sleep 10;; esac\necho '0, GPU-a, 3072, 3007'");
+        // ETXTBSY (a parallel test forked while the script was open for write) would also reach the retry.
+        while std::process::Command::new(&s.bin).arg("probe").status().is_err() {
+            std::thread::yield_now();
+        }
+        assert!(s.read(0).await.unwrap_err().contains("timeout"));
     }
     #[tokio::test]
     async fn timeout_fails_closed() {
