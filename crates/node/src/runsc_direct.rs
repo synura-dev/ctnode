@@ -20,8 +20,6 @@ const DEFAULT_CMD_TIMEOUT_SECS: u64 = 30;
 const TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_EXEC_CAP: usize = 1024 * 1024;
 const MAX_EXEC_CAP: usize = 4 * 1024 * 1024;
-const MIN_PIDS_LIMIT: u32 = 128;
-
 #[derive(Debug, Clone)]
 pub struct RunscDirectCfg {
     pub runsc_bin: PathBuf,
@@ -148,8 +146,13 @@ pub fn build_oci_spec(spec: &SandboxSpec, rootfs: &Path, workdir: &Path) -> RtRe
             "runsc-direct: memory_bytes must be > 0".into(),
         ));
     }
-    if spec.pids == 0 {
-        return Err(RtError::Rejected("runsc-direct: pids must be > 0".into()));
+    // fail closed, never raise the caller's limit: runsc's cgroup also counts sentry threads
+    if spec.pids < crate::spec::MIN_PIDS {
+        return Err(RtError::Rejected(format!(
+            "runsc-direct: pids must be >= {} for gVisor (requested {})",
+            crate::spec::MIN_PIDS,
+            spec.pids
+        )));
     }
     if !spec.cpus.is_finite() || spec.cpus <= 0.0 {
         return Err(RtError::Rejected(
@@ -196,7 +199,7 @@ pub fn build_oci_spec(spec: &SandboxSpec, rootfs: &Path, workdir: &Path) -> RtRe
     );
     resources.insert(
         "pids".into(),
-        json!({ "limit": spec.pids.max(MIN_PIDS_LIMIT) }),
+        json!({ "limit": spec.pids }),
     );
     let period: u64 = 100_000;
     let quota = (spec.cpus * period as f64).round().max(1.0) as i64;
@@ -901,7 +904,7 @@ pub(crate) mod tests {
             cpu_weight: 50,
             memory_bytes: 256 * 1024 * 1024,
             swap_bytes: 0,
-            pids: 64,
+            pids: 128,
             nofile: 1024,
             disk_bytes: 512 * 1024 * 1024,
             egress: EgressPolicy::ProxyAllowlist,
@@ -914,6 +917,26 @@ pub(crate) mod tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+        }
+    }
+
+    #[test]
+    fn pids_below_gvisor_floor_is_rejected_not_raised() {
+        let build = |pids| {
+            let mut s = sample_spec("sb-1", "alpine");
+            s.pids = pids;
+            build_oci_spec(&s, Path::new("/r"), Path::new("/w"))
+        };
+        for pids in [0, 1, 64, 127] {
+            let want = format!("pids must be >= 128 for gVisor (requested {pids})");
+            let got = build(pids);
+            assert!(
+                matches!(&got, Err(RtError::Rejected(m)) if m.contains(&want)),
+                "pids {pids}: {got:?}"
+            );
+        }
+        for pids in [128, 512] {
+            assert_eq!(build(pids).unwrap()["linux"]["resources"]["pids"]["limit"], pids);
         }
     }
 
@@ -964,7 +987,7 @@ pub(crate) mod tests {
             256 * 1024 * 1024
         );
         assert_eq!(v["linux"]["resources"]["memory"]["swap"], 256 * 1024 * 1024);
-        assert_eq!(v["linux"]["resources"]["pids"]["limit"], 128); // floored to MIN_PIDS_LIMIT
+        assert_eq!(v["linux"]["resources"]["pids"]["limit"], 128); // exactly what was requested
         assert_eq!(v["linux"]["resources"]["cpu"]["period"], 100_000);
         assert_eq!(v["linux"]["resources"]["cpu"]["quota"], 50_000);
 
