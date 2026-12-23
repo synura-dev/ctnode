@@ -86,7 +86,7 @@ podman exec ctnode ctnode secret rm NAME
 
 ## Connect an AI Client (MCP)
 
-Exposed MCP tools: `node_info`, `sandbox_create`, `sandbox_list`, `sandbox_exec`, `sandbox_logs`, `sandbox_delete`, `sandbox_pause`, `sandbox_unpause`, `sandbox_update`, `sandbox_stats`.
+Exposed MCP tools: `node_info`, `sandbox_create`, `sandbox_list`, `sandbox_exec`, `sandbox_logs`, `sandbox_delete`, `sandbox_pause`, `sandbox_unpause`, `sandbox_update`, `sandbox_stats`, `task_report` (record a task's outcome in the node's local usage log; HTTP endpoint only, not `mcp stdio`).
 
 - **Claude Code:**
   ```bash
