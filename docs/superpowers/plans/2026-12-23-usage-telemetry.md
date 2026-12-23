@@ -232,15 +232,15 @@ pub fn spawn(probe: std::sync::Arc<dyn HealthProbe>, sink: std::sync::Arc<dyn su
 
 **Files:** `crates/node/src/events/stats_tests.rs`, `crates/node/tests/it_usage_faults.rs`.
 
-- [ ] Fake suite (spec 5.1): tiêm 6 lớp x 20, đo phát hiện/latency; 2000 exec fake 5 ms có/không sink; 100k emit; 100k sự kiện xoay vòng 256 KiB keep 3; 1000 op trộn + `task_report` join; marker riêng tư.
-- [ ] Báo cáo: ghi `usage-stats.json` (khoá: `detection{class:{injected,detected,p50_ms,p95_ms}}`, `overhead{exec_p50_us_off,exec_p50_us_on,exec_p95_us_off,exec_p95_us_on,overhead_p95_pct,emit_p50_ns,emit_p95_ns,cpu_us_per_event}`, `size{events,bytes_total,bytes_per_event,files}`, `completeness{ops,logged,dropped,join_rate}`, `privacy{marker_hits}`, `verdict{G1..G5: pass|fail}`) + `usage-stats.md` (bảng) vào `$CTNODE_STATS_OUT` (mặc định `$CARGO_TARGET_DIR/usage-stats/`).
-- [ ] Assert G1, G3, G4, G5 luôn; G2 chỉ khi `CTNODE_STATS_PERF=1` (chạy `--release`, debug quá nhiễu).
+- [x] Fake suite (spec 5.1): tiêm 6 lớp x 20, đo phát hiện/latency; 2000 exec fake 5 ms có/không sink; 100k emit; 100k sự kiện xoay vòng 256 KiB keep 3; 1000 op trộn + `task_report` join; marker riêng tư.
+- [x] Báo cáo: ghi `usage-stats.json` (khoá: `detection{class:{injected,detected,p50_ms,p95_ms}}`, `overhead{exec_p50_us_off,exec_p50_us_on,exec_p95_us_off,exec_p95_us_on,overhead_p95_pct,emit_p50_ns,emit_p95_ns,cpu_us_per_event}`, `size{events,bytes_total,bytes_per_event,files}`, `completeness{ops,logged,dropped,join_rate}`, `privacy{marker_hits}`, `verdict{G1..G5: pass|fail}`) + `usage-stats.md` (bảng) vào `$CTNODE_STATS_OUT` (mặc định `$CARGO_TARGET_DIR/usage-stats/`).
+- [x] Assert G1, G3, G4, G5 luôn; G2 chỉ khi `CTNODE_STATS_PERF=1` (chạy `--release`, debug quá nhiễu).
 - [ ] Runtime thật `tests/it_usage_faults.rs` theo mẫu `tests/it_local.rs:13-20` (skip trừ khi `CTNODE_IT_SOCKET`; `CTNODE_IT_REQUIRE=1` thì bắt buộc): pids, OOM, disk, egress, exec timeout + overhead `true` x 200. Nếu API cần không public từ `tests/`, đặt trong `stats_tests.rs` với cùng cổng env.
 - [ ] Done-when (không root):
   `timeout 1200 devbox env CARGO_TARGET_DIR=$SLOT CARGO_BUILD_JOBS=4 CTNODE_STATS_OUT=$SLOT/usage-stats CTNODE_STATS_PERF=1 cargo test -p ctnode --release --lib events::stats_tests -- --nocapture --test-threads=1 2>&1 | tail -60`
   => pass, `usage-stats.md` có đủ 5 nhóm, `verdict` toàn `pass`. Trích bảng vào báo cáo.
 - [ ] Runtime thật (cần podman socket, main/người dùng quyết chạy ở đâu): `CTNODE_IT_SOCKET=<sock> CTNODE_IT_REQUIRE=1 ... cargo test -p ctnode --test it_usage_faults -- --nocapture`.
-- [ ] Commit: `test(events): usage stats suite with go/no-go report`.
+- [x] Commit: `test(events): usage stats suite with go/no-go report`.
 
 ## Task 7: Full suite một lần + kết luận
 

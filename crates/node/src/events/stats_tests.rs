@@ -1,1 +1,1300 @@
-//! Statistical go/no-go suite (T6).
+//! Statistical go/no-go suite for usage telemetry (spec 2026-12-23, section 5).
+//! `stats_suite`: fake runtime + real jsonl log, writes `usage-stats.{json,md}` to `$CTNODE_STATS_OUT`.
+//! `real_runtime_faults`: podman, gated by `CTNODE_IT_SOCKET` (`run_local` is `pub(crate)`, so it cannot live in `tests/`).
+//! G1/G3/G4/G5 are asserted always (G1 over the classes that have a signal path; the report counts all of them);
+//! G2 only with `--release` and `CTNODE_STATS_PERF=1`.
+use super::health::{self, HealthCfg, HealthProbe};
+use super::log::{self, LogCfg};
+use super::{from_node_event, EventKind, EventSink, NoopSink, UsageEvent};
+use crate::front::cli::{run_local, Backend, LocalErr};
+use crate::front::Owner;
+use crate::monitor::{self, MonitorCfg};
+use ctcommon::proto::{RpcOk, RpcOp};
+use ctcommon::{ExecOut, ExecReq, RtError, Runtime, SandboxSpec};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const N: usize = 20;
+const MARKER: &str = "SECRET-MARKER-7f3a9c";
+const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
+const EXEC_DELAY: Duration = Duration::from_millis(5);
+
+/// Containers as (key, running); the exec behaviour is chosen by argv[0].
+#[derive(Default)]
+struct FakeRt {
+    keys: Mutex<BTreeSet<String>>,
+    disk: Mutex<HashMap<String, u64>>,
+}
+
+impl FakeRt {
+    fn known(&self, id: &str) -> Result<(), RtError> {
+        let k = self.keys.lock().unwrap();
+        match id.strip_prefix("id-").is_some_and(|key| k.contains(key)) {
+            true => Ok(()),
+            false => Err(RtError::NotFound),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Runtime for FakeRt {
+    async fn create(&self, s: &SandboxSpec) -> Result<String, RtError> {
+        if s.key.contains("bad") {
+            return Err(RtError::Other(format!("open /home/{MARKER}: denied")));
+        }
+        self.keys.lock().unwrap().insert(s.key.clone());
+        Ok(format!("id-{}", s.key))
+    }
+    async fn start(&self, id: &str) -> Result<(), RtError> {
+        self.known(id)
+    }
+    async fn stop(&self, id: &str, _: u64) -> Result<(), RtError> {
+        self.known(id)
+    }
+    async fn pause(&self, id: &str) -> Result<(), RtError> {
+        self.known(id)
+    }
+    async fn unpause(&self, id: &str) -> Result<(), RtError> {
+        self.known(id)
+    }
+    async fn update(&self, id: &str, _: ctcommon::ResourceUpdate) -> Result<(), RtError> {
+        self.known(id)
+    }
+    async fn restart(&self, id: &str) -> Result<(), RtError> {
+        self.known(id)
+    }
+    async fn remove(&self, id: &str, _: bool) -> Result<(), RtError> {
+        self.known(id)?;
+        self.keys.lock().unwrap().remove(&id[3..]);
+        Ok(())
+    }
+    async fn find(&self, k: &str) -> Result<Option<String>, RtError> {
+        Ok(self.keys.lock().unwrap().get(k).map(|k| format!("id-{k}")))
+    }
+    async fn list(&self) -> Result<Vec<ctcommon::SandboxState>, RtError> {
+        Ok(self
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|k| ctcommon::SandboxState {
+                key: k.clone(),
+                id: format!("id-{k}"),
+                state: "running".into(),
+            })
+            .collect())
+    }
+    async fn inspect(&self, _: &str) -> Result<ctcommon::SandboxInfo, RtError> {
+        Err(RtError::NotFound)
+    }
+    async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> {
+        Ok(vec![])
+    }
+    async fn stats(&self, _: &str) -> Result<Value, RtError> {
+        Ok(json!({}))
+    }
+    async fn disk_used(&self, id: &str) -> Result<Option<u64>, RtError> {
+        Ok(self.disk.lock().unwrap().get(id).copied())
+    }
+    async fn exec(&self, id: &str, r: ExecReq) -> Result<ExecOut, RtError> {
+        self.known(id)?;
+        let mut out = ExecOut {
+            stdout: b"ok".to_vec(),
+            stderr: vec![],
+            exit_code: Some(0),
+            truncated: false,
+            timed_out: false,
+        };
+        match r.argv.first().map(String::as_str) {
+            // blocking on purpose: tokio's 1 ms timer would add more jitter than the overhead measured
+            Some("work") => std::thread::sleep(EXEC_DELAY),
+            Some("timeout") => (out.exit_code, out.timed_out) = (None, true),
+            Some("oom") => out.exit_code = Some(137),
+            Some("secret") => {
+                out.stdout = MARKER.into();
+                out.stderr = MARKER.into();
+            }
+            Some("fail") => return Err(RtError::Other(MARKER.into())),
+            _ => {}
+        }
+        Ok(out)
+    }
+    async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> {
+        Ok(())
+    }
+    async fn capacity(&self) -> Result<ctcommon::NodeCapacity, RtError> {
+        Ok(ctcommon::NodeCapacity {
+            cpus: 64.0,
+            memory_bytes: 1 << 40,
+            disk_bytes: 1 << 40,
+            ram_used_pct: None,
+        })
+    }
+}
+
+struct Be {
+    rt: Arc<dyn Runtime>,
+    sink: Arc<dyn EventSink>,
+}
+
+#[async_trait::async_trait]
+impl Backend for Be {
+    async fn ensure(&self, _: &RpcOp) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn rt(&self, _: Owner) -> Arc<dyn Runtime> {
+        self.rt.clone()
+    }
+    async fn after(&self, _: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
+        res
+    }
+    fn events(&self) -> Arc<dyn EventSink> {
+        self.sink.clone()
+    }
+}
+
+/// A real log in its own directory.
+struct Log {
+    dir: PathBuf,
+    sink: Arc<dyn EventSink>,
+}
+
+impl Log {
+    fn open(root: &Path, name: &str, max_bytes: u64, chan_cap: usize) -> Log {
+        let dir = root.join(name);
+        let cfg = LogCfg {
+            max_bytes,
+            keep: 3,
+            chan_cap,
+            flush_ms: 5,
+        };
+        let sink = log::open_sink(&dir, cfg).unwrap();
+        Log { dir, sink }
+    }
+
+    /// Every line of every file, oldest first: (events, bad lines, bytes, files).
+    fn scan(&self) -> (Vec<UsageEvent>, usize, u64, usize) {
+        let (mut evs, mut bad, mut bytes, mut files) = (Vec::new(), 0, 0, 0);
+        for name in [".3", ".2", ".1", ""] {
+            let Ok(text) = std::fs::read_to_string(self.dir.join(format!("events.jsonl{name}")))
+            else {
+                continue;
+            };
+            files += 1;
+            bytes += text.len() as u64;
+            for l in text.lines() {
+                match serde_json::from_str::<UsageEvent>(l) {
+                    Ok(e) => evs.push(e),
+                    Err(_) => bad += 1,
+                }
+            }
+        }
+        (evs, bad, bytes, files)
+    }
+
+    async fn wait_seq(&self, seq: u64) {
+        for _ in 0..6000 {
+            if !log::tail(&self.dir, seq - 1, 1, &[])
+                .unwrap()
+                .events
+                .is_empty()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("writer never reached seq {seq} in {:?}", self.dir);
+    }
+
+    /// First event matching `pred`, or None after `wait`.
+    async fn wait_for(
+        &self,
+        wait: Duration,
+        pred: impl Fn(&UsageEvent) -> bool,
+    ) -> Option<UsageEvent> {
+        let end = Instant::now() + wait;
+        loop {
+            if let Some(e) = self.scan().0.into_iter().find(|e| pred(e)) {
+                return Some(e);
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn pct(v: &mut [u64], p: usize) -> u64 {
+    if v.is_empty() {
+        return 0;
+    }
+    v.sort_unstable();
+    v[(v.len() * p).div_ceil(100).clamp(1, v.len()) - 1]
+}
+
+fn op(v: Value) -> RpcOp {
+    serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("{e}: {v}"))
+}
+
+fn create(key: &str, extra: &str) -> RpcOp {
+    op(
+        json!({"op": "create", "spec": {"key": key, "image": format!("img{extra}"), "cpus": 1.0, "cpu_weight": 1,
+        "memory_bytes": 1, "swap_bytes": 1, "pids": 1, "nofile": 1, "disk_bytes": 1, "egress": "proxy_allowlist",
+        "egress_allow": [], "labels": {"l": extra}}}),
+    )
+}
+
+fn exec(id: &str, cmd: &str) -> RpcOp {
+    RpcOp::Exec {
+        id: id.into(),
+        req: ExecReq {
+            argv: vec![cmd.into(), MARKER.into()],
+            workdir: Some(format!("/{MARKER}")),
+            env: vec![("TOKEN".into(), MARKER.into())],
+            timeout_secs: 1,
+            cap: 65536,
+        },
+    }
+}
+
+/// Runs one op; the answer itself is irrelevant to the statistics.
+async fn run(be: &Arc<Be>, op: RpcOp) {
+    match run_local(be.clone(), op).await {
+        Ok(_) | Err(LocalErr::Rt(_)) => {}
+        Err(LocalErr::NotReady(e)) => panic!("{e}"),
+    }
+}
+
+struct Class {
+    name: &'static str,
+    injected: usize,
+    lat_ms: Vec<u64>,
+    /// why there is no signal path at all
+    unsupported: Option<&'static str>,
+}
+
+impl Class {
+    fn new(name: &'static str) -> Class {
+        Class {
+            name,
+            injected: 0,
+            lat_ms: Vec::new(),
+            unsupported: None,
+        }
+    }
+    fn rate(&self) -> f64 {
+        self.lat_ms.len() as f64 * 100.0 / self.injected.max(1) as f64
+    }
+    fn saw(&mut self, t0: u64, ev: Option<UsageEvent>) {
+        self.injected += 1;
+        if let Some(e) = ev {
+            self.lat_ms.push(e.ts_ms.saturating_sub(t0));
+        }
+    }
+}
+
+// ---- detection ----
+
+async fn exec_faults(root: &Path) -> Vec<Class> {
+    let log = Log::open(root, "exec", 4 << 20, 4096);
+    let be = Arc::new(Be {
+        rt: Arc::new(FakeRt::default()),
+        sink: log.sink.clone(),
+    });
+    let mut timeout = Class::new("exec_timeout");
+    let mut oom = Class::new("exec_oom_exit137");
+    let mut bad = Class::new("create_error");
+    run(&be, create("ef", "")).await;
+    let mut seq = 1;
+    for i in 0..N {
+        for (class, op, kind) in [
+            (&mut timeout, exec("id-l-ef", "timeout"), EventKind::Exec),
+            (&mut oom, exec("id-l-ef", "oom"), EventKind::Exec),
+            (
+                &mut bad,
+                create(&format!("bad{i}"), ""),
+                EventKind::OpError,
+            ),
+        ] {
+            let name = class.name;
+            let t0 = now_ms();
+            run(&be, op).await;
+            seq += 1;
+            log.wait_seq(seq).await;
+            let ev = log::tail(&log.dir, seq - 1, 1, &[]).unwrap().events.pop();
+            class.saw(
+                t0,
+                ev.filter(|e| {
+                    e.kind == kind
+                        && match name {
+                            "exec_timeout" => e.data["timed_out"] == true,
+                            "exec_oom_exit137" => e.data["exit_code"] == 137,
+                            _ => e.ok == Some(false) && e.data["class"] == "Other",
+                        }
+                }),
+            );
+        }
+    }
+    vec![timeout, oom, bad]
+}
+
+/// Real `monitor::tick` over the fake runtime; the tee line of `core.rs` (`emit(from_node_event)`) is replicated here.
+async fn disk_faults(root: &Path) -> Class {
+    let log = Log::open(root, "disk", 4 << 20, 4096);
+    let rt = FakeRt::default();
+    let mut class = Class::new("disk_over");
+    let mut fails = HashMap::new();
+    for i in 0..N {
+        let key = format!("l-d{i}");
+        rt.keys.lock().unwrap().clear();
+        rt.keys.lock().unwrap().insert(key.clone());
+        rt.disk.lock().unwrap().insert(format!("id-{key}"), 1000);
+        let limits = HashMap::from([(key.clone(), (100u64, false))]);
+        let t0 = now_ms();
+        for ev in monitor::tick(&rt, &limits, &mut fails, &MonitorCfg::default()).await {
+            log.sink.emit(from_node_event(&ev));
+        }
+        let ev = log
+            .wait_for(Duration::from_secs(2), |e| {
+                e.kind == EventKind::DiskOver && e.sb.as_deref() == Some(key.as_str())
+            })
+            .await;
+        class.saw(t0, ev);
+    }
+    class
+}
+
+/// The real egress recorder, through the process-global sink.
+async fn egress_faults(root: &Path) -> Class {
+    let _guard = super::test_global_lock();
+    let log = Log::open(root, "egress", 4 << 20, 4096);
+    super::set_global(log.sink.clone());
+    let metrics = crate::egress::stats::EgressMetrics::default();
+    let mut class = Class::new("egress_blocked");
+    for i in 0..N {
+        let host = format!("h{i}.stats-suite.invalid");
+        let t0 = now_ms();
+        metrics.record_block("l-eg", &host, 443, "not_allowed");
+        let ev = log
+            .wait_for(Duration::from_secs(2), |e| {
+                e.kind == EventKind::EgressBlocked && e.data["host"] == host.as_str()
+            })
+            .await;
+        class.saw(t0, ev);
+    }
+    super::set_global(Arc::new(NoopSink));
+    class
+}
+
+#[derive(Default)]
+struct Probe {
+    children: Mutex<Vec<(String, std::process::Child)>>,
+    hang: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl HealthProbe for Probe {
+    async fn ext_children(&self) -> Vec<(String, Option<String>)> {
+        self.children
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .map(|(id, c)| {
+                let dead = c.try_wait().ok().flatten().map(|s| format!("exited: {s}"));
+                (id.clone(), dead)
+            })
+            .collect()
+    }
+    async fn runtime_ok(&self) -> Result<(), String> {
+        if self.hang.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+    fn host_disk(&self) -> Option<(u64, u64)> {
+        None
+    }
+    async fn cgroup_counters(&self) -> Vec<(String, u64, u64)> {
+        // what `CoreProbe` returns today
+        Vec::new()
+    }
+}
+
+fn health_cfg() -> HealthCfg {
+    HealthCfg {
+        interval: HEALTH_INTERVAL,
+        runtime_timeout: Duration::from_millis(200),
+        disk_low_pct: 10,
+        disk_low_bytes: 1 << 30,
+    }
+}
+
+/// The real health loop with a real child process / a hanging runtime.
+async fn ext_faults(root: &Path) -> Class {
+    let log = Log::open(root, "ext", 4 << 20, 4096);
+    let probe = Arc::new(Probe::default());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = health::spawn(probe.clone(), log.sink.clone(), health_cfg(), stop.clone());
+    let mut class = Class::new("ext_child_dead");
+    for i in 0..N {
+        let id = format!("ext{i}");
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        probe.children.lock().unwrap().push((id.clone(), child));
+        let t0 = now_ms();
+        probe
+            .children
+            .lock()
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .1
+            .kill()
+            .unwrap();
+        let ev = log
+            .wait_for(Duration::from_secs(5), |e| {
+                e.kind == EventKind::ExtUnhealthy && e.data["id"] == id.as_str()
+            })
+            .await;
+        class.saw(t0, ev);
+    }
+    stop.cancel();
+    task.await.unwrap();
+    class
+}
+
+async fn runtime_faults(root: &Path) -> Class {
+    let log = Log::open(root, "runtime", 4 << 20, 4096);
+    let probe = Arc::new(Probe::default());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = health::spawn(probe.clone(), log.sink.clone(), health_cfg(), stop.clone());
+    let mut class = Class::new("runtime_hung");
+    let mut after = 0;
+    for _ in 0..N {
+        let t0 = now_ms();
+        probe.hang.store(true, Ordering::SeqCst);
+        let ev = log
+            .wait_for(Duration::from_secs(5), |e| {
+                e.seq > after && e.kind == EventKind::RuntimeUnresponsive
+            })
+            .await;
+        after = ev.as_ref().map_or(after, |e| e.seq);
+        class.saw(t0, ev);
+        probe.hang.store(false, Ordering::SeqCst);
+        let ok = log
+            .wait_for(Duration::from_secs(5), |e| {
+                e.seq > after && e.kind == EventKind::RuntimeRecovered
+            })
+            .await;
+        after = ok.map_or(after, |e| e.seq);
+    }
+    stop.cancel();
+    task.await.unwrap();
+    class
+}
+
+/// Faults with no signal path: counted as 0 of N, never dropped from the denominator.
+fn unsupported(name: &'static str) -> Class {
+    Class {
+        name,
+        injected: N,
+        lat_ms: Vec::new(),
+        unsupported: Some(
+            "không hỗ trợ: CoreProbe::cgroup_counters trả rỗng, NodeEvent không có biến thể OOM/pids",
+        ),
+    }
+}
+
+// ---- overhead ----
+
+struct Perf {
+    off_us: (u64, u64),
+    on_us: (u64, u64),
+    overhead_p95_pct: f64,
+    emit_ns: (u64, u64),
+    cpu_us_per_event: f64,
+    execs: usize,
+    emits: usize,
+}
+
+fn cpu_us() -> f64 {
+    // SAFETY: zeroed rusage is a valid out-parameter
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) }, 0);
+    let t = |v: libc::timeval| v.tv_sec as f64 * 1e6 + v.tv_usec as f64;
+    t(u.ru_utime) + t(u.ru_stime)
+}
+
+fn sample_event() -> UsageEvent {
+    UsageEvent::new(EventKind::Exec)
+        .sb("l-bench-sandbox")
+        .actor("cli")
+        .ok(true)
+        .dur_ms(12)
+        .data(json!({"exit_code": 0, "timed_out": false, "truncated": false, "out_bytes": 1234}))
+}
+
+async fn overhead(root: &Path) -> Perf {
+    let execs = 2000;
+    let log = Log::open(root, "overhead", 4 << 20, 4096);
+    let rt: Arc<dyn Runtime> = Arc::new(FakeRt::default());
+    let off = Arc::new(Be {
+        rt: rt.clone(),
+        sink: Arc::new(NoopSink),
+    });
+    let on = Arc::new(Be {
+        rt,
+        sink: log.sink.clone(),
+    });
+    run(&off, create("oh", "")).await;
+    let (mut t_off, mut t_on) = (Vec::new(), Vec::new());
+    for i in 0..execs * 2 {
+        // alternate off/on (order swapped each pair) so drift hits both alike
+        let with = (i % 2 == 1) ^ (i / 2 % 2 == 1);
+        let (be, times) = if with {
+            (&on, &mut t_on)
+        } else {
+            (&off, &mut t_off)
+        };
+        let t = Instant::now();
+        run(be, exec("id-l-oh", "work")).await;
+        times.push(t.elapsed().as_micros() as u64);
+    }
+    let off_us = (pct(&mut t_off, 50), pct(&mut t_off, 95));
+    let on_us = (pct(&mut t_on, 50), pct(&mut t_on, 95));
+
+    let emits = 100_000;
+    // room for everything: a full channel would make emit look cheaper than it is
+    let log = Log::open(root, "emit", 64 << 20, 200_000);
+    let events: Vec<_> = (0..emits).map(|_| sample_event()).collect();
+    let mut ns = Vec::with_capacity(emits);
+    let cpu0 = cpu_us();
+    for ev in events {
+        let t = Instant::now();
+        log.sink.emit(ev);
+        ns.push(t.elapsed().as_nanos() as u64);
+    }
+    // wait on the file size only: parsing the log here would be billed to the events
+    let file = log.dir.join("events.jsonl");
+    let (mut len, mut still) = (0, 0);
+    while still < 20 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let now = std::fs::metadata(&file).map_or(0, |m| m.len());
+        still = if now == len && now > 0 { still + 1 } else { 0 };
+        len = now;
+    }
+    let cpu_us_per_event = (cpu_us() - cpu0) / emits as f64;
+    log.wait_seq(emits as u64).await;
+    assert_eq!(log.sink.dropped(), 0);
+    Perf {
+        off_us,
+        on_us,
+        overhead_p95_pct: (on_us.1 as f64 - off_us.1 as f64) * 100.0 / off_us.1 as f64,
+        emit_ns: (pct(&mut ns, 50), pct(&mut ns, 95)),
+        cpu_us_per_event,
+        execs,
+        emits,
+    }
+}
+
+// ---- size ----
+
+struct Size {
+    emitted: u64,
+    files: usize,
+    bytes_total: u64,
+    cap: u64,
+    bad_lines: usize,
+    contiguous: bool,
+    dropped: u64,
+    dropped_reported: u64,
+}
+
+async fn size(root: &Path) -> Size {
+    let (emitted, max) = (100_000u64, 256u64 << 10);
+    let log = Log::open(root, "size", max, 200_000);
+    for _ in 0..emitted {
+        log.sink.emit(sample_event());
+    }
+    log.wait_seq(emitted).await;
+    let (evs, bad_lines, bytes_total, files) = log.scan();
+    let contiguous = evs.windows(2).all(|w| w[1].seq == w[0].seq + 1)
+        && evs.last().is_some_and(|e| e.seq == emitted);
+
+    // saturation: every dropped event must be accounted for in the log itself
+    let small = Log::open(root, "saturate", 4 << 20, 4);
+    for _ in 0..10_000 {
+        small.sink.emit(sample_event());
+    }
+    let dropped = small.sink.dropped();
+    let mut dropped_reported = 0;
+    for _ in 0..1000 {
+        dropped_reported = small
+            .scan()
+            .0
+            .iter()
+            .filter(|e| e.kind == EventKind::EventsDropped)
+            .filter_map(|e| e.data["n"].as_u64())
+            .sum();
+        if dropped_reported == dropped {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Size {
+        emitted,
+        files,
+        bytes_total,
+        cap: max * 4,
+        bad_lines,
+        contiguous,
+        dropped,
+        dropped_reported,
+    }
+}
+
+// ---- completeness, join, privacy ----
+
+struct Complete {
+    ops: usize,
+    logged: usize,
+    mismatched: usize,
+    dropped: u64,
+    outcomes: usize,
+    joined: usize,
+    bytes_per_event: f64,
+    max_line: usize,
+}
+
+/// `task_report` over real HTTP, as an agent would call it.
+#[cfg(feature = "front-mcp")]
+async fn reports(be: Arc<Be>, state: &Path, names: &[String]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_, tok) = crate::mcp_token::new(state).unwrap();
+    let cfg = crate::front::mcp::McpCfg {
+        bind: "127.0.0.1:0".parse().unwrap(),
+    };
+    let store = Arc::new(crate::mcp_token::TokenStore::new(state));
+    let srv = crate::front::mcp::start(&cfg, store, be).await.unwrap();
+    let addr = srv.local_addr();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(srv.serve(stop.clone()));
+    for (i, name) in names.iter().enumerate() {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "task_report",
+            "arguments": {"task": format!("t-{i}"), "status": "ok", "sandbox": name, "purpose": "stats",
+            "note": "stats suite"}}})
+        .to_string();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.contains("recorded"), "{out}");
+    }
+    stop.cancel();
+    let _ = task.await;
+}
+
+async fn completeness(root: &Path) -> Complete {
+    let log = Log::open(root, "complete", 4 << 20, 4096);
+    let be = Arc::new(Be {
+        rt: Arc::new(FakeRt::default()),
+        sink: log.sink.clone(),
+    });
+    let mut want: Vec<(EventKind, String)> = Vec::new();
+    for i in 0..100 {
+        let (key, id) = (format!("l-c{i}"), format!("id-l-c{i}"));
+        let secret = if i % 10 == 0 { MARKER } else { "" };
+        let ops = [
+            (create(&key, secret), EventKind::SbCreate),
+            (exec(&id, "secret"), EventKind::Exec),
+            (op(json!({"op": "pause", "id": id})), EventKind::SbPause),
+            (op(json!({"op": "unpause", "id": id})), EventKind::SbUnpause),
+            (
+                op(json!({"op": "stop", "id": id, "timeout_secs": 1})),
+                EventKind::SbStop,
+            ),
+            (op(json!({"op": "start", "id": id})), EventKind::SbStart),
+            (
+                op(json!({"op": "update", "id": id, "patch": {}})),
+                EventKind::SbUpdate,
+            ),
+            (op(json!({"op": "restart", "id": id})), EventKind::SbStart),
+            (exec(&id, "fail"), EventKind::OpError),
+            (
+                op(json!({"op": "remove", "id": id, "purge_work": false})),
+                EventKind::SbRemove,
+            ),
+        ];
+        for (o, kind) in ops {
+            run(&be, o).await;
+            want.push((kind, key.clone()));
+            // read-only ops must not add events
+            run(&be, RpcOp::List {}).await;
+        }
+    }
+    // 20 = the MCP tools/call burst per token
+    let names: Vec<String> = (0..N).map(|i| format!("j{i}")).collect();
+    for n in &names {
+        run(&be, create(n, "")).await;
+        want.push((EventKind::SbCreate, format!("l-{n}")));
+        run(&be, exec(&format!("id-l-{n}"), "secret")).await;
+        want.push((EventKind::Exec, format!("l-{n}")));
+    }
+    let ops = want.len();
+    #[cfg(feature = "front-mcp")]
+    reports(be, root, &names).await;
+    let outcomes_wanted = if cfg!(feature = "front-mcp") {
+        names.len()
+    } else {
+        0
+    };
+    log.wait_seq((ops + outcomes_wanted) as u64).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (evs, bad, bytes, _) = log.scan();
+    assert_eq!(bad, 0);
+    let (outcomes, ops_evs): (Vec<_>, Vec<_>) =
+        evs.iter().partition(|e| e.kind == EventKind::Outcome);
+    let sb_of = |e: &UsageEvent| e.sb.clone().unwrap_or_default();
+    // multiset match of (kind, sandbox)
+    let mut left: HashMap<(EventKind, String), usize> = HashMap::new();
+    for w in want {
+        *left.entry(w).or_default() += 1;
+    }
+    let mut mismatched = 0;
+    for e in &ops_evs {
+        match left.get_mut(&(e.kind, sb_of(e))) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => mismatched += 1,
+        }
+    }
+    mismatched += left.values().sum::<usize>();
+    let joined = outcomes
+        .iter()
+        .filter(|o| {
+            ops_evs.iter().any(|e| {
+                e.sb == o.sb && matches!(e.kind, EventKind::SbCreate | EventKind::Exec)
+            })
+        })
+        .count();
+    Complete {
+        ops,
+        logged: ops_evs.len(),
+        mismatched,
+        dropped: log.sink.dropped(),
+        outcomes: outcomes.len(),
+        joined,
+        bytes_per_event: bytes as f64 / evs.len().max(1) as f64,
+        max_line: evs
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap().len() + 1)
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+/// Marker hits in every file of every log directory under `root`: (hits, files scanned).
+fn marker_hits(root: &Path) -> (usize, usize) {
+    let (mut hits, mut files) = (0, 0);
+    for dir in std::fs::read_dir(root).unwrap().flatten() {
+        let Ok(inner) = std::fs::read_dir(dir.path()) else {
+            continue;
+        };
+        for f in inner.flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("events.jsonl") {
+                continue;
+            }
+            files += 1;
+            let bytes = std::fs::read(f.path()).unwrap();
+            hits += String::from_utf8_lossy(&bytes).matches(MARKER).count();
+        }
+    }
+    (hits, files)
+}
+
+// ---- report ----
+
+#[derive(Default)]
+struct Table {
+    md: String,
+    /// G-id -> any row failed
+    failed: BTreeSet<&'static str>,
+}
+
+impl Table {
+    fn row(
+        &mut self,
+        g: &'static str,
+        metric: &str,
+        value: String,
+        threshold: &str,
+        pass: Option<bool>,
+        n: usize,
+    ) {
+        let status = match pass {
+            Some(true) => "PASS",
+            Some(false) => {
+                self.failed.insert(g);
+                "FAIL"
+            }
+            None => "INFO",
+        };
+        self.md.push_str(&format!(
+            "| {g} | {metric} | {value} | {threshold} | {status} | {n} |\n"
+        ));
+    }
+}
+
+fn out_dir() -> PathBuf {
+    let env = |k| std::env::var_os(k).map(PathBuf::from);
+    env("CTNODE_STATS_OUT").unwrap_or_else(|| {
+        env("CARGO_TARGET_DIR")
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+            .join("usage-stats")
+    })
+}
+
+fn write_report(name: &str, json: &Value, md: &str) {
+    let dir = out_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{name}.json")),
+        serde_json::to_string_pretty(json).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join(format!("{name}.md")), md).unwrap();
+    println!("{md}\nreport: {}", dir.join(format!("{name}.md")).display());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stats_suite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let perf_on = !cfg!(debug_assertions)
+        && std::env::var("CTNODE_STATS_PERF").as_deref() == Ok("1");
+
+    // timing first, while nothing else of this suite is running
+    let perf = overhead(root).await;
+    let mut classes = exec_faults(root).await;
+    classes.push(disk_faults(root).await);
+    classes.push(egress_faults(root).await);
+    let (ext, runtime) = tokio::join!(ext_faults(root), runtime_faults(root));
+    classes.push(ext);
+    classes.push(runtime);
+    classes.push(unsupported("oom_kill_background"));
+    classes.push(unsupported("pids_max"));
+    let size = size(root).await;
+    let done = completeness(root).await;
+    let (hits, scanned) = marker_hits(root);
+
+    let mut t = Table::default();
+    let health_limit = HEALTH_INTERVAL.as_millis() as u64 + 500;
+    let mut detection = serde_json::Map::new();
+    let mut supported_ok = true;
+    for c in &mut classes {
+        let (p50, p95) = (pct(&mut c.lat_ms, 50), pct(&mut c.lat_ms, 95));
+        let detected = c.lat_ms.len();
+        let value = match c.unsupported {
+            Some(why) => format!("{:.0}% ({why})", c.rate()),
+            None => format!("{:.0}% (p50 {p50} ms, p95 {p95} ms)", c.rate()),
+        };
+        t.row(
+            "G1",
+            &format!("phát hiện {}", c.name),
+            value,
+            ">= 90%",
+            Some(c.rate() >= 90.0),
+            c.injected,
+        );
+        if c.unsupported.is_none() {
+            supported_ok &= c.rate() >= 90.0;
+        }
+        if matches!(c.name, "ext_child_dead" | "runtime_hung") {
+            let ok = p95 <= health_limit;
+            supported_ok &= ok;
+            t.row(
+                "G1",
+                &format!("độ trễ p95 {}", c.name),
+                format!("{p95} ms"),
+                "<= interval + 500 ms (interval test 1 s)",
+                Some(ok),
+                detected,
+            );
+        }
+        detection.insert(
+            c.name.into(),
+            json!({"injected": c.injected, "detected": detected, "p50_ms": p50, "p95_ms": p95,
+                "supported": c.unsupported.is_none()}),
+        );
+    }
+    let total = |only_supported: bool| {
+        let it = classes
+            .iter()
+            .filter(|c| !only_supported || c.unsupported.is_none());
+        let (d, i) = it.fold((0, 0), |a, c| (a.0 + c.lat_ms.len(), a.1 + c.injected));
+        (d as f64 * 100.0 / i as f64, i)
+    };
+    let (all, all_n) = total(false);
+    let (sup, sup_n) = total(true);
+    supported_ok &= sup >= 95.0;
+    t.row(
+        "G1",
+        "tổng phát hiện, TÍNH lớp không hỗ trợ",
+        format!("{all:.1}%"),
+        ">= 95%",
+        Some(all >= 95.0),
+        all_n,
+    );
+    t.row(
+        "G1",
+        "tổng phát hiện, không tính lớp không hỗ trợ (tham khảo)",
+        format!("{sup:.1}%"),
+        ">= 95%",
+        None,
+        sup_n,
+    );
+
+    let gate = |ok: bool| perf_on.then_some(ok);
+    let note = if perf_on { "" } else { " (debug/không PERF: không xét)" };
+    t.row(
+        "G2",
+        &format!("overhead exec p95, fake 5 ms{note}"),
+        format!(
+            "{:.2}% (tắt {} us, bật {} us)",
+            perf.overhead_p95_pct, perf.off_us.1, perf.on_us.1
+        ),
+        "<= 3%",
+        gate(perf.overhead_p95_pct <= 3.0),
+        perf.execs,
+    );
+    t.row(
+        "G2",
+        &format!("emit p95{note}"),
+        format!("{} ns (p50 {} ns)", perf.emit_ns.1, perf.emit_ns.0),
+        "<= 20000 ns",
+        gate(perf.emit_ns.1 <= 20_000),
+        perf.emits,
+    );
+    t.row(
+        "G2",
+        &format!("CPU mỗi sự kiện{note}"),
+        format!("{:.2} us", perf.cpu_us_per_event),
+        "<= 10 us",
+        gate(perf.cpu_us_per_event <= 10.0),
+        perf.emits,
+    );
+
+    t.row(
+        "G3",
+        "byte/sự kiện trung bình (mẫu op trộn)",
+        format!("{:.0} B (dòng lớn nhất {} B)", done.bytes_per_event, done.max_line),
+        "<= 300 B",
+        Some(done.bytes_per_event <= 300.0),
+        done.logged + done.outcomes,
+    );
+    t.row(
+        "G3",
+        "tổng đĩa sau xoay vòng 256 KiB keep 3",
+        format!("{} B / {} file", size.bytes_total, size.files),
+        &format!("<= {} B, <= 4 file", size.cap),
+        Some(size.bytes_total <= size.cap && size.files <= 4),
+        size.emitted as usize,
+    );
+    t.row(
+        "G3",
+        "dòng hỏng; seq liên tục",
+        format!("{}; {}", size.bad_lines, size.contiguous),
+        "0; true",
+        Some(size.bad_lines == 0 && size.contiguous),
+        size.emitted as usize,
+    );
+
+    let logged_pct = (done.ops - done.mismatched.min(done.ops)) as f64 * 100.0 / done.ops as f64;
+    t.row(
+        "G4",
+        "op run_local có đúng sự kiện (kind, sandbox)",
+        format!("{logged_pct:.2}% ({} sự kiện / {} op, lệch {})", done.logged, done.ops, done.mismatched),
+        "100%",
+        Some(done.mismatched == 0 && done.logged == done.ops),
+        done.ops,
+    );
+    t.row(
+        "G4",
+        "join task_report (MCP HTTP) với sb_create/exec",
+        format!("{}/{}", done.joined, done.outcomes),
+        "100%",
+        Some(done.outcomes > 0 && done.joined == done.outcomes),
+        done.outcomes,
+    );
+    t.row(
+        "G4",
+        "dropped khi không bão hoà",
+        done.dropped.to_string(),
+        "0",
+        Some(done.dropped == 0),
+        done.ops,
+    );
+    t.row(
+        "G4",
+        "dropped khi bão hoà được ghi vào log",
+        format!("{}/{}", size.dropped_reported, size.dropped),
+        "bằng nhau",
+        Some(size.dropped > 0 && size.dropped_reported == size.dropped),
+        10_000,
+    );
+    t.row(
+        "G4",
+        "đường one-shot `ctnode sb` không daemon (không đo)",
+        "chưa ghi sự kiện".into(),
+        "nối ở task sau",
+        None,
+        0,
+    );
+    t.row(
+        "G4",
+        "thao tác qua MCP (không đo)",
+        "ghi actor \"cli\"".into(),
+        "chỉ task_report ghi id token",
+        None,
+        0,
+    );
+    t.row(
+        "G5",
+        "số lần marker bí mật xuất hiện trong log",
+        format!("{hits} ({scanned} file)"),
+        "0",
+        Some(hits == 0 && scanned > 0),
+        done.ops,
+    );
+
+    let verdict = |g: &str| match (t.failed.contains(g), g == "G2" && !perf_on) {
+        (true, _) => "fail",
+        (_, true) => "not_measured",
+        _ => "pass",
+    };
+    let verdicts: Vec<_> = ["G1", "G2", "G3", "G4", "G5"]
+        .iter()
+        .map(|g| (*g, verdict(g)))
+        .collect();
+    let overall = if verdicts.iter().any(|v| v.1 == "fail") {
+        "NO-GO"
+    } else if verdicts.iter().any(|v| v.1 == "not_measured") {
+        "CHƯA ĐỦ (G2 chưa đo)"
+    } else {
+        "GO"
+    };
+    let md = format!(
+        "# Usage telemetry: go/no-go (fake runtime)\n\nKết luận: **{overall}** (build {}, PERF={})\n\n{}\n\n\
+         | Nhóm | Chỉ tiêu | Giá trị | Ngưỡng | Kết quả | n |\n| --- | --- | --- | --- | --- | ---: |\n{}\n\
+         Giới hạn phép đo: tee monitor trong `core.rs` được mô phỏng lại (tick thật + `from_node_event`); \
+         health dùng interval 1 s, timeout 200 ms (mặc định sản phẩm 30 s / 5 s); ext dùng tiến trình `sleep` thật qua \
+         probe của test, không qua `ExtensionManager`; `CrunDirect` không chạy monitor nên không phát `disk_over`. \
+         G1r (runtime thật) nằm ở `usage-stats-real.md`, chỉ sinh khi có `CTNODE_IT_SOCKET`.\n",
+        if cfg!(debug_assertions) { "debug" } else { "release" },
+        perf_on,
+        verdicts
+            .iter()
+            .map(|(g, v)| format!("{g}: {v}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        t.md
+    );
+    let report = json!({
+        "detection": detection,
+        "overhead": {"exec_p50_us_off": perf.off_us.0, "exec_p50_us_on": perf.on_us.0,
+            "exec_p95_us_off": perf.off_us.1, "exec_p95_us_on": perf.on_us.1,
+            "overhead_p95_pct": perf.overhead_p95_pct, "emit_p50_ns": perf.emit_ns.0,
+            "emit_p95_ns": perf.emit_ns.1, "cpu_us_per_event": perf.cpu_us_per_event},
+        "size": {"events": size.emitted, "bytes_total": size.bytes_total,
+            "bytes_per_event": done.bytes_per_event, "files": size.files},
+        "completeness": {"ops": done.ops, "logged": done.logged, "dropped": done.dropped,
+            "join_rate": done.joined as f64 / done.outcomes.max(1) as f64},
+        "privacy": {"marker_hits": hits},
+        "verdict": verdicts.iter().map(|(g, v)| (g.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+        "overall": overall,
+    });
+    write_report("usage-stats", &report, &md);
+
+    assert!(supported_ok, "G1 (supported classes)");
+    for g in ["G3", "G4", "G5"] {
+        assert!(!t.failed.contains(g), "{g}");
+    }
+    if perf_on {
+        assert!(!t.failed.contains("G2"), "G2");
+    }
+}
+
+/// Real podman: exec timeout, OOM, pids, disk over, and `true` x 200 with/without the sink.
+/// Egress needs the node's proxy bring-up, which this harness does not do: reported as not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_runtime_faults() {
+    let env = |k| std::env::var(k).unwrap_or_default();
+    let sock = env("CTNODE_IT_SOCKET");
+    if sock.is_empty() {
+        assert_ne!(
+            env("CTNODE_IT_REQUIRE"),
+            "1",
+            "CTNODE_IT_REQUIRE=1 but CTNODE_IT_SOCKET not set"
+        );
+        println!("skip: CTNODE_IT_SOCKET not set");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let log = Log::open(tmp.path(), "real", 4 << 20, 4096);
+    let tag = format!("ut6{:x}{:x}", std::process::id(), now_ms());
+    let mut recipe = crate::recipe::NodeRecipe {
+        userns: String::new(),
+        allow_shared_userns_for_tests: true,
+        allow_crun_for_tests: true,
+        direct_egress_ready: true,
+        ..Default::default()
+    };
+    recipe.oci_runtime = Some(if env("CTNODE_IT_GVISOR") == "1" {
+        crate::recipe::GVISOR_RUNTIME.into()
+    } else {
+        "crun".into()
+    });
+    recipe.pkg_cache.enabled = false;
+    recipe
+        .extra_labels
+        .insert("ct.test.run".into(), tag.clone());
+    let rt: Arc<dyn Runtime> = Arc::new(crate::local::LocalPodman::new(
+        PathBuf::from(&sock),
+        recipe,
+    ));
+    let be = Arc::new(Be {
+        rt: rt.clone(),
+        sink: log.sink.clone(),
+    });
+    let off = Arc::new(Be {
+        rt: rt.clone(),
+        sink: Arc::new(NoopSink),
+    });
+    let key = format!("l-{tag}");
+    let spec: SandboxSpec = serde_json::from_value(json!({"key": key, "image": "docker.io/library/alpine:3.22.8",
+        "cpus": 0.5, "cpu_weight": 50, "memory_bytes": 64u64 << 20, "swap_bytes": 0, "pids": 32, "nofile": 1024,
+        "disk_bytes": 1u64 << 30, "egress": "direct", "labels": {"ct.test.run": tag}}))
+    .unwrap();
+    let Ok(RpcOk::Id { id }) = run_local(be.clone(), RpcOp::Create { spec }).await else {
+        panic!("create failed");
+    };
+    // nothing may panic between create and remove
+    let _ = run_local(be.clone(), RpcOp::Start { id: id.clone() }).await;
+    let sh = |c: &str, secs| RpcOp::Exec {
+        id: id.clone(),
+        req: ExecReq {
+            argv: vec!["/bin/sh".into(), "-c".into(), c.into()],
+            workdir: None,
+            env: vec![],
+            timeout_secs: secs,
+            cap: 4096,
+        },
+    };
+    let mut results: Vec<(&str, Option<bool>)> = Vec::new();
+    for (name, cmd, secs) in [
+        ("exec_timeout", "sleep 10", 1),
+        ("oom", "x=$(head -c 200000000 /dev/zero | tr '\\0' a); echo ${#x}", 30),
+        ("pids", "for i in $(seq 100); do sleep 3 & done; wait", 30),
+    ] {
+        let before = log::tail(&log.dir, 0, 500, &[]).map_or(0, |t| t.next_seq);
+        run(&be, sh(cmd, secs)).await;
+        let ev = log
+            .wait_for(Duration::from_secs(5), |e| e.seq > before)
+            .await;
+        let found = ev.is_some_and(|e| match name {
+            "exec_timeout" => e.data["timed_out"] == true,
+            "oom" => e.data["exit_code"] == 137 || e.kind == EventKind::OomKill,
+            _ => e.kind == EventKind::PidsMax,
+        });
+        results.push((name, Some(found)));
+    }
+    run(&be, sh("head -c 50000000 /dev/zero > /tmp/f", 30)).await;
+    let limits = HashMap::from([(key.clone(), (1u64 << 20, false))]);
+    for ev in monitor::tick(&*rt, &limits, &mut HashMap::new(), &MonitorCfg::default()).await {
+        log.sink.emit(from_node_event(&ev));
+    }
+    let disk = log
+        .wait_for(Duration::from_secs(5), |e| e.kind == EventKind::DiskOver)
+        .await;
+    results.push(("disk_over", Some(disk.is_some())));
+    results.push(("egress_blocked", None));
+
+    let _ = run_local(be.clone(), RpcOp::Start { id: id.clone() }).await;
+    let (mut t_off, mut t_on) = (Vec::new(), Vec::new());
+    for i in 0..400 {
+        let (b, times) = if i % 2 == 0 {
+            (&off, &mut t_off)
+        } else {
+            (&be, &mut t_on)
+        };
+        let t = Instant::now();
+        run(b, sh("true", 10)).await;
+        times.push(t.elapsed().as_micros() as u64);
+    }
+    run(
+        &be,
+        RpcOp::Remove {
+            id: id.clone(),
+            purge_work: true,
+        },
+    )
+    .await;
+    let podman = crate::podman::Podman::new(PathBuf::from(&sock));
+    let (net, vol) = crate::net::names(&key);
+    let _ = podman.network_remove(&net).await;
+    let _ = podman.volume_remove(&vol).await;
+
+    let (off95, on95) = (pct(&mut t_off, 95), pct(&mut t_on, 95));
+    let overhead = (on95 as f64 - off95 as f64) * 100.0 / off95.max(1) as f64;
+    let detected = results.iter().filter(|r| r.1 == Some(true)).count();
+    let mut t = Table::default();
+    for (name, r) in &results {
+        let value = match r {
+            Some(true) => "phát hiện",
+            Some(false) => "không phát hiện (không có tín hiệu)",
+            None => "chưa chạy (cần proxy của node)",
+        };
+        t.row("G1r", name, value.into(), "phát hiện", *r, 1);
+    }
+    let perf_on = !cfg!(debug_assertions) && env("CTNODE_STATS_PERF") == "1";
+    t.row(
+        "G2",
+        "overhead exec p95 (`true`)",
+        format!("{overhead:.2}% (tắt {off95} us, bật {on95} us)"),
+        "<= 3%",
+        perf_on.then_some(overhead <= 3.0),
+        200,
+    );
+    let md = format!(
+        "# Usage telemetry: runtime thật\n\nG1r: {detected}/{} lớp (ngưỡng >= 4)\n\n\
+         | Nhóm | Chỉ tiêu | Giá trị | Ngưỡng | Kết quả | n |\n| --- | --- | --- | --- | --- | ---: |\n{}",
+        results.len(),
+        t.md
+    );
+    let report = json!({
+        "detection": results.iter().map(|(n, r)| (n.to_string(), json!(r))).collect::<serde_json::Map<_, _>>(),
+        "overhead": {"exec_p95_us_off": off95, "exec_p95_us_on": on95, "overhead_p95_pct": overhead},
+    });
+    write_report("usage-stats-real", &report, &md);
+    // the verdict is the report's; the run itself only insists on the synchronous exec signal
+    assert_eq!(results[0].1, Some(true), "exec timeout not recorded");
+}
