@@ -1148,6 +1148,8 @@ impl Boot for RealBoot {
     fn monitor(&self) {
         if self.driver == crate::driver::DriverKind::CrunDirect {
             // crun-direct does not use Podman or Podman disk quota helpers.
+            // shortcut: no disk cap for crun-direct. spec.disk_bytes only sizes the /tmp tmpfs and a volume's
+            // quota_bytes is recorded, not enforced: upper dir (unless ram mode), /work and /data can fill the host disk.
             return;
         }
         // shortcut: the disk monitor and quota bring-up only cover podman containers.
