@@ -142,36 +142,6 @@ fn empty_stats(pid: u32, id: &str) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Directory disk usage (no symlink following)
-// ---------------------------------------------------------------------------
-
-/// Compute total regular-file bytes across `dirs` without following symlinks.
-pub fn dir_disk_used(dirs: &[&Path]) -> u64 {
-    let mut total: u64 = 0;
-    let mut stack: Vec<PathBuf> = dirs.iter().map(|p| p.to_path_buf()).collect();
-
-    while let Some(path) = stack.pop() {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_file() {
-            total = total.saturating_add(meta.len());
-        } else if ft.is_dir() {
-            if let Ok(rd) = fs::read_dir(&path) {
-                for entry in rd.flatten() {
-                    stack.push(entry.path());
-                }
-            }
-        }
-    }
-    total
-}
-
-// ---------------------------------------------------------------------------
 // 3. Log tailing
 // ---------------------------------------------------------------------------
 
@@ -1006,32 +976,6 @@ mod tests {
         assert_eq!(fallback["available"], false);
         assert_eq!(fallback["memory_usage"], 0);
         assert!(fallback["memory_limit"].is_null());
-    }
-
-    #[test]
-    fn dir_disk_used_sums_files_and_skips_symlinks() {
-        let tmp = tempfile::tempdir().unwrap();
-        let d1 = tmp.path().join("work");
-        let d2 = tmp.path().join("upper");
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(d1.join("sub")).unwrap();
-        fs::create_dir_all(&d2).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-
-        fs::write(d1.join("a.bin"), vec![1u8; 100]).unwrap();
-        fs::write(d1.join("sub/b.bin"), vec![2u8; 250]).unwrap();
-        fs::write(d2.join("c.bin"), vec![3u8; 50]).unwrap();
-        fs::write(outside.join("big.bin"), vec![4u8; 10_000]).unwrap();
-
-        #[cfg(unix)]
-        {
-            // Symlink to outside file and cyclic symlink to parent dir
-            std::os::unix::fs::symlink(outside.join("big.bin"), d1.join("link_out")).unwrap();
-            std::os::unix::fs::symlink(&d1, d1.join("sub/loop")).unwrap();
-        }
-
-        let used = dir_disk_used(&[d1.as_path(), d2.as_path(), &tmp.path().join("missing")]);
-        assert_eq!(used, 400);
     }
 
     #[test]

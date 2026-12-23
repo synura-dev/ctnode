@@ -43,13 +43,18 @@ Giới hạn còn lại (ghi rõ trong doctor): vượt trần trong khoảng 1 
 ## Task 2: crun-direct dùng meter, meta có `disk_bytes`/`vol_id`, bảng limit
 - **Phụ thuộc**: Task 1.
 - **File**: `crates/node/src/crun_direct/mod.rs`, `crates/node/src/crun_direct/ops.rs`
-- [ ] `CrunDirectDriver` giữ `disk_meter: Arc<WorkMeter>` (tạo trong `new`, chia sẻ qua `scoped_to`), resolver key→`[bundle/upper, bundle/ovl_work, bundle/work, bundle/ram]` (chỉ sau `valid_key`; đường dẫn dựng từ `bundle_dir`, không nhận path từ ngoài). `userns_retry` = `unshare` khi `detect_id_map_plan()` là multi-uid.
-- [ ] `disk_used(id)` = `self.disk_meter.work(id)` (cache, không walk mỗi RPC). Xóa `ops::dir_disk_used` + test của nó nếu không còn ai dùng (grep).
-- [ ] meta.json khi create thêm `"disk_bytes": spec.disk_bytes` và `"vol_id"` (nếu có `/data`), `"quota_bytes"`. Không ghi thêm gì nhạy cảm.
-- [ ] `pub(crate) fn disk_limits(&self) -> HashMap<String,(u64,bool)>` (handle unscoped): đọc meta mọi bundle; `disk_bytes` thiếu hoặc 0 ⇒ `DEFAULT_DISK_BYTES` (2 GiB, sbspec.rs:395; fail closed); `bool` = egress == proxy_allowlist (khớp agent.rs:731). `pub(crate) fn volume_of(&self, id) -> Option<(String,u64)>`.
-- [ ] TDD: sửa `logs_tail_and_disk_used_work_on_bundle` (mod.rs:3303) thành `>= 350` (du đếm block); test mới: meta có `disk_bytes`; `disk_limits` với bundle cũ không `disk_bytes` ⇒ 2 GiB; scoped handle vẫn chỉ thấy owner của mình (disk_used của sandbox owner khác ⇒ NotFound).
+- [x] `CrunDirectDriver` giữ `disk_meter: Arc<WorkMeter>` (tạo trong `new`, chia sẻ qua `scoped_to`), resolver key→`[bundle/upper, bundle/ovl_work, bundle/work, bundle/ram]` (chỉ sau `valid_key`; đường dẫn dựng từ `bundle_dir`, không nhận path từ ngoài). `userns_retry` = `unshare` khi `detect_id_map_plan()` là multi-uid.
+- [x] `disk_used(id)` = `self.disk_meter.work(id)` (cache, không walk mỗi RPC). Xóa `ops::dir_disk_used` + test của nó nếu không còn ai dùng (grep).
+- [x] meta.json khi create thêm `"disk_bytes": spec.disk_bytes` và `"vol_id"` (nếu có `/data`), `"quota_bytes"`. Không ghi thêm gì nhạy cảm.
+- [x] `pub(crate) fn disk_limits(&self) -> HashMap<String,(u64,bool)>` (handle unscoped): đọc meta mọi bundle; `disk_bytes` thiếu hoặc 0 ⇒ `DEFAULT_DISK_BYTES` (2 GiB, sbspec.rs:395; fail closed); `bool` = egress == proxy_allowlist (khớp agent.rs:731). `pub(crate) fn volume_of(&self, id) -> Option<(String,u64)>`.
+- [x] TDD: sửa `logs_tail_and_disk_used_work_on_bundle` (mod.rs:3303) thành `>= 350` (du đếm block); test mới: meta có `disk_bytes`; `disk_limits` với bundle cũ không `disk_bytes` ⇒ 2 GiB; scoped handle vẫn chỉ thấy owner của mình (disk_used của sandbox owner khác ⇒ NotFound).
 - **Done-when**: `timeout 900 bash scripts/cargo.sh test -p ctnode crun_direct::` ⇒ pass.
-- [ ] Commit.
+- [x] Commit.
+
+### Điều chỉnh sau spike (host thật)
+- `unshare --map-auto` không đọc được thư mục 0700 (AppArmor `unprivileged_userns`): thay retry bằng `nsenter -U --preserve-credentials -t <pid init từ crun state> du …`, thử mỗi khi du thường gặp "Permission denied" (kể cả single-uid). API: `WorkMeter::with_access` + `DuAccess::{Run, Stopped}` thay `with_userns_retry`.
+- Sandbox đã dừng: không đo; giữ số đo cuối, chưa đo lần nào thì tính bằng trần `disk_bytes`. Đang chạy mà không đo được ⇒ lỗi (fail closed).
+- Cho Task 5: `monitor::refresh` chỉ giữ cache của sandbox đang chạy (`retain`), nên sau một pass sandbox dừng được tính bằng trần.
 
 ## Task 3: `/data` theo `quota_bytes` (mềm) — song song được với Task 4
 - **Phụ thuộc**: Task 1, 2.

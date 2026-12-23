@@ -11,6 +11,7 @@ use crate::driver::{DriverKind, SandboxDriver};
 use crate::front::Owner;
 use crate::hostmem;
 use crate::layout::HomeLayout;
+use crate::monitor::{self, WorkMeter};
 use crate::wire::SandboxTable;
 use ctcommon::limits::{EgressPolicy, SandboxSpec};
 use ctcommon::runtime::{
@@ -60,6 +61,8 @@ pub struct CrunDirectCfg {
     pub secrets_dir: Option<PathBuf>,
     /// Owner policy does not allow crun (no `allow_unsafe = ["crun"]`): server sandboxes are refused (local ones run).
     pub refuse_server: bool,
+    /// `nsenter` used to read, inside a running sandbox's user namespace, what `du` is denied.
+    pub nsenter_bin: PathBuf,
 }
 
 impl std::fmt::Debug for CrunDirectCfg {
@@ -128,6 +131,7 @@ impl CrunDirectCfg {
         Self {
             crun_bin: detect_crun_bin().unwrap_or_else(|| PathBuf::from("crun")),
             pasta_bin: detect_pasta_bin(),
+            nsenter_bin: PathBuf::from("nsenter"),
             state_root,
             rootfs_dir,
             rootless,
@@ -1024,8 +1028,135 @@ fn key_owner(key: &str) -> Owner {
     }
 }
 
+/// Disk ceiling of a sandbox or `/data` volume that names none (missing or 0).
+const DEFAULT_DISK: u64 = ctcommon::sbspec::DEFAULT_DISK_BYTES as u64;
+
+fn disk_ceiling(v: &Value, field: &str) -> u64 {
+    v.get(field)
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_DISK)
+}
+
+/// `meta.json` of a bundle; `{}` when missing or unreadable. It names secrets: never log it.
+fn read_meta(bundle: &Path) -> Value {
+    std::fs::read(bundle.join("meta.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Contents of `meta.json`: what recreate, inspect and the disk limits read back.
+fn bundle_meta(spec: &SandboxSpec, owner: Owner) -> Value {
+    let egress = match spec.egress {
+        EgressPolicy::Direct => "direct",
+        EgressPolicy::ProxyAllowlist => "proxy_allowlist",
+    };
+    let mut meta = json!({
+        "key": spec.key,
+        "owner": owner.as_str(),
+        "image": spec.image,
+        "cpus": spec.cpus,
+        "memory_bytes": spec.memory_bytes,
+        "disk_bytes": spec.disk_bytes,
+        "pids": spec.pids,
+        "egress": egress,
+        "egress_allow": spec.egress_allow,
+        "secrets": spec.secrets,
+    });
+    if let Some(ref dm) = spec.data {
+        meta["vol_id"] = json!(dm.vol_id);
+        meta["quota_bytes"] = json!(dm.quota_bytes);
+    }
+    meta
+}
+
+/// `crun --root <state_root>/root <args>`, killed on timeout.
+async fn crun_output(
+    cfg: &CrunDirectCfg,
+    args: &[&str],
+    timeout: Duration,
+) -> RtResult<std::process::Output> {
+    let root = cfg.state_root.join("root");
+    let _ = std::fs::create_dir_all(&root);
+    let mut cmd = Command::new(&cfg.crun_bin);
+    cmd.kill_on_drop(true)
+        .arg("--root")
+        .arg(&root)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd
+        .spawn()
+        .map_err(|e| RtError::Unavailable(format!("spawn crun: {e}")))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(RtError::Other(format!("crun wait: {e}"))),
+        Err(_) => Err(RtError::Other(format!(
+            "crun timed out after {}s",
+            timeout.as_secs()
+        ))),
+    }
+}
+
+/// How to `du` sandbox `id`, from crun's own state (never from anything the sandbox reports). A
+/// running one is entered through the user namespace of its init, which reads what its sub-uids own
+/// (`unshare --map-auto` is blocked by AppArmor on some hosts). Unknown state is an Err.
+async fn du_access(cfg: Arc<CrunDirectCfg>, id: String) -> Result<monitor::DuAccess, String> {
+    let out = crun_output(&cfg, &["state", &id], cfg.cmd_timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    let stopped = || monitor::DuAccess::Stopped {
+        ceiling: disk_ceiling(
+            &read_meta(&cfg.state_root.join("bundles").join(&id)),
+            "disk_bytes",
+        ),
+    };
+    if !out.status.success() {
+        // no container at all = stopped; a container crun cannot describe = unknown
+        let status = cfg.state_root.join("root").join(&id).join("status");
+        return match status.try_exists() {
+            Ok(false) => Ok(stopped()),
+            _ => Err(format!("crun state {id}: {}", out.status)),
+        };
+    }
+    let v: Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("crun state {id}: {e}"))?;
+    if v.get("status").and_then(Value::as_str) == Some("stopped") {
+        return Ok(stopped());
+    }
+    let pid = v
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|&p| p > 0 && p <= i32::MAX as u64)
+        .ok_or_else(|| format!("crun state {id}: no init pid"))?
+        .to_string();
+    let mut pre: Vec<std::ffi::OsString> = vec![cfg.nsenter_bin.clone().into()];
+    // no -S/-G: setgroups is EPERM in a rootless user namespace
+    pre.extend(["-U", "--preserve-credentials", "-t", &pid, "--"].map(Into::into));
+    Ok(monitor::DuAccess::Run(pre))
+}
+
+/// Meter over everything a sandbox writes in its bundle. Paths are built here from the validated key.
+fn disk_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
+    let cfg = Arc::new(cfg.clone());
+    let bundles = cfg.state_root.join("bundles");
+    let dirs = monitor::MeterPaths::Dirs(Arc::new(move |key: &str| {
+        let bundle = bundles.join(key);
+        ["upper", "ovl_work", "work", "ram"]
+            .map(|d| bundle.join(d))
+            .to_vec()
+    }));
+    let access: monitor::AccessFn = Arc::new(move |id| Box::pin(du_access(cfg.clone(), id)));
+    let interval = monitor::MonitorCfg::default().interval;
+    Arc::new(WorkMeter::with_paths(dirs, interval).with_access(access))
+}
+
 pub struct CrunDirectDriver {
     cfg: CrunDirectCfg,
+    /// Disk use per sandbox, cached and shared by all scoped handles.
+    pub(crate) disk_meter: Arc<WorkMeter>,
     loopback_pool: Arc<net::LoopbackPool>,
     active_guards: Arc<Mutex<HashMap<String, ActiveSandboxGuards>>>,
     /// `[server/unscoped, local]`: transfer sessions are addressed by name only, so owners never share a store.
@@ -1047,6 +1178,7 @@ impl CrunDirectDriver {
             );
         }
         Self {
+            disk_meter: disk_meter(&cfg),
             cfg,
             loopback_pool: Arc::new(net::LoopbackPool::new()),
             active_guards: Default::default(),
@@ -1065,6 +1197,7 @@ impl CrunDirectDriver {
     pub(crate) fn scoped_to(&self, owner: Option<Owner>) -> Self {
         Self {
             cfg: self.cfg.clone(),
+            disk_meter: self.disk_meter.clone(),
             loopback_pool: self.loopback_pool.clone(),
             active_guards: self.active_guards.clone(),
             xfers: self.xfers.clone(),
@@ -1138,27 +1271,7 @@ impl CrunDirectDriver {
     }
 
     async fn run_crun(&self, args: &[&str], timeout: Duration) -> RtResult<std::process::Output> {
-        let root = self.crun_root();
-        let _ = std::fs::create_dir_all(&root);
-        let mut cmd = Command::new(&self.cfg.crun_bin);
-        cmd.kill_on_drop(true)
-            .arg("--root")
-            .arg(&root)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = cmd
-            .spawn()
-            .map_err(|e| RtError::Unavailable(format!("spawn crun: {e}")))?;
-        match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(out)) => Ok(out),
-            Ok(Err(e)) => Err(RtError::Other(format!("crun wait: {e}"))),
-            Err(_) => Err(RtError::Other(format!(
-                "crun timed out after {}s",
-                timeout.as_secs()
-            ))),
-        }
+        crun_output(&self.cfg, args, timeout).await
     }
 
     async fn run_crun_with_stdin(
@@ -1365,6 +1478,33 @@ impl CrunDirectDriver {
             return Err(RtError::Other(format!("crun pause failed: {msg}")));
         }
         Ok(())
+    }
+
+    /// Disk limit per sandbox visible to this handle: `(ceiling bytes, egress is the allowlist proxy)`.
+    #[allow(dead_code)] // the monitor pass in core.rs is the consumer
+    pub(crate) fn disk_limits(&self) -> HashMap<String, (u64, bool)> {
+        let Ok(rd) = std::fs::read_dir(self.cfg.state_root.join("bundles")) else {
+            return HashMap::new();
+        };
+        rd.flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|id| self.check(id).is_ok())
+            .map(|id| {
+                let meta = read_meta(&self.bundle_dir(&id));
+                let proxy = meta.get("egress").and_then(Value::as_str) != Some("direct");
+                let limit = (disk_ceiling(&meta, "disk_bytes"), proxy);
+                (id, limit)
+            })
+            .collect()
+    }
+
+    /// `/data` volume of a sandbox and its ceiling.
+    #[allow(dead_code)] // the volume pass is the consumer
+    pub(crate) fn volume_of(&self, id: &str) -> Option<(String, u64)> {
+        self.check(id).ok()?;
+        let meta = read_meta(&self.bundle_dir(id));
+        let vol = meta.get("vol_id")?.as_str()?.to_string();
+        Some((vol, disk_ceiling(&meta, "quota_bytes")))
     }
 
     /// Thaw a frozen sandbox via `crun resume`.
@@ -1828,21 +1968,8 @@ impl Runtime for CrunDirectDriver {
             return Err(RtError::Other(format!("write config.json: {e}")));
         }
 
-        let egress_str = match spec.egress {
-            EgressPolicy::Direct => "direct",
-            EgressPolicy::ProxyAllowlist => "proxy_allowlist",
-        };
-        let meta = json!({
-            "key": spec.key,
-            "owner": self.owner.unwrap_or_else(|| key_owner(&spec.key)).as_str(),
-            "image": spec.image,
-            "cpus": spec.cpus,
-            "memory_bytes": spec.memory_bytes,
-            "pids": spec.pids,
-            "egress": egress_str,
-            "egress_allow": spec.egress_allow,
-            "secrets": spec.secrets,
-        });
+        let owner = self.owner.unwrap_or_else(|| key_owner(&spec.key));
+        let meta = bundle_meta(spec, owner);
         let _ = std::fs::write(
             bundle.join("meta.json"),
             serde_json::to_vec(&meta).unwrap_or_default(),
@@ -2185,6 +2312,8 @@ impl Runtime for CrunDirectDriver {
         let _ = self
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
+        // a later sandbox with this key must not inherit the cached size
+        self.disk_meter.forget(id);
         let bundle = self.bundle_dir(id);
         // Always zero and remove staged secrets before unmount so unmount failures cannot leave secrets behind.
         crate::secrets::clean_sandbox_dir(&bundle);
@@ -2385,18 +2514,12 @@ impl Runtime for CrunDirectDriver {
 
     async fn disk_used(&self, id: &str) -> RtResult<Option<u64>> {
         self.check(id)?;
-        let bundle = self.bundle_dir(id);
-        if !bundle.is_dir() {
+        if !self.bundle_dir(id).is_dir() {
             return Err(RtError::NotFound);
         }
-        let work = bundle.join("work");
-        let upper = bundle.join("upper");
-        let used = tokio::task::spawn_blocking(move || {
-            ops::dir_disk_used(&[work.as_path(), upper.as_path()])
-        })
-        .await
-        .map_err(|e| RtError::Other(format!("crun-direct: disk_used task: {e}")))?;
-        Ok(Some(used))
+        let used = self.disk_meter.work(id).await;
+        used.map(Some)
+            .map_err(|e| RtError::Other(format!("crun-direct: disk_used: {e}")))
     }
 
     async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut> {
@@ -3354,12 +3477,112 @@ mod tests {
         std::fs::write(bundle.join("work/a.bin"), vec![1u8; 100]).unwrap();
         std::fs::write(bundle.join("upper/b.bin"), vec![2u8; 250]).unwrap();
 
-        let cfg = CrunDirectCfg::new(state_root, tmp.path().join("rootfs"));
+        let mut cfg = CrunDirectCfg::new(state_root, tmp.path().join("rootfs"));
+        // only a running sandbox is measured
+        cfg.crun_bin = tmp.path().join("crun-fake");
+        fake_bin(&cfg.crun_bin, r#"echo '{"status":"running","pid":1}'"#);
         let driver = CrunDirectDriver::new(cfg);
 
         assert_eq!(driver.logs("sb-ops", 2).await.unwrap(), b"l3\nl4\n");
         assert_eq!(driver.logs("sb-ops", 0).await.unwrap(), b"l1\nl2\nl3\nl4\n");
-        assert_eq!(driver.disk_used("sb-ops").await.unwrap(), Some(350));
+        // du counts allocated blocks, so at least the bytes written
+        assert!(driver.disk_used("sb-ops").await.unwrap().unwrap() >= 350);
+    }
+
+    /// Script written by a child process, so this one never holds it open for writing (ETXTBSY).
+    fn fake_bin(bin: &Path, body: &str) {
+        let ok = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 755 "$1""#,
+                "sh",
+            ])
+            .arg(bin)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+
+    fn bundle_with_meta(state_root: &Path, id: &str, meta: &str) -> PathBuf {
+        let b = state_root.join("bundles").join(id);
+        std::fs::create_dir_all(b.join("upper")).unwrap();
+        std::fs::write(b.join("meta.json"), meta).unwrap();
+        b
+    }
+
+    #[test]
+    fn meta_records_the_disk_ceilings() {
+        let mut spec = sample_spec();
+        let m = bundle_meta(&spec, Owner::Server);
+        assert_eq!(m["disk_bytes"], 512u64 << 20);
+        assert!(m.get("vol_id").is_none() && m.get("quota_bytes").is_none());
+        spec.data = Some(ctcommon::storage::DataMount {
+            vol_id: "v1".into(),
+            quota_bytes: 7,
+        });
+        let m = bundle_meta(&spec, Owner::Local);
+        assert_eq!((&m["vol_id"], &m["quota_bytes"]), (&json!("v1"), &json!(7)));
+    }
+
+    #[tokio::test]
+    async fn disk_limits_default_to_2gib_and_follow_the_handle_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("crun");
+        bundle_with_meta(&root, "u1-old", r#"{"owner":"server","egress":"direct"}"#);
+        bundle_with_meta(
+            &root,
+            "l-new",
+            r#"{"owner":"local","disk_bytes":5,"vol_id":"v1","quota_bytes":0}"#,
+        );
+        let mut cfg = CrunDirectCfg::new(root, tmp.path().join("rootfs"));
+        cfg.crun_bin = PathBuf::from("/bin/false");
+        let driver = CrunDirectDriver::new(cfg);
+        let all = driver.disk_limits();
+        assert_eq!(all["u1-old"], (2 << 30, false));
+        assert_eq!(all["l-new"], (5, true));
+        assert_eq!(driver.volume_of("l-new"), Some(("v1".into(), 2 << 30)));
+        assert_eq!(driver.volume_of("u1-old"), None);
+        // no container: stopped and never measured, so the ceiling
+        assert_eq!(driver.disk_used("u1-old").await.unwrap(), Some(2 << 30));
+        let local = driver.scoped_to(Some(Owner::Local));
+        assert_eq!(local.disk_limits().into_keys().collect::<Vec<_>>(), ["l-new"]);
+        assert_eq!(local.volume_of("u1-old"), None);
+        assert_eq!(local.disk_used("u1-old").await, Err(RtError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn disk_used_enters_the_init_userns_when_du_is_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads everything
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("crun");
+        let locked = bundle_with_meta(&root, "u1-a", r#"{"owner":"server"}"#).join("upper/locked");
+        std::fs::create_dir(&locked).unwrap();
+        let mut cfg = CrunDirectCfg::new(root, tmp.path().join("rootfs"));
+        cfg.crun_bin = tmp.path().join("crun-fake");
+        cfg.nsenter_bin = tmp.path().join("nsenter-fake");
+        fake_bin(&cfg.crun_bin, r#"echo '{"status":"running","pid":4242}'"#);
+        fake_bin(
+            &cfg.nsenter_bin,
+            r#"echo "$@" > "$0.args"; printf '8192\ttotal\n'"#,
+        );
+        let driver = CrunDirectDriver::new(cfg.clone());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        let used = driver.disk_used("u1-a").await;
+        // unmeasurable while running is an error, never a partial total
+        fake_bin(&cfg.nsenter_bin, "exit 1");
+        let failed = CrunDirectDriver::new(cfg).disk_used("u1-a").await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(used.unwrap(), Some(8192));
+        let args = std::fs::read_to_string(tmp.path().join("nsenter-fake.args")).unwrap();
+        assert!(
+            args.starts_with("-U --preserve-credentials -t 4242 -- "),
+            "{args}"
+        );
+        assert!(failed.is_err(), "{failed:?}");
     }
 
     #[tokio::test]
