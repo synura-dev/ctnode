@@ -1,3 +1,4 @@
+#![cfg(feature = "runtime-podman")]
 mod common;
 use ctcommon::proto::{NodeEvent, MAX_BLOB, MAX_PAYLOAD};
 use ctcommon::*;

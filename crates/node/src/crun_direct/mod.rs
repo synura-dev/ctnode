@@ -2463,6 +2463,7 @@ impl Runtime for CrunDirectDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "runtime-podman")]
     use crate::driver::{DriverRegistry, PodmanDriver};
     use ctcommon::EgressPolicy;
     use std::sync::Arc;
@@ -2858,6 +2859,7 @@ mod tests {
         assert!(!handle.root_dir.exists());
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[test]
     fn registry_selects_crun_direct_driver() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3072,6 +3074,7 @@ mod tests {
         assert!(matches!(local.data_restore(vol, "file:///x", 1).await, Err(RtError::Rejected(m)) if m == "data_unsupported"));
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn registry_crun_runtime_is_scoped_and_pty_hides_local() {
         use crate::pty_table::PtyBackend;

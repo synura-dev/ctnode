@@ -1,5 +1,6 @@
 //! Node PTY sessions (spec 5.1/5.3): sid -> task. Each session owns its PTY stream; the table only routes ops.
 //! Backend is a trait so the logic is testable without podman. No lock is held across `.await`.
+#[cfg(feature = "runtime-podman")]
 use crate::podman::Podman;
 use ctcommon::proto::{
     NodeMsg, PtyEv, PtyOp, PTY_CHUNK, PTY_COLS_MAX, PTY_INPUT_MAX, PTY_ROWS_MAX, PTY_WINDOW,
@@ -322,6 +323,7 @@ impl Session {
     }
 }
 
+#[cfg(feature = "runtime-podman")]
 /// Podman failure -> allowlisted code (never the raw message): 404 container missing, 409 not running.
 fn map_open_err(e: &anyhow::Error) -> RtError {
     match e
@@ -356,8 +358,10 @@ impl PtyBackend for UnsupportedPty {
 }
 
 /// Real backend: libpod exec with a TTY.
+#[cfg(feature = "runtime-podman")]
 pub struct PodmanBackend(pub Arc<crate::local::LocalPodman>);
 
+#[cfg(feature = "runtime-podman")]
 struct PodmanCtl {
     p: Podman,
     id: String,
@@ -365,6 +369,7 @@ struct PodmanCtl {
     nonce: String,
 }
 
+#[cfg(feature = "runtime-podman")]
 #[async_trait::async_trait]
 impl PtyCtl for PodmanCtl {
     async fn resize(&self, cols: u16, rows: u16) {
@@ -377,6 +382,7 @@ impl PtyCtl for PodmanCtl {
     }
 }
 
+#[cfg(feature = "runtime-podman")]
 #[async_trait::async_trait]
 impl PtyBackend for PodmanBackend {
     async fn open(&self, id: &str, cols: u16, rows: u16) -> Result<PtyConn, RtError> {
@@ -1074,8 +1080,10 @@ mod tests {
         wait_until(|| t.is_empty()).await;
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[test]
     fn open_errors_map_to_allowlisted_codes() {
+        #[cfg(feature = "runtime-podman")]
         use crate::podman::PodmanError;
         let pe = |status| {
             anyhow::Error::new(PodmanError {

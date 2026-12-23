@@ -4,13 +4,18 @@
 //! dispatch; the `link` frontend calls `eager()` so `ctnode run/join` behaves as before.
 //! shortcut: the xfer staging dir is still created at construction (it decides the `xfer1` Hello tag); only the sweeper is lazy.
 use crate::agent::*;
-use crate::events::{clean_text, from_node_event, EventKind, EventSink, NoopSink, UsageEvent};
+#[cfg(feature = "runtime-podman")]
+use crate::events::from_node_event;
+use crate::events::{clean_text, EventKind, EventSink, NoopSink, UsageEvent};
 use crate::egress::proxy::{self, ProxyCfg};
 use crate::guards::NodeGuards;
+#[cfg(feature = "runtime-podman")]
 use crate::local::LocalPodman;
 use crate::monitor::{self, LimitStore, WorkMeter};
 use crate::pkgcache::metrics::Metrics;
-use crate::pty_table::{PodmanBackend, PtyBackend};
+#[cfg(feature = "runtime-podman")]
+use crate::pty_table::PodmanBackend;
+use crate::pty_table::PtyBackend;
 use crate::wire::{self, Applier, CmdApplier, Egress};
 use anyhow::Result;
 use ctcommon::proto::RpcOp;
@@ -58,8 +63,9 @@ pub(crate) fn report_rejected(sink: &dyn EventSink, rejected: &[(String, &'stati
 
 pub(crate) struct NodeCore {
     pub(crate) cfg: AgentCfg,
+    #[cfg(feature = "runtime-podman")]
     pub(crate) lp: Arc<LocalPodman>,
-    /// Safety state shared with `lp` and its scoped copies.
+    /// Safety state: one source, cloned into every driver handle.
     pub(crate) guards: NodeGuards,
     pub(crate) active_driver: Arc<dyn crate::driver::SandboxDriver>,
     pub(crate) limits: Arc<LimitStore>,
@@ -98,6 +104,7 @@ impl NodeCore {
     }
 
     /// Runtime handle that only sees (and creates) containers of `owner`; frontends use this, never `lp` directly.
+    #[cfg(feature = "runtime-podman")]
     pub(crate) fn runtime(&self, owner: crate::front::Owner) -> Arc<LocalPodman> {
         Arc::new(self.lp.scoped(owner))
     }
@@ -113,14 +120,21 @@ impl NodeCore {
     /// never silently falls back to Podman.
     fn build_driver_registry(
         cfg: &AgentCfg,
-        lp: &Arc<LocalPodman>,
+        #[cfg(feature = "runtime-podman")] lp: &Arc<LocalPodman>,
         runtimes: &crate::runtime_ext::RuntimeRegistry,
         egress_table: Arc<crate::wire::SandboxTable>,
         pkgcache_ready: Arc<AtomicBool>,
         owner: crate::front::Owner,
         detect_crun: fn() -> Option<std::path::PathBuf>,
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
+        #[cfg(not(feature = "runtime-podman"))]
+        if cfg.driver == crate::driver::DriverKind::Podman {
+            return Err(ctcommon::RtError::Rejected(
+                "driver podman not built (enable feature runtime-podman)".into(),
+            ));
+        }
         let mut reg = crate::driver::DriverRegistry::empty();
+        #[cfg(feature = "runtime-podman")]
         if cfg.driver == crate::driver::DriverKind::Podman {
             reg = reg.with_default(Arc::new(crate::driver::PodmanDriver::new(Arc::new(
                 lp.scoped(owner),
@@ -226,22 +240,28 @@ impl NodeCore {
                 );
                 continue;
             }
-            let mut ext_recipe = cfg.recipe.clone();
-            ext_recipe.ext_runtimes = vec![rt.clone()];
-            ext_recipe.runtime_prefs = vec![rt.name.clone()];
-            ext_recipe.allow_unsafe_crun = false;
-            // Inherit all guards (egress gate, quota state, work meter, staging, local_use, busy, gv, direct_egress).
-            let ext_lp = Arc::new(lp.scoped_with_recipe(owner, ext_recipe));
-            let ext_driver: Arc<dyn crate::driver::SandboxDriver> =
-                Arc::new(crate::driver::PodmanDriver::new(ext_lp));
-            let ext_kind = if crate::kvm::is_vm_runtime_name(&rt.name) {
-                crate::driver::RuntimeKind::Vm
-            } else {
-                crate::driver::RuntimeKind::Oci
-            };
-            if let Err(e) = reg.register_extension_with_kind(rt.name.clone(), ext_kind, ext_driver)
+            // shortcut: every extension runtime runs through PodmanDriver; without it refuse (no other driver).
+            #[cfg(not(feature = "runtime-podman"))]
+            tracing::warn!("extension runtime {} not registered: needs_podman", rt.name);
+            #[cfg(feature = "runtime-podman")]
             {
-                tracing::warn!("extension runtime {} not registered: {e}", rt.name);
+                let mut ext_recipe = cfg.recipe.clone();
+                ext_recipe.ext_runtimes = vec![rt.clone()];
+                ext_recipe.runtime_prefs = vec![rt.name.clone()];
+                ext_recipe.allow_unsafe_crun = false;
+                // Inherit all guards (egress gate, quota state, work meter, staging, local_use, busy, gv, direct_egress).
+                let ext_lp = Arc::new(lp.scoped_with_recipe(owner, ext_recipe));
+                let ext_driver: Arc<dyn crate::driver::SandboxDriver> =
+                    Arc::new(crate::driver::PodmanDriver::new(ext_lp));
+                let ext_kind = if crate::kvm::is_vm_runtime_name(&rt.name) {
+                    crate::driver::RuntimeKind::Vm
+                } else {
+                    crate::driver::RuntimeKind::Oci
+                };
+                if let Err(e) = reg.register_extension_with_kind(rt.name.clone(), ext_kind, ext_driver)
+                {
+                    tracing::warn!("extension runtime {} not registered: {e}", rt.name);
+                }
             }
         }
         Ok(reg)
@@ -250,7 +270,7 @@ impl NodeCore {
     /// Builds a `DriverRegistry` for `owner`.
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-podman"))]
     pub(crate) fn driver_registry(
         &self,
         owner: crate::front::Owner,
@@ -270,7 +290,7 @@ impl NodeCore {
     /// - `None`, `Some("gvisor")`, or `Some("ct-runsc")` selects default `gvisor` (fail-closed if not ready).
     /// - Any other explicit name must exist in `self.runtimes` (verified, no args, meets `min_isolation`);
     ///   otherwise returns `Err(RtError::Rejected(..))` without falling back to `runc` or any other runtime.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-podman"))]
     pub(crate) fn select_registered_runtime(
         &self,
         requested: Option<&str>,
@@ -322,6 +342,7 @@ impl NodeCore {
         }
     }
 
+    #[cfg(feature = "runtime-podman")]
     /// Resolve a runtime driver for `owner` and an optional explicit runtime name.
     /// Defaults to `active_runtime_for(owner)` (`gvisor`/Podman or `runsc-direct`);
     /// explicit unknown/rejected names or unavailable KVM runtimes fail closed with a clear error.
@@ -338,6 +359,7 @@ impl NodeCore {
         )
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[cfg(test)]
     pub(crate) fn runtime_for_with_kvm_device(
         &self,
@@ -386,9 +408,12 @@ impl NodeCore {
         owner: crate::front::Owner,
     ) -> Arc<dyn ctcommon::runtime::Runtime + Send + Sync> {
         match self.cfg.driver {
+            #[cfg(feature = "runtime-podman")]
             crate::driver::DriverKind::Podman => {
                 Arc::new(crate::driver::PodmanDriver::new(self.runtime(owner)))
             }
+            #[cfg(not(feature = "runtime-podman"))]
+            crate::driver::DriverKind::Podman => unreachable!("podman rejected at start"),
             crate::driver::DriverKind::CrunDirect => match self.active_driver.scoped(Some(owner)) {
                 Some(d) => d,
                 None => self.active_runtime(),
@@ -407,7 +432,10 @@ impl NodeCore {
         }
     }
 
-    fn make_pty_backend(cfg: &AgentCfg, lp: &Arc<LocalPodman>) -> Arc<dyn PtyBackend> {
+    fn make_pty_backend(
+        cfg: &AgentCfg,
+        #[cfg(feature = "runtime-podman")] lp: &Arc<LocalPodman>,
+    ) -> Arc<dyn PtyBackend> {
         use crate::driver::DriverKind;
         match cfg.driver {
             DriverKind::CrunDirect => {
@@ -418,9 +446,12 @@ impl NodeCore {
                     cfg.state_dir.join("crun").join("root"),
                 ))
             }
+            #[cfg(feature = "runtime-podman")]
             DriverKind::Podman => Arc::new(PodmanBackend(Arc::new(
                 lp.scoped(crate::front::Owner::Server),
             ))),
+            #[cfg(not(feature = "runtime-podman"))]
+            DriverKind::Podman => Arc::new(crate::pty_table::UnsupportedPty::new(cfg.driver)),
             DriverKind::RunscDirect | DriverKind::External => {
                 Arc::new(crate::pty_table::UnsupportedPty::new(cfg.driver))
             }
@@ -431,21 +462,33 @@ impl NodeCore {
     #[cfg(test)]
     pub(crate) fn assemble_with_driver(
         cfg: AgentCfg,
-        lp: Arc<LocalPodman>,
+        #[cfg(feature = "runtime-podman")] lp: Arc<LocalPodman>,
         limits: Arc<LimitStore>,
         outbox: Outbox,
         gv_changed: Arc<tokio::sync::Notify>,
         boot: Arc<dyn Boot>,
         active_driver: Arc<dyn crate::driver::SandboxDriver>,
     ) -> Arc<NodeCore> {
-        let pty = Self::make_pty_backend(&cfg, &lp);
+        let pty = Self::make_pty_backend(
+            &cfg,
+            #[cfg(feature = "runtime-podman")]
+            &lp,
+        );
+        #[cfg(feature = "runtime-podman")]
+        let guards = lp.guards().clone();
+        #[cfg(not(feature = "runtime-podman"))]
+        let guards = NodeGuards::new(Arc::new(WorkMeter::new(
+            cfg.recipe.volumes_dir.clone(),
+            cfg.monitor.interval,
+        )));
         let ext_mgr = Arc::new(crate::ext_mgr::ExtensionManager::new(
             cfg.state_dir.clone(),
             Default::default(),
         ));
         Arc::new(NodeCore {
             cfg,
-            guards: lp.guards().clone(),
+            guards,
+            #[cfg(feature = "runtime-podman")]
             lp,
             active_driver,
             limits,
@@ -471,16 +514,33 @@ impl NodeCore {
     #[cfg(test)]
     pub(crate) fn assemble(
         cfg: AgentCfg,
-        lp: Arc<LocalPodman>,
+        #[cfg(feature = "runtime-podman")] lp: Arc<LocalPodman>,
         limits: Arc<LimitStore>,
         outbox: Outbox,
         gv_changed: Arc<tokio::sync::Notify>,
         boot: Arc<dyn Boot>,
     ) -> Arc<NodeCore> {
+        #[cfg(feature = "runtime-podman")]
         let active_driver: Arc<dyn crate::driver::SandboxDriver> = Arc::new(
             crate::driver::PodmanDriver::new(Arc::new(lp.scoped(crate::front::Owner::Server))),
         );
-        Self::assemble_with_driver(cfg, lp, limits, outbox, gv_changed, boot, active_driver)
+        #[cfg(not(feature = "runtime-podman"))]
+        let active_driver: Arc<dyn crate::driver::SandboxDriver> = Arc::new(
+            crate::crun_direct::CrunDirectDriver::new(crate::crun_direct::CrunDirectCfg::new(
+                cfg.state_dir.join("crun"),
+                cfg.state_dir.join("rootfs"),
+            )),
+        );
+        Self::assemble_with_driver(
+            cfg,
+            #[cfg(feature = "runtime-podman")]
+            lp,
+            limits,
+            outbox,
+            gv_changed,
+            boot,
+            active_driver,
+        )
     }
 
     pub async fn start(cfg: AgentCfg) -> Result<Arc<NodeCore>> {
@@ -543,14 +603,16 @@ impl NodeCore {
         ));
 
         let mut real = RealBoot::new(&cfg);
-        let (lp, limits, outbox, gvc) = (
-            real.lp.clone(),
+        #[cfg(feature = "runtime-podman")]
+        let lp = real.lp.clone();
+        let (limits, outbox, gvc) = (
             real.limits.clone(),
             real.outbox.clone(),
             real.gv_changed.clone(),
         );
         let active_driver = Self::build_driver_registry(
             &cfg,
+            #[cfg(feature = "runtime-podman")]
             &lp,
             &runtime_reg,
             real.egress.table.clone(),
@@ -563,10 +625,15 @@ impl NodeCore {
         // unscoped: `has_running` must also see local sandboxes
         real.active_rt = Some(Self::boot_runtime(&active_driver));
         let events = real.events.clone();
-        let pty = Self::make_pty_backend(&cfg, &lp);
+        let pty = Self::make_pty_backend(
+            &cfg,
+            #[cfg(feature = "runtime-podman")]
+            &lp,
+        );
         let core = Arc::new(NodeCore {
             cfg,
-            guards: lp.guards().clone(),
+            guards: real.guards.clone(),
+            #[cfg(feature = "runtime-podman")]
             lp,
             active_driver,
             limits,
@@ -707,7 +774,9 @@ struct RealBoot {
     pkgcache_ready: Arc<AtomicBool>,
     work: Arc<WorkMeter>,
     guards: NodeGuards,
+    #[cfg(feature = "runtime-podman")]
     lp: Arc<LocalPodman>,
+    #[cfg(feature = "runtime-podman")]
     lp_mon: Arc<LocalPodman>,
     limits: Arc<LimitStore>,
     outbox: Outbox,
@@ -741,14 +810,17 @@ impl RealBoot {
         let qs = Arc::new(crate::disk_quota::QuotaState::open(
             cfg.state_dir.join("disk-quota.json"),
         ));
+        let guards = NodeGuards::new(work.clone())
+            .with_quota_state(qs.clone())
+            .with_staging(cfg.state_dir.join("xfer"));
+        #[cfg(feature = "runtime-podman")]
         let lp = Arc::new(
             LocalPodman::new(cfg.sock.clone(), recipe.clone())
-                .with_work_meter(work.clone())
-                .with_gate(egress.clone())
-                .with_quota_state(qs.clone())
-                .with_staging(cfg.state_dir.join("xfer")),
+                .with_guards(guards.clone())
+                .with_gate(egress.clone()),
         );
         // monitor only lists/stats/stops: its own (ungated) handle
+        #[cfg(feature = "runtime-podman")]
         let lp_mon = Arc::new(
             LocalPodman::new(cfg.sock.clone(), recipe.clone())
                 .with_work_meter(work.clone())
@@ -767,8 +839,10 @@ impl RealBoot {
             egress,
             pkgcache_ready: Arc::new(AtomicBool::new(false)),
             work,
-            guards: lp.guards().clone(),
+            guards,
+            #[cfg(feature = "runtime-podman")]
             lp,
+            #[cfg(feature = "runtime-podman")]
             lp_mon,
             limits,
             outbox: Default::default(),
@@ -777,6 +851,7 @@ impl RealBoot {
         }
     }
 
+    #[cfg(feature = "runtime-podman")]
     /// Enables `direct_egress_ready` on `lp` only after `bring_up` has succeeded with an active applier.
     async fn confirm_direct_egress(&self) {
         if self.egress.has_applier().await {
@@ -826,76 +901,83 @@ impl Boot for RealBoot {
             }
             return Ok(NetState { pk });
         }
-        // (1) gVisor drop-in BEFORE podman is used, so the first boot can run ct-runsc (nested only; host Podman owns ct-runsc in sibling);
-        // (2) egress bring_up; (3) proxy, pkgcache, resync, so running sandboxes keep egress.
-        if self.topology == crate::recipe::Topology::Nested {
-            crate::gvisor::ensure_installed(&self.state_dir, &self.recipe.gvisor);
+        #[cfg(not(feature = "runtime-podman"))]
+        {
+            Err(anyhow::anyhow!("driver {} needs feature runtime-podman", self.driver))
         }
-        // lazy nft auto-probe here (never in RealBoot::new) so read-only oneshots don't spawn nft or block Tokio
-        if self.recipe.egress_apply_cmd.is_none() {
-            let disable_autoprobe = std::env::var("CTNODE_NO_NFT_AUTOPROBE")
-                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-                .unwrap_or(false);
-            if let Ok(Some(cmd)) = tokio::task::spawn_blocking(move || {
-                wire::resolve_egress_apply_cmd(None, disable_autoprobe)
-            })
+        #[cfg(feature = "runtime-podman")]
+        {
+            // (1) gVisor drop-in BEFORE podman is used, so the first boot can run ct-runsc (nested only; host Podman owns ct-runsc in sibling);
+            // (2) egress bring_up; (3) proxy, pkgcache, resync, so running sandboxes keep egress.
+            if self.topology == crate::recipe::Topology::Nested {
+                crate::gvisor::ensure_installed(&self.state_dir, &self.recipe.gvisor);
+            }
+            // lazy nft auto-probe here (never in RealBoot::new) so read-only oneshots don't spawn nft or block Tokio
+            if self.recipe.egress_apply_cmd.is_none() {
+                let disable_autoprobe = std::env::var("CTNODE_NO_NFT_AUTOPROBE")
+                    .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+                    .unwrap_or(false);
+                if let Ok(Some(cmd)) = tokio::task::spawn_blocking(move || {
+                    wire::resolve_egress_apply_cmd(None, disable_autoprobe)
+                })
+                .await
+                {
+                    self.egress
+                        .set_applier(Some(Arc::new(CmdApplier(cmd))))
+                        .await;
+                }
+            }
+            // fail closed, but never apply an empty ruleset over running sandboxes: state from labels first, one apply
+            let found = bring_up(&self.egress, &self.lp).await?;
+            self.confirm_direct_egress().await;
+            for f in found {
+                if let (None, Some(d)) = (self.limits.snapshot().get(&f.key), f.disk_bytes) {
+                    self.limits.set(&f.key, d, f.free);
+                }
+            }
+            let mut pc = ProxyCfg::new(std::net::SocketAddr::from((
+                [0, 0, 0, 0],
+                self.recipe.proxy_port,
+            )));
+            pc.host_public = self.host_public.clone();
+            proxy::serve(pc, self.egress.table.clone());
+            let pk = start_pkgcache(
+                &self.recipe,
+                self.egress.table.clone(),
+                self.host_public.clone(),
+            )
             .await
-            {
-                self.egress
-                    .set_applier(Some(Arc::new(CmdApplier(cmd))))
-                    .await;
+            .map(Arc::new);
+            if let Some(h) = pk.clone() {
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        let st = h.store.clone();
+                        match tokio::task::spawn_blocking(move || st.evict_to_fit()).await {
+                            Ok(n) if n > 0 => tracing::info!("pkgcache evicted {n} objects"),
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!("pkgcache evict task failed: {e}"),
+                        }
+                        Metrics::set(&h.metrics.evictions, h.store.evicted());
+                    }
+                });
             }
-        }
-        // fail closed, but never apply an empty ruleset over running sandboxes: state from labels first, one apply
-        let found = bring_up(&self.egress, &self.lp).await?;
-        self.confirm_direct_egress().await;
-        for f in found {
-            if let (None, Some(d)) = (self.limits.snapshot().get(&f.key), f.disk_bytes) {
-                self.limits.set(&f.key, d, f.free);
-            }
-        }
-        let mut pc = ProxyCfg::new(std::net::SocketAddr::from((
-            [0, 0, 0, 0],
-            self.recipe.proxy_port,
-        )));
-        pc.host_public = self.host_public.clone();
-        proxy::serve(pc, self.egress.table.clone());
-        let pk = start_pkgcache(
-            &self.recipe,
-            self.egress.table.clone(),
-            self.host_public.clone(),
-        )
-        .await
-        .map(Arc::new);
-        if let Some(h) = pk.clone() {
+            let (egress, interval, host_public) = (
+                self.egress.clone(),
+                self.mcfg.interval,
+                self.host_public.clone(),
+            );
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                    let st = h.store.clone();
-                    match tokio::task::spawn_blocking(move || st.evict_to_fit()).await {
-                        Ok(n) if n > 0 => tracing::info!("pkgcache evicted {n} objects"),
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("pkgcache evict task failed: {e}"),
+                    tokio::time::sleep(interval).await;
+                    *host_public.write().unwrap() = wire::detect_host_public();
+                    if let Err(e) = egress.resync().await {
+                        tracing::error!("egress resync: {e:#}");
                     }
-                    Metrics::set(&h.metrics.evictions, h.store.evicted());
                 }
             });
+            Ok(NetState { pk })
         }
-        let (egress, interval, host_public) = (
-            self.egress.clone(),
-            self.mcfg.interval,
-            self.host_public.clone(),
-        );
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(interval).await;
-                *host_public.write().unwrap() = wire::detect_host_public();
-                if let Err(e) = egress.resync().await {
-                    tracing::error!("egress resync: {e:#}");
-                }
-            }
-        });
-        Ok(NetState { pk })
     }
 
     async fn gvisor(&self) -> GvState {
@@ -911,52 +993,62 @@ impl Boot for RealBoot {
                 gv: Arc::new(RwLock::new(vec![])),
             };
         }
-        if self.topology == crate::recipe::Topology::Sibling {
-            // Host Podman owns ct-runsc and cgroup delegation; container-local HostView does not reflect host cgroups/runsc.
+        #[cfg(not(feature = "runtime-podman"))]
+        {
+            // no probe: the create gate of `guards` stays closed
+            GvState {
+                gv: Arc::new(RwLock::new(vec![])),
+            }
+        }
+        #[cfg(feature = "runtime-podman")]
+        {
+            if self.topology == crate::recipe::Topology::Sibling {
+                // Host Podman owns ct-runsc and cgroup delegation; container-local HostView does not reflect host cgroups/runsc.
+                let mut recipe = self.recipe.clone();
+                recipe.gvisor_ready = true;
+                self.lp.set_gvisor(&recipe);
+                return GvState {
+                    gv: Arc::new(RwLock::new(vec!["gvisor".to_string()])),
+                };
+            }
+            crate::gvisor::ensure_installed(&self.state_dir, &self.recipe.gvisor);
             let mut recipe = self.recipe.clone();
-            recipe.gvisor_ready = true;
-            self.lp.set_gvisor(&recipe);
-            return GvState {
-                gv: Arc::new(RwLock::new(vec!["gvisor".to_string()])),
-            };
+            let gv = crate::gvisor::probe_node(&self.cfg_sock, &self.state_dir, &mut recipe).await;
+            self.lp.set_gvisor(&recipe); // opens (or keeps closed) the create gate for every clone of lp
+            let gv = Arc::new(RwLock::new(gv));
+            if !recipe.gvisor_ready {
+                // A failure may be transient (podman not up yet, canary clash): retry with backoff until PASS (fail closed meanwhile),
+                // then open the create gate and force a reconnect so the next Hello advertises `gvisor`.
+                let (gvs, lp, sock, state, changed) = (
+                    gv.clone(),
+                    self.lp.clone(),
+                    self.cfg_sock.clone(),
+                    self.state_dir.clone(),
+                    self.gv_changed.clone(),
+                );
+                let base = self.recipe.clone();
+                tokio::spawn(async move {
+                    let n = crate::gvisor::retry_until(
+                        || {
+                            let (gvs, lp, sock, state) =
+                                (gvs.clone(), lp.clone(), sock.clone(), state.clone());
+                            let mut r = base.clone();
+                            async move {
+                                let f = crate::gvisor::probe_node(&sock, &state, &mut r).await;
+                                lp.set_gvisor(&r); // gate first: never advertise before creates are accepted
+                                *gvs.write().unwrap() = f;
+                                r.gvisor_ready
+                            }
+                        },
+                        crate::gvisor::retry_delay,
+                    )
+                    .await;
+                    tracing::info!("gvisor ready after {n} retries; re-advertising");
+                    changed.notify_one();
+                });
+            }
+            GvState { gv }
         }
-        crate::gvisor::ensure_installed(&self.state_dir, &self.recipe.gvisor);
-        let mut recipe = self.recipe.clone();
-        let gv = crate::gvisor::probe_node(&self.cfg_sock, &self.state_dir, &mut recipe).await;
-        self.lp.set_gvisor(&recipe); // opens (or keeps closed) the create gate for every clone of lp
-        let gv = Arc::new(RwLock::new(gv));
-        if !recipe.gvisor_ready {
-            // A failure may be transient (podman not up yet, canary clash): retry with backoff until PASS (fail closed meanwhile),
-            // then open the create gate and force a reconnect so the next Hello advertises `gvisor`.
-            let (gvs, lp, sock, state, changed) = (
-                gv.clone(),
-                self.lp.clone(),
-                self.cfg_sock.clone(),
-                self.state_dir.clone(),
-                self.gv_changed.clone(),
-            );
-            let base = self.recipe.clone();
-            tokio::spawn(async move {
-                let n = crate::gvisor::retry_until(
-                    || {
-                        let (gvs, lp, sock, state) =
-                            (gvs.clone(), lp.clone(), sock.clone(), state.clone());
-                        let mut r = base.clone();
-                        async move {
-                            let f = crate::gvisor::probe_node(&sock, &state, &mut r).await;
-                            lp.set_gvisor(&r); // gate first: never advertise before creates are accepted
-                            *gvs.write().unwrap() = f;
-                            r.gvisor_ready
-                        }
-                    },
-                    crate::gvisor::retry_delay,
-                )
-                .await;
-                tracing::info!("gvisor ready after {n} retries; re-advertising");
-                changed.notify_one();
-            });
-        }
-        GvState { gv }
     }
 
     fn monitor(&self) {
@@ -964,53 +1056,57 @@ impl Boot for RealBoot {
             // crun-direct does not use Podman or Podman disk quota helpers.
             return;
         }
-        // hard disk cap bring-up lives here so every path that starts sandboxes (create, start, link) gets it
-        start_disk_quota(self.lp.clone(), self.gv_changed.clone());
-        let (lp, outbox, mcfg, limits, work) = (
-            self.lp_mon.clone(),
-            self.outbox.clone(),
-            self.mcfg.clone(),
-            self.limits.clone(),
-            self.work.clone(),
-        );
-        let skip_work_du =
-            self.topology == crate::recipe::Topology::Sibling && !self.recipe.volumes_dir.is_dir();
-        let events = self.events.clone();
-        // disk task: du of /work (<= 3 at a time) then the limit check; never blocks the egress loop
-        tokio::spawn(async move {
-            let mut fails = Default::default();
-            loop {
-                tokio::time::sleep(mcfg.interval).await;
-                // keys whose hard cap (prjquota) the helper confirmed: measured for reporting only, no soft stops.
-                // Every other key (feature off, set failed, not applied yet) stays under the soft monitor.
-                let all = limits.snapshot();
-                let capped = lp.quota_state().capped(all.keys());
-                let soft: std::collections::HashMap<_, _> = all
-                    .iter()
-                    .filter(|(k, _)| !capped.contains(*k))
-                    .map(|(k, v)| (k.clone(), *v))
-                    .collect();
-                if !skip_work_du {
-                    for ev in monitor::refresh_except(
-                        &*lp,
-                        &work,
-                        &all,
-                        3,
-                        mcfg.measure_fails_stop,
-                        &capped,
-                    )
-                    .await
-                    {
+        // shortcut: the disk monitor and quota bring-up only cover podman containers.
+        #[cfg(feature = "runtime-podman")]
+        {
+            // hard disk cap bring-up lives here so every path that starts sandboxes (create, start, link) gets it
+            start_disk_quota(self.lp.clone(), self.gv_changed.clone());
+            let (lp, outbox, mcfg, limits, work) = (
+                self.lp_mon.clone(),
+                self.outbox.clone(),
+                self.mcfg.clone(),
+                self.limits.clone(),
+                self.work.clone(),
+            );
+            let skip_work_du =
+                self.topology == crate::recipe::Topology::Sibling && !self.recipe.volumes_dir.is_dir();
+            let events = self.events.clone();
+            // disk task: du of /work (<= 3 at a time) then the limit check; never blocks the egress loop
+            tokio::spawn(async move {
+                let mut fails = Default::default();
+                loop {
+                    tokio::time::sleep(mcfg.interval).await;
+                    // keys whose hard cap (prjquota) the helper confirmed: measured for reporting only, no soft stops.
+                    // Every other key (feature off, set failed, not applied yet) stays under the soft monitor.
+                    let all = limits.snapshot();
+                    let capped = lp.quota_state().capped(all.keys());
+                    let soft: std::collections::HashMap<_, _> = all
+                        .iter()
+                        .filter(|(k, _)| !capped.contains(*k))
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect();
+                    if !skip_work_du {
+                        for ev in monitor::refresh_except(
+                            &*lp,
+                            &work,
+                            &all,
+                            3,
+                            mcfg.measure_fails_stop,
+                            &capped,
+                        )
+                        .await
+                        {
+                            sink_of(&events).emit(from_node_event(&ev));
+                            outbox.push(ev);
+                        }
+                    }
+                    for ev in monitor::tick(&*lp, &soft, &mut fails, &mcfg).await {
                         sink_of(&events).emit(from_node_event(&ev));
                         outbox.push(ev);
                     }
                 }
-                for ev in monitor::tick(&*lp, &soft, &mut fails, &mcfg).await {
-                    sink_of(&events).emit(from_node_event(&ev));
-                    outbox.push(ev);
-                }
-            }
-        });
+            });
+        }
     }
 
     fn xfer(&self) {
@@ -1042,16 +1138,23 @@ impl Boot for RealBoot {
                 return Ok(l.iter().any(|s| s.state == "running"));
             }
         }
-        // gVisor drop-in before podman is touched (nested only; host Podman owns ct-runsc in sibling)
-        if self.topology == crate::recipe::Topology::Nested {
-            crate::gvisor::ensure_installed(&self.state_dir, &self.recipe.gvisor);
+        #[cfg(not(feature = "runtime-podman"))]
+        {
+            Err(anyhow::anyhow!("startup list: driver {} has no runtime", self.driver))
         }
-        let l = self
-            .lp
-            .list()
-            .await
-            .map_err(|e| anyhow::anyhow!("startup list: {e}"))?;
-        Ok(l.iter().any(|s| s.state == "running"))
+        #[cfg(feature = "runtime-podman")]
+        {
+            // gVisor drop-in before podman is touched (nested only; host Podman owns ct-runsc in sibling)
+            if self.topology == crate::recipe::Topology::Nested {
+                crate::gvisor::ensure_installed(&self.state_dir, &self.recipe.gvisor);
+            }
+            let l = self
+                .lp
+                .list()
+                .await
+                .map_err(|e| anyhow::anyhow!("startup list: {e}"))?;
+            Ok(l.iter().any(|s| s.state == "running"))
+        }
     }
 }
 
@@ -1131,12 +1234,99 @@ mod tests {
             ext_dir: None,
             ext_trusted_keys: vec![],
         };
+        #[cfg(feature = "runtime-podman")]
         let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
         let limits = Arc::new(LimitStore::open(d.path().join("l.json")));
         (
             d,
-            NodeCore::assemble(cfg, lp, limits, Default::default(), Default::default(), b),
+            NodeCore::assemble(cfg, #[cfg(feature = "runtime-podman")] lp, limits, Default::default(), Default::default(), b),
         )
+    }
+
+    fn joint_cfg(d: &std::path::Path, driver: crate::driver::DriverKind) -> AgentCfg {
+        AgentCfg {
+            creds: crate::join::NodeCreds {
+                server: "https://s.example/node".parse().unwrap(),
+                node_id: "n".into(),
+                node_token: "t".into(),
+                server_secret: "s".into(),
+            },
+            recipe: Default::default(),
+            sock: d.join("no.sock"),
+            monitor: monitor::MonitorCfg {
+                interval: Duration::from_secs(3600),
+                disk_fails_stop: 3,
+                measure_fails_stop: 6,
+                cpu_hot_secs: 0,
+            },
+            state_dir: d.to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            driver,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: None,
+            ext_trusted_keys: vec![],
+        }
+    }
+
+    #[cfg(not(feature = "runtime-podman"))]
+    #[test]
+    fn podman_driver_is_rejected_when_not_built() {
+        use crate::driver::DriverKind;
+        assert_eq!("podman".parse::<DriverKind>(), Ok(DriverKind::Podman));
+        let d = tempfile::tempdir().unwrap();
+        let err = NodeCore::build_driver_registry(
+            &joint_cfg(d.path(), DriverKind::Podman),
+            &Default::default(),
+            Arc::new(crate::wire::SandboxTable::default()),
+            Arc::new(AtomicBool::new(false)),
+            crate::front::Owner::Server,
+            || None,
+        )
+        .err()
+        .expect("podman driver must be refused");
+        assert!(
+            matches!(&err, ctcommon::RtError::Rejected(m)
+                if m == "driver podman not built (enable feature runtime-podman)"),
+            "{err:?}"
+        );
+    }
+
+    /// The node's guards are one source: gates opened through any clone are seen by every driver handle.
+    #[test]
+    fn real_boot_handles_share_one_guard_source() {
+        let d = tempfile::tempdir().unwrap();
+        let boot = RealBoot::new(&joint_cfg(d.path(), crate::driver::DriverKind::CrunDirect));
+        assert!(boot.guards.staging().is_some(), "xfer staging without podman");
+        let base = crate::recipe::NodeRecipe::default();
+        let ready = crate::recipe::NodeRecipe {
+            gvisor_ready: true,
+            ..Default::default()
+        };
+        boot.guards.clone().set_gvisor(&ready);
+        assert!(boot.guards.effective_recipe(&base).gvisor_ready);
+        #[cfg(feature = "runtime-podman")]
+        {
+            let scoped = boot.lp.scoped(crate::front::Owner::Local);
+            assert!(scoped.effective_recipe().gvisor_ready);
+            assert!(Arc::ptr_eq(
+                scoped.guards().staging().unwrap(),
+                boot.guards.staging().unwrap()
+            ));
+        }
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    #[test]
+    fn standalone_limits_reach_scoped_runtime_handles() {
+        let (_d, c) = core(Default::default());
+        let server = c.runtime(crate::front::Owner::Server);
+        assert!(server.guards().local_use().is_none());
+        let sa = c.standalone().unwrap();
+        assert!(Arc::ptr_eq(server.guards().local_use().unwrap(), &sa));
+        assert!(Arc::ptr_eq(c.guards.local_use().unwrap(), &sa));
     }
 
     fn counts(b: &Count) -> [usize; 4] {
@@ -1302,6 +1492,7 @@ mod tests {
         Arc::get_mut(&mut c).unwrap().cfg.driver = DriverKind::CrunDirect;
         let reg = NodeCore::build_driver_registry(
             &c.cfg,
+            #[cfg(feature = "runtime-podman")]
             &c.lp,
             &c.runtimes,
             Default::default(),
@@ -1323,7 +1514,7 @@ mod tests {
         for kind in [DriverKind::RunscDirect, DriverKind::External] {
             let (_d, mut c) = core(Arc::new(Count::default()));
             Arc::get_mut(&mut c).unwrap().cfg.driver = kind;
-            let pty = NodeCore::make_pty_backend(&c.cfg, &c.lp);
+            let pty = NodeCore::make_pty_backend(&c.cfg, #[cfg(feature = "runtime-podman")] &c.lp);
             let e = pty.open("sb", 80, 24).await.err().expect("must refuse");
             assert_eq!(
                 e,
@@ -1332,6 +1523,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[test]
     fn node_core_driver_podman_default() {
         let (_d, c) = core(Arc::new(Count::default()));
@@ -1406,10 +1598,12 @@ mod tests {
             ext_dir: None,
             ext_trusted_keys: vec![],
         };
+        #[cfg(feature = "runtime-podman")]
         let lp = Arc::new(LocalPodman::new(cfg().sock, cfg().recipe));
         let limits = Arc::new(LimitStore::open(d.join("l.json")));
         let core = NodeCore::assemble_with_driver(
             cfg(),
+            #[cfg(feature = "runtime-podman")]
             lp,
             limits,
             Default::default(),
@@ -1505,10 +1699,12 @@ mod tests {
             ext_dir: None,
             ext_trusted_keys: vec![],
         };
+        #[cfg(feature = "runtime-podman")]
         let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
         let limits = Arc::new(LimitStore::open(d.path().join("l.json")));
         let c = NodeCore::assemble_with_driver(
             cfg,
+            #[cfg(feature = "runtime-podman")]
             lp,
             limits,
             Default::default(),
@@ -1571,6 +1767,7 @@ mod tests {
         assert!(boot_podman.net().await.is_err());
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn node_core_start_wires_ext_dir_and_sibling_topology() {
         let d = tempfile::tempdir().unwrap();
@@ -1708,6 +1905,7 @@ HELPER_ON = "1"
         );
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn start_registers_good_runtime_and_survives_bad_ones() {
         let d = tempfile::tempdir().unwrap();
@@ -1752,6 +1950,7 @@ HELPER_ON = "1"
         );
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn ext_runtime_not_in_prefs_does_not_open_create_gate() {
         let d = tempfile::tempdir().unwrap();
@@ -1826,6 +2025,7 @@ HELPER_ON = "1"
         assert!(err.to_string().contains("host-state-dir"), "{err}");
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn lazy_applier_enables_direct_egress_ready() {
         let d = tempfile::tempdir().unwrap();
@@ -1875,6 +2075,7 @@ HELPER_ON = "1"
         assert!(scoped.effective_recipe().direct_egress_ready);
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn runtime_registry_defaults_to_gvisor_and_fails_closed_for_unknown() {
         let d = tempfile::tempdir().unwrap();

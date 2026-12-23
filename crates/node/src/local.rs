@@ -107,34 +107,14 @@ fn gate_err(key: &str, e: String) -> RtError {
     }
 }
 
-/// A managed sandbox network as the gate needs it: subnet, bridge interface (for the `iifname` INPUT drop) and gateway IP.
-#[derive(Debug, Clone)]
-pub struct NetRef {
-    pub subnet: (IpAddr, u8),
-    pub bridge: Option<String>,
-    pub gateway: Option<IpAddr>,
-}
+pub use crate::wire::{Gate, NetRef};
 
-/// Node-side egress filter hook. The sandbox network's subnet is registered (and the host rules applied)
-/// BEFORE the container is started; any error means: do not start.
-#[async_trait::async_trait]
-pub trait Gate: Send + Sync {
-    async fn add(
-        &self,
-        key: &str,
-        net: NetRef,
-        egress: EgressPolicy,
-        allow: &[String],
-    ) -> Result<(), String>;
-    /// After the container started (the bridge exists only now): the rules must act on the netns holding the gateway.
-    async fn verify(&self, _key: &str) -> Result<(), String> {
-        Ok(())
+impl LocalPodman {
+    /// Share the node's guards (built once by the caller) instead of private ones.
+    pub(crate) fn with_guards(mut self, g: NodeGuards) -> Self {
+        self.guards = g;
+        self
     }
-    /// Re-applies the rules; must succeed before a (re)start.
-    async fn ready(&self, key: &str) -> Result<(), String>;
-    /// Container address after start (proxy source lookup).
-    async fn bind(&self, key: &str, ip: IpAddr);
-    async fn remove(&self, key: &str) -> Result<(), String>;
 }
 
 impl LocalPodman {

@@ -18,6 +18,7 @@ pub mod install;
 pub mod join;
 pub mod kvm;
 pub mod layout;
+#[cfg(feature = "runtime-podman")]
 pub mod local;
 pub mod lock;
 pub mod mcp_token;
@@ -26,6 +27,7 @@ pub mod net;
 pub mod oneshot;
 pub mod paths;
 pub mod pkgcache;
+#[cfg(feature = "runtime-podman")]
 pub mod podman;
 pub mod policy_file;
 pub mod pty_table;

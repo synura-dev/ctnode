@@ -1,4 +1,5 @@
 //! Egress gate ordering against real podman (CTNODE_IT_SOCKET / CTNODE_IT_NODE=1): rules BEFORE start.
+#![cfg(feature = "runtime-podman")]
 mod common;
 use ctcommon::*;
 use ctnode::local::{Gate, LocalPodman};

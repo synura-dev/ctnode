@@ -543,14 +543,22 @@ async fn amain() -> Result<()> {
                     overlay2,
                 },
         } => {
-            if unsafe { libc::geteuid() } != 0
-                && dropin == std::path::Path::new(ctnode::gvisor::DEFAULT_DROPIN)
+            #[cfg(not(feature = "runtime-podman"))]
             {
-                anyhow::bail!("the default drop-in {} is system-wide and needs root; as a normal user pass --dropin ~/.config/containers/containers.conf.d/60-ctnode-ct-runsc.conf", dropin.display());
+                let _ = (state, dropin, platform, overlay2);
+                anyhow::bail!("gvisor install registers a podman runtime; driver podman not built (enable feature runtime-podman)")
             }
-            let d = ctnode::gvisor::install(&state, &dropin, &platform, &overlay2)?;
-            eprintln!("gvisor installed at {}", d.display());
-            Ok(())
+            #[cfg(feature = "runtime-podman")]
+            {
+                if unsafe { libc::geteuid() } != 0
+                    && dropin == std::path::Path::new(ctnode::gvisor::DEFAULT_DROPIN)
+                {
+                    anyhow::bail!("the default drop-in {} is system-wide and needs root; as a normal user pass --dropin ~/.config/containers/containers.conf.d/60-ctnode-ct-runsc.conf", dropin.display());
+                }
+                let d = ctnode::gvisor::install(&state, &dropin, &platform, &overlay2)?;
+                eprintln!("gvisor installed at {}", d.display());
+                Ok(())
+            }
         }
         Cmd::QuotaHelper {
             root,
@@ -786,6 +794,7 @@ async fn amain() -> Result<()> {
                     std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
                 }
             }
+            #[cfg(feature = "runtime-podman")]
             let view = std::sync::Arc::new(ctnode::gvisor::probe::HostView::new(
                 run.state.clone(),
                 recipe.gvisor.clone(),
@@ -799,14 +808,23 @@ async fn amain() -> Result<()> {
                 print!("{txt}");
                 std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
             }
-            let canary = ctnode::local::PodmanCanary::new(run.sock.clone(), &recipe);
-            canary.cleanup_stale().await;
-            let res = ctnode::gvisor::probe::probe(view, &canary, &recipe.gvisor).await;
-            let (text, code) = ctnode::gvisor::probe::doctor_report(&res);
-            print!("{text}");
-            println!("{}", ctnode::gvisor::probe::verdict(&res));
-            let hard = doctor_hard_cap(&recipe.disk_quota).await;
-            print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
+            #[cfg(feature = "runtime-podman")]
+            let (code, hard) = {
+                let canary = ctnode::local::PodmanCanary::new(run.sock.clone(), &recipe);
+                canary.cleanup_stale().await;
+                let res = ctnode::gvisor::probe::probe(view, &canary, &recipe.gvisor).await;
+                let (text, code) = ctnode::gvisor::probe::doctor_report(&res);
+                print!("{text}");
+                println!("{}", ctnode::gvisor::probe::verdict(&res));
+                let hard = doctor_hard_cap(&recipe.disk_quota).await;
+                print!("{}", ctnode::gvisor::probe::enforcement_lines(&res, hard));
+                (code, hard)
+            };
+            #[cfg(not(feature = "runtime-podman"))]
+            let (code, hard) = {
+                println!("gvisor: not probed (driver podman not built)");
+                (0, doctor_hard_cap(&recipe.disk_quota).await)
+            };
             let kvm = ctnode::kvm::probe_system();
             println!("{}", kvm.doctor_line());
             for l in ctnode::kvm::probe_vm_deps_system().doctor_lines() {

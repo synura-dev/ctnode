@@ -892,6 +892,7 @@ mod tests {
     use super::*;
     use crate::agent::AgentCfg;
     use crate::core::{Boot, GvState, NetState};
+    #[cfg(feature = "runtime-podman")]
     use crate::local::LocalPodman;
     use crate::monitor::LimitStore;
     use ctcommon::app_runner::AppLimits;
@@ -925,6 +926,7 @@ mod tests {
         serde_json::from_str(resp.trim()).unwrap()
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn admin_uds_ndjson_roundtrip() {
         let td = tempfile::tempdir().unwrap();
@@ -1134,6 +1136,7 @@ mod tests {
         srv.await.unwrap().unwrap();
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn ext_channel_binds_ext_id_and_enforces_permissions() {
         let td = tempfile::tempdir().unwrap();
@@ -1302,6 +1305,7 @@ mod tests {
         assert!(parse_ctnode_app_scope_line("").is_none());
     }
 
+    #[cfg(feature = "runtime-podman")]
     fn events_core(td: &Path) -> NodeCore {
         let cfg = AgentCfg {
             creds: crate::join::NodeCreds {
@@ -1367,6 +1371,7 @@ mod tests {
         handle(core, req, Some(ext)).await
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn events_tail_needs_admin_and_reads_after_cursor() {
         use crate::events::{EventKind, UsageEvent};

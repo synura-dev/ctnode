@@ -416,6 +416,7 @@ pub async fn ensure_canary_image(
 
 /// Real probe dispatching `RuntimeKind::Oci` to `PodmanCanary` and `RuntimeKind::Driver` to `DriverCanary`.
 pub struct RealProbe {
+    #[cfg(feature = "runtime-podman")]
     oci: crate::gvisor::level_probe::LevelProbe<crate::gvisor::level_probe::PodmanCanary>,
     driver: crate::gvisor::level_probe::LevelProbe<crate::gvisor::level_probe::DriverCanary>,
 }
@@ -429,7 +430,16 @@ impl IsolationProbe for RealProbe {
         args: &[String],
     ) -> ctcommon::isolation::ProbeVerdict {
         match decl.kind {
+            #[cfg(feature = "runtime-podman")]
             RuntimeKind::Oci => self.oci.probe(decl, bin, args).await,
+            // fail closed: the OCI canary is podman, never another driver
+            #[cfg(not(feature = "runtime-podman"))]
+            RuntimeKind::Oci => ctcommon::isolation::ProbeVerdict {
+                runtime: decl.name.clone(),
+                declared: decl.isolation,
+                verified: None,
+                codes: vec!["needs_podman".into()],
+            },
             RuntimeKind::Driver => self.driver.probe(decl, bin, args).await,
         }
     }
@@ -439,6 +449,7 @@ impl IsolationProbe for RealProbe {
 pub fn real_probe() -> RealProbe {
     let host = crate::gvisor::level_probe::HostFacts::read();
     RealProbe {
+        #[cfg(feature = "runtime-podman")]
         oci: crate::gvisor::level_probe::LevelProbe {
             canary: crate::gvisor::level_probe::PodmanCanary::new(
                 vec!["podman".into()],

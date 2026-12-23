@@ -1,10 +1,12 @@
 //! SandboxDriver abstraction: decouples node lifecycle from Podman so a fast-lane driver
 //! (e.g. `runsc-direct`) can be plugged in alongside `PodmanDriver` without changing callers.
+#[cfg(feature = "runtime-podman")]
 use crate::local::LocalPodman;
+#[cfg(any(test, feature = "runtime-podman"))]
 use ctcommon::limits::SandboxSpec;
-use ctcommon::runtime::{
-    ExecOut, ExecReq, NodeCapacity, RtError, RtResult, Runtime, SandboxInfo, SandboxState,
-};
+#[cfg(any(test, feature = "runtime-podman"))]
+use ctcommon::runtime::{ExecOut, ExecReq, NodeCapacity, SandboxInfo, SandboxState};
+use ctcommon::runtime::{RtError, RtResult, Runtime};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -99,10 +101,12 @@ pub trait SandboxDriver: Runtime + Send + Sync {
     }
 }
 
+#[cfg(feature = "runtime-podman")]
 pub struct PodmanDriver {
     inner: Arc<LocalPodman>,
 }
 
+#[cfg(feature = "runtime-podman")]
 impl PodmanDriver {
     pub fn new(inner: Arc<LocalPodman>) -> Self {
         Self { inner }
@@ -113,6 +117,7 @@ impl PodmanDriver {
     }
 }
 
+#[cfg(feature = "runtime-podman")]
 #[async_trait::async_trait]
 impl Runtime for PodmanDriver {
     fn isolated_ready(&self) -> bool {
@@ -232,6 +237,7 @@ impl Runtime for PodmanDriver {
     }
 }
 
+#[cfg(feature = "runtime-podman")]
 impl SandboxDriver for PodmanDriver {
     fn kind(&self) -> DriverKind {
         DriverKind::Podman
