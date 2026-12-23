@@ -139,6 +139,8 @@ struct Watch {
     runtime_down: bool,
     disk_low: bool,
     counters: HashMap<String, (u64, u64)>,
+    /// a full counter reading has been taken
+    primed: bool,
     since: Instant,
     ticks: u64,
     events: u64,
@@ -151,6 +153,7 @@ impl Watch {
             runtime_down: false,
             disk_low: false,
             counters: HashMap::new(),
+            primed: false,
             since: now,
             ticks: 0,
             events: 0,
@@ -225,18 +228,22 @@ impl Watch {
         let read = tokio::time::timeout(cfg.runtime_timeout, probe.cgroup_counters()).await;
         let timed_out = read.is_err();
         for (sb, oom, pids) in read.unwrap_or_default() {
-            // the first reading is the baseline; a lower value means a new cgroup
-            if let Some(&(old_oom, old_pids)) = self.counters.get(&sb) {
+            // cgroup counters start at 0: a sandbox first seen after this process's first reading is
+            // compared with 0; those already there then are only a baseline (old incidents stay old)
+            let old = self.counters.get(&sb).copied().or(self.primed.then_some((0, 0)));
+            if let Some((old_oom, old_pids)) = old {
                 for (kind, old, new) in [
                     (EventKind::OomKill, old_oom, oom),
                     (EventKind::PidsMax, old_pids, pids),
                 ] {
-                    if new > old {
+                    // a lower value means a new cgroup, which again started at 0
+                    let count = new.checked_sub(old).unwrap_or(new);
+                    if count > 0 {
                         out.push(
                             UsageEvent::new(kind)
                                 .sb(sb.as_str())
                                 .ok(false)
-                                .data(json!({"count": new - old})),
+                                .data(json!({"count": count})),
                         );
                     }
                 }
@@ -244,7 +251,13 @@ impl Watch {
             counters.insert(sb, (oom, pids));
         }
         if !timed_out {
-            self.counters = counters;
+            if self.runtime_down {
+                // the listing is empty or partial: forget nothing
+                self.counters.extend(counters);
+            } else {
+                self.counters = counters;
+                self.primed = true;
+            }
         }
 
         self.ticks += 1;
@@ -447,6 +460,53 @@ mod tests {
         *p.cg.lock().unwrap() = vec![("l-a".into(), 1, 0)];
         run(&mut w, &p, &s, 1).await;
         assert_eq!(kinds(&s), [EventKind::OomKill]);
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_appearing_after_the_first_tick_counts_from_zero() {
+        let (p, s) = (FakeProbe::default(), VecSink::default());
+        let mut w = Watch::new(Instant::now());
+        *p.cg.lock().unwrap() = vec![("l-old".into(), 2, 1)];
+        run(&mut w, &p, &s, 1).await;
+        p.cg.lock().unwrap().push(("l-new".into(), 3, 0));
+        run(&mut w, &p, &s, 2).await;
+        let got = drain(&s);
+        assert_eq!(
+            got.iter().map(|e| (e.kind, e.sb.as_deref(), e.data["count"].clone())).collect::<Vec<_>>(),
+            [(EventKind::OomKill, Some("l-new"), json!(3))]
+        );
+        // a new cgroup under the same key (restart between two ticks) also starts from zero
+        *p.cg.lock().unwrap() = vec![("l-old".into(), 1, 0), ("l-new".into(), 3, 0)];
+        run(&mut w, &p, &s, 1).await;
+        assert_eq!(kinds(&s), [EventKind::OomKill]);
+    }
+
+    #[tokio::test]
+    async fn a_runtime_outage_neither_primes_nor_forgets_baselines() {
+        let (p, s) = (FakeProbe::default(), VecSink::default());
+        let mut w = Watch::new(Instant::now());
+        // runtime down at daemon start: the first good reading is still the baseline
+        *p.rt_err.lock().unwrap() = Some("boom".into());
+        run(&mut w, &p, &s, 1).await;
+        *p.rt_err.lock().unwrap() = None;
+        *p.cg.lock().unwrap() = vec![("l-a".into(), 2, 0)];
+        run(&mut w, &p, &s, 1).await;
+        // an outage empties the listing; old incidents are not reported again afterwards
+        *p.rt_err.lock().unwrap() = Some("boom".into());
+        p.cg.lock().unwrap().clear();
+        run(&mut w, &p, &s, 1).await;
+        *p.rt_err.lock().unwrap() = None;
+        *p.cg.lock().unwrap() = vec![("l-a".into(), 2, 0)];
+        run(&mut w, &p, &s, 1).await;
+        assert_eq!(
+            kinds(&s),
+            [
+                EventKind::RuntimeUnresponsive,
+                EventKind::RuntimeRecovered,
+                EventKind::RuntimeUnresponsive,
+                EventKind::RuntimeRecovered
+            ]
+        );
     }
 
     #[test]

@@ -73,8 +73,7 @@ pub(crate) async fn close_log(handle: log::LogHandle) {
 
 /// Daemon sink: installed in the core (and process-wide); the handle flushes it at shutdown.
 fn open_events(core: &NodeCore) -> Option<log::LogHandle> {
-    // shortcut: replaces NodeCore::open_events (core.rs was owned by another change); delete it there with this line
-    let _ = NodeCore::open_events;
+    // shortcut: ops of a one-shot `ctnode sb` (no daemon) are not recorded; needs a flush/close on the sink
     let (sink, handle) = open_log(&core.cfg.state_dir)?;
     if core.events.set(sink.clone()).is_err() {
         return None;
@@ -82,12 +81,7 @@ fn open_events(core: &NodeCore) -> Option<log::LogHandle> {
     // unit tests share the process-global sink: only the real binary installs it
     #[cfg(not(test))]
     crate::events::set_global(sink.clone());
-    for (ext, code) in core.ext_mgr.registry().rejected() {
-        sink.emit(
-            crate::events::UsageEvent::new(crate::events::EventKind::ExtRejected)
-                .data(serde_json::json!({"ext": crate::events::clean_text(ext, 64), "code": code})),
-        );
-    }
+    crate::core::report_rejected(&*sink, core.ext_mgr.registry().rejected());
     Some(handle)
 }
 
@@ -224,6 +218,7 @@ mod tests {
             ext_trusted_keys: vec![],
         };
         let core = NodeCore::start(cfg).await.unwrap();
+        assert!(core.events.get().is_none(), "discarded until the daemon opens the log");
         supervise(core, vec![Box::new(LastWords)], CancellationToken::new())
             .await
             .unwrap();
