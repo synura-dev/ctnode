@@ -417,13 +417,21 @@ impl PtyBackend for PodmanBackend {
 pub struct CrunPtyBackend {
     crun_bin: std::path::PathBuf,
     crun_root: std::path::PathBuf,
+    /// As `CrunDirectCfg::refuse_server`: PTYs are server-only, so none opens.
+    refuse_server: bool,
 }
 
 impl CrunPtyBackend {
+    pub(crate) fn refusing_server(mut self, yes: bool) -> Self {
+        self.refuse_server = yes;
+        self
+    }
+
     pub fn new(crun_bin: std::path::PathBuf, crun_root: std::path::PathBuf) -> Self {
         Self {
             crun_bin,
             crun_root,
+            refuse_server: false,
         }
     }
 }
@@ -580,6 +588,9 @@ impl PtyBackend for CrunPtyBackend {
         let state_root = self.crun_root.parent().unwrap_or(&self.crun_root);
         if crate::crun_direct::sandbox_owner(state_root, id) != Some(crate::front::Owner::Server) {
             return Err(RtError::NotFound);
+        }
+        if self.refuse_server {
+            return Err(RtError::Rejected(crate::crun_direct::BELOW_FLOOR.into()));
         }
 
         let mut master_fd: libc::c_int = -1;

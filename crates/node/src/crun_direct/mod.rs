@@ -58,6 +58,8 @@ pub struct CrunDirectCfg {
     pub pkgcache_ready: Arc<AtomicBool>,
     pub egress_override: Option<net::CrunEgressMode>,
     pub secrets_dir: Option<PathBuf>,
+    /// Owner policy does not allow crun (no `allow_unsafe = ["crun"]`): server sandboxes are refused (local ones run).
+    pub refuse_server: bool,
 }
 
 impl std::fmt::Debug for CrunDirectCfg {
@@ -141,6 +143,7 @@ impl CrunDirectCfg {
             pkgcache_ready: Arc::new(AtomicBool::new(false)),
             egress_override: None,
             secrets_dir: None,
+            refuse_server: false,
         }
     }
 }
@@ -1010,6 +1013,9 @@ fn legacy_local_without_owner(state_root: &Path) -> Vec<String> {
     ids
 }
 
+pub(crate) const BELOW_FLOOR: &str =
+    "isolation_below_floor: crun runs below gVisor; set allow_unsafe = [\"crun\"] in policy.toml";
+
 fn key_owner(key: &str) -> Owner {
     if key.starts_with("l-") {
         Owner::Local
@@ -1026,6 +1032,8 @@ pub struct CrunDirectDriver {
     xfers: [Arc<ops::XferStore>; 2],
     /// None = sees every sandbox (node internals); Some = only that owner's, anything else is NotFound.
     owner: Option<Owner>,
+    /// Node safety state (local-sandbox accounting); None = nothing local is accounted.
+    guards: Option<crate::guards::NodeGuards>,
 }
 
 impl CrunDirectDriver {
@@ -1044,7 +1052,13 @@ impl CrunDirectDriver {
             active_guards: Default::default(),
             xfers,
             owner: None,
+            guards: None,
         }
+    }
+
+    pub(crate) fn with_guards(mut self, g: crate::guards::NodeGuards) -> Self {
+        self.guards = Some(g);
+        self
     }
 
     /// Handle over the same sandboxes, guards and IP pool that only sees `owner` (None = all).
@@ -1055,7 +1069,22 @@ impl CrunDirectDriver {
             active_guards: self.active_guards.clone(),
             xfers: self.xfers.clone(),
             owner,
+            guards: self.guards.clone(),
         }
+    }
+
+    /// crun is below every isolation floor (`spec::select_runtime`): tenant (server) code never runs on it unasked.
+    fn floor(&self, owner: Owner) -> RtResult<()> {
+        if self.cfg.refuse_server && owner == Owner::Server {
+            return Err(RtError::Rejected(BELOW_FLOOR.into()));
+        }
+        Ok(())
+    }
+
+    /// `check` plus the floor: for ops that run code in, or feed data to, an existing sandbox.
+    fn check_floor(&self, id: &str) -> RtResult<()> {
+        self.check(id)?;
+        self.floor(key_owner(id))
     }
 
     fn owns(&self, id: &str) -> bool {
@@ -1383,6 +1412,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn unpause(&self, id: &str) -> RtResult<()> {
+        self.check_floor(id)?;
         self.thaw_sandbox(id).await
     }
 
@@ -1525,6 +1555,7 @@ impl Runtime for CrunDirectDriver {
         if self.owner == Some(Owner::Local) && spec.data.is_some() {
             return Err(RtError::Rejected("data_unsupported".into()));
         }
+        self.floor(key_owner(&spec.key))?;
         let lowerdirs = match resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image) {
             Ok(dir) => vec![dir],
             Err(local_err) => {
@@ -1860,6 +1891,7 @@ impl Runtime for CrunDirectDriver {
 
     async fn start(&self, id: &str) -> RtResult<()> {
         self.check(id)?;
+        self.floor(key_owner(id))?;
         let out = self.run_crun(&["start", id], self.cfg.cmd_timeout).await?;
         if !out.status.success() {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1941,6 +1973,8 @@ impl Runtime for CrunDirectDriver {
 
     async fn restart(&self, id: &str) -> RtResult<()> {
         self.check(id)?;
+        // before `stop`: a refused restart leaves the sandbox as it is
+        self.floor(key_owner(id))?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2366,7 +2400,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut> {
-        self.check(id)?;
+        self.check_floor(id)?;
         if req.argv.is_empty() {
             return Err(RtError::Rejected("crun-direct: empty argv".into()));
         }
@@ -2431,7 +2465,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn archive_put(&self, id: &str, dir: &str, tar: Vec<u8>) -> RtResult<()> {
-        self.check(id)?;
+        self.check_floor(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2459,7 +2493,7 @@ impl Runtime for CrunDirectDriver {
         archive: bool,
         unpacked_max: u64,
     ) -> RtResult<(u64, u64)> {
-        self.check(id)?;
+        self.check_floor(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2483,7 +2517,7 @@ impl Runtime for CrunDirectDriver {
         archive: bool,
         max: u64,
     ) -> RtResult<u64> {
-        self.check(id)?;
+        self.check_floor(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2515,12 +2549,22 @@ impl Runtime for CrunDirectDriver {
             .unwrap_or(1.0);
         let memory_bytes = hostmem::mem_total_kib(Path::new("/proc")).unwrap_or(0) << 10;
         let disk_bytes = statvfs_avail(&self.cfg.state_root).unwrap_or(0);
-        Ok(NodeCapacity {
+        let total = NodeCapacity {
             cpus,
             memory_bytes,
             disk_bytes,
             ram_used_pct: hostmem::ram_used_pct(),
-        })
+        };
+        // as on Podman: the server's view is the total minus what local sandboxes hold
+        match (self.owner, self.guards.as_ref().and_then(|g| g.local_use())) {
+            (Some(Owner::Server), Some(sa)) => {
+                let (cpus, mem, _) = sa.used(&self.scoped_to(Some(Owner::Local))).await?;
+                // disk is free space (statvfs): what local sandboxes wrote is already gone from it
+                // shortcut: their unused disk limits are not held back
+                Ok(crate::standalone::advertised(total, (cpus, mem, 0)))
+            }
+            _ => Ok(total),
+        }
     }
 }
 
