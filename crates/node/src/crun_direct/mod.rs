@@ -63,6 +63,8 @@ pub struct CrunDirectCfg {
     pub refuse_server: bool,
     /// `nsenter` used to read, inside a running sandbox's user namespace, what `du` is denied.
     pub nsenter_bin: PathBuf,
+    /// `(total, available)` bytes of the filesystem holding a path; None = unreadable (create is refused).
+    pub host_disk: fn(&Path) -> Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for CrunDirectCfg {
@@ -148,6 +150,7 @@ impl CrunDirectCfg {
             egress_override: None,
             secrets_dir: None,
             refuse_server: false,
+            host_disk: statvfs_total_avail,
         }
     }
 }
@@ -308,6 +311,7 @@ pub fn doctor_lines() -> Vec<String> {
         Err(e) => format!("overlayfs: unavailable ({e})"),
     });
     lines.push(uidmap::detect_id_map_plan().doctor_line());
+    lines.push(disk_cap_line(detect_upper_mode_from_env()));
     lines
 }
 
@@ -736,7 +740,31 @@ pub fn build_oci_spec(
     }))
 }
 
+/// Free space `create` leaves on the host: max(2 GiB, 5% of the filesystem), for every owner.
+fn disk_reserve(total: u64) -> u64 {
+    (total / 20).max(2 << 30)
+}
+
+fn disk_reserve_ok(total: u64, avail: u64) -> bool {
+    avail >= disk_reserve(total)
+}
+
+fn disk_cap_line(upper: storage::UpperMode) -> String {
+    let ram = match upper {
+        storage::UpperMode::RamEphemeral { .. } => ", upper tmpfs (ram mode)",
+        storage::UpperMode::Disk => "",
+    };
+    format!(
+        "disk cap: soft (measured every {} s, stop on exceed: disk_bytes per sandbox, volume quota for /data; may overshoot within one interval); hard: /tmp tmpfs only{ram}",
+        monitor::MonitorCfg::default().interval.as_secs()
+    )
+}
+
 fn statvfs_avail(path: &Path) -> Option<u64> {
+    statvfs_total_avail(path).map(|(_, avail)| avail)
+}
+
+fn statvfs_total_avail(path: &Path) -> Option<(u64, u64)> {
     let mut cur = Some(path);
     let probe = loop {
         match cur {
@@ -751,7 +779,8 @@ fn statvfs_avail(path: &Path) -> Option<u64> {
     if rc != 0 {
         return None;
     }
-    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    let bytes = |blocks: u64| blocks.saturating_mul(st.f_frsize as u64);
+    Some((bytes(st.f_blocks as u64), bytes(st.f_bavail as u64)))
 }
 
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
@@ -1733,6 +1762,19 @@ impl Runtime for CrunDirectDriver {
             return Err(RtError::Rejected("data_unsupported".into()));
         }
         self.floor(key_owner(&spec.key))?;
+        // before anything is written (image pull, bundle, rootfs)
+        let Some((total, avail)) = (self.cfg.host_disk)(&self.cfg.state_root) else {
+            return Err(RtError::Rejected(
+                "crun-direct: host disk low (free space unreadable)".into(),
+            ));
+        };
+        if !disk_reserve_ok(total, avail) {
+            return Err(RtError::Rejected(format!(
+                "crun-direct: host disk low ({} MiB free, reserve {} MiB)",
+                avail >> 20,
+                disk_reserve(total) >> 20
+            )));
+        }
         let lowerdirs = match resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image) {
             Ok(dir) => vec![dir],
             Err(local_err) => {
@@ -3230,6 +3272,72 @@ mod tests {
         assert_eq!(full.len(), 4);
         assert!(full[2].contains("runtime-ext podman: ok"));
         assert!(full[3].contains("runtime-ext gvisor (runsc): ok"));
+    }
+
+    #[test]
+    fn disk_reserve_is_the_larger_of_2gib_and_5_percent() {
+        const G: u64 = 1 << 30;
+        // large disk: exactly 5% passes, one byte less does not
+        assert!(disk_reserve_ok(100 * G, 5 * G));
+        assert!(!disk_reserve_ok(100 * G, 5 * G - 1));
+        // small disk: the 2 GiB floor wins
+        assert!(disk_reserve_ok(10 * G, 2 * G));
+        assert!(!disk_reserve_ok(10 * G, 2 * G - 1));
+        assert!(!disk_reserve_ok(G, G));
+    }
+
+    #[test]
+    fn disk_cap_line_follows_the_upper_mode() {
+        let disk = disk_cap_line(storage::UpperMode::Disk);
+        assert!(
+            disk.starts_with("disk cap: soft (measured every 10 s, stop on exceed"),
+            "{disk}"
+        );
+        assert!(disk.ends_with("hard: /tmp tmpfs only"), "{disk}");
+        let ram = disk_cap_line(storage::UpperMode::RamEphemeral { max_bytes: 1 });
+        assert!(
+            ram.ends_with("hard: /tmp tmpfs only, upper tmpfs (ram mode)"),
+            "{ram}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_is_refused_for_every_owner_when_host_disk_is_low() {
+        fn low(_: &Path) -> Option<(u64, u64)> {
+            Some((100 << 30, 1 << 30))
+        }
+        fn unreadable(_: &Path) -> Option<(u64, u64)> {
+            None
+        }
+        fn roomy(_: &Path) -> Option<(u64, u64)> {
+            Some((100 << 30, 50 << 30))
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("crun");
+        let create = |host_disk: fn(&Path) -> Option<(u64, u64)>, key: &str| {
+            let mut cfg = CrunDirectCfg::new(root.clone(), tmp.path().join("rootfs"));
+            cfg.crun_bin = PathBuf::from("/bin/false");
+            cfg.host_disk = host_disk;
+            let mut spec = sample_spec();
+            spec.key = key.into();
+            async move { CrunDirectDriver::new(cfg).create(&spec).await }
+        };
+        for key in ["u1-a", "l-a"] {
+            for (probe, want) in [
+                (low as fn(&Path) -> _, "1024 MiB free, reserve 5120 MiB"),
+                (unreadable, "free space unreadable"),
+            ] {
+                let err = create(probe, key).await.unwrap_err();
+                assert!(
+                    matches!(&err, RtError::Rejected(m) if m.contains("host disk low") && m.contains(want)),
+                    "{key}: {err:?}"
+                );
+            }
+            // enough room: fails later, on the missing image
+            let err = create(roomy, key).await.unwrap_err();
+            assert!(!format!("{err:?}").contains("host disk"), "{err:?}");
+        }
+        assert!(!root.join("bundles").exists());
     }
 
     #[test]

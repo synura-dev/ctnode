@@ -67,12 +67,12 @@ Giới hạn còn lại (ghi rõ trong doctor): vượt trần trong khoảng 1 
 ## Task 4: Ngưỡng đĩa host + doctor + tài liệu stats — song song được với Task 3
 - **Phụ thuộc**: Task 2.
 - **File**: `crates/node/src/crun_direct/mod.rs` (create, `doctor_lines`), `crates/node/src/events/stats_tests.rs` (chuỗi :1267)
-- [ ] Trước khi mount rootfs ở create: `statvfs avail(state_root) < max(2 GiB, 5 % total)` ⇒ `RtError::Rejected("crun-direct: host disk low (<avail> free, reserve <r>)")` (fail closed; hàm thuần `disk_reserve_ok(total, avail) -> bool`).
-- [ ] `doctor_lines` thêm: `disk cap: soft (du every <interval>, stop over disk_bytes; /data by volume quota); hard: /tmp tmpfs only[, upper tmpfs (ram mode)]`.
-- [ ] stats_tests.rs:1267: bỏ câu "CrunDirect không chạy monitor…" (sẽ sai sau Task 5).
-- [ ] TDD: `disk_reserve_ok` biên (đúng 5 %, total nhỏ < 2 GiB); `format_…` của dòng doctor theo `UpperMode`.
+- [x] Trước khi mount rootfs ở create: `statvfs avail(state_root) < max(2 GiB, 5 % total)` ⇒ `RtError::Rejected("crun-direct: host disk low (<avail> free, reserve <r>)")` (fail closed; hàm thuần `disk_reserve_ok(total, avail) -> bool`).
+- [x] `doctor_lines` thêm: `disk cap: soft (du every <interval>, stop over disk_bytes; /data by volume quota); hard: /tmp tmpfs only[, upper tmpfs (ram mode)]`.
+- [x] stats_tests.rs:1267: bỏ câu "CrunDirect không chạy monitor…" (sẽ sai sau Task 5).
+- [x] TDD: `disk_reserve_ok` biên (đúng 5 %, total nhỏ < 2 GiB); `format_…` của dòng doctor theo `UpperMode`.
 - **Done-when**: `timeout 900 bash scripts/cargo.sh test -p ctnode crun_direct::` ⇒ pass.
-- [ ] Commit.
+- [x] Commit.
 
 ## Task 5: Nối vòng monitor cho CrunDirect trong core.rs
 - **Phụ thuộc**: Task 2, 3, 4 đã merge.

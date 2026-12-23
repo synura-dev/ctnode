@@ -1265,7 +1265,7 @@ async fn stats_suite() {
          Giới hạn phép đo: tee monitor trong `core.rs` được mô phỏng lại (tick thật + `from_node_event`); \
          health dùng interval 1 s, timeout 200 ms (mặc định sản phẩm 30 s / 5 s); ext dùng tiến trình `sleep` thật qua \
          probe của test, không qua `ExtensionManager`; cgroupfs là file giả (đi qua đúng bộ lọc đường dẫn thật \
-         nhưng không có counter của kernel, không đo độ trễ `inspect` thật); `oom_kill_background`/`pids_max` gọi tick trực tiếp nên độ trễ không gồm chờ interval;`CrunDirect` không chạy monitor nên không phát `disk_over`. \
+         nhưng không có counter của kernel, không đo độ trễ `inspect` thật); `oom_kill_background`/`pids_max` gọi tick trực tiếp nên độ trễ không gồm chờ interval. \
          G1r (runtime thật) nằm ở `usage-stats-real.md`, chỉ sinh khi có `CTNODE_IT_SOCKET`.\n",
         if cfg!(debug_assertions) { "debug" } else { "release" },
         perf_on,
