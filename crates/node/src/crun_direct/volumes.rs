@@ -5,15 +5,20 @@
 //! - `.locks/<vol_id>.lock`: advisory `flock` file (outside `<vol_id>/`) preventing `purge_volume` while in use
 
 use crate::crun_direct::uidmap::remove_dir_all_rootless;
+use crate::monitor::{AccessFn, MeterPaths, MonitorCfg, WorkMeter};
 use anyhow::{bail, Context, Result};
+use ctcommon::proto::NodeEvent;
+use ctcommon::runtime::Runtime;
 use ctcommon::storage::vol_id_ok;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -221,9 +226,118 @@ pub fn purge_volume(volumes_dir: &Path, vol_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Meter over `<volumes_dir>/<vol_id>/data`, keyed by `vol_id`. `access` says how to read the volume:
+/// behind the `nsenter` prefix of a running sandbox that mounts it.
+pub(crate) fn volume_meter(
+    volumes_dir: Option<PathBuf>,
+    access: AccessFn,
+    interval: Duration,
+) -> Arc<WorkMeter> {
+    let dirs = MeterPaths::Dirs(Arc::new(move |vol_id: &str| {
+        volumes_dir
+            .iter()
+            .filter_map(|d| volume_data_dir(d, vol_id).ok())
+            .collect()
+    }));
+    Arc::new(WorkMeter::with_paths(dirs, interval).with_access(access))
+}
+
+/// A sandbox with a `/data` volume: `(key, id, vol_id, quota_bytes)`, quota 0 = the default ceiling.
+pub(crate) type VolumeUse = (String, String, String, u64);
+
+/// One pass over the `/data` volumes: each volume mounted by a running sandbox is measured once; over
+/// its quota (2 ticks, or above 125 % at once) or unmeasurable for too long, every running sandbox on
+/// it is stopped. A volume nobody runs on cannot grow: not measured, the last value stays.
+/// `fails` carries the over-quota counters (by vol_id) between passes.
+#[allow(dead_code)] // the monitor pass in core.rs is the consumer
+pub(crate) async fn volume_pass(
+    rt: &dyn Runtime,
+    vols: &[VolumeUse],
+    meter: &WorkMeter,
+    fails: &mut HashMap<String, u32>,
+    cfg: &MonitorCfg,
+) -> Vec<NodeEvent> {
+    use futures_util::stream::{self, StreamExt};
+    let Ok(list) = rt.list().await else {
+        return vec![];
+    };
+    // vol_id -> (lowest ceiling among its running sandboxes, their (key, id))
+    let mut used_by: HashMap<&str, (u64, Vec<(&str, &str)>)> = HashMap::new();
+    for (key, id, vol_id, quota) in vols {
+        if !list.iter().any(|s| &s.id == id && s.state == "running") {
+            continue;
+        }
+        let quota = match *quota {
+            0 => ctcommon::sbspec::DEFAULT_DISK_BYTES as u64,
+            q => q,
+        };
+        let v = used_by.entry(vol_id).or_insert((quota, vec![]));
+        v.0 = v.0.min(quota);
+        v.1.push((key, id));
+    }
+    meter.retain(&vols.iter().map(|v| v.2.clone()).collect());
+    fails.retain(|k, _| used_by.contains_key(k.as_str()));
+    let ids: Vec<String> = used_by.keys().map(|v| v.to_string()).collect();
+    let sizes: HashMap<String, Result<u64, String>> = stream::iter(ids)
+        .map(|v| async move {
+            let size = meter.measure(&v).await;
+            (v, size)
+        })
+        .buffer_unordered(2)
+        .collect()
+        .await;
+    let newly_failing = meter.newly_failing();
+    let mut ev = vec![];
+    for (&vol_id, (quota, holders)) in &used_by {
+        if newly_failing.iter().any(|v| v == vol_id) {
+            ev.extend(holders.iter().map(|(key, _)| NodeEvent::MeasureFailed {
+                key: key.to_string(),
+            }));
+        }
+        let unmeasurable = meter.fail_count(vol_id) >= cfg.measure_fails_stop.max(1);
+        if !unmeasurable {
+            let Some(Ok(used)) = sizes.get(vol_id) else {
+                continue;
+            };
+            if used <= quota {
+                fails.remove(vol_id);
+                continue;
+            }
+            let n = fails.entry(vol_id.to_string()).or_insert(0);
+            *n += 1;
+            if *n < cfg.disk_fails_stop.max(1) && used.saturating_mul(4) <= quota.saturating_mul(5)
+            {
+                continue;
+            }
+        }
+        fails.remove(vol_id);
+        for &(key, id) in holders {
+            let key = key.to_string();
+            ev.push(if unmeasurable {
+                NodeEvent::DiskUnmeasurable { key: key.clone() }
+            } else {
+                NodeEvent::DiskOver { key: key.clone() }
+            });
+            match rt.stop(id, 5).await {
+                Ok(()) => ev.push(NodeEvent::Stopped { key }),
+                Err(e) => tracing::warn!("monitor: stop {key} (volume over quota): {e}"),
+            }
+        }
+        if unmeasurable {
+            meter.forget(vol_id); // a restarted sandbox starts clean
+        }
+    }
+    ev
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crun_direct::{CrunDirectCfg, CrunDirectDriver};
+    use crate::monitor::DuAccess;
+    use ctcommon::runtime::{ExecOut, ExecReq, NodeCapacity, SandboxInfo, SandboxState};
+    use ctcommon::RtResult;
+    use std::sync::Mutex;
 
     const VALID_VOL: &str = "0123456789abcdef0123456789abcdef";
 
@@ -298,5 +412,233 @@ mod tests {
         assert!(!handle.root_dir.exists());
         // Lock inode outside <vol_id>/ remains intact (not unlinked during purge)
         assert!(lock_file.is_file());
+    }
+
+    /// Fake runtime: `(id, state)` sandboxes, records stops.
+    struct FakeRt {
+        sbs: Vec<(&'static str, &'static str)>,
+        stopped: Mutex<Vec<String>>,
+    }
+
+    fn rt(sbs: &[(&'static str, &'static str)]) -> FakeRt {
+        FakeRt {
+            sbs: sbs.to_vec(),
+            stopped: Default::default(),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Runtime for FakeRt {
+        async fn create(&self, _: &ctcommon::SandboxSpec) -> RtResult<String> {
+            unimplemented!()
+        }
+        async fn start(&self, _: &str) -> RtResult<()> {
+            unimplemented!()
+        }
+        async fn stop(&self, id: &str, _: u64) -> RtResult<()> {
+            self.stopped.lock().unwrap().push(id.into());
+            Ok(())
+        }
+        async fn restart(&self, _: &str) -> RtResult<()> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: &str, _: bool) -> RtResult<()> {
+            unimplemented!()
+        }
+        async fn find(&self, _: &str) -> RtResult<Option<String>> {
+            unimplemented!()
+        }
+        async fn list(&self) -> RtResult<Vec<SandboxState>> {
+            Ok(self
+                .sbs
+                .iter()
+                .map(|(id, state)| SandboxState {
+                    key: id.to_string(),
+                    id: id.to_string(),
+                    state: state.to_string(),
+                })
+                .collect())
+        }
+        async fn inspect(&self, _: &str) -> RtResult<SandboxInfo> {
+            unimplemented!()
+        }
+        async fn logs(&self, _: &str, _: u32) -> RtResult<Vec<u8>> {
+            unimplemented!()
+        }
+        async fn stats(&self, _: &str) -> RtResult<Value> {
+            unimplemented!()
+        }
+        async fn disk_used(&self, _: &str) -> RtResult<Option<u64>> {
+            unimplemented!()
+        }
+        async fn exec(&self, _: &str, _: ExecReq) -> RtResult<ExecOut> {
+            unimplemented!()
+        }
+        async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> RtResult<()> {
+            unimplemented!()
+        }
+        async fn capacity(&self) -> RtResult<NodeCapacity> {
+            unimplemented!()
+        }
+    }
+
+    const OTHER_VOL: &str = "fedcba9876543210fedcba9876543210";
+
+    fn uses(list: &[(&str, &str, u64)]) -> Vec<VolumeUse> {
+        list.iter()
+            .map(|&(id, vol, q)| (id.into(), id.into(), vol.into(), q))
+            .collect()
+    }
+
+    /// Meter over a temp volumes dir where `VALID_VOL` holds 100 kB; `ok = false` = unreadable state.
+    fn filled(ok: bool) -> (tempfile::TempDir, Arc<WorkMeter>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = ensure_volume(tmp.path(), VALID_VOL, "n", 0).unwrap();
+        std::fs::write(h.data_dir.join("f"), vec![7u8; 100_000]).unwrap();
+        let access: AccessFn = Arc::new(move |_| {
+            Box::pin(async move {
+                if ok {
+                    Ok(DuAccess::Run(vec![]))
+                } else {
+                    Err("no state".into())
+                }
+            })
+        });
+        let m = volume_meter(Some(tmp.path().into()), access, Duration::from_secs(10));
+        (tmp, m)
+    }
+
+    fn stopped(rt: &FakeRt) -> Vec<String> {
+        let mut s = rt.stopped.lock().unwrap().clone();
+        s.sort();
+        s
+    }
+
+    #[tokio::test]
+    async fn volume_under_quota_or_zero_quota_default_is_left_alone() {
+        let (_tmp, m) = filled(true);
+        let rt = rt(&[("a", "running")]);
+        let cfg = MonitorCfg::default();
+        let mut fails = HashMap::new();
+        for quota in [10 << 20, 0] {
+            let vols = uses(&[("a", VALID_VOL, quota)]);
+            assert!(volume_pass(&rt, &vols, &m, &mut fails, &cfg).await.is_empty());
+        }
+        assert!(stopped(&rt).is_empty());
+        assert!(m.work(VALID_VOL).await.unwrap() >= 100_000);
+    }
+
+    #[tokio::test]
+    async fn volume_far_over_quota_stops_every_running_sandbox_on_it_at_once() {
+        let (_tmp, m) = filled(true);
+        let rt = rt(&[("a", "running"), ("b", "running"), ("c", "exited"), ("d", "running")]);
+        // one sandbox names a huge quota: the lowest one on the volume counts
+        let vols = uses(&[
+            ("a", VALID_VOL, 1000),
+            ("b", VALID_VOL, 10 << 20),
+            ("c", VALID_VOL, 1000),
+            ("d", OTHER_VOL, 1000),
+        ]);
+        let cfg = MonitorCfg::default();
+        let ev = volume_pass(&rt, &vols, &m, &mut HashMap::new(), &cfg).await;
+        assert_eq!(stopped(&rt), ["a", "b"]);
+        let over = ev.iter().filter(|e| matches!(e, NodeEvent::DiskOver { .. }));
+        assert_eq!(over.count(), 2, "{ev:?}");
+        let halted = ev.iter().filter(|e| matches!(e, NodeEvent::Stopped { .. }));
+        assert_eq!(halted.count(), 2, "{ev:?}");
+    }
+
+    #[tokio::test]
+    async fn volume_slightly_over_quota_stops_on_the_second_pass() {
+        let (_tmp, m) = filled(true);
+        let quota = m.measure(VALID_VOL).await.unwrap() * 10 / 11;
+        let rt = rt(&[("a", "running")]);
+        let vols = uses(&[("a", VALID_VOL, quota)]);
+        let cfg = MonitorCfg::default();
+        let mut fails = HashMap::new();
+        assert!(volume_pass(&rt, &vols, &m, &mut fails, &cfg).await.is_empty());
+        assert!(!volume_pass(&rt, &vols, &m, &mut fails, &cfg).await.is_empty());
+        assert_eq!(stopped(&rt), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn volume_without_a_running_sandbox_is_not_measured() {
+        let (_tmp, m) = filled(false);
+        let rt = rt(&[("a", "exited")]);
+        let vols = uses(&[("a", VALID_VOL, 1000)]);
+        let cfg = MonitorCfg::default();
+        assert!(volume_pass(&rt, &vols, &m, &mut HashMap::new(), &cfg)
+            .await
+            .is_empty());
+        assert_eq!(m.fail_count(VALID_VOL), 0, "no measurement attempted");
+    }
+
+    #[tokio::test]
+    async fn unmeasurable_volume_stops_its_sandboxes() {
+        let (_tmp, m) = filled(false);
+        let rt = rt(&[("a", "running")]);
+        let vols = uses(&[("a", VALID_VOL, 10 << 20)]);
+        let cfg = MonitorCfg::default();
+        let mut fails = HashMap::new();
+        let mut ev = vec![];
+        for _ in 0..cfg.measure_fails_stop {
+            assert!(stopped(&rt).is_empty());
+            ev.extend(volume_pass(&rt, &vols, &m, &mut fails, &cfg).await);
+        }
+        assert_eq!(stopped(&rt), ["a"]);
+        assert!(ev.iter().any(|e| matches!(e, NodeEvent::MeasureFailed { .. })));
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, NodeEvent::DiskUnmeasurable { .. })));
+    }
+
+    /// The driver's own meter: enters the userns of a running sandbox that mounts the volume.
+    #[tokio::test]
+    async fn driver_volume_meter_goes_through_a_running_holder() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads everything
+        }
+        let script = |p: &Path, body: &str| {
+            std::fs::write(p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("crun");
+        for (id, vol) in [("u1-other", OTHER_VOL), ("u1-off", VALID_VOL), ("u1-on", VALID_VOL)] {
+            let b = root.join("bundles").join(id);
+            std::fs::create_dir_all(&b).unwrap();
+            let meta = format!(r#"{{"owner":"server","vol_id":"{vol}"}}"#);
+            std::fs::write(b.join("meta.json"), meta).unwrap();
+        }
+        let home = tmp.path().join("home");
+        let layout = crate::layout::HomeLayout::new(home.clone(), home.join("cache"), home.join("run"));
+        let data = ensure_volume(&layout.volumes_dir(), VALID_VOL, "n", 0)
+            .unwrap()
+            .data_dir;
+        let locked = data.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let mut cfg = CrunDirectCfg::new(root, tmp.path().join("rootfs"));
+        cfg.layout = Some(layout);
+        cfg.crun_bin = tmp.path().join("crun-fake");
+        cfg.nsenter_bin = tmp.path().join("nsenter-fake");
+        // only u1-on runs (`crun --root <dir> state <id>`: the id is the last argument)
+        script(
+            &cfg.crun_bin,
+            r#"for id; do :; done
+[ "$id" = u1-on ] && echo '{"status":"running","pid":77}' || echo '{"status":"stopped"}'"#,
+        );
+        script(
+            &cfg.nsenter_bin,
+            r#"echo "$@" > "$0.args"; printf '8192\ttotal\n'"#,
+        );
+        let driver = CrunDirectDriver::new(cfg);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        let used = driver.volume_meter.measure(VALID_VOL).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(used, Ok(8192));
+        let args = std::fs::read_to_string(tmp.path().join("nsenter-fake.args")).unwrap();
+        assert!(args.contains("-t 77 -- "), "{args}");
+        assert!(args.contains(data.to_str().unwrap()), "{args}");
     }
 }
