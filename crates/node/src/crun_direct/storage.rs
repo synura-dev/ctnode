@@ -502,6 +502,12 @@ fn mount_fuse_overlayfs(
     }
 }
 
+fn is_mount_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|io_err| matches!(io_err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)))
+}
+
 /// Mount an overlayfs rootfs into `<bundle_dir>/rootfs`.
 ///
 /// On any failure after partial setup (e.g. `ram` tmpfs mounted but overlay mount fails),
@@ -516,7 +522,7 @@ pub fn mount_rootfs(cfg: &RootfsMountCfg) -> Result<RootfsMount> {
         }
     }
 
-    let backend = match &cfg.backend {
+    let mut backend = match &cfg.backend {
         Some(b) => b.clone(),
         None => detect_backend()?,
     };
@@ -557,7 +563,36 @@ pub fn mount_rootfs(cfg: &RootfsMountCfg) -> Result<RootfsMount> {
 
     let mount_res = match &backend {
         OverlayBackend::KernelOverlay { userxattr } => {
-            mount_kernel_overlay(&cfg.lowerdirs, &upper_dir, &work_dir, &merged_dir, *userxattr)
+            match mount_kernel_overlay(&cfg.lowerdirs, &upper_dir, &work_dir, &merged_dir, *userxattr) {
+                Ok(()) => Ok(()),
+                Err(e) if is_mount_permission_denied(&e) => {
+                    if let Some(bin) = detect_fuse_overlayfs_bin() {
+                        let fuse_res = mount_fuse_overlayfs(
+                            &bin,
+                            &cfg.bundle_dir,
+                            &cfg.lowerdirs,
+                            &upper_dir,
+                            &work_dir,
+                            &merged_dir,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "fallback to fuse-overlayfs ({}) after kernel overlayfs permission error: {e:#}",
+                                bin.display()
+                            )
+                        });
+                        if fuse_res.is_ok() {
+                            backend = OverlayBackend::FuseOverlayfs { bin };
+                        }
+                        fuse_res
+                    } else {
+                        Err(e).context(
+                            "kernel overlayfs mount denied (rootless without CAP_SYS_ADMIN) and fuse-overlayfs was not found on PATH; install fuse-overlayfs or set CTNODE_FUSE_OVERLAYFS_BIN",
+                        )
+                    }
+                }
+                Err(e) => Err(e),
+            }
         }
         OverlayBackend::FuseOverlayfs { bin } => mount_fuse_overlayfs(
             bin,
@@ -1162,5 +1197,50 @@ mod tests {
             .mode()
             & 0o7777;
         assert_eq!(dst_mode, 0o0755, "setuid bit must be stripped");
+    }
+
+    #[test]
+    fn is_mount_permission_denied_matches_eperm_and_eacces() {
+        let eperm = anyhow::Error::new(io::Error::from_raw_os_error(libc::EPERM))
+            .context("mount kernel overlayfs");
+        let eacces = anyhow::Error::new(io::Error::from_raw_os_error(libc::EACCES))
+            .context("mount kernel overlayfs");
+        let einval = anyhow::Error::new(io::Error::from_raw_os_error(libc::EINVAL))
+            .context("mount kernel overlayfs");
+
+        assert!(is_mount_permission_denied(&eperm));
+        assert!(is_mount_permission_denied(&eacces));
+        assert!(!is_mount_permission_denied(&einval));
+    }
+
+    #[test]
+    fn mount_rootfs_disk_falls_back_to_fuse_overlayfs_when_rootless() {
+        if detect_fuse_overlayfs_bin().is_none() {
+            return;
+        }
+        let tmp = TempDir::new().expect("tempdir");
+        let lower = tmp.path().join("lower");
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(lower.join("hello.txt"), b"from-lower\n").unwrap();
+
+        let cfg = RootfsMountCfg {
+            bundle_dir: bundle.clone(),
+            lowerdirs: vec![lower],
+            upper_mode: UpperMode::Disk,
+            backend: None,
+        };
+        let mount = mount_rootfs(&cfg).expect("mount_rootfs with UpperMode::Disk");
+        assert_eq!(
+            fs::read_to_string(mount.merged_dir().join("hello.txt")).unwrap(),
+            "from-lower\n"
+        );
+        fs::write(mount.merged_dir().join("written.txt"), b"from-upper\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(mount.upper_dir().join("written.txt")).unwrap(),
+            "from-upper\n"
+        );
+        mount.unmount().map_err(|(_, e)| e).expect("unmount rootfs");
+        assert!(!is_mountpoint(&bundle.join("rootfs")));
     }
 }
