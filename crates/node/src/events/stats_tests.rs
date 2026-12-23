@@ -1189,7 +1189,8 @@ async fn stats_suite() {
 }
 
 /// Real podman: exec timeout, OOM, pids, disk over, and `true` x 200 with/without the sink.
-/// Egress needs the node's proxy bring-up, which this harness does not do: reported as not run.
+/// Egress needs the node's proxy bring-up (root nft applier; under rootless podman an internal network cannot
+/// reach a listener of this host process), so it is reported as not run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_runtime_faults() {
     let env = |k| std::env::var(k).unwrap_or_default();
@@ -1224,10 +1225,20 @@ async fn real_runtime_faults() {
     recipe
         .extra_labels
         .insert("ct.test.run".into(), tag.clone());
-    let rt: Arc<dyn Runtime> = Arc::new(crate::local::LocalPodman::new(
-        PathBuf::from(&sock),
-        recipe,
+    // /work is measured with `du` on the volume dir; the recipe default is the rootful one
+    let info = std::process::Command::new("podman")
+        .args(["--url", &format!("unix://{sock}"), "info", "--format", "{{.Store.VolumePath}}"])
+        .output()
+        .expect("podman info");
+    recipe.volumes_dir = String::from_utf8_lossy(&info.stdout).trim().into();
+    assert!(recipe.volumes_dir.is_dir(), "volume dir not visible: {:?}", recipe.volumes_dir);
+    let work = Arc::new(monitor::WorkMeter::new(
+        recipe.volumes_dir.clone(),
+        MonitorCfg::default().interval,
     ));
+    let rt: Arc<dyn Runtime> = Arc::new(
+        crate::local::LocalPodman::new(PathBuf::from(&sock), recipe).with_work_meter(work.clone()),
+    );
     let be = Arc::new(Be {
         rt: rt.clone(),
         sink: log.sink.clone(),
@@ -1294,9 +1305,14 @@ async fn real_runtime_faults() {
     }
     stop.cancel();
     let _ = health.await;
-    run(&be, sh("head -c 50000000 /dev/zero > /tmp/f", 30)).await;
+    // /work, not /tmp: /tmp is a tmpfs charged to memory, not to the disk limit
+    let _ = run_local(be.clone(), RpcOp::Start { id: id.clone() }).await; // OOM/pids may have stopped it
+    run(&be, sh("head -c 50000000 /dev/zero > /work/f", 30)).await;
     let limits = HashMap::from([(key.clone(), (1u64 << 20, false))]);
-    for ev in monitor::tick(&*rt, &limits, &mut HashMap::new(), &MonitorCfg::default()).await {
+    // the daemon's disk task: measure /work, then check the limits
+    let mut evs = monitor::refresh(&*rt, &work, &limits, 1, u32::MAX).await;
+    evs.extend(monitor::tick(&*rt, &limits, &mut HashMap::new(), &MonitorCfg::default()).await);
+    for ev in evs {
         log.sink.emit(from_node_event(&ev));
     }
     let disk = log
