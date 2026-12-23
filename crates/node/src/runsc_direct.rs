@@ -1,6 +1,7 @@
 //! Fast-lane sandbox driver calling `runsc` (gVisor) directly on pre-built read-only rootfs.
 //! No Podman/conmon, no image pulls, no fallback to `crun` (fail-closed).
 use crate::driver::{DriverKind, SandboxDriver};
+use crate::front::Owner;
 use crate::hostmem;
 use ctcommon::limits::SandboxSpec;
 use ctcommon::runtime::{
@@ -272,13 +273,42 @@ pub fn build_oci_spec(spec: &SandboxSpec, rootfs: &Path, workdir: &Path) -> RtRe
     }))
 }
 
+/// `--platform=<p>` from an extension runtime's (whitelisted) args.
+pub(crate) fn platform_arg(args: &[String]) -> Option<String> {
+    args.iter()
+        .find_map(|a| a.strip_prefix("--platform=").map(str::to_string))
+}
+
 pub struct RunscDirectDriver {
     cfg: RunscDirectCfg,
+    /// None = sees every sandbox (fast lane, probe); Some = only that owner's key namespace.
+    owner: Option<Owner>,
 }
 
 impl RunscDirectDriver {
     pub fn new(cfg: RunscDirectCfg) -> Self {
-        Self { cfg }
+        Self { cfg, owner: None }
+    }
+
+    /// Only `owner`'s sandboxes are visible (same rule as crun-direct: `l-` keys are local).
+    pub(crate) fn scoped_to(mut self, owner: Option<Owner>) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    fn owns(&self, id: &str) -> bool {
+        self.owner.is_none_or(|o| {
+            crate::crun_direct::sandbox_owner(&self.cfg.state_root, id) == Some(o)
+        })
+    }
+
+    /// Gate of every per-sandbox operation: valid name and visible to this handle's owner.
+    fn gate(&self, id: &str) -> RtResult<()> {
+        validate_name(id)?;
+        if !self.owns(id) {
+            return Err(RtError::NotFound);
+        }
+        Ok(())
     }
 
     fn root_dir(&self) -> PathBuf {
@@ -390,6 +420,9 @@ impl Runtime for RunscDirectDriver {
 
     async fn create(&self, spec: &SandboxSpec) -> RtResult<String> {
         validate_name(&spec.key)?;
+        if !self.owns(&spec.key) {
+            return Err(RtError::Rejected("key prefix does not match owner".into()));
+        }
         let image_name = resolve_rootfs_name(&self.cfg.rootfs_dir, &spec.image)?;
 
         let rootfs = self.cfg.rootfs_dir.join(&image_name);
@@ -481,13 +514,13 @@ impl Runtime for RunscDirectDriver {
     }
 
     async fn start(&self, id: &str) -> RtResult<()> {
-        validate_name(id)?;
+        self.gate(id)?;
         self.run_runsc_ok(&["start".into(), id.into()]).await?;
         Ok(())
     }
 
     async fn stop(&self, id: &str, timeout_secs: u64) -> RtResult<()> {
-        validate_name(id)?;
+        self.gate(id)?;
         let cmd_t = self.cfg.cmd_timeout;
         let term = self
             .run_runsc(&["kill".into(), id.into(), "SIGTERM".into()], cmd_t)
@@ -529,13 +562,13 @@ impl Runtime for RunscDirectDriver {
     }
 
     async fn pause(&self, id: &str) -> RtResult<()> {
-        validate_name(id)?;
+        self.gate(id)?;
         self.run_runsc_ok(&["pause".into(), id.into()]).await?;
         Ok(())
     }
 
     async fn unpause(&self, id: &str) -> RtResult<()> {
-        validate_name(id)?;
+        self.gate(id)?;
         self.run_runsc_ok(&["resume".into(), id.into()]).await?;
         Ok(())
     }
@@ -551,7 +584,7 @@ impl Runtime for RunscDirectDriver {
     }
 
     async fn remove(&self, id: &str, purge_work: bool) -> RtResult<()> {
-        validate_name(id)?;
+        self.gate(id)?;
         match self
             .run_runsc_ok(&["delete".into(), "--force".into(), id.into()])
             .await
@@ -599,6 +632,9 @@ impl Runtime for RunscDirectDriver {
             .into_iter()
             .filter_map(|v| {
                 let id = v.get("id")?.as_str()?.to_string();
+                if !self.owns(&id) {
+                    return None;
+                }
                 let state = v
                     .get("status")
                     .and_then(|s| s.as_str())
@@ -614,7 +650,7 @@ impl Runtime for RunscDirectDriver {
     }
 
     async fn inspect(&self, id: &str) -> RtResult<SandboxInfo> {
-        validate_name(id)?;
+        self.gate(id)?;
         let stdout = self.run_runsc_ok(&["state".into(), id.into()]).await?;
         let v: Value = serde_json::from_slice(&stdout)
             .map_err(|e| RtError::Other(format!("parse runsc state json failed: {e}")))?;
@@ -662,7 +698,7 @@ impl Runtime for RunscDirectDriver {
     }
 
     async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut> {
-        validate_name(id)?;
+        self.gate(id)?;
         if req.argv.is_empty() {
             return Err(RtError::Rejected("runsc-direct: empty exec argv".into()));
         }
@@ -844,7 +880,7 @@ impl Runtime for RunscDirectDriver {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::driver::DriverRegistry;
     use ctcommon::limits::EgressPolicy;
@@ -852,7 +888,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
-    fn sample_spec(key: &str, image: &str) -> SandboxSpec {
+    pub(crate) fn sample_spec(key: &str, image: &str) -> SandboxSpec {
         SandboxSpec {
             key: key.into(),
             image: image.into(),
@@ -980,7 +1016,7 @@ mod tests {
         ));
     }
 
-    fn write_fake_runsc(dir: &Path) -> PathBuf {
+    pub(crate) fn write_fake_runsc(dir: &Path) -> PathBuf {
         let script = dir.join("fake-runsc.sh");
         let body = r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -1073,6 +1109,43 @@ esac
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
         script
+    }
+
+    #[tokio::test]
+    async fn owner_scope_hides_other_owners_sandboxes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs_dir = tmp.path().join("rootfs");
+        std::fs::create_dir_all(rootfs_dir.join("alpine")).unwrap();
+        let mut cfg = RunscDirectCfg::new(tmp.path().join("state"), rootfs_dir);
+        cfg.runsc_bin = write_fake_runsc(tmp.path());
+        let local = RunscDirectDriver::new(cfg.clone()).scoped_to(Some(Owner::Local));
+        let server = RunscDirectDriver::new(cfg).scoped_to(Some(Owner::Server));
+        server.create(&sample_spec("u1-a", "alpine")).await.unwrap();
+        assert!(matches!(
+            local.create(&sample_spec("u1-b", "alpine")).await,
+            Err(RtError::Rejected(_))
+        ));
+        assert!(local.list().await.unwrap().is_empty());
+        assert_eq!(local.find("u1-a").await.unwrap(), None);
+        let req = ExecReq {
+            argv: vec!["true".into()],
+            workdir: None,
+            env: vec![],
+            timeout_secs: 5,
+            cap: 0,
+        };
+        for r in [
+            local.inspect("u1-a").await.map(|_| ()),
+            local.start("u1-a").await,
+            local.stop("u1-a", 0).await,
+            local.pause("u1-a").await,
+            local.unpause("u1-a").await,
+            local.remove("u1-a", true).await,
+            local.exec("u1-a", req).await.map(|_| ()),
+        ] {
+            assert!(matches!(r, Err(RtError::NotFound)), "{r:?}");
+        }
+        assert_eq!(server.list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

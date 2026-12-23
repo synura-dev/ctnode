@@ -66,6 +66,13 @@ impl Default for RuntimeRegistry {
 }
 
 impl RuntimeRegistry {
+    #[cfg(test)]
+    pub(crate) fn from_runtimes(runtimes: Vec<RegisteredRuntime>) -> Self {
+        Self {
+            runtimes,
+            ..Default::default()
+        }
+    }
     pub fn with_kvm_device(mut self, device: PathBuf) -> Self {
         self.kvm_device = device;
         self
@@ -414,10 +421,12 @@ pub async fn ensure_canary_image(
     }
 }
 
-/// Real probe dispatching `RuntimeKind::Oci` to `PodmanCanary` and `RuntimeKind::Driver` to `DriverCanary`.
+/// Real probe dispatching `RuntimeKind::Oci` to `PodmanCanary` (lean build: runsc-direct canary) and `RuntimeKind::Driver` to `DriverCanary`.
 pub struct RealProbe {
     #[cfg(feature = "runtime-podman")]
     oci: crate::gvisor::level_probe::LevelProbe<crate::gvisor::level_probe::PodmanCanary>,
+    #[cfg(not(feature = "runtime-podman"))]
+    oci: DirectOciProbe,
     driver: crate::gvisor::level_probe::LevelProbe<crate::gvisor::level_probe::DriverCanary>,
 }
 
@@ -430,22 +439,142 @@ impl IsolationProbe for RealProbe {
         args: &[String],
     ) -> ctcommon::isolation::ProbeVerdict {
         match decl.kind {
-            #[cfg(feature = "runtime-podman")]
             RuntimeKind::Oci => self.oci.probe(decl, bin, args).await,
-            // fail closed: the OCI canary is podman, never another driver
-            #[cfg(not(feature = "runtime-podman"))]
-            RuntimeKind::Oci => ctcommon::isolation::ProbeVerdict {
-                runtime: decl.name.clone(),
-                declared: decl.isolation,
-                verified: None,
-                codes: vec!["needs_podman".into()],
-            },
             RuntimeKind::Driver => self.driver.probe(decl, bin, args).await,
         }
     }
 }
 
-/// The real probe: canary container via local podman for OCI, or `DriverCanary` for external drivers.
+/// OCI canary without podman: the verified runtime is driven as runsc on a local rootfs (nothing is pulled).
+#[cfg(any(test, not(feature = "runtime-podman")))]
+struct RunscCanary {
+    rootfs_dir: PathBuf,
+    platform: Option<String>,
+}
+
+/// Rootfs directory the canary needs (`busybox`, the name `criteria::DEFAULT_IMAGE` resolves to).
+#[cfg(any(test, not(feature = "runtime-podman")))]
+const CANARY_ROOTFS: &str = "busybox";
+
+#[cfg(any(test, not(feature = "runtime-podman")))]
+#[async_trait::async_trait]
+impl crate::gvisor::level_probe::LevelCanary for RunscCanary {
+    async fn run(&self, bin: &Path, script: &str) -> Result<String, String> {
+        use crate::gvisor::probe::criteria;
+        use ctcommon::runtime::Runtime;
+        use std::os::unix::fs::DirBuilderExt;
+        let id = format!("ct-probe-{:016x}", rand::random::<u64>());
+        let dir = std::env::temp_dir().join(format!("ctnode-oci-{id}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("create probe dir: {e}"))?;
+        let mut cfg = crate::runsc_direct::RunscDirectCfg::new(dir.clone(), self.rootfs_dir.clone());
+        cfg.runsc_bin = bin.to_path_buf();
+        cfg.platform = self.platform.clone();
+        let drv = crate::runsc_direct::RunscDirectDriver::new(cfg);
+        let spec = ctcommon::limits::SandboxSpec {
+            key: id.clone(),
+            image: criteria::DEFAULT_IMAGE.into(),
+            cpus: criteria::CANARY_CPUS,
+            cpu_weight: 50,
+            memory_bytes: criteria::MEM_LIMIT,
+            swap_bytes: 0,
+            pids: criteria::PIDS_LIMIT,
+            nofile: 1024,
+            disk_bytes: 0,
+            egress: ctcommon::limits::EgressPolicy::ProxyAllowlist,
+            egress_allow: vec![],
+            labels: Default::default(),
+            data: None,
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
+            gui: None,
+            gpu: None,
+            secrets: vec![],
+        };
+        let res = async {
+            drv.create(&spec).await.map_err(|e| e.to_string())?;
+            let out = drv
+                .exec(
+                    &id,
+                    ctcommon::runtime::ExecReq {
+                        argv: vec!["sh".into(), "-c".into(), script.into()],
+                        workdir: None,
+                        env: vec![],
+                        timeout_secs: criteria::FORK_SECS,
+                        cap: 0,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = drv.remove(&id, true).await;
+            match out {
+                Ok(o) if o.exit_code == Some(0) => {
+                    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+                }
+                Ok(o) => Err(format!("canary exit {:?}", o.exit_code)),
+                Err(e) => Err(e),
+            }
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+}
+
+#[cfg(any(test, not(feature = "runtime-podman")))]
+struct DirectOciProbe {
+    /// `CTNODE_ROOTFS_DIR`; None = `<state>/rootfs`, derived from the verified copy's path.
+    rootfs_dir: Option<PathBuf>,
+    host: crate::gvisor::level_probe::HostFacts,
+}
+
+#[cfg(any(test, not(feature = "runtime-podman")))]
+#[async_trait::async_trait]
+impl IsolationProbe for DirectOciProbe {
+    async fn probe(
+        &self,
+        decl: &RuntimeDecl,
+        bin: &Path,
+        args: &[String],
+    ) -> ctcommon::isolation::ProbeVerdict {
+        let refuse = |code: &str| ctcommon::isolation::ProbeVerdict {
+            runtime: decl.name.clone(),
+            declared: decl.isolation,
+            verified: None,
+            codes: vec![code.into()],
+        };
+        // shortcut: arbitrary OCI runtimes do not run without podman yet; only the runsc CLI (gVisor level).
+        if decl.isolation != IsolationLevel::Gvisor || crate::kvm::is_kvm_runtime_name(&decl.name) {
+            return refuse("needs_podman");
+        }
+        // `<state>/runtimes/<name>/<sha>/<binary>`
+        let rootfs_dir = self
+            .rootfs_dir
+            .clone()
+            .or_else(|| bin.ancestors().nth(4).map(|s| s.join("rootfs")));
+        let Some(rootfs_dir) = rootfs_dir.filter(|d| d.join(CANARY_ROOTFS).is_dir()) else {
+            tracing::warn!(
+                "runtime {}: canary rootfs `{CANARY_ROOTFS}` missing in <state>/rootfs (or CTNODE_ROOTFS_DIR); nothing is pulled",
+                decl.name
+            );
+            return refuse(crate::gvisor::level_probe::C_IMAGE_MISSING);
+        };
+        crate::gvisor::level_probe::LevelProbe {
+            canary: RunscCanary {
+                rootfs_dir,
+                platform: crate::runsc_direct::platform_arg(args),
+            },
+            host: self.host.clone(),
+        }
+        .probe(decl, bin, args)
+        .await
+    }
+}
+
+/// The real probe: canary container via local podman (lean build: runsc) for OCI, or `DriverCanary` for external drivers.
 pub fn real_probe() -> RealProbe {
     let host = crate::gvisor::level_probe::HostFacts::read();
     RealProbe {
@@ -455,6 +584,11 @@ pub fn real_probe() -> RealProbe {
                 vec!["podman".into()],
                 crate::gvisor::probe::criteria::DEFAULT_IMAGE.into(),
             ),
+            host: host.clone(),
+        },
+        #[cfg(not(feature = "runtime-podman"))]
+        oci: DirectOciProbe {
+            rootfs_dir: std::env::var_os("CTNODE_ROOTFS_DIR").map(PathBuf::from),
             host: host.clone(),
         },
         driver: crate::gvisor::level_probe::LevelProbe {
@@ -509,6 +643,70 @@ pub(crate) mod tests {
 
     fn tk(k: &str) -> Vec<String> {
         vec![k.to_string()]
+    }
+
+    /// Fake runsc whose `exec` prints `evidence`; every call is appended to `<dir>/calls`.
+    fn evidence_runsc(dir: &Path, evidence: &str) -> PathBuf {
+        let p = dir.join("runsc");
+        let body = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \" $* \" in *' exec '*) printf '{}';; esac\n",
+            dir.join("calls").display(),
+            evidence
+        );
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    const GVISOR_EVIDENCE: &str =
+        "MEMTOTAL_KB=65536\\nNPROC=2\\nCPUINFO=2\\nDMI=\\nSENTRY=3\\n";
+
+    #[tokio::test]
+    async fn direct_oci_probe_runs_canary_through_runsc_without_podman() {
+        let d = tempfile::tempdir().unwrap();
+        let rootfs = d.path().join("rootfs");
+        std::fs::create_dir_all(rootfs.join("busybox")).unwrap();
+        let bin = evidence_runsc(d.path(), GVISOR_EVIDENCE);
+        let probe = DirectOciProbe {
+            rootfs_dir: Some(rootfs),
+            host: Default::default(),
+        };
+        let gv = decl(&[], IsolationLevel::Gvisor);
+        let v = probe.probe(&gv, &bin, &[]).await;
+        assert_eq!(v.verified, Some(IsolationLevel::Gvisor), "{v:?}");
+        let calls = std::fs::read_to_string(d.path().join("calls")).unwrap();
+        for c in [" create ", " start ", " exec ", " delete "] {
+            assert!(calls.contains(c), "{c}: {calls}");
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_oci_probe_fails_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let rootfs = d.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        let bin = evidence_runsc(d.path(), GVISOR_EVIDENCE);
+        let probe = DirectOciProbe {
+            rootfs_dir: Some(rootfs.clone()),
+            host: Default::default(),
+        };
+        // no local canary rootfs: nothing is pulled, nothing runs
+        let gv = decl(&[], IsolationLevel::Gvisor);
+        let v = probe.probe(&gv, &bin, &[]).await;
+        assert_eq!((v.verified, v.codes), (None, tk("probe_image_missing")));
+        // below gVisor (or not a runsc level): refused without running the binary
+        std::fs::create_dir_all(rootfs.join("busybox")).unwrap();
+        for iso in [IsolationLevel::UsernsContainer, IsolationLevel::Microvm] {
+            let v = probe.probe(&decl(&[], iso), &bin, &[]).await;
+            assert_eq!((v.verified, v.codes), (None, tk("needs_podman")));
+        }
+        assert!(!d.path().join("calls").exists());
+        // canary without gVisor evidence: never verified at the declared level
+        let weak = evidence_runsc(d.path(), "SENTRY=0\\n");
+        assert_eq!(probe.probe(&gv, &weak, &[]).await.verified, None);
+        std::fs::write(&weak, "#!/bin/sh\nexit 1\n").unwrap();
+        let v = probe.probe(&gv, &weak, &[]).await;
+        assert_eq!((v.verified, v.codes), (None, tk("probe_run_failed")));
     }
 
     #[test]

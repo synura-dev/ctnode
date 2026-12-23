@@ -300,9 +300,24 @@ impl NodeCore {
                 );
                 continue;
             }
-            // shortcut: every extension runtime runs through PodmanDriver; without it refuse (no other driver).
+            // Non-podman node: a gVisor OCI runtime runs directly. Anything else needs the PodmanDriver below.
+            let direct = ext_direct_driver(cfg, rt, owner);
+            if cfg.driver != crate::driver::DriverKind::Podman {
+                if let Ok(d) = &direct {
+                    if let Err(e) = reg.register_extension_with_kind(
+                        rt.name.clone(),
+                        crate::driver::RuntimeKind::Oci,
+                        d.clone(),
+                    ) {
+                        tracing::warn!("extension runtime {} not registered: {e}", rt.name);
+                    }
+                    continue;
+                }
+            }
             #[cfg(not(feature = "runtime-podman"))]
-            tracing::warn!("extension runtime {} not registered: needs_podman", rt.name);
+            if let Err(e) = direct {
+                tracing::warn!("extension runtime {} not registered: {e}", rt.name);
+            }
             #[cfg(feature = "runtime-podman")]
             {
                 let mut ext_recipe = cfg.recipe.clone();
@@ -1555,6 +1570,79 @@ mod tests {
         assert!(h.pk.is_none() && h.gv.read().unwrap().contains(&"gvisor".to_string()));
     }
 
+    fn ext_rt(
+        name: &str,
+        path: std::path::PathBuf,
+        kind: ctcommon::isolation::RuntimeKind,
+        verified: ctcommon::isolation::IsolationLevel,
+    ) -> crate::runtime_ext::RegisteredRuntime {
+        crate::runtime_ext::RegisteredRuntime {
+            name: name.into(),
+            path,
+            args: vec![],
+            verified,
+            kind,
+            caps: Default::default(),
+        }
+    }
+
+    /// Extension OCI gVisor runtime on a non-podman node: runsc-direct with the verified binary, owner-scoped.
+    #[tokio::test]
+    async fn crun_direct_registry_runs_gvisor_ext_without_podman() {
+        use crate::driver::DriverKind;
+        use crate::runsc_direct::tests::{sample_spec, write_fake_runsc};
+        use ctcommon::isolation::{IsolationLevel, RuntimeKind};
+        let (_d, mut c) = core(Arc::new(Count::default()));
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = write_fake_runsc(tmp.path());
+        let cfg = &mut Arc::get_mut(&mut c).unwrap().cfg;
+        cfg.driver = DriverKind::CrunDirect;
+        cfg.state_dir = tmp.path().to_path_buf();
+        std::fs::create_dir_all(tmp.path().join("rootfs/alpine")).unwrap();
+        let exts = crate::runtime_ext::RuntimeRegistry::from_runtimes(vec![ext_rt(
+            "ct-gv",
+            bin,
+            RuntimeKind::Oci,
+            IsolationLevel::Gvisor,
+        )]);
+        let reg = NodeCore::build_driver_registry(
+            &c.cfg,
+            #[cfg(feature = "runtime-podman")]
+            &c.lp,
+            &exts,
+            Default::default(),
+            Default::default(),
+            crate::front::Owner::Server,
+            || Some("/nonexistent/crun".into()),
+        )
+        .unwrap();
+        let drv = reg.for_name("ct-gv").unwrap();
+        assert_eq!(drv.kind(), DriverKind::RunscDirect);
+        // the fake runsc at `rt.path` is what actually runs; the server handle refuses local keys
+        let id = drv.create(&sample_spec("u1-a", "alpine")).await.unwrap();
+        assert_eq!(id, "u1-a");
+        assert!(drv.create(&sample_spec("l-a", "alpine")).await.is_err());
+    }
+
+    /// Without a direct path (VM, driver protocol, below gVisor) the refusal says why.
+    #[test]
+    fn ext_without_direct_path_is_refused_with_reason() {
+        use ctcommon::isolation::{IsolationLevel as L, RuntimeKind as K};
+        let (_d, c) = core(Arc::new(Count::default()));
+        for (name, kind, level, why) in [
+            ("qemu", K::Oci, L::Gvisor, "vm runtime needs driver socket"),
+            ("ct-drv", K::Driver, L::Microvm, "needs driver socket"),
+            ("crun-krun", K::Oci, L::Microvm, "needs_podman"),
+            ("ct-weak", K::Oci, L::UsernsContainer, "needs_podman"),
+        ] {
+            let rt = ext_rt(name, "/nonexistent/rt".into(), kind, level);
+            let e = ext_direct_driver(&c.cfg, &rt, crate::front::Owner::Server)
+                .err()
+                .unwrap();
+            assert!(e.to_string().contains(why), "{name}: {e}");
+        }
+    }
+
     #[test]
     fn crun_direct_registry_does_not_build_podman_driver() {
         use crate::driver::DriverKind;
@@ -2330,6 +2418,41 @@ HELPER_ON = "1"
         let net = boot.net().await.expect("CrunDirect RealBoot::net must succeed without podman/nft");
         assert!(net.pk.is_none());
     }
+}
+
+/// Direct driver for an extension OCI runtime, used when it does not go through Podman: only a runtime
+/// verified at gVisor level speaks the runsc CLI. It runs the verified copy (`rt.path`), never a PATH lookup,
+/// with no network (`--network=none`), and sees only `owner`'s sandboxes.
+fn ext_direct_driver(
+    cfg: &AgentCfg,
+    rt: &crate::runtime_ext::RegisteredRuntime,
+    owner: crate::front::Owner,
+) -> Result<Arc<dyn crate::driver::SandboxDriver>, ctcommon::RtError> {
+    use ctcommon::isolation::{IsolationLevel, RuntimeKind};
+    let refuse = |m: &str| Err(ctcommon::RtError::Rejected(m.into()));
+    if crate::kvm::is_vm_runtime_name(&rt.name) {
+        return refuse("vm runtime needs driver socket");
+    }
+    // shortcut: driver-protocol runtimes are not wired to SocketDriver (needs async spawn + child lifetime).
+    if rt.kind == RuntimeKind::Driver {
+        return refuse("driver runtime needs driver socket");
+    }
+    // shortcut: arbitrary OCI runtimes do not run through crun-direct yet.
+    if rt.verified != IsolationLevel::Gvisor || crate::kvm::is_kvm_runtime_name(&rt.name) {
+        return refuse("needs_podman: only gVisor-level OCI runtimes run without podman");
+    }
+    let rootfs_dir = std::env::var_os("CTNODE_ROOTFS_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| cfg.state_dir.join("rootfs"));
+    let mut rcfg = crate::runsc_direct::RunscDirectCfg::new(
+        cfg.state_dir.join("ext-runsc").join(&rt.name),
+        rootfs_dir,
+    );
+    rcfg.runsc_bin = rt.path.clone();
+    rcfg.platform = crate::runsc_direct::platform_arg(&rt.args);
+    Ok(Arc::new(
+        crate::runsc_direct::RunscDirectDriver::new(rcfg).scoped_to(Some(owner)),
+    ))
 }
 
 fn resolve_runsc_bin(
