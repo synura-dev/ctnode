@@ -1,5 +1,7 @@
 //! Extension lifecycle, Android-lite permissions, and settings persistence (`<state_dir>/ext-state/<id>.json`).
 
+use ctcommon::app_runner::AppRunner;
+
 use crate::ext_host::{
     is_valid_permission, validate_extension_name, ExtensionRegistry, LoadedExtension, SettingField,
     UnixSocketAppRunner,
@@ -63,6 +65,7 @@ pub struct ExtensionManager {
     registry: ExtensionRegistry,
     runners: tokio::sync::Mutex<BTreeMap<String, RunningExt>>,
     logs: Mutex<BTreeMap<String, Vec<String>>>,
+    start_failed: Mutex<std::collections::BTreeSet<String>>,
     cli_search_dirs: Option<Vec<PathBuf>>,
     admin_spawner: Mutex<Option<AdminChannelSpawner>>,
 }
@@ -74,6 +77,7 @@ impl ExtensionManager {
             registry,
             runners: tokio::sync::Mutex::new(BTreeMap::new()),
             logs: Mutex::new(BTreeMap::new()),
+            start_failed: Mutex::default(),
             cli_search_dirs: None,
             admin_spawner: Mutex::new(None),
         }
@@ -330,7 +334,24 @@ impl ExtensionManager {
         Err(format!("extension not found: {id}"))
     }
 
+    fn mark_start_failed(&self, id: &str, failed: bool) {
+        let mut set = self.start_failed.lock().unwrap_or_else(|e| e.into_inner());
+        if failed {
+            set.insert(id.to_string());
+        } else {
+            set.remove(id);
+        }
+    }
+
     async fn start_runner(&self, ext: &LoadedExtension) -> Result<(), String> {
+        let res = self.spawn_runner(ext).await;
+        // a failed restart may leave the previous child running; its own health covers it
+        let down = res.is_err() && !self.runners.lock().await.contains_key(&ext.name);
+        self.mark_start_failed(&ext.name, down);
+        res
+    }
+
+    async fn spawn_runner(&self, ext: &LoadedExtension) -> Result<(), String> {
         let Some(spec) = ext.to_spec(&self.socket_dir()) else {
             return Ok(());
         };
@@ -379,6 +400,7 @@ impl ExtensionManager {
     }
 
     async fn stop_runner(&self, id: &str) {
+        self.mark_start_failed(id, false);
         let mut runners = self.runners.lock().await;
         if let Some(mut old) = runners.remove(id) {
             let pid = old.runner.child_pid();
@@ -517,6 +539,25 @@ impl ExtensionManager {
         Ok(buf[buf.len() - n..].to_vec())
     }
 
+    /// Health of every extension that should have a child: `Some(reason)` if it exited or failed to start.
+    pub(crate) async fn probe_children(&self) -> Vec<(String, Option<String>)> {
+        let mut out: Vec<_> = self
+            .start_failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|id| (id.clone(), Some("failed to start".to_string())))
+            .collect();
+        // shortcut: the map stays locked during the probes (each bounded to 500 ms by `health`)
+        let runners = self.runners.lock().await;
+        for (id, r) in runners.iter() {
+            // the error is exit status or connect failure, never child output
+            let reason = r.runner.health().await.err().map(|e| e.to_string());
+            out.push((id.clone(), reason));
+        }
+        out
+    }
+
     pub async fn shutdown_all(&self) {
         let mut runners = self.runners.lock().await;
         for (_, mut r) in std::mem::take(&mut *runners) {
@@ -633,6 +674,26 @@ mod tests {
         let info = mgr.set_enabled("demo", false).await.unwrap();
         assert!(!info.enabled);
         assert_eq!(info.status, "stopped");
+    }
+
+    #[tokio::test]
+    async fn probe_children_reports_failed_start_until_disabled() {
+        let td = tempfile::tempdir().unwrap();
+        let mut ext = sample_ext("demo");
+        ext.binary_path = Some(td.path().join("missing-bin"));
+        ext.sig_path = Some(td.path().join("missing-sig"));
+        ext.pubkey = Some("x".into());
+        let mgr = test_manager(td.path(), vec![ext]);
+        assert!(mgr.probe_children().await.is_empty());
+
+        assert!(mgr.set_enabled("demo", true).await.is_err());
+        assert_eq!(
+            mgr.probe_children().await,
+            vec![("demo".to_string(), Some("failed to start".to_string()))]
+        );
+
+        mgr.set_enabled("demo", false).await.unwrap();
+        assert!(mgr.probe_children().await.is_empty());
     }
 
     #[tokio::test]
