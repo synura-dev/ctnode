@@ -758,7 +758,7 @@ fn disk_cap_line(upper: storage::UpperMode) -> String {
         storage::UpperMode::Disk => "",
     };
     format!(
-        "disk cap: soft (measured every {} s, stop on exceed: disk_bytes per sandbox, volume quota for /data; may overshoot within one interval); hard: /tmp tmpfs only{ram}",
+        "disk cap: soft (measured every {} s, stop on exceed: disk_bytes per sandbox, volume quota for /data; may overshoot within one interval); disk cap enforced only while daemon runs; hard: /tmp tmpfs only{ram}",
         monitor::MonitorCfg::default().interval.as_secs()
     )
 }
@@ -3464,6 +3464,12 @@ mod tests {
         assert!(disk_reserve_ok(10 * G, 2 * G));
         assert!(!disk_reserve_ok(10 * G, 2 * G - 1));
         assert!(!disk_reserve_ok(G, G));
+    }
+
+    #[test]
+    fn disk_cap_line_says_the_daemon_must_run() {
+        let line = disk_cap_line(storage::UpperMode::Disk);
+        assert!(line.contains("disk cap enforced only while daemon runs"), "{line}");
     }
 
     #[test]

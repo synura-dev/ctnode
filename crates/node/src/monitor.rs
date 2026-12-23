@@ -401,12 +401,7 @@ pub async fn refresh_except(
     let mut ev = vec![];
     for s in run {
         if meter.fail_count(&s.key) >= unmeasurable_after.max(1) && !hard_capped.contains(&s.key) {
-            ev.push(NodeEvent::DiskUnmeasurable { key: s.key.clone() });
-            match rt.stop(&s.id, 5).await {
-                Ok(()) => ev.push(NodeEvent::Stopped { key: s.key.clone() }),
-                Err(e) => tracing::warn!("monitor: stop {} (disk unmeasurable): {e}", s.key),
-            }
-            meter.forget(&s.key); // a restarted sandbox starts clean
+            stop_unmeasurable(rt, meter, &s.key, &s.id, &mut ev).await;
         }
     }
     ev.extend(
@@ -416,6 +411,105 @@ pub async fn refresh_except(
             .map(|key| NodeEvent::MeasureFailed { key }),
     );
     ev
+}
+
+async fn stop_unmeasurable(
+    rt: &dyn Runtime,
+    meter: &WorkMeter,
+    key: &str,
+    id: &str,
+    ev: &mut Vec<NodeEvent>,
+) {
+    ev.push(NodeEvent::DiskUnmeasurable { key: key.into() });
+    match rt.stop(id, 5).await {
+        Ok(()) => ev.push(NodeEvent::Stopped { key: key.into() }),
+        Err(e) => tracing::warn!("monitor: stop {key} (disk unmeasurable): {e}"),
+    }
+    meter.forget(key); // a restarted sandbox starts clean
+}
+
+/// `refresh` + `tick` in one, per sandbox: each is judged (and stopped) as soon as its own measurement
+/// returns, so a slow `du` elsewhere does not delay it.
+pub async fn refresh_and_tick(
+    rt: &dyn Runtime,
+    meter: &WorkMeter,
+    limits: &HashMap<String, (u64, bool)>,
+    par: usize,
+    fails: &mut HashMap<String, u32>,
+    cfg: &MonitorCfg,
+) -> Vec<NodeEvent> {
+    use futures_util::stream::{self, StreamExt};
+    let Ok(list) = rt.list().await else {
+        return vec![];
+    };
+    fails.retain(|k, _| list.iter().any(|s| &s.key == k));
+    let run: Vec<(String, String, u64, u32)> = list
+        .into_iter()
+        .filter(|s| s.state == "running")
+        .filter_map(|s| {
+            let disk = limits.get(&s.key)?.0;
+            let n = fails.remove(&s.key).unwrap_or(0);
+            Some((s.key, s.id, disk, n))
+        })
+        .collect();
+    meter.retain(&run.iter().map(|s| s.0.clone()).collect());
+    let done: Vec<(String, u32, Vec<NodeEvent>)> = stream::iter(run)
+        .map(|(key, id, disk, mut n)| async move {
+            let _ = meter.measure(&key).await;
+            let mut ev = vec![];
+            if meter.fail_count(&key) >= cfg.measure_fails_stop.max(1) {
+                stop_unmeasurable(rt, meter, &key, &id, &mut ev).await;
+            } else {
+                judge(rt, &key, &id, disk, &mut n, cfg, &mut ev).await;
+            }
+            (key, n, ev)
+        })
+        .buffer_unordered(par.max(1))
+        .collect()
+        .await;
+    let mut ev = vec![];
+    for (key, n, e) in done {
+        if n > 0 {
+            fails.insert(key, n);
+        }
+        ev.extend(e);
+    }
+    ev.extend(
+        meter
+            .newly_failing()
+            .into_iter()
+            .map(|key| NodeEvent::MeasureFailed { key }),
+    );
+    ev
+}
+
+/// Stops one running sandbox that is over `disk`; `n` counts its consecutive over-limit passes.
+async fn judge(
+    rt: &dyn Runtime,
+    key: &str,
+    id: &str,
+    disk: u64,
+    n: &mut u32,
+    cfg: &MonitorCfg,
+    ev: &mut Vec<NodeEvent>,
+) {
+    let Ok(Some(rw)) = rt.disk_used(id).await else {
+        return;
+    };
+    let used = rw; // Runtime::disk_used = rw layer + /work (cached WorkMeter)
+    if used <= disk {
+        *n = 0;
+        return;
+    }
+    *n += 1;
+    if *n >= cfg.disk_fails_stop.max(1) || used.saturating_mul(4) > disk.saturating_mul(5) {
+        *n = 0;
+        ev.push(NodeEvent::DiskOver { key: key.into() });
+        match rt.stop(id, 5).await {
+            Ok(()) => ev.push(NodeEvent::Stopped { key: key.into() }),
+            Err(e) => tracing::warn!("monitor: stop {key} over disk: {e}"),
+        }
+    }
 }
 
 /// key -> (disk_bytes, free plan). Persisted so limits survive an agent restart.
@@ -489,23 +583,10 @@ pub async fn tick(
         let Some(&(disk, _free)) = limits.get(&s.key) else {
             continue;
         };
-        let Ok(Some(rw)) = rt.disk_used(&s.id).await else {
-            continue;
-        };
-        let used = rw; // Runtime::disk_used = rw layer + /work (cached WorkMeter)
-        if used <= disk {
-            fails.remove(&s.key);
-            continue;
-        }
-        let n = fails.entry(s.key.clone()).or_insert(0);
-        *n += 1;
-        if *n >= cfg.disk_fails_stop.max(1) || used.saturating_mul(4) > disk.saturating_mul(5) {
-            fails.remove(&s.key);
-            ev.push(NodeEvent::DiskOver { key: s.key.clone() });
-            match rt.stop(&s.id, 5).await {
-                Ok(()) => ev.push(NodeEvent::Stopped { key: s.key.clone() }),
-                Err(e) => tracing::warn!("monitor: stop {} over disk: {e}", s.key),
-            }
+        let mut n = fails.remove(&s.key).unwrap_or(0);
+        judge(rt, &s.key, &s.id, disk, &mut n, cfg, &mut ev).await;
+        if n > 0 {
+            fails.insert(s.key.clone(), n);
         }
     }
     ev
