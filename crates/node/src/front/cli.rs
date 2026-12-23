@@ -13,14 +13,17 @@
 use super::{Frontend, Owner};
 use crate::agent::{dispatch, Hooks, NodeHooks};
 use crate::core::NodeCore;
+use crate::events::{kind_of_op, EventKind, EventSink, UsageEvent};
 use crate::standalone::{local_key, Standalone};
 use anyhow::{bail, Context, Result};
 use ctcommon::proto::{RpcOk, RpcOp, MAX_FRAME};
 use ctcommon::{RtError, Runtime};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
@@ -55,12 +58,10 @@ pub(crate) trait Backend: Send + Sync {
         Ok(None)
     }
     /// Usage event sink of this node (default: discard).
-    #[allow(dead_code)] // shortcut: called from T2
     fn events(&self) -> Arc<dyn crate::events::EventSink> {
         Arc::new(crate::events::NoopSink)
     }
     /// Actor label recorded in usage events.
-    #[allow(dead_code)] // shortcut: called from T2
     fn actor(&self) -> &'static str {
         "cli"
     }
@@ -72,11 +73,126 @@ pub(crate) enum LocalErr {
     Rt(RtError),
 }
 
+const MAX_ID_KEYS: usize = 4096;
+/// Container id -> sandbox key, learnt from Create/Find answers, so events of id-carrying ops name the sandbox.
+// shortcut: process-global, cleared when full; an unknown id is recorded as is
+static ID_KEYS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+fn learn_id(op: &RpcOp, res: &Result<RpcOk, RtError>) {
+    let (id, key) = match (op, res) {
+        (RpcOp::Create { spec }, Ok(RpcOk::Id { id })) => (id, &spec.key),
+        (RpcOp::Find { key }, Ok(RpcOk::MaybeId { id: Some(id) })) => (id, key),
+        _ => return,
+    };
+    let mut m = ID_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() >= MAX_ID_KEYS {
+        m.clear();
+    }
+    m.insert(id.clone(), key.clone());
+}
+
+/// The one usage event of a logged op; holds only kind, sandbox and actor (never argv/env/output/error text).
+struct Rec {
+    sink: Arc<dyn EventSink>,
+    actor: &'static str,
+    kind: EventKind,
+    sb: Option<String>,
+    start: Instant,
+}
+
+impl Rec {
+    /// `None` for read-only ops.
+    fn new(be: &dyn Backend, op: &RpcOp) -> Option<Rec> {
+        let kind = kind_of_op(op)?;
+        let sb = match op {
+            RpcOp::Create { spec } => local_key(&spec.key),
+            RpcOp::Start { id }
+            | RpcOp::Stop { id, .. }
+            | RpcOp::Pause { id }
+            | RpcOp::Unpause { id }
+            | RpcOp::Update { id, .. }
+            | RpcOp::Restart { id }
+            | RpcOp::Remove { id, .. }
+            | RpcOp::Exec { id, .. } => {
+                let m = ID_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+                Some(m.get(id).unwrap_or(id).clone())
+            }
+            _ => None,
+        };
+        Some(Rec {
+            sink: be.events(),
+            actor: be.actor(),
+            kind,
+            sb,
+            start: Instant::now(),
+        })
+    }
+
+    fn emit(self, kind: EventKind, ok: bool, data: Value) {
+        let mut ev = UsageEvent::new(kind)
+            .actor(self.actor)
+            .ok(ok)
+            .dur_ms(self.start.elapsed().as_millis() as u64)
+            .data(data);
+        if let Some(sb) = self.sb {
+            ev = ev.sb(sb);
+        }
+        self.sink.emit(ev);
+    }
+
+    /// `class` is the `RtError` variant name: the message may hold paths or images and is never recorded.
+    fn fail(self, class: &str) {
+        let op = self.kind;
+        self.emit(EventKind::OpError, false, json!({"class": class, "op": op}));
+    }
+
+    fn done(self, res: &Result<RpcOk, RtError>) {
+        let data = match res {
+            Ok(RpcOk::Exec { out }) => json!({
+                "exit_code": out.exit_code,
+                "timed_out": out.timed_out,
+                "truncated": out.truncated,
+                "out_bytes": out.stdout.len() + out.stderr.len(),
+            }),
+            Ok(_) => Value::Null,
+            Err(e) => return self.fail(rt_class(e)),
+        };
+        let kind = self.kind;
+        self.emit(kind, true, data);
+    }
+}
+
+fn rt_class(e: &RtError) -> &'static str {
+    match e {
+        RtError::NotFound => "NotFound",
+        RtError::Unavailable(_) => "Unavailable",
+        RtError::Rejected(_) => "Rejected",
+        RtError::Other(_) => "Other",
+    }
+}
+
 /// THE pipeline of every owner=Local op (cli and mcp): localize keys -> (create: image + ceilings) -> ensure ->
 /// (create: reservation) -> dispatch on the Local-scoped runtime -> after hook (-> remove: recount).
 /// Create and Remove run in a detached task from dispatch to after+commit/recount: a caller that disconnects cannot
 /// leave a container created but its slot released (or the reverse). Owner=Server never comes through here.
+/// Every logged op emits exactly one usage event: inside `work` once dispatched, here when refused before that.
 pub(crate) async fn run_local(be: Arc<dyn Backend>, op: RpcOp) -> Result<RpcOk, LocalErr> {
+    let mut rec = Rec::new(&*be, &op);
+    let out = pipeline(be, op, &mut rec).await;
+    if let (Some(rec), Err(e)) = (rec, &out) {
+        rec.fail(match e {
+            LocalErr::NotReady(_) => "NotReady",
+            LocalErr::Rt(e) => rt_class(e),
+        });
+    }
+    out
+}
+
+async fn pipeline(
+    be: Arc<dyn Backend>,
+    op: RpcOp,
+    rec: &mut Option<Rec>,
+) -> Result<RpcOk, LocalErr> {
     let mut op = localize(op).map_err(LocalErr::Rt)?;
     let is_create = matches!(op, RpcOp::Create { .. });
     let is_update = matches!(op, RpcOp::Update { .. });
@@ -121,7 +237,11 @@ pub(crate) async fn run_local(be: Arc<dyn Backend>, op: RpcOp) -> Result<RpcOk, 
         rsv = Some(sa.reserve(&*rt, spec).await.map_err(LocalErr::Rt)?);
     }
     let is_remove = matches!(op, RpcOp::Remove { .. });
+    let mut rec = rec.take();
     let work = async move {
+        if let Some(r) = &mut rec {
+            r.start = Instant::now(); // dur_ms = dispatch + bookkeeping, not the node's cold start
+        }
         let res = dispatch(&*rt, op.clone()).await;
         if let (Some(r), Ok(_)) = (rsv.take(), &res) {
             r.commit(); // on Err the guard drop frees the slot
@@ -129,6 +249,10 @@ pub(crate) async fn run_local(be: Arc<dyn Backend>, op: RpcOp) -> Result<RpcOk, 
         let out = be.after(&op, res).await;
         if let (Some(sa), true) = (&sa, is_remove) {
             sa.resync(&*rt).await; // also when the id was already gone
+        }
+        learn_id(&op, &out);
+        if let Some(rec) = rec {
+            rec.done(&out);
         }
         out
     };
@@ -169,6 +293,10 @@ impl Backend for NodeCore {
     }
     fn standalone(&self) -> Result<Option<Arc<Standalone>>, String> {
         NodeCore::standalone(self).map(Some)
+    }
+    // shortcut: cli and mcp share this impl, so MCP ops are recorded as "cli"; a per-frontend label needs mcp.rs
+    fn events(&self) -> Arc<dyn EventSink> {
+        NodeCore::events(self)
     }
 }
 
@@ -1312,6 +1440,132 @@ mod tests {
             total,
             "removed -> given back"
         );
+    }
+
+    // ---- usage events ----
+    use crate::events::VecSink;
+
+    struct TelBe(Arc<Store>, Arc<VecSink>, Arc<Standalone>);
+    #[async_trait::async_trait]
+    impl Backend for TelBe {
+        async fn ensure(&self, _: &RpcOp) -> Result<()> {
+            Ok(())
+        }
+        fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
+            Arc::new(FakeRt(self.0.clone(), owner))
+        }
+        async fn after(&self, _: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
+            res
+        }
+        fn standalone(&self) -> Result<Option<Arc<Standalone>>, String> {
+            Ok(Some(self.2.clone()))
+        }
+        fn events(&self) -> Arc<dyn EventSink> {
+            self.1.clone()
+        }
+        fn actor(&self) -> &'static str {
+            "tel-test"
+        }
+    }
+    fn tel() -> (Arc<Store>, Arc<VecSink>, Arc<TelBe>) {
+        let (st, lim) = lim(1);
+        let sink = Arc::new(VecSink::default());
+        let be = Arc::new(TelBe(st.clone(), sink.clone(), lim.1.clone()));
+        (st, sink, be)
+    }
+    fn take(s: &VecSink) -> Vec<UsageEvent> {
+        std::mem::take(&mut *s.0.lock().unwrap())
+    }
+    fn create_op(key: &str) -> RpcOp {
+        RpcOp::Create {
+            spec: sp(key, "alpine", 64),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_logged_op_emits_exactly_one_event_without_payload() {
+        let (_st, sink, be) = tel();
+        let id = || "id-l-tela".to_string();
+        let exec = RpcOp::Exec {
+            id: id(),
+            req: ExecReq {
+                argv: vec!["MARK_ARGV".into()],
+                workdir: Some("/MARK_DIR".into()),
+                env: vec![("K".into(), "MARK_ENV".into())],
+                timeout_secs: 1,
+                cap: 100,
+            },
+        };
+        let ops = [
+            (create_op("tela"), EventKind::SbCreate),
+            (RpcOp::Pause { id: id() }, EventKind::OpError), // FakeRt cannot pause
+            (exec, EventKind::Exec),
+            (
+                RpcOp::Remove {
+                    id: id(),
+                    purge_work: true,
+                },
+                EventKind::SbRemove,
+            ),
+        ];
+        for (op, kind) in ops {
+            let _ = run_local(be.clone(), op).await;
+            let ev = take(&sink);
+            assert_eq!(ev.len(), 1, "{kind:?}");
+            let e = &ev[0];
+            assert_eq!(e.kind, kind);
+            assert_eq!(e.sb.as_deref(), Some("l-tela"), "{kind:?}");
+            assert_eq!(e.actor.as_deref(), Some("tel-test"));
+            assert_eq!(e.ok, Some(kind != EventKind::OpError));
+            assert!(e.dur_ms.is_some());
+            let s = serde_json::to_string(e).unwrap();
+            assert!(!s.contains("MARK_") && !s.contains("\"hi\""), "{s}");
+            if kind == EventKind::Exec {
+                assert_eq!(
+                    e.data,
+                    json!({"exit_code": 0, "timed_out": false, "truncated": false, "out_bytes": 2})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_ops_emit_nothing() {
+        let (_st, sink, be) = tel();
+        for op in [
+            RpcOp::List {},
+            RpcOp::Find { key: "telr".into() },
+            RpcOp::Logs {
+                id: "x".into(),
+                tail: 1,
+            },
+            RpcOp::Stats { id: "x".into() },
+        ] {
+            let _ = run_local(be.clone(), op).await;
+        }
+        assert!(take(&sink).is_empty());
+    }
+
+    #[tokio::test]
+    async fn failures_are_op_error_with_class_only() {
+        let (st, sink, be) = tel();
+        st.2.store(true, SeqCst);
+        assert!(run_local(be.clone(), create_op("telf")).await.is_err());
+        let ev = take(&sink);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, EventKind::OpError);
+        assert_eq!(ev[0].data, json!({"class": "Other", "op": "sb_create"}));
+        assert!(!serde_json::to_string(&ev[0]).unwrap().contains("boom"));
+        // refused by standalone before dispatch
+        st.2.store(false, SeqCst);
+        let mut spec = sp("telg", "alpine", 64);
+        spec.cpus = 1e9;
+        assert!(run_local(be.clone(), RpcOp::Create { spec }).await.is_err());
+        let ev = take(&sink);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].sb.as_deref(), Some("l-telg"));
+        assert_eq!(ev[0].data["class"], "Rejected");
+        assert_eq!(ev[0].ok, Some(false));
     }
 
     #[test]
