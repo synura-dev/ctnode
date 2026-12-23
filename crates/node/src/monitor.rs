@@ -3,8 +3,10 @@
 use ctcommon::proto::NodeEvent;
 use ctcommon::Runtime;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -64,6 +66,102 @@ pub async fn du_bytes(p: &std::path::Path, timeout: Duration) -> Result<u64, Str
         .ok_or_else(|| format!("du {}: empty output", p.display()))
 }
 
+/// The `total` line of `du -c`.
+fn parse_du_total(stdout: &str) -> Option<u64> {
+    let (n, label) = stdout.lines().last()?.split_once('\t')?;
+    if label != "total" {
+        return None;
+    }
+    n.parse().ok()
+}
+
+fn on_path(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+}
+
+/// One `du -c` over `paths` (no shell; `--` ends the options), inside a user namespace when
+/// `userns` is an `unshare` binary. niced when `nice` / `ionice` exist.
+async fn du_run(paths: &[&PathBuf], userns: Option<&Path>) -> std::io::Result<Output> {
+    let mut argv: Vec<&OsStr> = vec![];
+    if let Some(u) = userns {
+        argv.push(u.as_os_str());
+        // map-root-user keeps our own uid mapped (as 0, with capabilities over the sub-uids);
+        // --map-auto alone leaves us as nobody, unable to read anything more.
+        argv.extend(["--user", "--map-root-user", "--map-auto", "--"].map(OsStr::new));
+    }
+    for wrap in [["nice", "-n19"], ["ionice", "-c3"]] {
+        if on_path(wrap[0]) {
+            argv.extend(wrap.map(OsStr::new));
+        }
+    }
+    argv.extend(["du", "-sB1", "-c", "-x", "-P", "--"].map(OsStr::new));
+    argv.extend(paths.iter().map(|p| p.as_os_str()));
+    tokio::process::Command::new(argv[0])
+        .args(&argv[1..])
+        .env("LC_ALL", "C")
+        .kill_on_drop(true)
+        .output()
+        .await
+}
+
+/// The first "Permission denied" line of du's stderr.
+fn denied(stderr: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .find(|l| l.contains("Permission denied"))
+        .map(Into::into)
+}
+
+/// Allocated bytes of all `paths` together (a hardlink counts once, symlinks are not followed, other
+/// filesystems are not entered). Missing paths are skipped. On "Permission denied" it runs once more
+/// through `userns_retry` (`unshare`), to read what the sandbox's sub-uids own. Any remaining failure
+/// is an Err: a partial total is never returned. `timeout` covers both runs.
+pub async fn du_bytes_multi(
+    paths: &[PathBuf],
+    timeout: Duration,
+    userns_retry: Option<&Path>,
+) -> Result<u64, String> {
+    // only NotFound is skipped: a path we may not stat must reach du and fail there
+    let paths: Vec<&PathBuf> = paths
+        .iter()
+        .filter(|p| {
+            !matches!(p.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect();
+    let Some(first) = paths.first().map(|p| p.display()) else {
+        return Ok(0);
+    };
+    let run = async {
+        let o = du_run(&paths, None).await?;
+        match userns_retry {
+            Some(u) if !o.status.success() && denied(&o.stderr).is_some() => {
+                du_run(&paths, Some(u)).await
+            }
+            _ => Ok(o),
+        }
+    };
+    let o = tokio::time::timeout(timeout, run)
+        .await
+        .map_err(|_| format!("du {first} timed out after {timeout:?}"))?
+        .map_err(|e: std::io::Error| format!("du {first}: {e}"))?;
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        let line = denied(&o.stderr).unwrap_or_else(|| err.lines().next().unwrap_or("").into());
+        return Err(format!("du {first}: {} {line}", o.status));
+    }
+    parse_du_total(&String::from_utf8_lossy(&o.stdout))
+        .ok_or_else(|| format!("du {first}: no total"))
+}
+
+/// Where a key's bytes live.
+pub enum MeterPaths {
+    /// `<volumes_dir>/ctv-<key>/_data` (the Podman /work volume).
+    PodmanVolume(PathBuf),
+    /// Any set of directories per key, summed by `du_bytes_multi`.
+    Dirs(Arc<dyn Fn(&str) -> Vec<PathBuf> + Send + Sync>),
+}
+
 #[derive(Default)]
 struct MeterState {
     last: HashMap<String, (u64, Instant)>,
@@ -82,10 +180,12 @@ impl Drop for Inflight<'_> {
     }
 }
 
-/// /work size per sandbox key: `du <volumes_dir>/ctv-<key>/_data`, cached (fresh for `ttl`), one
+/// Size per sandbox key (see `MeterPaths`), cached (fresh for `ttl`), one
 /// measurement per key at a time. Owned by the node agent and shared with `LocalPodman` (no global state).
 pub struct WorkMeter {
-    volumes_dir: PathBuf,
+    paths: MeterPaths,
+    /// `unshare` binary for the permission retry of `MeterPaths::Dirs`
+    userns_retry: Option<PathBuf>,
     ttl: Duration,
     timeout: Duration,
     st: Mutex<MeterState>,
@@ -93,22 +193,34 @@ pub struct WorkMeter {
 impl WorkMeter {
     /// ttl = 2 x interval; du timeout just under the interval, floor 5s, max 20s.
     pub fn new(volumes_dir: PathBuf, interval: Duration) -> Self {
+        Self::with_paths(MeterPaths::PodmanVolume(volumes_dir), interval)
+    }
+    pub fn with_paths(paths: MeterPaths, interval: Duration) -> Self {
         if interval < Duration::from_secs(6) {
             tracing::warn!("monitor interval {interval:?} is below the 5s du timeout floor: measurement passes may overlap");
         }
-        Self::with(
-            volumes_dir,
+        Self::build(
+            paths,
             interval * 2,
             (interval * 9 / 10).clamp(Duration::from_secs(5), Duration::from_secs(20)),
         )
     }
     pub fn with(volumes_dir: PathBuf, ttl: Duration, timeout: Duration) -> Self {
+        Self::build(MeterPaths::PodmanVolume(volumes_dir), ttl, timeout)
+    }
+    fn build(paths: MeterPaths, ttl: Duration, timeout: Duration) -> Self {
         Self {
-            volumes_dir,
+            paths,
+            userns_retry: None,
             ttl,
             timeout,
             st: Default::default(),
         }
+    }
+    /// Retry unreadable `Dirs` through this `unshare` binary.
+    pub fn with_userns_retry(mut self, unshare: PathBuf) -> Self {
+        self.userns_retry = Some(unshare);
+        self
     }
     fn st(&self) -> std::sync::MutexGuard<'_, MeterState> {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
@@ -145,11 +257,15 @@ impl WorkMeter {
                 .ok_or_else(|| "measurement already running".into());
         }
         let _guard = Inflight(self, key.to_string()); // declared before `s`: `s` is released first on drop
-        let p = self
-            .volumes_dir
-            .join(crate::net::names(key).1)
-            .join("_data");
-        let r = du_bytes(&p, self.timeout).await;
+        let r = match &self.paths {
+            MeterPaths::PodmanVolume(dir) => {
+                let p = dir.join(crate::net::names(key).1).join("_data");
+                du_bytes(&p, self.timeout).await
+            }
+            MeterPaths::Dirs(dirs) => {
+                du_bytes_multi(&dirs(key), self.timeout, self.userns_retry.as_deref()).await
+            }
+        };
         let mut s = self.st();
         s.attempt.insert(key.to_string(), Instant::now());
         match r {
@@ -580,5 +696,124 @@ mod tests {
             // cancelled mid-flight
         });
         assert!(m.st().inflight.is_empty());
+    }
+
+    #[tokio::test]
+    async fn du_multi_sums_dirs_and_skips_missing_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a b"), d.path().join("-b"));
+        for p in [&a, &b] {
+            std::fs::create_dir(p).unwrap();
+            std::fs::write(p.join("f"), vec![7u8; 100_000]).unwrap();
+        }
+        let paths = [a, b, d.path().join("missing")];
+        assert!(du_bytes_multi(&paths, T, None).await.unwrap() >= 200_000);
+        assert_eq!(du_bytes_multi(&paths[2..], T, None).await, Ok(0));
+        assert_eq!(du_bytes_multi(&[], T, None).await, Ok(0));
+    }
+
+    #[tokio::test]
+    async fn du_multi_counts_blocks_not_apparent_size() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::File::create(d.path().join("sparse"))
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        let n = du_bytes_multi(&[d.path().into()], T, None).await.unwrap();
+        assert!(n < (1 << 20), "{n}");
+    }
+
+    #[tokio::test]
+    async fn du_multi_counts_a_hardlink_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(a.join("f"), vec![7u8; 4 << 20]).unwrap();
+        std::fs::hard_link(a.join("f"), b.join("f")).unwrap();
+        let n = du_bytes_multi(&[a, b], T, None).await.unwrap();
+        assert!((4 << 20..6 << 20).contains(&n), "{n}");
+    }
+
+    /// Fake `unshare` that logs its args and runs `body`. Written by a child process so this
+    /// process never holds it open for writing (ETXTBSY).
+    fn fake_unshare(bin: &std::path::Path, body: &str) {
+        let ok = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\necho "$@" > "$0.args"\n%s\n' "$2" > "$1" && chmod 755 "$1""#,
+                "sh",
+            ])
+            .arg(bin)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+
+    fn chmod(p: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn du_multi_unreadable_dir_is_an_error_unless_userns_retry_succeeds() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads everything
+        }
+        let d = tempfile::tempdir().unwrap();
+        let locked = d.path().join("tree/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let (good, bad) = (d.path().join("good"), d.path().join("bad"));
+        fake_unshare(&good, "printf '4096\\ttotal\\n'");
+        // a retry that fails with a total on stdout is still an error
+        fake_unshare(&bad, "printf '1\\ttotal\\n'; exit 1");
+        chmod(&locked, 0);
+        let paths = [d.path().join("tree")];
+        let denied = du_bytes_multi(&paths, T, None).await;
+        let retried = du_bytes_multi(&paths, T, Some(&good)).await;
+        let failed = du_bytes_multi(&paths, T, Some(&bad)).await;
+        chmod(&locked, 0o700);
+        let e = denied.unwrap_err();
+        assert!(e.contains("Permission denied"), "{e}");
+        assert_eq!(retried, Ok(4096));
+        let args = std::fs::read_to_string(d.path().join("good.args")).unwrap();
+        assert!(
+            args.starts_with("--user --map-root-user --map-auto -- "),
+            "{args}"
+        );
+        assert!(failed.is_err(), "{failed:?}");
+    }
+
+    #[test]
+    fn parse_du_total_takes_the_total_line() {
+        let out = "4096\t/a\n8192\t/b\n12288\ttotal\n";
+        assert_eq!(parse_du_total(out), Some(12288));
+        assert_eq!(parse_du_total("4096\t/a\n"), None);
+        assert_eq!(parse_du_total("x\ttotal\n"), None);
+        assert_eq!(parse_du_total(""), None);
+    }
+
+    #[tokio::test]
+    async fn meter_with_paths_caches_the_sum_and_counts_failures() {
+        fn meter(dirs: Vec<PathBuf>, interval: Duration) -> WorkMeter {
+            let f = std::sync::Arc::new(move |_: &str| dirs.clone());
+            WorkMeter::with_paths(MeterPaths::Dirs(f), interval)
+        }
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        for p in [&a, &b] {
+            std::fs::create_dir(p).unwrap();
+            std::fs::write(p.join("f"), vec![7u8; 100_000]).unwrap();
+        }
+        let m = meter(vec![a.clone(), b], Duration::from_secs(60));
+        let n = m.work("k1").await.unwrap();
+        assert!(n >= 200_000, "{n}");
+        std::fs::write(a.join("g"), vec![7u8; 100_000]).unwrap();
+        assert_eq!(m.work("k1").await, Ok(n), "cached");
+        // ENOTDIR: du fails, also when running as root
+        let m = meter(vec![a.join("f").join("x")], Duration::ZERO);
+        assert!(m.work("k1").await.is_err());
+        assert_eq!(m.fail_count("k1"), 1);
     }
 }

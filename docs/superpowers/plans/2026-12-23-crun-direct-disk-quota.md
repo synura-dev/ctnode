@@ -34,11 +34,11 @@ Giới hạn còn lại (ghi rõ trong doctor): vượt trần trong khoảng 1 
 
 ## Task 1: `WorkMeter` đo được nhiều thư mục bất kỳ (hợp đồng chung)
 - **File**: `crates/node/src/monitor.rs`
-- [ ] Thêm `pub enum MeterPaths { PodmanVolume(PathBuf), Dirs(Arc<dyn Fn(&str) -> Vec<PathBuf> + Send + Sync>) }`; `WorkMeter::new` giữ nguyên (PodmanVolume), thêm `WorkMeter::with_paths(paths: MeterPaths, interval)`. `measure()` dùng resolver.
-- [ ] Thêm `du_bytes_multi(paths: &[PathBuf], timeout, userns_retry: Option<&Path>) -> Result<u64,String>`: lọc path không tồn tại; rỗng ⇒ `Ok(0)`; chạy `nice -n19 ionice -c3 du -sB1 -c -x -P <paths>` lấy dòng `total`. Exit != 0 và stderr có "Permission denied" và có `userns_retry` (bin `unshare` hỗ trợ `--map-auto`) ⇒ chạy lại một lần `unshare --user --map-auto -- nice … du …`. Còn lỗi ⇒ `Err` (không bao giờ trả tổng một phần). Tách hàm thuần `parse_du_total(stdout) -> Option<u64>`.
-- [ ] TDD (thư mục tạm, không mount): (1) 2 thư mục + 1 path thiếu ⇒ tổng >= số byte ghi; (2) file sparse 1 GiB (`set_len`) ⇒ < 1 MiB; (3) hardlink trong 2 thư mục đếm 1 lần; (4) thư mục `chmod 000` con, `userns_retry=None` ⇒ `Err` chứa "Permission denied" (bỏ qua nếu chạy bằng root: kiểm `geteuid()==0`); (5) `parse_du_total`; (6) `WorkMeter::with_paths` + resolver trả 2 dir ⇒ `work(key)` cache, `fail_count` tăng khi lỗi. Test cũ của `WorkMeter` giữ xanh.
+- [x] Thêm `pub enum MeterPaths { PodmanVolume(PathBuf), Dirs(Arc<dyn Fn(&str) -> Vec<PathBuf> + Send + Sync>) }`; `WorkMeter::new` giữ nguyên (PodmanVolume), thêm `WorkMeter::with_paths(paths: MeterPaths, interval)`. `measure()` dùng resolver.
+- [x] Thêm `du_bytes_multi(paths: &[PathBuf], timeout, userns_retry: Option<&Path>) -> Result<u64,String>`: lọc path không tồn tại; rỗng ⇒ `Ok(0)`; chạy `nice -n19 ionice -c3 du -sB1 -c -x -P <paths>` lấy dòng `total`. Exit != 0 và stderr có "Permission denied" và có `userns_retry` (bin `unshare` hỗ trợ `--map-auto`) ⇒ chạy lại một lần `unshare --user --map-auto -- nice … du …`. Còn lỗi ⇒ `Err` (không bao giờ trả tổng một phần). Tách hàm thuần `parse_du_total(stdout) -> Option<u64>`.
+- [x] TDD (thư mục tạm, không mount): (1) 2 thư mục + 1 path thiếu ⇒ tổng >= số byte ghi; (2) file sparse 1 GiB (`set_len`) ⇒ < 1 MiB; (3) hardlink trong 2 thư mục đếm 1 lần; (4) thư mục `chmod 000` con, `userns_retry=None` ⇒ `Err` chứa "Permission denied" (bỏ qua nếu chạy bằng root: kiểm `geteuid()==0`); (5) `parse_du_total`; (6) `WorkMeter::with_paths` + resolver trả 2 dir ⇒ `work(key)` cache, `fail_count` tăng khi lỗi. Test cũ của `WorkMeter` giữ xanh.
 - **Done-when**: `timeout 900 bash scripts/cargo.sh test -p ctnode monitor::` ⇒ pass, gồm 6 test mới.
-- [ ] Commit `feat(node): WorkMeter measures arbitrary dirs via du (userns retry)`.
+- [x] Commit `feat(node): WorkMeter measures arbitrary dirs via du (userns retry)`.
 
 ## Task 2: crun-direct dùng meter, meta có `disk_bytes`/`vol_id`, bảng limit
 - **Phụ thuộc**: Task 1.
