@@ -58,6 +58,8 @@ pub struct CrunDirectCfg {
     pub pkgcache_ready: Arc<AtomicBool>,
     pub egress_override: Option<net::CrunEgressMode>,
     pub secrets_dir: Option<PathBuf>,
+    /// Owner policy does not allow crun (no `allow_unsafe = ["crun"]`): every create is refused.
+    pub refuse_create: bool,
 }
 
 impl std::fmt::Debug for CrunDirectCfg {
@@ -141,6 +143,7 @@ impl CrunDirectCfg {
             pkgcache_ready: Arc::new(AtomicBool::new(false)),
             egress_override: None,
             secrets_dir: None,
+            refuse_create: false,
         }
     }
 }
@@ -1533,6 +1536,13 @@ impl Runtime for CrunDirectDriver {
         // volumes carry no owner (see `data_layout`)
         if self.owner == Some(Owner::Local) && spec.data.is_some() {
             return Err(RtError::Rejected("data_unsupported".into()));
+        }
+        // crun is below every isolation floor (`spec::select_runtime`): link and local creates both end here
+        if self.cfg.refuse_create {
+            return Err(RtError::Rejected(
+                "isolation_below_floor: crun runs below gVisor; set allow_unsafe = [\"crun\"] in policy.toml"
+                    .into(),
+            ));
         }
         let lowerdirs = match resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image) {
             Ok(dir) => vec![dir],

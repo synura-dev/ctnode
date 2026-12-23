@@ -253,6 +253,8 @@ impl NodeCore {
                 crun_rootfs_dir,
             );
             ccfg.crun_bin = crun_bin;
+            ccfg.refuse_create =
+                !(cfg.recipe.allow_unsafe_crun || cfg.recipe.allow_crun_for_tests);
             ccfg.layout = Some(crate::layout::HomeLayout::from_env());
             if !cfg.creds.node_id.is_empty() {
                 ccfg.node_id = cfg.creds.node_id.clone();
@@ -1900,6 +1902,43 @@ mod tests {
         let server = c.active_runtime().capacity().await.unwrap();
         assert_eq!(server.memory_bytes, total.memory_bytes - used.1);
         assert_eq!(server.cpus, (total.cpus - used.0).max(0.0));
+    }
+
+    /// Default policy (min_isolation = gvisor, no allow_unsafe) refuses crun-direct creates, link and local alike.
+    #[tokio::test]
+    async fn crun_direct_create_honours_isolation_floor() {
+        use crate::front::Owner;
+        use crate::runsc_direct::tests::sample_spec;
+        let d = tempfile::tempdir().unwrap();
+        // local rootfs + existing bundles: a create that passes the floor stops at "already exists", no pull
+        std::fs::create_dir_all(d.path().join("rootfs/alpine")).unwrap();
+        for id in ["u1-new", "l-new"] {
+            std::fs::create_dir_all(d.path().join("crun/bundles").join(id)).unwrap();
+        }
+        let (mut c, _) = crun_core(d.path());
+        for allow in [false, true] {
+            Arc::get_mut(&mut c).unwrap().cfg.recipe.allow_unsafe_crun = allow;
+            let reg = NodeCore::build_driver_registry(
+                &c.cfg,
+                #[cfg(feature = "runtime-podman")]
+                &c.lp,
+                &c.runtimes,
+                Default::default(),
+                Default::default(),
+                Owner::Server,
+                || Some("/bin/true".into()),
+                None,
+                &c.guards,
+            )
+            .unwrap();
+            let link = reg.for_kind(crate::driver::DriverKind::CrunDirect).unwrap();
+            let local = link.scoped(Some(Owner::Local)).unwrap();
+            for (rt, id) in [(link.scoped(Some(Owner::Server)).unwrap(), "u1-new"), (local, "l-new")] {
+                let e = rt.create(&sample_spec(id, "alpine")).await.unwrap_err();
+                let want = if allow { "already exists" } else { "isolation_below_floor" };
+                assert!(e.to_string().contains(want), "allow={allow} {id}: {e}");
+            }
+        }
     }
 
     #[tokio::test]
