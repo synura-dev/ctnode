@@ -762,11 +762,13 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 fn resolve_archive_dest(work_dir: &Path, dir: &str) -> RtResult<PathBuf> {
-    let trimmed = dir
-        .strip_prefix("/work/")
-        .or_else(|| dir.strip_prefix("/work"))
-        .unwrap_or(dir)
-        .trim_start_matches('/');
+    let trimmed = if dir == "/work" || dir == "/work/" {
+        ""
+    } else if let Some(rest) = dir.strip_prefix("/work/") {
+        rest
+    } else {
+        dir.trim_start_matches('/')
+    };
     let mut clean = PathBuf::new();
     for comp in Path::new(trimmed).components() {
         match comp {
@@ -779,53 +781,150 @@ fn resolve_archive_dest(work_dir: &Path, dir: &str) -> RtResult<PathBuf> {
             }
         }
     }
-    Ok(if clean.as_os_str().is_empty() {
-        work_dir.to_path_buf()
-    } else {
-        work_dir.join(clean)
-    })
-}
-
-async fn write_url_bytes(url: &str, data: &[u8]) -> RtResult<()> {
-    if let Some(path) = url.strip_prefix("file://") {
-        let p = PathBuf::from(path);
-        let bytes = data.to_vec();
-        tokio::task::spawn_blocking(move || std::fs::write(&p, &bytes))
-            .await
-            .map_err(|e| RtError::Other(format!("crun-direct: write snapshot task: {e}")))?
-            .map_err(|e| RtError::Other(format!("crun-direct: write snapshot file: {e}")))?;
-        return Ok(());
-    }
-    Err(RtError::Rejected(format!(
-        "crun-direct: unsupported snapshot url scheme: {url}"
-    )))
-}
-
-async fn read_url_bytes(url: &str) -> RtResult<Vec<u8>> {
-    if let Some(path) = url.strip_prefix("file://") {
-        let p = PathBuf::from(path);
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p))
-            .await
-            .map_err(|e| RtError::Other(format!("crun-direct: read restore task: {e}")))?
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    RtError::NotFound
-                } else {
-                    RtError::Other(format!("crun-direct: read restore file: {e}"))
+    std::fs::create_dir_all(work_dir)
+        .map_err(|e| RtError::Other(format!("crun-direct: create work_dir: {e}")))?;
+    let canon_work = std::fs::canonicalize(work_dir)
+        .map_err(|e| RtError::Other(format!("crun-direct: canonicalize work_dir: {e}")))?;
+    let mut cur = canon_work.clone();
+    for comp in clean.components() {
+        if let Component::Normal(c) = comp {
+            cur.push(c);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(RtError::Rejected(format!(
+                        "crun-direct: symlink in archive_put dest: {}",
+                        cur.display()
+                    )));
                 }
-            })?;
-        return Ok(bytes);
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    return Err(RtError::Other(format!(
+                        "crun-direct: stat archive_put dest: {e}"
+                    )));
+                }
+            }
+        }
     }
-    Err(RtError::Rejected(format!(
-        "crun-direct: unsupported restore url scheme: {url}"
-    )))
+    let dest = if clean.as_os_str().is_empty() {
+        canon_work.clone()
+    } else {
+        canon_work.join(&clean)
+    };
+    if dest.exists() {
+        let canon_dest = std::fs::canonicalize(&dest)
+            .map_err(|e| RtError::Other(format!("crun-direct: canonicalize dest: {e}")))?;
+        if !canon_dest.starts_with(&canon_work) {
+            return Err(RtError::Rejected(format!(
+                "crun-direct: archive_put dest escapes work_dir: {dir:?}"
+            )));
+        }
+    }
+    Ok(dest)
+}
+
+fn resolve_snapshot_file_path(allowed_dir: &Path, url: &str) -> RtResult<PathBuf> {
+    let Some(raw) = url.strip_prefix("file://") else {
+        return Err(RtError::Rejected(format!(
+            "crun-direct: unsupported snapshot url scheme: {url}"
+        )));
+    };
+    let req_path = Path::new(raw);
+    if req_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(RtError::Rejected(format!(
+            "crun-direct: path traversal in snapshot url: {url}"
+        )));
+    }
+    std::fs::create_dir_all(allowed_dir)
+        .map_err(|e| RtError::Other(format!("crun-direct: create snapshots dir: {e}")))?;
+    let canon_allowed = std::fs::canonicalize(allowed_dir)
+        .map_err(|e| RtError::Other(format!("crun-direct: canonicalize snapshots dir: {e}")))?;
+    let parent = req_path.parent().ok_or_else(|| {
+        RtError::Rejected(format!("crun-direct: invalid snapshot path: {url}"))
+    })?;
+    let file_name = req_path.file_name().ok_or_else(|| {
+        RtError::Rejected(format!("crun-direct: missing snapshot filename: {url}"))
+    })?;
+    let canon_parent = std::fs::canonicalize(parent).map_err(|_| {
+        RtError::Rejected(format!(
+            "crun-direct: snapshot path outside allowed dir: {url}"
+        ))
+    })?;
+    if !canon_parent.starts_with(&canon_allowed) {
+        return Err(RtError::Rejected(format!(
+            "crun-direct: snapshot path escapes allowed dir: {url}"
+        )));
+    }
+    let target = canon_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(RtError::Rejected(format!(
+                "crun-direct: snapshot target must not be a symlink: {url}"
+            )));
+        }
+    }
+    Ok(target)
+}
+
+async fn write_url_bytes(allowed_dir: &Path, url: &str, data: &[u8]) -> RtResult<()> {
+    let p = resolve_snapshot_file_path(allowed_dir, url)?;
+    let bytes = data.to_vec();
+    tokio::task::spawn_blocking(move || std::fs::write(&p, &bytes))
+        .await
+        .map_err(|e| RtError::Other(format!("crun-direct: write snapshot task: {e}")))?
+        .map_err(|e| RtError::Other(format!("crun-direct: write snapshot file: {e}")))?;
+    Ok(())
+}
+
+async fn read_url_bytes(allowed_dir: &Path, url: &str) -> RtResult<Vec<u8>> {
+    let p = resolve_snapshot_file_path(allowed_dir, url)?;
+    let bytes = tokio::task::spawn_blocking(move || -> RtResult<Vec<u8>> {
+        use std::io::Read;
+        let meta = std::fs::symlink_metadata(&p).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                RtError::NotFound
+            } else {
+                RtError::Other(format!("crun-direct: stat restore file: {e}"))
+            }
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(RtError::Rejected(
+                "crun-direct: restore source is not a regular file".into(),
+            ));
+        }
+        if meta.len() > ops::DEFAULT_SNAPSHOT_MAX_BYTES {
+            return Err(RtError::Rejected(format!(
+                "crun-direct: restore file exceeds max size ({} > {})",
+                meta.len(),
+                ops::DEFAULT_SNAPSHOT_MAX_BYTES
+            )));
+        }
+        let f = std::fs::File::open(&p)
+            .map_err(|e| RtError::Other(format!("crun-direct: open restore file: {e}")))?;
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        f.take(ops::DEFAULT_SNAPSHOT_MAX_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| RtError::Other(format!("crun-direct: read restore file: {e}")))?;
+        if buf.len() as u64 > ops::DEFAULT_SNAPSHOT_MAX_BYTES {
+            return Err(RtError::Rejected(
+                "crun-direct: restore file exceeds max size".into(),
+            ));
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|e| RtError::Other(format!("crun-direct: read restore task: {e}")))??;
+    Ok(bytes)
 }
 
 pub struct CrunDirectDriver {
     cfg: CrunDirectCfg,
     loopback_pool: Arc<net::LoopbackPool>,
     active_guards: Mutex<HashMap<String, ActiveSandboxGuards>>,
-    xfer: ops::XferStore,
+    xfer: Arc<ops::XferStore>,
 }
 
 impl CrunDirectDriver {
@@ -835,7 +934,7 @@ impl CrunDirectDriver {
             cfg,
             loopback_pool: Arc::new(net::LoopbackPool::new()),
             active_guards: Mutex::new(HashMap::new()),
-            xfer: ops::XferStore::new(xfer_dir),
+            xfer: Arc::new(ops::XferStore::new(xfer_dir)),
         }
     }
 
@@ -1159,14 +1258,21 @@ impl Runtime for CrunDirectDriver {
         if let Some(ref cs) = patch.cpuset_cpus {
             cpu.insert("cpus".into(), json!(cs));
         }
+        let mut unified = serde_json::Map::new();
         if let Some(w) = patch.cpu_weight {
-            cpu.insert("shares".into(), json!((w as u64).clamp(2, 262_144)));
+            let shares = 2u64 + ((w as u64 - 1) * 262_142) / 9_999;
+            cpu.insert("shares".into(), json!(shares));
+            unified.insert("cpu.weight".into(), json!(w.to_string()));
         }
         if !cpu.is_empty() {
             resources.insert("cpu".into(), Value::Object(cpu));
         }
         if let Some(io_w) = patch.io_weight {
             resources.insert("blockIO".into(), json!({ "weight": io_w }));
+            unified.insert("io.weight".into(), json!(format!("default {io_w}")));
+        }
+        if !unified.is_empty() {
+            resources.insert("unified".into(), Value::Object(unified));
         }
         let payload = serde_json::to_vec(&Value::Object(resources))
             .map_err(|e| RtError::Other(format!("serialize crun update resources: {e}")))?;
@@ -1208,16 +1314,17 @@ impl Runtime for CrunDirectDriver {
                 .map_err(|e| RtError::Rejected(format!("crun-direct: lock volume {vol_id}: {e}")))?;
             ops::data_snapshot_tar_zstd(&data_dir, max)
         })
-        .await
-        .map_err(|e| RtError::Other(format!("crun-direct: data_snapshot task: {e}")))?;
+        .await;
 
         if paused {
             let _ = self.thaw_sandbox(id).await;
         }
 
-        let bytes = snap_res?;
+        let bytes = snap_res
+            .map_err(|e| RtError::Other(format!("crun-direct: data_snapshot task: {e}")))??;
         let sha256 = hex_sha256(&bytes);
-        write_url_bytes(url, &bytes).await?;
+        let snap_dir = layout.volumes_dir().join("snapshots");
+        write_url_bytes(&snap_dir, url, &bytes).await?;
         Ok((bytes.len() as u64, sha256))
     }
 
@@ -1230,7 +1337,8 @@ impl Runtime for CrunDirectDriver {
         let Some(ref layout) = self.cfg.layout else {
             return Err(RtError::Rejected("data_unsupported".into()));
         };
-        let archive_bytes = read_url_bytes(url).await?;
+        let snap_dir = layout.volumes_dir().join("snapshots");
+        let archive_bytes = read_url_bytes(&snap_dir, url).await?;
         let sha256 = hex_sha256(&archive_bytes);
         let volumes_dir = layout.volumes_dir();
         let vol_id = vol.to_string();
@@ -1817,6 +1925,8 @@ impl Runtime for CrunDirectDriver {
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
         let bundle = self.bundle_dir(id);
+        // Always zero and remove staged secrets before unmount so unmount failures cannot leave secrets behind.
+        crate::secrets::clean_sandbox_dir(&bundle);
         let guard = self.active_guards.lock().unwrap().remove(id);
         if let Some(ActiveSandboxGuards {
             rootfs,
@@ -1970,11 +2080,13 @@ impl Runtime for CrunDirectDriver {
         } else {
             Some(tail as usize)
         };
-        match ops::tail_log_bytes(&log_path, tail_opt) {
+        tokio::task::spawn_blocking(move || match ops::tail_log_bytes(&log_path, tail_opt) {
             Ok(bytes) => Ok(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(RtError::Other(format!("crun-direct: read console.log: {e}"))),
-        }
+        })
+        .await
+        .map_err(|e| RtError::Other(format!("crun-direct: logs task: {e}")))?
     }
 
     async fn stats(&self, id: &str) -> RtResult<Value> {
@@ -2113,8 +2225,15 @@ impl Runtime for CrunDirectDriver {
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
         }
-        self.xfer
-            .put_commit(xfer, &bundle.join("work"), path, archive, unpacked_max)
+        let store = self.xfer.clone();
+        let xfer = xfer.to_string();
+        let work = bundle.join("work");
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            store.put_commit(&xfer, &work, &path, archive, unpacked_max)
+        })
+        .await
+        .map_err(|e| RtError::Other(format!("crun-direct: xfer_put_commit task: {e}")))?
     }
 
     async fn xfer_get_open(
@@ -2130,12 +2249,21 @@ impl Runtime for CrunDirectDriver {
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
         }
-        self.xfer
-            .get_open(xfer, &bundle.join("work"), path, archive, max)
+        let store = self.xfer.clone();
+        let xfer = xfer.to_string();
+        let work = bundle.join("work");
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || store.get_open(&xfer, &work, &path, archive, max))
+            .await
+            .map_err(|e| RtError::Other(format!("crun-direct: xfer_get_open task: {e}")))?
     }
 
     async fn xfer_get_read(&self, xfer: &str, offset: u64, len: u32) -> RtResult<Vec<u8>> {
-        self.xfer.get_read(xfer, offset, len)
+        let store = self.xfer.clone();
+        let xfer = xfer.to_string();
+        tokio::task::spawn_blocking(move || store.get_read(&xfer, offset, len))
+            .await
+            .map_err(|e| RtError::Other(format!("crun-direct: xfer_get_read task: {e}")))?
     }
 
     async fn xfer_close(&self, xfer: &str) -> RtResult<()> {
@@ -2703,7 +2831,9 @@ mod tests {
         let h_src = volumes::ensure_volume(&layout.volumes_dir(), vol_src, "local", 0).unwrap();
         std::fs::write(h_src.data_dir.join("state.txt"), b"persisted-data").unwrap();
 
-        let snap_file = tmp.path().join("snap.tar.gz");
+        let snap_dir = layout.volumes_dir().join("snapshots");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let snap_file = snap_dir.join("snap.tar.gz");
         let snap_url = format!("file://{}", snap_file.display());
         let (snap_bytes, snap_sha) = driver
             .data_snapshot("", vol_src, &snap_url, 1024 * 1024, false)

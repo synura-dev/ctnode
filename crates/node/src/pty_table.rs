@@ -486,27 +486,47 @@ impl AsyncWrite for CrunPtyMaster {
 }
 
 struct CrunPtyCtl {
-    master: Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
+    master: Mutex<Option<Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>>>,
     child: Mutex<Option<std::process::Child>>,
+}
+
+impl Drop for CrunPtyCtl {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.master.lock() {
+            m.take();
+        }
+        if let Ok(mut g) = self.child.lock() {
+            if let Some(mut c) = g.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl PtyCtl for CrunPtyCtl {
     async fn resize(&self, cols: u16, rows: u16) {
         use std::os::fd::AsRawFd;
+        let master = self.master.lock().unwrap().clone();
+        let Some(master) = master else {
+            return;
+        };
         let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let rc = unsafe { libc::ioctl(self.master.get_ref().as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        let rc = unsafe { libc::ioctl(master.get_ref().as_raw_fd(), libc::TIOCSWINSZ, &ws) };
         if rc != 0 {
             tracing::debug!("crun pty resize: {}", std::io::Error::last_os_error());
         }
     }
 
     async fn kill(&self) {
+        // Drop master fd handle first so the container process sees SIGHUP before SIGKILL.
+        let _ = self.master.lock().unwrap().take();
         let child = self.child.lock().unwrap().take();
         if let Some(mut c) = child {
             let _ = tokio::task::spawn_blocking(move || {
@@ -591,19 +611,25 @@ impl PtyBackend for CrunPtyBackend {
             });
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| RtError::Unavailable(format!("spawn crun exec pty: {e}")))?;
 
-        let async_master = tokio::io::unix::AsyncFd::new(master_owned)
-            .map_err(|e| RtError::Other(format!("register pty master fd: {e}")))?;
+        let async_master = match tokio::io::unix::AsyncFd::new(master_owned) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RtError::Other(format!("register pty master fd: {e}")));
+            }
+        };
         let master = Arc::new(async_master);
 
         Ok(PtyConn {
             reader: Box::new(CrunPtyMaster(master.clone())),
             writer: Box::new(CrunPtyMaster(master.clone())),
             ctl: Arc::new(CrunPtyCtl {
-                master,
+                master: Mutex::new(Some(master)),
                 child: Mutex::new(Some(child)),
             }),
         })

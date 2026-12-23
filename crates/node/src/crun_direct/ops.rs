@@ -20,6 +20,14 @@ use std::sync::Mutex;
 
 /// Default maximum unpacked bytes for `archive_put_tar` (256 MiB).
 pub const DEFAULT_ARCHIVE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Default maximum bytes for snapshot/restore when caller passes 0 (512 MiB).
+pub const DEFAULT_SNAPSHOT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum bytes read from the tail of `console.log` (4 MiB).
+const MAX_LOG_READ_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum concurrent `XferStore` sessions.
+const MAX_XFER_SESSIONS: usize = 64;
+/// Idle TTL for `XferStore` sessions before sweeping.
+const XFER_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -167,9 +175,15 @@ pub fn dir_disk_used(dirs: &[&Path]) -> u64 {
 // 3. Log tailing
 // ---------------------------------------------------------------------------
 
-/// Read `path` and return the last `tail` lines if `tail` is `Some(n)`.
+/// Read `path` (capped to the last `MAX_LOG_READ_BYTES`) and return the last `tail` lines if `tail` is `Some(n)`.
 pub fn tail_log_bytes(path: &Path, tail: Option<usize>) -> io::Result<Vec<u8>> {
-    let data = fs::read(path)?;
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    if len > MAX_LOG_READ_BYTES {
+        f.seek(SeekFrom::Start(len - MAX_LOG_READ_BYTES))?;
+    }
+    let mut data = Vec::with_capacity(len.min(MAX_LOG_READ_BYTES) as usize);
+    f.take(MAX_LOG_READ_BYTES).read_to_end(&mut data)?;
     let Some(n) = tail else {
         return Ok(data);
     };
@@ -222,27 +236,38 @@ fn sanitize_rel_path(raw: &Path) -> RtResult<PathBuf> {
 }
 
 /// Ensure `target` lies strictly within `canon_root` and no existing ancestor
-/// inside `canon_root` is a symlink escaping `canon_root`.
+/// inside `canon_root` is a symlink (checked via `symlink_metadata`, never following symlinks).
 fn verify_within_root(canon_root: &Path, target: &Path) -> RtResult<()> {
-    let mut cur = target;
-    while !cur.exists() {
-        match cur.parent() {
-            Some(p) => cur = p,
-            None => {
+    let rel = target.strip_prefix(canon_root).map_err(|_| {
+        RtError::Rejected(format!("path escapes root: {}", target.display()))
+    })?;
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = canon_root.to_path_buf();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            Component::Normal(c) => cur.push(c),
+            Component::CurDir => continue,
+            _ => {
                 return Err(RtError::Rejected(format!(
-                    "path escapes root: {}",
+                    "path traversal rejected: {}",
                     target.display()
                 )));
             }
         }
-    }
-    let canon_existing = fs::canonicalize(cur)
-        .map_err(|e| RtError::Other(format!("canonicalize {}: {e}", cur.display())))?;
-    if !canon_existing.starts_with(canon_root) {
-        return Err(RtError::Rejected(format!(
-            "symlink escape rejected: {}",
-            target.display()
-        )));
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && idx + 1 < comps.len() {
+                    return Err(RtError::Rejected(format!(
+                        "symlink ancestor rejected: {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(RtError::Other(format!("stat {}: {e}", cur.display())));
+            }
+        }
     }
     Ok(())
 }
@@ -298,6 +323,14 @@ fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path, max_bytes: u64) -> RtRes
         let entry_type = entry.header().entry_type();
         match entry_type {
             tar::EntryType::Directory => {
+                if let Ok(m) = fs::symlink_metadata(&target) {
+                    if m.file_type().is_symlink() {
+                        return Err(RtError::Rejected(format!(
+                            "directory entry collides with symlink: {}",
+                            rel.display()
+                        )));
+                    }
+                }
                 fs::create_dir_all(&target).map_err(|e| {
                     RtError::Other(format!("create dir {}: {e}", target.display()))
                 })?;
@@ -436,50 +469,135 @@ pub fn archive_put_tar_capped(dest_dir: &Path, tar_bytes: &[u8], max_bytes: u64)
     unpack_tar_safe(tar_bytes, dest_dir, max_bytes)
 }
 
+struct CappedWriter {
+    inner: Vec<u8>,
+    max: u64,
+    exceeded: bool,
+}
+
+impl Write for CappedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.inner.len() as u64 + buf.len() as u64 > self.max {
+            self.exceeded = true;
+            return Err(io::Error::other("snapshot exceeds max size"));
+        }
+        self.inner.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Snapshot a `/data` volume directory into a compressed tar archive (gzip via `flate2`,
-/// since `ruzstd` is decoder-only). Enforces `max_bytes` on the compressed output if `max_bytes > 0`.
+/// since `ruzstd` is decoder-only). Enforces `max_bytes` (or `DEFAULT_SNAPSHOT_MAX_BYTES` if 0)
+/// incrementally while compressing.
 pub fn data_snapshot_tar_zstd(data_dir: &Path, max_bytes: u64) -> RtResult<Vec<u8>> {
     if !data_dir.is_dir() {
         return Err(RtError::NotFound);
     }
-    let buf = Vec::new();
-    let encoder = GzEncoder::new(buf, Compression::fast());
+    let effective_max = if max_bytes == 0 {
+        DEFAULT_SNAPSHOT_MAX_BYTES
+    } else {
+        max_bytes
+    };
+    let writer = CappedWriter {
+        inner: Vec::new(),
+        max: effective_max,
+        exceeded: false,
+    };
+    let encoder = GzEncoder::new(writer, Compression::fast());
     let mut builder = tar::Builder::new(encoder);
     builder.follow_symlinks(false);
-    builder
-        .append_dir_all(".", data_dir)
-        .map_err(|e| RtError::Other(format!("snapshot tar pack: {e}")))?;
-    let encoder = builder
-        .into_inner()
-        .map_err(|e| RtError::Other(format!("snapshot tar finish: {e}")))?;
-    let compressed = encoder
-        .finish()
-        .map_err(|e| RtError::Other(format!("snapshot gzip finish: {e}")))?;
-    if max_bytes > 0 && compressed.len() as u64 > max_bytes {
+    if let Err(e) = builder.append_dir_all(".", data_dir) {
+        if e.to_string().contains("snapshot exceeds max size") {
+            return Err(RtError::Rejected(format!(
+                "snapshot exceeds max size ({effective_max})"
+            )));
+        }
+        return Err(RtError::Other(format!("snapshot tar pack: {e}")));
+    }
+    let encoder = builder.into_inner().map_err(|e| {
+        if e.to_string().contains("snapshot exceeds max size") {
+            RtError::Rejected(format!("snapshot exceeds max size ({effective_max})"))
+        } else {
+            RtError::Other(format!("snapshot tar finish: {e}"))
+        }
+    })?;
+    let capped = encoder.finish().map_err(|e| {
+        if e.to_string().contains("snapshot exceeds max size") {
+            RtError::Rejected(format!("snapshot exceeds max size ({effective_max})"))
+        } else {
+            RtError::Other(format!("snapshot gzip finish: {e}"))
+        }
+    })?;
+    if capped.exceeded || capped.inner.len() as u64 > effective_max {
         return Err(RtError::Rejected(format!(
-            "snapshot exceeds max size ({} > {max_bytes})",
-            compressed.len()
+            "snapshot exceeds max size ({} > {effective_max})",
+            capped.inner.len()
         )));
     }
-    Ok(compressed)
+    Ok(capped.inner)
 }
 
 /// Restore a `/data` volume directory from a compressed tar archive (supports gzip and zstd).
-/// Blocks path traversal and symlink escapes, and enforces `unpacked_max` if `> 0`.
+/// Unpacks into a sibling temp directory and swaps atomically so `data_dir` is never corrupted
+/// on mid-stream error. Blocks path traversal and symlink escapes, and enforces `unpacked_max`
+/// (defaulting to `DEFAULT_SNAPSHOT_MAX_BYTES` if 0).
 pub fn data_restore_tar_zstd(
     data_dir: &Path,
     archive_bytes: &[u8],
     unpacked_max: u64,
 ) -> RtResult<u64> {
-    // Detect zstd frame magic: 0x28 0xB5 0x2F 0xFD
-    if archive_bytes.len() >= 4 && archive_bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+    let effective_max = if unpacked_max == 0 {
+        DEFAULT_SNAPSHOT_MAX_BYTES
+    } else {
+        unpacked_max
+    };
+    let Some(parent) = data_dir.parent() else {
+        return Err(RtError::Rejected("data_dir has no parent".into()));
+    };
+    fs::create_dir_all(parent)
+        .map_err(|e| RtError::Other(format!("create data parent {}: {e}", parent.display())))?;
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = parent.join(format!(".restore.{}.{seq}.tmp", std::process::id()));
+    let backup_dir = parent.join(format!(".restore.{}.{seq}.bak", std::process::id()));
+
+    let unpack_res = if archive_bytes.len() >= 4 && archive_bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
         let dec = ruzstd::decoding::StreamingDecoder::new(archive_bytes)
             .map_err(|e| RtError::Rejected(format!("invalid zstd stream: {e}")))?;
-        return unpack_tar_safe(dec, data_dir, unpacked_max);
+        unpack_tar_safe(dec, &tmp_dir, effective_max)
+    } else {
+        let dec = GzDecoder::new(archive_bytes);
+        unpack_tar_safe(dec, &tmp_dir, effective_max)
+    };
+
+    let unpacked = match unpack_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
+    };
+
+    let had_existing = fs::symlink_metadata(data_dir).is_ok();
+    if had_existing {
+        if let Err(e) = fs::rename(data_dir, &backup_dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(RtError::Other(format!("move old data_dir aside: {e}")));
+        }
     }
-    // Default: gzip (flate2)
-    let dec = GzDecoder::new(archive_bytes);
-    unpack_tar_safe(dec, data_dir, unpacked_max)
+    if let Err(e) = fs::rename(&tmp_dir, data_dir) {
+        if had_existing {
+            let _ = fs::rename(&backup_dir, data_dir);
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(RtError::Other(format!("swap restored data_dir: {e}")));
+    }
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    Ok(unpacked)
 }
 
 // ---------------------------------------------------------------------------
@@ -491,17 +609,42 @@ struct PutSession {
     next_seq: u32,
     written: u64,
     max: u64,
+    last_active: std::time::Instant,
 }
 
 struct GetSession {
     path: PathBuf,
     size: u64,
     delete_on_close: bool,
+    last_active: std::time::Instant,
 }
 
 enum XferSession {
     Put(PutSession),
     Get(GetSession),
+}
+
+impl XferSession {
+    fn is_expired(&self, now: std::time::Instant) -> bool {
+        let t = match self {
+            XferSession::Put(s) => s.last_active,
+            XferSession::Get(s) => s.last_active,
+        };
+        now.saturating_duration_since(t) > XFER_SESSION_TTL
+    }
+
+    fn cleanup(&self) {
+        match self {
+            XferSession::Put(s) => {
+                let _ = fs::remove_file(&s.tmp_path);
+            }
+            XferSession::Get(s) => {
+                if s.delete_on_close {
+                    let _ = fs::remove_file(&s.path);
+                }
+            }
+        }
+    }
 }
 
 /// In-memory table of active `xfer_put_*` / `xfer_get_*` sessions for `CrunDirectDriver`,
@@ -516,6 +659,20 @@ impl XferStore {
         Self {
             staging_dir,
             sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn sweep_expired(map: &mut HashMap<String, XferSession>) {
+        let now = std::time::Instant::now();
+        let expired: Vec<String> = map
+            .iter()
+            .filter(|(_, s)| s.is_expired(now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            if let Some(s) = map.remove(&k) {
+                s.cleanup();
+            }
         }
     }
 
@@ -558,6 +715,11 @@ impl XferStore {
         File::create(&tmp_path)
             .map_err(|e| RtError::Other(format!("create xfer tmp {}: {e}", tmp_path.display())))?;
         let mut map = self.sessions.lock().unwrap();
+        Self::sweep_expired(&mut map);
+        if map.len() >= MAX_XFER_SESSIONS {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RtError::Rejected("too many active xfer sessions".into()));
+        }
         if map.contains_key(xfer) {
             let _ = fs::remove_file(&tmp_path);
             return Err(RtError::Rejected(format!("xfer already open: {xfer}")));
@@ -569,6 +731,7 @@ impl XferStore {
                 next_seq: 0,
                 written: 0,
                 max,
+                last_active: std::time::Instant::now(),
             }),
         );
         Ok(())
@@ -587,19 +750,27 @@ impl XferStore {
         }
         let new_total = sess.written.saturating_add(data.len() as u64);
         if sess.max > 0 && new_total > sess.max {
+            let max = sess.max;
+            if let Some(s) = map.remove(xfer) {
+                s.cleanup();
+            }
             return Err(RtError::Rejected(format!(
-                "xfer exceeds max size ({new_total} > {})",
-                sess.max
+                "xfer exceeds max size ({new_total} > {max})"
             )));
         }
-        let mut f = OpenOptions::new()
+        let write_res = OpenOptions::new()
             .append(true)
             .open(&sess.tmp_path)
-            .map_err(|e| RtError::Other(format!("open xfer tmp: {e}")))?;
-        f.write_all(data)
-            .map_err(|e| RtError::Other(format!("write xfer chunk: {e}")))?;
+            .and_then(|mut f| f.write_all(data));
+        if let Err(e) = write_res {
+            if let Some(s) = map.remove(xfer) {
+                s.cleanup();
+            }
+            return Err(RtError::Other(format!("write xfer chunk: {e}")));
+        }
         sess.written = new_total;
         sess.next_seq = sess.next_seq.saturating_add(1);
+        sess.last_active = std::time::Instant::now();
         Ok(())
     }
 
@@ -726,6 +897,13 @@ impl XferStore {
         };
 
         let mut map = self.sessions.lock().unwrap();
+        Self::sweep_expired(&mut map);
+        if map.len() >= MAX_XFER_SESSIONS {
+            if delete_on_close {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(RtError::Rejected("too many active xfer sessions".into()));
+        }
         if map.contains_key(xfer) {
             if delete_on_close {
                 let _ = fs::remove_file(&path);
@@ -738,6 +916,7 @@ impl XferStore {
                 path,
                 size,
                 delete_on_close,
+                last_active: std::time::Instant::now(),
             }),
         );
         Ok(size)
