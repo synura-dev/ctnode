@@ -78,6 +78,7 @@ pub async fn supervise(
     }
     let out = drain(set, stop, STOP_GRACE).await;
     health_stop.cancel();
+    // shortcut: shutdown sink here (flush the usage-event writer) once events::log exposes a handle
     out
 }
 
