@@ -1153,10 +1153,45 @@ fn disk_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
     Arc::new(WorkMeter::with_paths(dirs, interval).with_access(access))
 }
 
+/// Meter over the `/data` volumes. A volume is read through any running sandbox that mounts it.
+fn volume_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
+    let volumes_dir = cfg.layout.as_ref().map(|l| l.volumes_dir());
+    let cfg = Arc::new(cfg.clone());
+    let access: monitor::AccessFn = Arc::new(move |vol| Box::pin(volume_access(cfg.clone(), vol)));
+    volumes::volume_meter(volumes_dir, access, monitor::MonitorCfg::default().interval)
+}
+
+/// `du_access` of the first running sandbox mounting `vol_id`; none running = it cannot grow.
+async fn volume_access(
+    cfg: Arc<CrunDirectCfg>,
+    vol_id: String,
+) -> Result<monitor::DuAccess, String> {
+    let rd = std::fs::read_dir(cfg.state_root.join("bundles")).map_err(|e| e.to_string())?;
+    let mut failed = None;
+    for id in rd.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+        let meta = read_meta(&cfg.state_root.join("bundles").join(&id));
+        if meta.get("vol_id").and_then(Value::as_str) != Some(vol_id.as_str()) {
+            continue;
+        }
+        match du_access(cfg.clone(), id).await {
+            Ok(run @ monitor::DuAccess::Run(_)) => return Ok(run),
+            Ok(monitor::DuAccess::Stopped { .. }) => {}
+            Err(e) => failed = Some(e),
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(monitor::DuAccess::Stopped { ceiling: 0 }),
+    }
+}
+
 pub struct CrunDirectDriver {
     cfg: CrunDirectCfg,
     /// Disk use per sandbox, cached and shared by all scoped handles.
     pub(crate) disk_meter: Arc<WorkMeter>,
+    /// Disk use per `/data` volume (by `vol_id`), shared like `disk_meter`.
+    #[allow(dead_code)] // the monitor pass in core.rs is the consumer
+    pub(crate) volume_meter: Arc<WorkMeter>,
     loopback_pool: Arc<net::LoopbackPool>,
     active_guards: Arc<Mutex<HashMap<String, ActiveSandboxGuards>>>,
     /// `[server/unscoped, local]`: transfer sessions are addressed by name only, so owners never share a store.
@@ -1179,6 +1214,7 @@ impl CrunDirectDriver {
         }
         Self {
             disk_meter: disk_meter(&cfg),
+            volume_meter: volume_meter(&cfg),
             cfg,
             loopback_pool: Arc::new(net::LoopbackPool::new()),
             active_guards: Default::default(),
@@ -1198,6 +1234,7 @@ impl CrunDirectDriver {
         Self {
             cfg: self.cfg.clone(),
             disk_meter: self.disk_meter.clone(),
+            volume_meter: self.volume_meter.clone(),
             loopback_pool: self.loopback_pool.clone(),
             active_guards: self.active_guards.clone(),
             xfers: self.xfers.clone(),

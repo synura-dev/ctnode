@@ -59,10 +59,10 @@ Giới hạn còn lại (ghi rõ trong doctor): vượt trần trong khoảng 1 
 ## Task 3: `/data` theo `quota_bytes` (mềm) — song song được với Task 4
 - **Phụ thuộc**: Task 1, 2.
 - **File**: `crates/node/src/crun_direct/volumes.rs` (+ export trong mod.rs nếu cần)
-- [ ] Hàm thuần `pub(crate) async fn volume_pass(rt: &dyn Runtime, vols: &[(key,id,vol_id,quota)], meter: &WorkMeter, cfg) -> Vec<NodeEvent>`: gom theo `vol_id`, đo `data_dir` một lần/volume (meter riêng, resolver vol_id→data_dir, vol_id kiểm `vol_id_ok`), `quota_bytes == 0` ⇒ bỏ qua (xem câu hỏi), vượt ⇒ với MỖI sandbox running gắn volume: `DiskOver{key}` + `rt.stop(id,5)` + `Stopped{key}`. Dùng cùng luật 2 tick / >125 % như `monitor::tick`.
-- [ ] TDD với fake runtime (mẫu monitor.rs:480-540) + thư mục tạm: dưới quota ⇒ không event; >125 % ⇒ dừng cả 2 sandbox cùng volume ở tick đầu; sandbox stopped không bị đụng.
+- [x] Hàm thuần `pub(crate) async fn volume_pass(rt: &dyn Runtime, vols: &[(key,id,vol_id,quota)], meter: &WorkMeter, cfg) -> Vec<NodeEvent>`: gom theo `vol_id`, đo `data_dir` một lần/volume (meter riêng, resolver vol_id→data_dir, vol_id kiểm `vol_id_ok`), `quota_bytes == 0` ⇒ bỏ qua (xem câu hỏi), vượt ⇒ với MỖI sandbox running gắn volume: `DiskOver{key}` + `rt.stop(id,5)` + `Stopped{key}`. Dùng cùng luật 2 tick / >125 % như `monitor::tick`.
+- [x] TDD với fake runtime (mẫu monitor.rs:480-540) + thư mục tạm: dưới quota ⇒ không event; >125 % ⇒ dừng cả 2 sandbox cùng volume ở tick đầu; sandbox stopped không bị đụng.
 - **Done-when**: `timeout 900 bash scripts/cargo.sh test -p ctnode crun_direct::volumes::` ⇒ pass.
-- [ ] Commit.
+- [x] Commit.
 
 ## Task 4: Ngưỡng đĩa host + doctor + tài liệu stats — song song được với Task 3
 - **Phụ thuộc**: Task 2.
