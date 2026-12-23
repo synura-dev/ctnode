@@ -213,9 +213,13 @@ pub fn detect_pasta_bin() -> Option<PathBuf> {
 }
 
 /// Detect portable `runsc` installed by `ext-runtime-gvisor`.
-/// Prefers `HomeLayout` (`$CTNODE_HOME/store/runtimes/gvisor/{current,<ver>}/runsc`)
-/// and falls back to legacy `<home_dir>/runtimes/gvisor/runsc`.
+/// Prefers `HomeLayout` (`$CTNODE_HOME/store/runtimes/gvisor/{current,<ver>}/runsc`,
+/// then the migrated flat `store/runtimes/gvisor/runsc`) and falls back to legacy `<home_dir>/runtimes/gvisor/runsc`.
 pub fn portable_runsc_bin() -> Option<PathBuf> {
+    portable_runsc_in(&crate::layout::HomeLayout::from_env())
+}
+
+fn portable_runsc_in(layout: &crate::layout::HomeLayout) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let is_exec = |p: &Path| {
         std::fs::metadata(p)
@@ -223,7 +227,6 @@ pub fn portable_runsc_bin() -> Option<PathBuf> {
             .unwrap_or(false)
     };
 
-    let layout = crate::layout::HomeLayout::from_env();
     let gvisor_store = layout.home_dir().join("store/runtimes/gvisor");
     let current = gvisor_store.join("current/runsc");
     if is_exec(&current) {
@@ -246,6 +249,12 @@ pub fn portable_runsc_bin() -> Option<PathBuf> {
         if let Some((_, bin)) = versions.into_iter().next() {
             return Some(bin);
         }
+    }
+
+    // v1 -> v2 layout migration moves a flat `runtimes/gvisor/runsc` here
+    let flat = gvisor_store.join("runsc");
+    if is_exec(&flat) {
+        return Some(flat);
     }
 
     let legacy = layout.home_dir().join("runtimes/gvisor/runsc");
@@ -2576,6 +2585,30 @@ mod tests {
         };
         wait_init_exec(gone, ms(2000), ms(1)).await.unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn portable_runsc_order_includes_migrated_flat_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let layout = crate::layout::HomeLayout::new(home.clone(), home.join("cache"), home.join("run"));
+        let put = |rel: &str| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        assert_eq!(portable_runsc_in(&layout), None);
+        let legacy = put("runtimes/gvisor/runsc");
+        assert_eq!(portable_runsc_in(&layout), Some(legacy));
+        let flat = put("store/runtimes/gvisor/runsc");
+        assert_eq!(portable_runsc_in(&layout), Some(flat));
+        let ver = put("store/runtimes/gvisor/20260101/runsc");
+        assert_eq!(portable_runsc_in(&layout), Some(ver));
+        let cur = put("store/runtimes/gvisor/current/runsc");
+        assert_eq!(portable_runsc_in(&layout), Some(cur));
     }
 
     #[test]
