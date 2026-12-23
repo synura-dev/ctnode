@@ -249,7 +249,6 @@ pub(crate) type VolumeUse = (String, String, String, u64);
 /// its quota (2 ticks, or above 125 % at once) or unmeasurable for too long, every running sandbox on
 /// it is stopped. A volume nobody runs on cannot grow: not measured, the last value stays.
 /// `fails` carries the over-quota counters (by vol_id) between passes.
-#[allow(dead_code)] // the monitor pass in core.rs is the consumer
 pub(crate) async fn volume_pass(
     rt: &dyn Runtime,
     vols: &[VolumeUse],

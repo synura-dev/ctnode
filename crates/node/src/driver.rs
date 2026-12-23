@@ -99,6 +99,10 @@ pub trait SandboxDriver: Runtime + Send + Sync {
     fn scoped(&self, _owner: Option<crate::front::Owner>) -> Option<Arc<dyn SandboxDriver>> {
         None
     }
+    /// crun-direct only: a handle that sees every owner and shares this driver's disk meters (for the monitor).
+    fn crun_unscoped(&self) -> Option<Arc<crate::crun_direct::CrunDirectDriver>> {
+        None
+    }
 }
 
 #[cfg(feature = "runtime-podman")]

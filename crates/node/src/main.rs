@@ -806,9 +806,12 @@ async fn amain() -> Result<()> {
             #[cfg(feature = "runtime-podman")]
             if let Some(p) = ctnode::gvisor::probe::installed_runtime_problem() {
                 println!("gvisor: not ready ({p})");
-                let (txt, _) = print_doctor_paths(&run, &recipe);
-                print!("{txt}");
-                std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
+                let failed = ctnode::gvisor::probe::DOCTOR_FAILED_EXIT;
+                if probe_exit(failed, run.driver, is_linked(&run.state)) != 0 {
+                    let (txt, _) = print_doctor_paths(&run, &recipe);
+                    print!("{txt}");
+                    std::process::exit(failed)
+                }
             }
             #[cfg(feature = "runtime-podman")]
             let (code, hard) = {
@@ -938,8 +941,12 @@ async fn amain() -> Result<()> {
                 eprintln!("doctor: driver podman not built (enable feature runtime-podman)");
             }
             let built = cfg!(feature = "runtime-podman");
+            let probe_code = probe_exit(code, run.driver, is_linked(&run.state));
+            if probe_code != code {
+                println!("warning: gVisor probe failed; ignored: crun-direct, node not joined");
+            }
             let exit = doctor_exit(
-                code,
+                probe_code,
                 bad,
                 run.driver,
                 built,
@@ -1068,6 +1075,15 @@ fn doctor_exit(
     };
     if code == 0 && (paths_bad || missing || driver_not_built(driver, built_podman)) {
         1
+    } else {
+        code
+    }
+}
+
+/// crun-direct on a node not yet joined runs local sandboxes without gVisor: a failed gVisor probe only warns.
+fn probe_exit(code: i32, driver: ctnode::driver::DriverKind, linked: bool) -> i32 {
+    if driver == ctnode::driver::DriverKind::CrunDirect && !linked {
+        0
     } else {
         code
     }
@@ -1232,6 +1248,19 @@ mod tests {
         assert_eq!(doctor_exit(0, false, Podman, true, false, false), 0);
         assert_eq!(doctor_exit(0, true, CrunDirect, true, true, true), 1);
         assert_eq!(doctor_exit(2, true, CrunDirect, true, false, true), 2);
+    }
+
+    #[test]
+    fn unjoined_crun_node_only_warns_on_a_failed_gvisor_probe() {
+        use ctcommon::isolation::IsolationLevel as L;
+        use ctnode::driver::DriverKind::*;
+        for code in [1, 2] {
+            let exit = doctor_exit(probe_exit(code, CrunDirect, false), false, CrunDirect, true, true, false);
+            assert_eq!(doctor_floor(exit, L::Gvisor, false, CrunDirect, false, None, false).0, 0);
+            assert_eq!(probe_exit(code, CrunDirect, true), code);
+            assert_eq!(probe_exit(code, Podman, false), code);
+            assert_eq!(probe_exit(code, RunscDirect, false), code);
+        }
     }
 
     #[test]

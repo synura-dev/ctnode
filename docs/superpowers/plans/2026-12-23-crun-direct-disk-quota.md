@@ -77,16 +77,16 @@ Giới hạn còn lại (ghi rõ trong doctor): vượt trần trong khoảng 1 
 ## Task 5: Nối vòng monitor cho CrunDirect trong core.rs
 - **Phụ thuộc**: Task 2, 3, 4 đã merge.
 - **File**: `crates/node/src/core.rs` (`monitor()` :1141, struct/ctor nếu cần handle crun unscoped), `crates/node/src/agent.rs` (chỉ test)
-- [ ] Nhánh CrunDirect (ngoài `cfg(feature = "runtime-podman")`): spawn 1 task: mỗi `mcfg.interval`: `limits = LimitStore.snapshot()` hợp `crun.disk_limits()` (meta thắng) → `monitor::refresh(&crun, &crun.disk_meter, &limits, 2, mcfg.measure_fails_stop)` → `monitor::tick(&crun, &limits, &mut fails, &mcfg)` → `volume_pass`. Mọi event: `sink_of(&events).emit(from_node_event(&ev))`; `outbox.push(ev)` CHỈ cho key không phải `l-` (sandbox local không lộ lên server; builder đối chiếu cách `lp_mon` lọc owner ở core.rs:~895 và làm y hệt).
-- [ ] Handle crun dùng cho monitor phải unscoped (owner None) — lấy từ registry sau `fix/crun-guards`; không dùng handle đã scoped (sẽ bỏ sót sandbox local).
-- [ ] Đo chi phí: mỗi pass log `tracing::debug!("crun disk pass: n={} took={}ms")`; `warn!` một lần khi pass > interval/2. Bỏ `shortcut:` cũ ở `monitor()`; thêm `shortcut:` cho (d) hard quota chưa có.
-- [ ] Test: (1) agent.rs test features: node CrunDirect không có `disk-hard`; (2) test core/monitor: fake crun runtime (dùng fake ở monitor.rs tests) qua hàm `crun_disk_pass(...)` tách thuần trong core.rs ⇒ sandbox vượt bị stop, `l-` key không vào outbox nhưng có trong events.
+- [x] Nhánh CrunDirect (ngoài `cfg(feature = "runtime-podman")`): spawn 1 task: mỗi `mcfg.interval`: `limits = LimitStore.snapshot()` hợp `crun.disk_limits()` (meta thắng) → `monitor::refresh(&crun, &crun.disk_meter, &limits, 2, mcfg.measure_fails_stop)` → `monitor::tick(&crun, &limits, &mut fails, &mcfg)` → `volume_pass`. Mọi event: `sink_of(&events).emit(from_node_event(&ev))`; `outbox.push(ev)` CHỈ cho key không phải `l-` (sandbox local không lộ lên server; builder đối chiếu cách `lp_mon` lọc owner ở core.rs:~895 và làm y hệt).
+- [x] Handle crun dùng cho monitor phải unscoped (owner None) — lấy từ registry sau `fix/crun-guards`; không dùng handle đã scoped (sẽ bỏ sót sandbox local).
+- [x] Đo chi phí: mỗi pass log `tracing::debug!("crun disk pass: n={} took={}ms")`; `warn!` một lần khi pass > interval/2. Bỏ `shortcut:` cũ ở `monitor()`; thêm `shortcut:` cho (d) hard quota chưa có.
+- [x] Test: (1) agent.rs test features: node CrunDirect không có `disk-hard`; (2) test core/monitor: fake crun runtime (dùng fake ở monitor.rs tests) qua hàm `crun_disk_pass(...)` tách thuần trong core.rs ⇒ sandbox vượt bị stop, `l-` key không vào outbox nhưng có trong events.
 - **Done-when**: `timeout 900 bash scripts/cargo.sh test -p ctnode core::` và `… agent::` ⇒ pass.
-- [ ] Commit.
+- [x] Commit.
 
 ## Task 6: Kiểm chứng cuối (builder, một lần)
 - [ ] `timeout 1800 bash scripts/cargo.sh test -p ctnode > /tmp/…/full.log 2>&1` (chạy nền, có trần CPU theo memory hard-resource-caps) ⇒ 0 failed; `cargo clippy -p ctnode` sạch cảnh báo mới.
-- [ ] Đo tay chi phí (`#[ignore]` test trong monitor.rs): cây 100k file nhỏ ⇒ in ms của `du_bytes_multi`; ghi số vào báo cáo (kỳ vọng < 1 s, nice/ionice idle).
+- [x] Đo tay chi phí (`#[ignore]` test trong monitor.rs): cây 100k file nhỏ ⇒ in ms của `du_bytes_multi`; ghi số vào báo cáo (kỳ vọng < 1 s, nice/ionice idle).
 - [ ] Reviewer (Cao/TB/Thấp).
 
 ## Rủi ro bắt buộc

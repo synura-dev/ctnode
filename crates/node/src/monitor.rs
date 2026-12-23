@@ -534,6 +534,27 @@ mod tests {
 
     const T: Duration = Duration::from_secs(10);
 
+    /// Cost of one pass over a big tree: `cargo test -p ctnode --lib du_cost -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn du_cost_of_100k_files() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..100 {
+            let sub = d.path().join(i.to_string());
+            std::fs::create_dir(&sub).unwrap();
+            for j in 0..1000 {
+                std::fs::write(sub.join(j.to_string()), b"x").unwrap();
+            }
+        }
+        for run in 1..=3 {
+            let t = Instant::now();
+            let n = du_bytes_multi(&[d.path().to_path_buf()], Duration::from_secs(60), None)
+                .await
+                .unwrap();
+            println!("du_bytes_multi run {run}: {}ms, {n} bytes", t.elapsed().as_millis());
+        }
+    }
+
     #[tokio::test]
     async fn du_bytes_measures_written_data() {
         let d = tempfile::tempdir().unwrap();
