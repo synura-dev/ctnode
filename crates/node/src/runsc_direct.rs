@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -393,6 +394,10 @@ impl SandboxDriver for RunscDirectDriver {
 
     fn supports_fast_lane(&self) -> bool {
         true
+    }
+
+    fn scoped(&self, owner: Option<Owner>) -> Option<Arc<dyn SandboxDriver>> {
+        Some(Arc::new(Self::new(self.cfg.clone()).scoped_to(owner)))
     }
 }
 
@@ -887,7 +892,6 @@ pub(crate) mod tests {
     use ctcommon::limits::EgressPolicy;
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::Arc;
 
     pub(crate) fn sample_spec(key: &str, image: &str) -> SandboxSpec {
         SandboxSpec {
