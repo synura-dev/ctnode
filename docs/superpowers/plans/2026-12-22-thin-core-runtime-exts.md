@@ -94,10 +94,10 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 3: PTY backend theo driver, fail closed
 **Files:** `crates/node/src/pty_table.rs`, `crates/node/src/core.rs` (chỉ `make_pty_backend`, dòng 388-401).
-- [ ] Test đỏ `pty_table.rs`: `UnsupportedPty::new("runsc-direct")` mở phiên trả Err chứa `"pty unsupported: runsc-direct"`.
-- [ ] Test đỏ `core.rs`: `make_pty_backend` với `driver=RunscDirect` và `External` không trả `PodmanBackend` (kiểm bằng lỗi khi open).
-- [ ] Thêm `UnsupportedPty` impl `PtyBackend`; `make_pty_backend` = `match cfg.driver { CrunDirect => Crun, Podman => Podman, RunscDirect | External => UnsupportedPty }`. shortcut: PTY runsc-direct (dùng `runsc exec -t`) để việc sau.
-- [ ] Commit.
+- [x] Test đỏ `pty_table.rs`: `UnsupportedPty::new("runsc-direct")` mở phiên trả Err chứa `"pty unsupported: runsc-direct"`.
+- [x] Test đỏ `core.rs`: `make_pty_backend` với `driver=RunscDirect` và `External` không trả `PodmanBackend` (kiểm bằng lỗi khi open).
+- [x] Thêm `UnsupportedPty` impl `PtyBackend`; `make_pty_backend` = `match cfg.driver { CrunDirect => Crun, Podman => Podman, RunscDirect | External => UnsupportedPty }`. shortcut: PTY runsc-direct (dùng `runsc exec -t`) để việc sau.
+- [x] Commit.
 - Done-when: `cargo test -p ctnode --lib pty_table::` và `--lib core::` pass (devbox, timeout 900).
 
 ### Task 4: Tách `NodeGuards` khỏi `LocalPodman` (không đổi hành vi) — sau khi r2-gvisor-ext merge

@@ -389,17 +389,22 @@ impl NodeCore {
     }
 
     fn make_pty_backend(cfg: &AgentCfg, lp: &Arc<LocalPodman>) -> Arc<dyn PtyBackend> {
-        if cfg.driver == crate::driver::DriverKind::CrunDirect {
-            let crun_bin = crate::crun_direct::detect_crun_bin()
-                .unwrap_or_else(|| std::path::PathBuf::from("crun"));
-            Arc::new(crate::pty_table::CrunPtyBackend::new(
-                crun_bin,
-                cfg.state_dir.join("crun").join("root"),
-            ))
-        } else {
-            Arc::new(PodmanBackend(Arc::new(
+        use crate::driver::DriverKind;
+        match cfg.driver {
+            DriverKind::CrunDirect => {
+                let crun_bin = crate::crun_direct::detect_crun_bin()
+                    .unwrap_or_else(|| std::path::PathBuf::from("crun"));
+                Arc::new(crate::pty_table::CrunPtyBackend::new(
+                    crun_bin,
+                    cfg.state_dir.join("crun").join("root"),
+                ))
+            }
+            DriverKind::Podman => Arc::new(PodmanBackend(Arc::new(
                 lp.scoped(crate::front::Owner::Server),
-            )))
+            ))),
+            DriverKind::RunscDirect | DriverKind::External => {
+                Arc::new(crate::pty_table::UnsupportedPty::new(cfg.driver))
+            }
         }
     }
 
@@ -1288,6 +1293,21 @@ mod tests {
         for r in [reg.for_kind(DriverKind::Podman), reg.for_name("podman")] {
             let e = r.err().expect("podman must not be built under crun");
             assert!(e.to_string().contains("unsupported driver: podman"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pty_backend_fails_closed_without_a_pty_path() {
+        use crate::driver::DriverKind;
+        for kind in [DriverKind::RunscDirect, DriverKind::External] {
+            let (_d, mut c) = core(Arc::new(Count::default()));
+            Arc::get_mut(&mut c).unwrap().cfg.driver = kind;
+            let pty = NodeCore::make_pty_backend(&c.cfg, &c.lp);
+            let e = pty.open("sb", 80, 24).await.err().expect("must refuse");
+            assert_eq!(
+                e,
+                ctcommon::RtError::Rejected(format!("pty unsupported: {kind}"))
+            );
         }
     }
 

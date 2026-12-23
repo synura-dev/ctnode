@@ -247,7 +247,11 @@ impl Session {
             Err(e) => {
                 let e = match e {
                     RtError::NotFound => e,
-                    RtError::Rejected(ref s) if s == "sandbox_stopped" => e,
+                    RtError::Rejected(ref s)
+                        if s == "sandbox_stopped" || s.starts_with(UNSUPPORTED_PREFIX) =>
+                    {
+                        e
+                    }
                     _ => RtError::Other("internal".into()),
                 };
                 self.send(PtyEv::Error { e }).await;
@@ -327,6 +331,25 @@ fn map_open_err(e: &anyhow::Error) -> RtError {
         Some(404) => RtError::NotFound,
         Some(409) => RtError::Rejected("sandbox_stopped".into()),
         _ => RtError::Other("internal".into()),
+    }
+}
+
+const UNSUPPORTED_PREFIX: &str = "pty unsupported: ";
+
+/// Backend for drivers without a PTY path: every open fails closed (never falls back to Podman).
+// shortcut: runsc-direct PTY (`runsc exec -t`) is not implemented yet.
+pub struct UnsupportedPty(String);
+
+impl UnsupportedPty {
+    pub fn new(driver: impl std::fmt::Display) -> Self {
+        Self(format!("{UNSUPPORTED_PREFIX}{driver}"))
+    }
+}
+
+#[async_trait::async_trait]
+impl PtyBackend for UnsupportedPty {
+    async fn open(&self, _id: &str, _cols: u16, _rows: u16) -> Result<PtyConn, RtError> {
+        Err(RtError::Rejected(self.0.clone()))
     }
 }
 
@@ -1032,6 +1055,16 @@ mod tests {
             )
         );
         wait_until(|| f.kills.load(Ordering::SeqCst) == 1 && t.is_empty()).await;
+    }
+
+    #[tokio::test]
+    async fn unsupported_backend_reports_the_driver_to_the_peer() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let t = PtyTable::new(Arc::new(UnsupportedPty::new("runsc-direct")), tx);
+        t.handle(7, open("c1", 60)).await;
+        let want = RtError::Rejected("pty unsupported: runsc-direct".into());
+        assert_eq!(next(&mut rx).await, (7, PtyEv::Error { e: want }));
+        wait_until(|| t.is_empty()).await;
     }
 
     #[test]
