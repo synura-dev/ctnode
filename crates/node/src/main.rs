@@ -494,6 +494,10 @@ async fn daemon(plan: Plan, run: RunOpts) -> Result<()> {
             (l, c)
         }
     };
+    // the state lock is held: nothing else can be using these holders
+    if let Some(crun) = ctnode::crun_direct::detect_crun_bin() {
+        ctnode::crun_direct::sweep_netns_holders(&run.state.join("crun"), &crun).await;
+    }
     start(run, creds, plan, pol).await
 }
 

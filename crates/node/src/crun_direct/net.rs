@@ -8,6 +8,8 @@
 use crate::wire::SandboxTable;
 use ctcommon::limits::EgressPolicy;
 use ctcommon::runtime::{RtError, RtResult};
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -134,6 +136,31 @@ impl LoopbackPool {
 /// Shell command executed inside the `pasta`-created user+network namespace to hold it open.
 /// Uses `exec sleep infinity` so there is no grandchild process left behind on `SIGKILL`.
 const PASTA_HOLDER_CMD: [&str; 4] = ["--", "/bin/sh", "-c", "exec sleep infinity"];
+
+/// Turn holder-mode arguments into arguments attaching `pasta` to existing user+network namespaces.
+/// The namespace paths vanish once their transient holder exits, hence `--no-netns-quit`.
+pub fn build_pasta_args_attach(
+    holder_args: &[String],
+    user_ns: &Path,
+    net_ns: &Path,
+) -> RtResult<Vec<String>> {
+    let Some(base) = holder_args
+        .len()
+        .checked_sub(PASTA_HOLDER_CMD.len())
+        .filter(|&n| holder_args[n..].iter().eq(PASTA_HOLDER_CMD.iter()))
+    else {
+        return Err(RtError::Other(
+            "crun-direct: pasta arguments are not holder-mode arguments".into(),
+        ));
+    };
+    let mut args = holder_args[..base].to_vec();
+    args.push("--no-netns-quit".into());
+    args.push("--userns".into());
+    args.push(user_ns.to_string_lossy().into_owned());
+    args.push("--netns".into());
+    args.push(net_ns.to_string_lossy().into_owned());
+    Ok(args)
+}
 
 /// Build CLI arguments for `pasta` in `Direct` mode (`--config-net`) attaching to an existing PID.
 pub fn build_pasta_args_direct(pid_file: &Path, container_pid: u32) -> Vec<String> {
@@ -401,6 +428,8 @@ pub struct PastaHandle {
     pid_file: PathBuf,
     pasta_pid: Option<u32>,
     holder_pid: Option<u32>,
+    /// Open `(user, net)` namespaces `pasta` was attached to (attach mode).
+    pinned: Option<(File, File)>,
 }
 
 fn read_first_child_pid(parent_pid: u32) -> Option<u32> {
@@ -459,6 +488,7 @@ impl PastaHandle {
                         pid_file,
                         pasta_pid: None,
                         holder_pid: None,
+                        pinned: None,
                     });
                 }
             }
@@ -519,6 +549,7 @@ impl PastaHandle {
                                 pid_file,
                                 pasta_pid: Some(pasta_pid),
                                 holder_pid: Some(hpid),
+                                pinned: None,
                             });
                         }
                     }
@@ -551,8 +582,20 @@ impl PastaHandle {
         self.holder_pid
     }
 
-    /// Returns `(/proc/<holder_pid>/ns/net, /proc/<holder_pid>/ns/user)` when running in holder mode.
+    /// Keep the attached `(user, net)` namespaces open for as long as this handle lives.
+    pub fn pin_namespaces(&mut self, user_ns: File, net_ns: File) {
+        self.pinned = Some((user_ns, net_ns));
+    }
+
+    /// Returns the `(net, user)` namespace paths `crun` should join: the pinned descriptors in
+    /// attach mode, `/proc/<holder_pid>/ns/{net,user}` in holder mode.
     pub fn ns_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        if let Some((user_ns, net_ns)) = &self.pinned {
+            let fd = |f: &File| {
+                PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()))
+            };
+            return Some((fd(net_ns), fd(user_ns)));
+        }
         let hpid = self.holder_pid?;
         Some((
             PathBuf::from(format!("/proc/{hpid}/ns/net")),
@@ -798,6 +841,15 @@ mod tests {
                 "4242",
             ]
         );
+    }
+
+    #[test]
+    fn build_pasta_args_attach_rejects_non_holder_args() {
+        let attach = |a: &[String]| build_pasta_args_attach(a, Path::new("/u"), Path::new("/n"));
+        assert!(attach(&build_pasta_args_direct(Path::new("/p"), 4242)).is_err());
+        assert!(attach(&[]).is_err());
+        let args = attach(&build_pasta_args_direct_holder(Path::new("/p"))).unwrap();
+        assert!(!args.contains(&"--".to_string()), "{args:?}");
     }
 
     #[test]
