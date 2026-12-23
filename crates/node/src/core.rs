@@ -190,6 +190,7 @@ impl NodeCore {
         detect_crun: fn() -> Option<std::path::PathBuf>,
         // `CTNODE_ROOTFS_DIR`; None = `<state_dir>/rootfs`.
         rootfs_env: Option<std::path::PathBuf>,
+        guards: &NodeGuards,
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
         #[cfg(not(feature = "runtime-podman"))]
         if cfg.driver == crate::driver::DriverKind::Podman {
@@ -266,7 +267,9 @@ impl NodeCore {
                 ccfg.pkgcache_cfg_dir = Some(crate::spec::pkgcache_cfg_dir(&cfg.recipe));
             }
             reg = reg.with_crun_direct(Arc::new(
-                crate::crun_direct::CrunDirectDriver::new(ccfg).scoped_to(Some(owner)),
+                crate::crun_direct::CrunDirectDriver::new(ccfg)
+                    .with_guards(guards.clone())
+                    .scoped_to(Some(owner)),
             ));
         } else if cfg.recipe.allow_unsafe_crun {
             if let Some(crun_bin) = detect_crun() {
@@ -289,7 +292,9 @@ impl NodeCore {
                     ccfg.pkgcache_cfg_dir = Some(crate::spec::pkgcache_cfg_dir(&cfg.recipe));
                 }
                 reg = reg.with_crun_direct(Arc::new(
-                crate::crun_direct::CrunDirectDriver::new(ccfg).scoped_to(Some(owner)),
+                crate::crun_direct::CrunDirectDriver::new(ccfg)
+                    .with_guards(guards.clone())
+                    .scoped_to(Some(owner)),
             ));
             }
         }
@@ -369,6 +374,7 @@ impl NodeCore {
             owner,
             crate::crun_direct::detect_crun_bin,
             std::env::var_os("CTNODE_ROOTFS_DIR").map(std::path::PathBuf::from),
+            &self.guards,
         )
     }
 
@@ -706,6 +712,7 @@ impl NodeCore {
             crate::front::Owner::Server,
             crate::crun_direct::detect_crun_bin,
             std::env::var_os("CTNODE_ROOTFS_DIR").map(std::path::PathBuf::from),
+            &real.guards,
         )
         .and_then(|reg| reg.for_kind(cfg.driver))
         .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
@@ -1370,6 +1377,10 @@ mod tests {
             crate::front::Owner::Server,
             || None,
             None,
+            &NodeGuards::new(Arc::new(WorkMeter::new(
+                d.path().into(),
+                Duration::from_secs(3600),
+            ))),
         )
         .err()
         .expect("podman driver must be refused");
@@ -1628,6 +1639,7 @@ mod tests {
             crate::front::Owner::Server,
             || Some("/nonexistent/crun".into()),
             None,
+            &c.guards,
         )
         .unwrap();
         let drv = reg.for_name("ct-gv").unwrap();
@@ -1678,6 +1690,7 @@ mod tests {
             crate::front::Owner::Server,
             || Some("/nonexistent/crun".into()),
             None,
+            &c.guards,
         )
         .unwrap();
         assert!(reg.for_name("ct-gv").is_err(), "below floor must not register");
@@ -1709,6 +1722,7 @@ mod tests {
             crate::front::Owner::Server,
             || Some("/nonexistent/crun".into()), // never executed here
             None,
+            &c.guards,
         )
         .unwrap();
         assert!(reg.for_kind(DriverKind::CrunDirect).is_ok());
@@ -1853,6 +1867,39 @@ mod tests {
         boot.active_rt = Some(NodeCore::boot_runtime(&c.active_driver));
         assert_eq!(keys(boot.active_rt.as_ref().unwrap()).await, ["l-a", "u1-a"]);
         assert!(boot.has_running().await.unwrap());
+    }
+
+    /// A linked node that also runs local sandboxes must not advertise what they hold to the server.
+    #[tokio::test]
+    async fn crun_server_capacity_subtracts_local_use() {
+        use crate::front::Owner;
+        let d = tempfile::tempdir().unwrap();
+        let (mut c, _) = crun_core(d.path());
+        let reg = NodeCore::build_driver_registry(
+            &c.cfg,
+            #[cfg(feature = "runtime-podman")]
+            &c.lp,
+            &c.runtimes,
+            Default::default(),
+            Default::default(),
+            Owner::Server,
+            || Some("/bin/true".into()),
+            None,
+            &c.guards,
+        )
+        .unwrap();
+        Arc::get_mut(&mut c).unwrap().active_driver =
+            reg.for_kind(crate::driver::DriverKind::CrunDirect).unwrap();
+        let sa = c.standalone().unwrap();
+        let local = c.active_runtime_for(Owner::Local);
+        // the seeded `l-a` sandbox is what local use holds
+        let used = sa.used(&*local).await.unwrap();
+        assert!(used.0 > 0.0 && used.1 > 0, "{used:?}");
+
+        let total = local.capacity().await.unwrap();
+        let server = c.active_runtime().capacity().await.unwrap();
+        assert_eq!(server.memory_bytes, total.memory_bytes - used.1);
+        assert_eq!(server.cpus, (total.cpus - used.0).max(0.0));
     }
 
     #[tokio::test]

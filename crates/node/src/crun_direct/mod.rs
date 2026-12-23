@@ -1026,6 +1026,8 @@ pub struct CrunDirectDriver {
     xfers: [Arc<ops::XferStore>; 2],
     /// None = sees every sandbox (node internals); Some = only that owner's, anything else is NotFound.
     owner: Option<Owner>,
+    /// Node safety state (local-sandbox accounting); None = nothing local is accounted.
+    guards: Option<crate::guards::NodeGuards>,
 }
 
 impl CrunDirectDriver {
@@ -1044,7 +1046,13 @@ impl CrunDirectDriver {
             active_guards: Default::default(),
             xfers,
             owner: None,
+            guards: None,
         }
+    }
+
+    pub(crate) fn with_guards(mut self, g: crate::guards::NodeGuards) -> Self {
+        self.guards = Some(g);
+        self
     }
 
     /// Handle over the same sandboxes, guards and IP pool that only sees `owner` (None = all).
@@ -1055,6 +1063,7 @@ impl CrunDirectDriver {
             active_guards: self.active_guards.clone(),
             xfers: self.xfers.clone(),
             owner,
+            guards: self.guards.clone(),
         }
     }
 
@@ -2515,12 +2524,20 @@ impl Runtime for CrunDirectDriver {
             .unwrap_or(1.0);
         let memory_bytes = hostmem::mem_total_kib(Path::new("/proc")).unwrap_or(0) << 10;
         let disk_bytes = statvfs_avail(&self.cfg.state_root).unwrap_or(0);
-        Ok(NodeCapacity {
+        let total = NodeCapacity {
             cpus,
             memory_bytes,
             disk_bytes,
             ram_used_pct: hostmem::ram_used_pct(),
-        })
+        };
+        // as on Podman: the server's view is the total minus what local sandboxes hold
+        match (self.owner, self.guards.as_ref().and_then(|g| g.local_use())) {
+            (Some(Owner::Server), Some(sa)) => {
+                let used = sa.used(&self.scoped_to(Some(Owner::Local))).await?;
+                Ok(crate::standalone::advertised(total, used))
+            }
+            _ => Ok(total),
+        }
     }
 }
 
