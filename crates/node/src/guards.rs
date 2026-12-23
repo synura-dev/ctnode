@@ -59,6 +59,7 @@ impl NodeGuards {
         &self.quota
     }
 
+    #[cfg(test)]
     /// Shares the node's /work meter (cache filled by the disk task).
     pub(crate) fn with_work_meter(mut self, w: Arc<crate::monitor::WorkMeter>) -> Self {
         self.work = w;

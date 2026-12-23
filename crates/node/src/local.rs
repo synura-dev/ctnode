@@ -142,9 +142,10 @@ impl LocalPodman {
         self
     }
 
+    #[cfg(test)]
     /// Enables the xfer1 ops, staging files under `dir`.
     /// An unusable dir leaves transfer off (fail closed, no `xfer1`).
-    pub fn with_staging(mut self, dir: PathBuf) -> Self {
+    pub(crate) fn with_staging(mut self, dir: PathBuf) -> Self {
         self.guards = self.guards.with_staging(dir);
         self
     }
@@ -236,8 +237,9 @@ impl LocalPodman {
         &self.guards
     }
 
+    #[cfg(test)]
     /// Share the node's /work meter (cache filled by the disk task).
-    pub fn with_work_meter(mut self, w: Arc<crate::monitor::WorkMeter>) -> Self {
+    pub(crate) fn with_work_meter(mut self, w: Arc<crate::monitor::WorkMeter>) -> Self {
         self.guards = self.guards.with_work_meter(w);
         self
     }
@@ -394,8 +396,9 @@ impl LocalPodman {
         }
     }
 
+    #[cfg(test)]
     /// Shares the node's persisted key -> project state (the monitor and the Hello features read it).
-    pub fn with_quota_state(mut self, q: Arc<crate::disk_quota::QuotaState>) -> Self {
+    pub(crate) fn with_quota_state(mut self, q: Arc<crate::disk_quota::QuotaState>) -> Self {
         self.guards = self.guards.with_quota_state(q);
         self
     }

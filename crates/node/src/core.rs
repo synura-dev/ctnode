@@ -61,6 +61,68 @@ pub(crate) fn report_rejected(sink: &dyn EventSink, rejected: &[(String, &'stati
     }
 }
 
+#[cfg(not(feature = "runtime-podman"))]
+const PODMAN_NOT_BUILT: &str = "driver podman not built (enable feature runtime-podman)";
+
+/// Podman handle of a build without podman: every call is refused (start already rejects the driver).
+#[cfg(not(feature = "runtime-podman"))]
+struct NoPodman;
+
+#[cfg(not(feature = "runtime-podman"))]
+fn no_podman<T>() -> ctcommon::runtime::RtResult<T> {
+    Err(ctcommon::RtError::Rejected(PODMAN_NOT_BUILT.into()))
+}
+
+#[cfg(not(feature = "runtime-podman"))]
+#[async_trait::async_trait]
+impl Runtime for NoPodman {
+    fn isolated_ready(&self) -> bool {
+        false
+    }
+    async fn create(&self, _: &ctcommon::limits::SandboxSpec) -> ctcommon::runtime::RtResult<String> {
+        no_podman()
+    }
+    async fn start(&self, _: &str) -> ctcommon::runtime::RtResult<()> {
+        no_podman()
+    }
+    async fn stop(&self, _: &str, _: u64) -> ctcommon::runtime::RtResult<()> {
+        no_podman()
+    }
+    async fn restart(&self, _: &str) -> ctcommon::runtime::RtResult<()> {
+        no_podman()
+    }
+    async fn remove(&self, _: &str, _: bool) -> ctcommon::runtime::RtResult<()> {
+        no_podman()
+    }
+    async fn find(&self, _: &str) -> ctcommon::runtime::RtResult<Option<String>> {
+        no_podman()
+    }
+    async fn list(&self) -> ctcommon::runtime::RtResult<Vec<ctcommon::runtime::SandboxState>> {
+        no_podman()
+    }
+    async fn inspect(&self, _: &str) -> ctcommon::runtime::RtResult<ctcommon::runtime::SandboxInfo> {
+        no_podman()
+    }
+    async fn logs(&self, _: &str, _: u32) -> ctcommon::runtime::RtResult<Vec<u8>> {
+        no_podman()
+    }
+    async fn stats(&self, _: &str) -> ctcommon::runtime::RtResult<serde_json::Value> {
+        no_podman()
+    }
+    async fn disk_used(&self, _: &str) -> ctcommon::runtime::RtResult<Option<u64>> {
+        no_podman()
+    }
+    async fn exec(&self, _: &str, _: ctcommon::runtime::ExecReq) -> ctcommon::runtime::RtResult<ctcommon::runtime::ExecOut> {
+        no_podman()
+    }
+    async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> ctcommon::runtime::RtResult<()> {
+        no_podman()
+    }
+    async fn capacity(&self) -> ctcommon::runtime::RtResult<ctcommon::runtime::NodeCapacity> {
+        no_podman()
+    }
+}
+
 pub(crate) struct NodeCore {
     pub(crate) cfg: AgentCfg,
     #[cfg(feature = "runtime-podman")]
@@ -129,9 +191,7 @@ impl NodeCore {
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
         #[cfg(not(feature = "runtime-podman"))]
         if cfg.driver == crate::driver::DriverKind::Podman {
-            return Err(ctcommon::RtError::Rejected(
-                "driver podman not built (enable feature runtime-podman)".into(),
-            ));
+            return Err(ctcommon::RtError::Rejected(PODMAN_NOT_BUILT.into()));
         }
         let mut reg = crate::driver::DriverRegistry::empty();
         #[cfg(feature = "runtime-podman")]
@@ -413,7 +473,7 @@ impl NodeCore {
                 Arc::new(crate::driver::PodmanDriver::new(self.runtime(owner)))
             }
             #[cfg(not(feature = "runtime-podman"))]
-            crate::driver::DriverKind::Podman => unreachable!("podman rejected at start"),
+            crate::driver::DriverKind::Podman => Arc::new(NoPodman),
             crate::driver::DriverKind::CrunDirect => match self.active_driver.scoped(Some(owner)) {
                 Some(d) => d,
                 None => self.active_runtime(),
@@ -811,7 +871,7 @@ impl RealBoot {
             cfg.state_dir.join("disk-quota.json"),
         ));
         let guards = NodeGuards::new(work.clone())
-            .with_quota_state(qs.clone())
+            .with_quota_state(qs)
             .with_staging(cfg.state_dir.join("xfer"));
         #[cfg(feature = "runtime-podman")]
         let lp = Arc::new(
@@ -822,9 +882,7 @@ impl RealBoot {
         // monitor only lists/stats/stops: its own (ungated) handle
         #[cfg(feature = "runtime-podman")]
         let lp_mon = Arc::new(
-            LocalPodman::new(cfg.sock.clone(), recipe.clone())
-                .with_work_meter(work.clone())
-                .with_quota_state(qs),
+            LocalPodman::new(cfg.sock.clone(), recipe.clone()).with_guards(guards.clone()),
         );
         let limits = Arc::new(LimitStore::open(cfg.state_dir.join("limits.json")));
         RealBoot {
@@ -1327,6 +1385,18 @@ mod tests {
         let sa = c.standalone().unwrap();
         assert!(Arc::ptr_eq(server.guards().local_use().unwrap(), &sa));
         assert!(Arc::ptr_eq(c.guards.local_use().unwrap(), &sa));
+    }
+
+    #[cfg(not(feature = "runtime-podman"))]
+    #[tokio::test]
+    async fn podman_runtime_handle_rejects_instead_of_panicking() {
+        let (_d, c) = core(Arc::new(Count::default()));
+        let rt = c.active_runtime_for(crate::front::Owner::Local);
+        assert!(!rt.isolated_ready());
+        assert!(matches!(
+            rt.list().await,
+            Err(ctcommon::RtError::Rejected(m)) if m == "driver podman not built (enable feature runtime-podman)"
+        ));
     }
 
     fn counts(b: &Count) -> [usize; 4] {
