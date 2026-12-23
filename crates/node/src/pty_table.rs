@@ -381,6 +381,235 @@ impl PtyBackend for PodmanBackend {
     }
 }
 
+/// Direct PTY backend for `CrunDirectDriver`: allocates a host PTY via `libc::openpty`
+/// and spawns `crun --root <root> exec -t <id> /bin/sh`.
+pub struct CrunPtyBackend {
+    crun_bin: std::path::PathBuf,
+    crun_root: std::path::PathBuf,
+}
+
+impl CrunPtyBackend {
+    pub fn new(crun_bin: std::path::PathBuf, crun_root: std::path::PathBuf) -> Self {
+        Self {
+            crun_bin,
+            crun_root,
+        }
+    }
+}
+
+struct CrunPtyMaster(Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>);
+
+impl AsyncRead for CrunPtyMaster {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::os::fd::AsRawFd;
+        loop {
+            let mut guard = match self.0.poll_read_ready(cx) {
+                std::task::Poll::Ready(Ok(g)) => g,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            };
+            let dst = buf.initialize_unfilled();
+            let n = unsafe {
+                libc::read(
+                    self.0.get_ref().as_raw_fd(),
+                    dst.as_mut_ptr() as *mut libc::c_void,
+                    dst.len(),
+                )
+            };
+            if n >= 0 {
+                buf.advance(n as usize);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                guard.clear_ready();
+                continue;
+            }
+            // Linux PTY master returns EIO when the slave side closes; treat as clean EOF.
+            if err.raw_os_error() == Some(libc::EIO) {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            return std::task::Poll::Ready(Err(err));
+        }
+    }
+}
+
+impl AsyncWrite for CrunPtyMaster {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::os::fd::AsRawFd;
+        loop {
+            let mut guard = match self.0.poll_write_ready(cx) {
+                std::task::Poll::Ready(Ok(g)) => g,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            };
+            let n = unsafe {
+                libc::write(
+                    self.0.get_ref().as_raw_fd(),
+                    data.as_ptr() as *const libc::c_void,
+                    data.len(),
+                )
+            };
+            if n >= 0 {
+                return std::task::Poll::Ready(Ok(n as usize));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                guard.clear_ready();
+                continue;
+            }
+            return std::task::Poll::Ready(Err(err));
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+struct CrunPtyCtl {
+    master: Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
+    child: Mutex<Option<std::process::Child>>,
+}
+
+#[async_trait::async_trait]
+impl PtyCtl for CrunPtyCtl {
+    async fn resize(&self, cols: u16, rows: u16) {
+        use std::os::fd::AsRawFd;
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { libc::ioctl(self.master.get_ref().as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        if rc != 0 {
+            tracing::debug!("crun pty resize: {}", std::io::Error::last_os_error());
+        }
+    }
+
+    async fn kill(&self) {
+        let child = self.child.lock().unwrap().take();
+        if let Some(mut c) = child {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = c.kill();
+                let _ = c.wait();
+            })
+            .await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PtyBackend for CrunPtyBackend {
+    async fn open(&self, id: &str, cols: u16, rows: u16) -> Result<PtyConn, RtError> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+
+        crate::crun_direct::validate_name(id)?;
+
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &ws as *const libc::winsize as *mut libc::winsize,
+            )
+        };
+        if rc != 0 {
+            return Err(RtError::Other(format!(
+                "openpty failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        // Wrap immediately so any early return closes both descriptors.
+        let master_owned = unsafe { OwnedFd::from_raw_fd(master_fd) };
+        let slave_owned = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+
+        // Set FD_CLOEXEC and O_NONBLOCK on master.
+        unsafe {
+            libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+
+        let slave_in = slave_owned
+            .try_clone()
+            .map_err(|e| RtError::Other(format!("dup pty slave stdin: {e}")))?;
+        let slave_out = slave_owned
+            .try_clone()
+            .map_err(|e| RtError::Other(format!("dup pty slave stdout: {e}")))?;
+
+        let mut cmd = std::process::Command::new(&self.crun_bin);
+        cmd.arg("--root")
+            .arg(&self.crun_root)
+            .arg("exec")
+            .arg("-t")
+            .arg(id)
+            .arg("/bin/sh")
+            .stdin(std::process::Stdio::from(slave_in))
+            .stdout(std::process::Stdio::from(slave_out))
+            .stderr(std::process::Stdio::from(slave_owned));
+
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| RtError::Unavailable(format!("spawn crun exec pty: {e}")))?;
+
+        let async_master = tokio::io::unix::AsyncFd::new(master_owned)
+            .map_err(|e| RtError::Other(format!("register pty master fd: {e}")))?;
+        let master = Arc::new(async_master);
+
+        Ok(PtyConn {
+            reader: Box::new(CrunPtyMaster(master.clone())),
+            writer: Box::new(CrunPtyMaster(master.clone())),
+            ctl: Arc::new(CrunPtyCtl {
+                master,
+                child: Mutex::new(Some(child)),
+            }),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

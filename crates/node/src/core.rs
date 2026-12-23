@@ -369,6 +369,21 @@ impl NodeCore {
         }
     }
 
+    fn make_pty_backend(cfg: &AgentCfg, lp: &Arc<LocalPodman>) -> Arc<dyn PtyBackend> {
+        if cfg.driver == crate::driver::DriverKind::CrunDirect {
+            let crun_bin = crate::crun_direct::detect_crun_bin()
+                .unwrap_or_else(|| std::path::PathBuf::from("crun"));
+            Arc::new(crate::pty_table::CrunPtyBackend::new(
+                crun_bin,
+                cfg.state_dir.join("crun").join("root"),
+            ))
+        } else {
+            Arc::new(PodmanBackend(Arc::new(
+                lp.scoped(crate::front::Owner::Server),
+            )))
+        }
+    }
+
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
     #[cfg(test)]
     pub(crate) fn assemble_with_driver(
@@ -380,9 +395,7 @@ impl NodeCore {
         boot: Arc<dyn Boot>,
         active_driver: Arc<dyn crate::driver::SandboxDriver>,
     ) -> Arc<NodeCore> {
-        let pty: Arc<dyn PtyBackend> = Arc::new(PodmanBackend(Arc::new(
-            lp.scoped(crate::front::Owner::Server),
-        )));
+        let pty = Self::make_pty_backend(&cfg, &lp);
         let ext_mgr = Arc::new(crate::ext_mgr::ExtensionManager::new(
             cfg.state_dir.clone(),
             Default::default(),
@@ -502,9 +515,7 @@ impl NodeCore {
         .and_then(|reg| reg.for_kind(cfg.driver))
         .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
         real.active_rt = Some(active_driver.clone());
-        let pty: Arc<dyn PtyBackend> = Arc::new(PodmanBackend(Arc::new(
-            lp.scoped(crate::front::Owner::Server),
-        )));
+        let pty = Self::make_pty_backend(&cfg, &lp);
         let core = Arc::new(NodeCore {
             cfg,
             lp,
@@ -890,6 +901,10 @@ impl Boot for RealBoot {
     }
 
     fn monitor(&self) {
+        if self.driver == crate::driver::DriverKind::CrunDirect {
+            // crun-direct does not use Podman or Podman disk quota helpers.
+            return;
+        }
         // hard disk cap bring-up lives here so every path that starts sandboxes (create, start, link) gets it
         start_disk_quota(self.lp.clone(), self.gv_changed.clone());
         let (lp, outbox, mcfg, limits, work) = (
