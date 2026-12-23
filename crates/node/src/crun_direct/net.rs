@@ -131,7 +131,15 @@ impl LoopbackPool {
     }
 }
 
-/// Build CLI arguments for `pasta` in `Direct` mode (`--config-net`).
+/// Shell command executed inside the `pasta`-created user+network namespace to hold it open.
+const PASTA_HOLDER_CMD: [&str; 4] = [
+    "--",
+    "/bin/sh",
+    "-c",
+    "trap 'exit 0' TERM INT; while :; do sleep 60; done",
+];
+
+/// Build CLI arguments for `pasta` in `Direct` mode (`--config-net`) attaching to an existing PID.
 pub fn build_pasta_args_direct(pid_file: &Path, container_pid: u32) -> Vec<String> {
     vec![
         "--foreground".into(),
@@ -143,8 +151,21 @@ pub fn build_pasta_args_direct(pid_file: &Path, container_pid: u32) -> Vec<Strin
     ]
 }
 
+/// Build CLI arguments for `pasta` in `Direct` mode (`--config-net`) spawning a namespace holder.
+pub fn build_pasta_args_direct_holder(pid_file: &Path) -> Vec<String> {
+    let mut args = vec![
+        "--foreground".into(),
+        "--quiet".into(),
+        "--config-net".into(),
+        "--pid".into(),
+        pid_file.to_string_lossy().into_owned(),
+    ];
+    args.extend(PASTA_HOLDER_CMD.iter().map(|s| (*s).to_string()));
+    args
+}
+
 /// Build CLI arguments for `pasta` in `ProxyAllowlist` mode (`--splice-only`).
-/// Each entry in `forwards` is `(ns_port, host_fwd_port)` mapped via `-T 127.0.0.1/<ns_port>:<host_fwd_port>`.
+/// Each entry in `forwards` is `(ns_port, host_fwd_port)` mapped via `-T <ns_port>:<host_fwd_port>`.
 pub fn build_pasta_args_splice(
     pid_file: &Path,
     container_pid: u32,
@@ -163,11 +184,34 @@ pub fn build_pasta_args_splice(
     ];
     for &(ns_port, fwd_port) in forwards {
         args.push("-T".into());
-        args.push(format!("127.0.0.1/{ns_port}:{fwd_port}"));
+        args.push(format!("{ns_port}:{fwd_port}"));
     }
     args.push("--pid".into());
     args.push(pid_file.to_string_lossy().into_owned());
     args.push(container_pid.to_string());
+    args
+}
+
+/// Build CLI arguments for `pasta` in `ProxyAllowlist` mode (`--splice-only`) spawning a namespace holder.
+pub fn build_pasta_args_splice_holder(pid_file: &Path, forwards: &[(u16, u16)]) -> Vec<String> {
+    let mut args = vec![
+        "--foreground".into(),
+        "--quiet".into(),
+        "--splice-only".into(),
+        "-t".into(),
+        "none".into(),
+        "-u".into(),
+        "none".into(),
+        "-U".into(),
+        "none".into(),
+    ];
+    for &(ns_port, fwd_port) in forwards {
+        args.push("-T".into());
+        args.push(format!("{ns_port}:{fwd_port}"));
+    }
+    args.push("--pid".into());
+    args.push(pid_file.to_string_lossy().into_owned());
+    args.extend(PASTA_HOLDER_CMD.iter().map(|s| (*s).to_string()));
     args
 }
 
@@ -318,10 +362,18 @@ impl Drop for LoopbackForwarder {
     }
 }
 
-/// Manages a running `pasta` child process with `kill_on_drop(true)` and clean teardown.
+/// Manages a running `pasta` child process (and optional namespace holder child)
+/// with `kill_on_drop(true)` and clean teardown.
 pub struct PastaHandle {
     child: Child,
     pid_file: PathBuf,
+    holder_pid: Option<u32>,
+}
+
+fn read_first_child_pid(parent_pid: u32) -> Option<u32> {
+    let path = format!("/proc/{parent_pid}/task/{parent_pid}/children");
+    let raw = std::fs::read_to_string(path).ok()?;
+    raw.split_whitespace().next()?.parse::<u32>().ok()
 }
 
 impl PastaHandle {
@@ -347,7 +399,11 @@ impl PastaHandle {
         loop {
             if let Ok(meta) = std::fs::metadata(&pid_file) {
                 if meta.len() > 0 {
-                    return Ok(Self { child, pid_file });
+                    return Ok(Self {
+                        child,
+                        pid_file,
+                        holder_pid: None,
+                    });
                 }
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -373,8 +429,87 @@ impl PastaHandle {
         }
     }
 
-    /// Terminate `pasta` and remove its pid file.
+    /// Spawn `pasta` in holder mode (creating a new user+network namespace) and wait until
+    /// both `pid_file` and the holder child's `/proc/<pid>/ns/{net,user}` are ready.
+    pub async fn spawn_holder(
+        pasta_bin: &Path,
+        args: &[String],
+        pid_file: PathBuf,
+        ready_timeout: Duration,
+    ) -> RtResult<Self> {
+        let _ = std::fs::remove_file(&pid_file);
+        let mut cmd = Command::new(pasta_bin);
+        cmd.kill_on_drop(true)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| RtError::Unavailable(format!("crun-direct: spawn pasta: {e}")))?;
+
+        let deadline = Instant::now() + ready_timeout;
+        loop {
+            if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pasta_pid) = raw_pid.trim().parse::<u32>() {
+                    if let Some(hpid) = read_first_child_pid(pasta_pid) {
+                        let net_ns = PathBuf::from(format!("/proc/{hpid}/ns/net"));
+                        let user_ns = PathBuf::from(format!("/proc/{hpid}/ns/user"));
+                        if std::fs::metadata(&net_ns).is_ok()
+                            && std::fs::metadata(&user_ns).is_ok()
+                        {
+                            return Ok(Self {
+                                child,
+                                pid_file,
+                                holder_pid: Some(hpid),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                let mut err_buf = Vec::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_end(&mut err_buf).await;
+                }
+                let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
+                return Err(RtError::Other(format!(
+                    "crun-direct: pasta exited early ({status}): {msg}"
+                )));
+            }
+            if Instant::now() >= deadline {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let _ = std::fs::remove_file(&pid_file);
+                return Err(RtError::Other(format!(
+                    "crun-direct: pasta holder did not become ready within {}ms",
+                    ready_timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub fn holder_pid(&self) -> Option<u32> {
+        self.holder_pid
+    }
+
+    /// Returns `(/proc/<holder_pid>/ns/net, /proc/<holder_pid>/ns/user)` when running in holder mode.
+    pub fn ns_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        let hpid = self.holder_pid?;
+        Some((
+            PathBuf::from(format!("/proc/{hpid}/ns/net")),
+            PathBuf::from(format!("/proc/{hpid}/ns/user")),
+        ))
+    }
+
+    /// Terminate `pasta` (and its holder process, if any) and remove its pid file.
     pub async fn shutdown(&mut self) {
+        if let Some(hpid) = self.holder_pid.take() {
+            unsafe {
+                libc::kill(hpid as libc::pid_t, libc::SIGKILL);
+            }
+        }
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         let _ = std::fs::remove_file(&self.pid_file);
@@ -383,6 +518,11 @@ impl PastaHandle {
 
 impl Drop for PastaHandle {
     fn drop(&mut self) {
+        if let Some(hpid) = self.holder_pid.take() {
+            unsafe {
+                libc::kill(hpid as libc::pid_t, libc::SIGKILL);
+            }
+        }
         let _ = self.child.start_kill();
         let _ = std::fs::remove_file(&self.pid_file);
     }
@@ -423,6 +563,10 @@ impl SandboxNetGuard {
 
     pub fn sandbox_ip(&self) -> Option<Ipv4Addr> {
         self.sandbox_ip
+    }
+
+    pub fn ns_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        self.pasta.as_ref().and_then(PastaHandle::ns_paths)
     }
 
     /// Disarm this guard so dropping it does not release the IP or forget from `SandboxTable`
@@ -584,14 +728,37 @@ mod tests {
                 "-U",
                 "none",
                 "-T",
-                "127.0.0.1/3128:41001",
+                "3128:41001",
                 "-T",
-                "127.0.0.1/3129:41002",
+                "3129:41002",
                 "--pid",
                 "/tmp/bundle/pasta.pid",
                 "4242",
             ]
         );
+    }
+
+    #[test]
+    fn build_pasta_args_holder_formats() {
+        let direct = build_pasta_args_direct_holder(Path::new("/tmp/bundle/pasta.pid"));
+        assert!(direct.starts_with(&[
+            "--foreground".to_string(),
+            "--quiet".to_string(),
+            "--config-net".to_string(),
+            "--pid".to_string(),
+            "/tmp/bundle/pasta.pid".to_string(),
+            "--".to_string(),
+            "/bin/sh".to_string(),
+        ]));
+
+        let splice = build_pasta_args_splice_holder(
+            Path::new("/tmp/bundle/pasta.pid"),
+            &[(3128, 41001)],
+        );
+        assert!(splice.contains(&"-T".to_string()));
+        assert!(splice.contains(&"3128:41001".to_string()));
+        assert!(splice.contains(&"--".to_string()));
+        assert!(splice.contains(&"/bin/sh".to_string()));
     }
 
     #[tokio::test]

@@ -89,13 +89,16 @@ pub struct PkgCacheMountCfg {
     pub cfg_dir: PathBuf,
 }
 
-/// Networking context passed into `build_oci_spec` for proxy/pkgcache env and `/etc/hosts`.
+/// Networking context passed into `build_oci_spec` for proxy/pkgcache env, `/etc/hosts`,
+/// and optional pre-created `pasta` namespace paths.
 #[derive(Debug, Clone)]
 pub struct CrunDirectNetSpec {
     pub egress_mode: net::CrunEgressMode,
     pub proxy_port: u16,
     pub pkg_cache: Option<PkgCacheMountCfg>,
     pub etc_hosts_path: Option<PathBuf>,
+    pub netns_path: Option<PathBuf>,
+    pub userns_path: Option<PathBuf>,
 }
 
 fn detect_upper_mode_from_env() -> storage::UpperMode {
@@ -447,27 +450,35 @@ pub fn build_oci_spec(
         TMPFS_MAX_BYTES
     };
 
+    let net_ns_entry = match net_spec.and_then(|ns| ns.netns_path.as_ref()) {
+        Some(p) => json!({ "type": "network", "path": p.to_string_lossy() }),
+        None => json!({ "type": "network" }),
+    };
     let mut namespaces = vec![
         json!({ "type": "pid" }),
         json!({ "type": "ipc" }),
         json!({ "type": "uts" }),
         json!({ "type": "mount" }),
-        json!({ "type": "network" }),
+        net_ns_entry,
         json!({ "type": "cgroup" }),
     ];
     let mut linux = serde_json::Map::new();
     if rootless {
-        namespaces.push(json!({ "type": "user" }));
-        let detected;
-        let plan = match id_map {
-            Some(p) => p,
-            None => {
-                detected = uidmap::detect_id_map_plan();
-                &detected
-            }
-        };
-        linux.insert("uidMappings".into(), plan.oci_uid_mappings_json());
-        linux.insert("gidMappings".into(), plan.oci_gid_mappings_json());
+        if let Some(userns_path) = net_spec.and_then(|ns| ns.userns_path.as_ref()) {
+            namespaces.push(json!({ "type": "user", "path": userns_path.to_string_lossy() }));
+        } else {
+            namespaces.push(json!({ "type": "user" }));
+            let detected;
+            let plan = match id_map {
+                Some(p) => p,
+                None => {
+                    detected = uidmap::detect_id_map_plan();
+                    &detected
+                }
+            };
+            linux.insert("uidMappings".into(), plan.oci_uid_mappings_json());
+            linux.insert("gidMappings".into(), plan.oci_gid_mappings_json());
+        }
     }
     linux.insert("namespaces".into(), Value::Array(namespaces));
 
@@ -1065,16 +1076,16 @@ impl CrunDirectDriver {
         Ok(Some(v))
     }
 
-    /// Attach `pasta` (and `LoopbackForwarder`s + `SandboxTable` in `ProxyAllowlist` mode)
-    /// to a created container PID.
-    async fn attach_network(
+    /// Start `pasta` in holder mode (and `LoopbackForwarder`s + `SandboxTable` in `ProxyAllowlist`
+    /// mode) so `crun` can join the holder's `/proc/<pid>/ns/{net,user}` without `pasta` needing
+    /// `ptrace` access to `crun`'s non-dumpable container init process.
+    async fn start_network_holder(
         &self,
         id: &str,
         egress_allow: &[String],
         bundle: &Path,
         egress_mode: net::CrunEgressMode,
         sandbox_ip: Option<std::net::Ipv4Addr>,
-        container_pid: u32,
     ) -> RtResult<Option<net::NetGuard>> {
         if egress_mode == net::CrunEgressMode::None {
             return Ok(None);
@@ -1088,8 +1099,8 @@ impl CrunDirectDriver {
         match egress_mode {
             net::CrunEgressMode::None => Ok(None),
             net::CrunEgressMode::Direct => {
-                let args = net::build_pasta_args_direct(&pid_file, container_pid);
-                let pasta = net::PastaHandle::spawn(
+                let args = net::build_pasta_args_direct_holder(&pid_file);
+                let pasta = net::PastaHandle::spawn_holder(
                     pasta_bin,
                     &args,
                     pid_file,
@@ -1148,8 +1159,8 @@ impl CrunDirectDriver {
                     }
                 }
 
-                let args = net::build_pasta_args_splice(&pid_file, container_pid, &forwards);
-                let pasta = match net::PastaHandle::spawn(
+                let args = net::build_pasta_args_splice_holder(&pid_file, &forwards);
+                let pasta = match net::PastaHandle::spawn_holder(
                     pasta_bin,
                     &args,
                     pid_file,
@@ -1552,11 +1563,35 @@ impl Runtime for CrunDirectDriver {
         } else {
             None
         };
+        if egress_mode != net::CrunEgressMode::None {
+            match self
+                .start_network_holder(&id, &spec.egress_allow, &bundle, egress_mode, sandbox_ip)
+                .await
+            {
+                Ok(attached) => {
+                    if let Some(mut early) = net_guard.take() {
+                        early.disarm();
+                    }
+                    net_guard = attached;
+                }
+                Err(e) => {
+                    rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                    return Err(e);
+                }
+            }
+        }
+
+        let (netns_path, userns_path) = match net_guard.as_ref().and_then(net::NetGuard::ns_paths) {
+            Some((n, u)) => (Some(n), Some(u)),
+            None => (None, None),
+        };
         let net_spec = CrunDirectNetSpec {
             egress_mode,
             proxy_port: self.cfg.proxy_port,
             pkg_cache,
             etc_hosts_path,
+            netns_path,
+            userns_path,
         };
 
         let id_map = self.cfg.rootless.then(uidmap::detect_id_map_plan);
@@ -1652,48 +1687,6 @@ impl Runtime for CrunDirectDriver {
                     .await;
                 rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
                 return Err(e);
-            }
-        }
-
-        if egress_mode != net::CrunEgressMode::None {
-            let container_pid = match self.state_json(&id).await {
-                Ok(Some(st)) => st.get("pid").and_then(Value::as_u64).map(|p| p as u32),
-                Ok(None) => None,
-                Err(e) => {
-                    let _ = self
-                        .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
-                        .await;
-                    rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
-                    return Err(e);
-                }
-            };
-            let Some(pid) = container_pid.filter(|&p| p > 0) else {
-                let _ = self
-                    .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
-                    .await;
-                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
-                return Err(RtError::Other(format!(
-                    "crun-direct: container PID unavailable after crun create for {id}"
-                )));
-            };
-            // Attach network; on success, disarm the early lease guard (preventing double-release).
-            match self
-                .attach_network(&id, &spec.egress_allow, &bundle, egress_mode, sandbox_ip, pid)
-                .await
-            {
-                Ok(attached) => {
-                    if let Some(mut early) = net_guard.take() {
-                        early.disarm();
-                    }
-                    net_guard = attached;
-                }
-                Err(e) => {
-                    let _ = self
-                        .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
-                        .await;
-                    rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
-                    return Err(e);
-                }
             }
         }
 
@@ -1834,6 +1827,64 @@ impl Runtime for CrunDirectDriver {
                 .map_err(|e| RtError::Rejected(format!("crun-direct: ensure secrets: {e:?}")))?;
         }
 
+        if egress_mode != net::CrunEgressMode::None {
+            match self
+                .start_network_holder(id, &egress_allow, &bundle, egress_mode, sandbox_ip)
+                .await
+            {
+                Ok(attached) => {
+                    if let Some(mut early) = net_guard.take() {
+                        early.disarm();
+                    }
+                    net_guard = attached;
+                }
+                Err(e) => {
+                    if let Some(mut ng) = net_guard {
+                        ng.shutdown().await;
+                    }
+                    return Err(e);
+                }
+            }
+            if let Some((net_ns, user_ns)) = net_guard.as_ref().and_then(net::NetGuard::ns_paths) {
+                let cfg_path = bundle.join("config.json");
+                let mut cfg_val: Value = std::fs::read(&cfg_path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .ok_or_else(|| {
+                        RtError::Other("crun-direct: read bundle config.json for recreate".into())
+                    })?;
+                if let Some(linux) = cfg_val.get_mut("linux").and_then(Value::as_object_mut) {
+                    if let Some(ns_arr) = linux.get_mut("namespaces").and_then(Value::as_array_mut)
+                    {
+                        for entry in ns_arr.iter_mut() {
+                            match entry.get("type").and_then(Value::as_str) {
+                                Some("network") => {
+                                    *entry = json!({
+                                        "type": "network",
+                                        "path": net_ns.to_string_lossy()
+                                    });
+                                }
+                                Some("user") if self.cfg.rootless => {
+                                    *entry = json!({
+                                        "type": "user",
+                                        "path": user_ns.to_string_lossy()
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if self.cfg.rootless {
+                        linux.remove("uidMappings");
+                        linux.remove("gidMappings");
+                    }
+                }
+                if let Ok(bytes) = serde_json::to_vec_pretty(&cfg_val) {
+                    let _ = std::fs::write(&cfg_path, bytes);
+                }
+            }
+        }
+
         let create_status = self.run_crun_create(&bundle, id).await;
         match create_status {
             Ok(st) if st.success() => {}
@@ -1851,53 +1902,6 @@ impl Runtime for CrunDirectDriver {
                     ng.shutdown().await;
                 }
                 return Err(e);
-            }
-        }
-
-        if egress_mode != net::CrunEgressMode::None {
-            let container_pid = match self.state_json(id).await {
-                Ok(Some(st)) => st.get("pid").and_then(Value::as_u64).map(|p| p as u32),
-                Ok(None) => None,
-                Err(e) => {
-                    let _ = self
-                        .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
-                        .await;
-                    if let Some(mut ng) = net_guard {
-                        ng.shutdown().await;
-                    }
-                    return Err(e);
-                }
-            };
-            let Some(pid) = container_pid.filter(|&p| p > 0) else {
-                let _ = self
-                    .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
-                    .await;
-                if let Some(mut ng) = net_guard {
-                    ng.shutdown().await;
-                }
-                return Err(RtError::Other(format!(
-                    "crun-direct: container PID unavailable after crun recreate for {id}"
-                )));
-            };
-            match self
-                .attach_network(id, &egress_allow, &bundle, egress_mode, sandbox_ip, pid)
-                .await
-            {
-                Ok(attached) => {
-                    if let Some(mut early) = net_guard.take() {
-                        early.disarm();
-                    }
-                    net_guard = attached;
-                }
-                Err(e) => {
-                    let _ = self
-                        .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
-                        .await;
-                    if let Some(mut ng) = net_guard {
-                        ng.shutdown().await;
-                    }
-                    return Err(e);
-                }
             }
         }
 
@@ -2432,6 +2436,8 @@ mod tests {
                 cfg_dir: PathBuf::from("/var/lib/ctnode/pkgcache-cfg"),
             }),
             etc_hosts_path: Some(PathBuf::from("/tmp/bundle/etc/hosts")),
+            netns_path: None,
+            userns_path: None,
         };
         let oci_none = build_oci_spec(
             &spec,
@@ -2462,6 +2468,8 @@ mod tests {
             proxy_port: 3128,
             pkg_cache: None,
             etc_hosts_path: Some(PathBuf::from("/tmp/bundle/etc/hosts")),
+            netns_path: None,
+            userns_path: None,
         };
         let oci_direct = build_oci_spec(
             &spec,
@@ -2503,6 +2511,8 @@ mod tests {
                 cfg_dir: PathBuf::from("/var/lib/ctnode/pkgcache-cfg"),
             }),
             etc_hosts_path: Some(PathBuf::from("/tmp/bundle/etc/hosts")),
+            netns_path: None,
+            userns_path: None,
         };
         let oci_proxy = build_oci_spec(
             &spec,
