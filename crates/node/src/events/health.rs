@@ -377,6 +377,21 @@ impl Watch {
     }
 }
 
+/// One tick per call, so a test does not race the interval timer.
+#[cfg(test)]
+pub(crate) struct Ticker(Watch);
+
+#[cfg(test)]
+impl Ticker {
+    pub(crate) fn new() -> Ticker {
+        Ticker(Watch::new(Instant::now()))
+    }
+
+    pub(crate) async fn tick(&mut self, probe: &dyn HealthProbe, sink: &dyn EventSink, cfg: &HealthCfg) {
+        self.0.tick(probe, sink, cfg, Instant::now()).await
+    }
+}
+
 pub fn spawn(
     probe: Arc<dyn HealthProbe>,
     sink: Arc<dyn EventSink>,
