@@ -4,10 +4,27 @@ use super::{clean_text, EventKind, EventSink, UsageEvent, MAX_NOTE_CHARS};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SUMMARY_EVERY: Duration = Duration::from_secs(600);
+/// Concurrent `cgroup_dir` lookups (a podman inspect each) per tick.
+const LOOKUPS: usize = 8;
+
+/// sandbox id -> cgroup dir; the path does not change during a container's life.
+pub(crate) type PathCache = Mutex<HashMap<String, PathBuf>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// (oom_kill, pids max)
+    Counters(u64, u64),
+    /// live sandbox with a known cgroup that cannot be read: the signal is lost
+    Unreadable,
+    /// live sandbox whose runtime exposes no cgroup path
+    NoPath,
+    /// not running and no cgroup left: the next one starts at 0
+    Stopped,
+}
 
 #[async_trait::async_trait]
 pub trait HealthProbe: Send + Sync {
@@ -16,8 +33,8 @@ pub trait HealthProbe: Send + Sync {
     async fn runtime_ok(&self) -> Result<(), String>;
     /// (free_bytes, total_bytes) of state_dir
     fn host_disk(&self) -> Option<(u64, u64)>;
-    /// (sandbox key, oom_kill counter, pids max counter); empty when cgroup paths are unknown
-    async fn cgroup_counters(&self) -> Vec<(String, u64, u64)>;
+    /// One row per listed sandbox (a missing key means the sandbox is gone); Err = listing failed.
+    async fn cgroup_counters(&self) -> Result<Vec<(String, Reading)>, String>;
 }
 
 pub struct HealthCfg {
@@ -58,11 +75,12 @@ impl HealthCfg {
 
 pub struct CoreProbe {
     core: Arc<crate::core::NodeCore>,
+    paths: PathCache,
 }
 
 impl CoreProbe {
     pub fn new(core: Arc<crate::core::NodeCore>) -> Self {
-        CoreProbe { core }
+        CoreProbe { core, paths: PathCache::default() }
     }
 }
 
@@ -79,28 +97,68 @@ impl HealthProbe for CoreProbe {
     fn host_disk(&self) -> Option<(u64, u64)> {
         statvfs_free_total(&self.core.cfg.state_dir)
     }
-    async fn cgroup_counters(&self) -> Vec<(String, u64, u64)> {
+    async fn cgroup_counters(&self) -> Result<Vec<(String, Reading)>, String> {
         use crate::front::Owner;
         // podman lists are owner-scoped; the other drivers return the same list twice (deduped by key)
-        let mut out = counters_of(&*self.core.active_runtime_for(Owner::Server)).await;
-        for c in counters_of(&*self.core.active_runtime_for(Owner::Local)).await {
-            if !out.iter().any(|o| o.0 == c.0) {
-                out.push(c);
-            }
-        }
-        out
+        let server = self.core.active_runtime_for(Owner::Server);
+        let local = self.core.active_runtime_for(Owner::Local);
+        counters_of(&[&*server, &*local], &self.paths).await
     }
 }
 
-/// (sandbox key, oom_kill, pids max) for every sandbox whose cgroup the runtime exposes and that is readable.
-pub(crate) async fn counters_of(rt: &dyn ctcommon::runtime::Runtime) -> Vec<(String, u64, u64)> {
-    let mut out = Vec::new();
-    for sb in rt.list().await.unwrap_or_default() {
-        if let Some((oom, pids)) = rt.cgroup_dir(&sb.id).await.and_then(|d| read_counters(&d)) {
-            out.push((sb.key, oom, pids));
+/// Counters of every sandbox the runtimes list; lookups run `LOOKUPS` at a time.
+pub(crate) async fn counters_of(
+    rts: &[&dyn ctcommon::runtime::Runtime],
+    paths: &PathCache,
+) -> Result<Vec<(String, Reading)>, String> {
+    let mut listed = Vec::new();
+    let mut keys = HashSet::new();
+    for &rt in rts {
+        for sb in rt.list().await.map_err(|e| e.to_string())? {
+            if keys.insert(sb.key.clone()) {
+                listed.push((rt, sb));
+            }
         }
     }
-    out
+    let ids: HashSet<&str> = listed.iter().map(|(_, sb)| sb.id.as_str()).collect();
+    paths.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| ids.contains(id.as_str()));
+    // collected first: a lazy `map` over borrowed items is not `Send` enough for async_trait
+    let reads: Vec<_> = listed
+        .iter()
+        .map(|(rt, sb)| async move { (sb.key.clone(), read_one(*rt, sb, paths).await) })
+        .collect();
+    Ok(futures_util::StreamExt::collect(futures_util::StreamExt::buffer_unordered(
+        futures_util::stream::iter(reads),
+        LOOKUPS,
+    ))
+    .await)
+}
+
+async fn read_one(
+    rt: &dyn ctcommon::runtime::Runtime,
+    sb: &ctcommon::SandboxState,
+    paths: &PathCache,
+) -> Reading {
+    let lock = || paths.lock().unwrap_or_else(|e| e.into_inner());
+    let known = lock().get(&sb.id).cloned();
+    if let Some((oom, pids)) = known.as_deref().and_then(read_counters) {
+        return Reading::Counters(oom, pids);
+    }
+    let found = rt.cgroup_dir(&sb.id).await;
+    let had_path = known.is_some() || found.is_some();
+    if let Some(dir) = found {
+        let read = read_counters(&dir);
+        // cached at once: a tick cut short by the timeout still makes progress
+        lock().insert(sb.id.clone(), dir);
+        if let Some((oom, pids)) = read {
+            return Reading::Counters(oom, pids);
+        }
+    }
+    match (matches!(sb.state.as_str(), "running" | "paused"), had_path) {
+        (false, _) => Reading::Stopped,
+        (true, true) => Reading::Unreadable,
+        (true, false) => Reading::NoPath,
+    }
 }
 
 /// `memory.events:oom_kill` and `pids.events:max`; None if either is unreadable (cgroup gone).
@@ -112,13 +170,21 @@ fn read_counters(dir: &Path) -> Option<(u64, u64)> {
     Some((field("memory.events", "oom_kill")?, field("pids.events", "max")?))
 }
 
-/// `/sys/fs/cgroup` + a runtime-reported cgroup path. The path must be this sandbox's own group
-/// (last component names `id`), never a shared parent whose counters belong to others.
+/// `/sys/fs/cgroup` + a runtime-reported cgroup path, if it is this sandbox's own group.
 pub(crate) fn sandbox_cgroup_dir(reported: &str, id: &str) -> Option<PathBuf> {
+    own_cgroup_rel(reported, id).map(|rel| Path::new("/sys/fs/cgroup").join(rel))
+}
+
+/// The relative path, only when its last component is this sandbox's own group (`id`, or a
+/// libpod/crun scope of exactly `id`), never a shared parent whose counters belong to others.
+pub(crate) fn own_cgroup_rel<'a>(reported: &'a str, id: &str) -> Option<&'a Path> {
     let rel = Path::new(reported.strip_prefix('/')?);
-    let own = !id.is_empty() && rel.file_name()?.to_str()?.contains(id);
+    let name = rel.file_name()?.to_str()?;
+    let bare = name.strip_suffix(".scope").unwrap_or(name);
+    let bare = bare.strip_prefix("libpod-").or_else(|| bare.strip_prefix("crun-")).unwrap_or(bare);
+    let own = !id.is_empty() && (name == id || bare == id);
     let plain = rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
-    (own && plain).then(|| Path::new("/sys/fs/cgroup").join(rel))
+    (own && plain).then_some(rel)
 }
 
 fn statvfs_free_total(dir: &std::path::Path) -> Option<(u64, u64)> {
@@ -138,7 +204,10 @@ struct Watch {
     bad_exts: HashSet<String>,
     runtime_down: bool,
     disk_low: bool,
-    counters: HashMap<String, (u64, u64)>,
+    /// per listed sandbox; None = seen, but no baseline reading yet
+    counters: HashMap<String, Option<(u64, u64)>>,
+    /// cgroup counters could not be read on the last tick
+    cg_blind: bool,
     /// a full counter reading has been taken
     primed: bool,
     since: Instant,
@@ -153,6 +222,7 @@ impl Watch {
             runtime_down: false,
             disk_low: false,
             counters: HashMap::new(),
+            cg_blind: false,
             primed: false,
             since: now,
             ticks: 0,
@@ -223,41 +293,68 @@ impl Watch {
             self.disk_low = low;
         }
 
-        let mut counters = HashMap::new();
-        // a stuck runtime must not stall the tick; a timed-out reading keeps the previous baselines
+        // a stuck runtime must not stall the tick; a failed reading keeps the previous baselines
         let read = tokio::time::timeout(cfg.runtime_timeout, probe.cgroup_counters()).await;
-        let timed_out = read.is_err();
-        for (sb, oom, pids) in read.unwrap_or_default() {
-            // cgroup counters start at 0: a sandbox first seen after this process's first reading is
-            // compared with 0; those already there then are only a baseline (old incidents stay old)
-            let old = self.counters.get(&sb).copied().or(self.primed.then_some((0, 0)));
-            if let Some((old_oom, old_pids)) = old {
-                for (kind, old, new) in [
-                    (EventKind::OomKill, old_oom, oom),
-                    (EventKind::PidsMax, old_pids, pids),
-                ] {
-                    // a lower value means a new cgroup, which again started at 0
-                    let count = new.checked_sub(old).unwrap_or(new);
-                    if count > 0 {
-                        out.push(
-                            UsageEvent::new(kind)
-                                .sb(sb.as_str())
-                                .ok(false)
-                                .data(json!({"count": count})),
-                        );
-                    }
+        let mut blind = None;
+        match read.unwrap_or_else(|_| Err("timeout".into())) {
+            Err(reason) => blind = Some(clean_text(&reason, MAX_NOTE_CHARS)),
+            Ok(rows) => {
+                let mut counters = HashMap::new();
+                for (sb, reading) in rows {
+                    // cgroup counters start at 0: a sandbox first seen after this process's first
+                    // reading is compared with 0; those already there then are only a baseline
+                    let old = self
+                        .counters
+                        .get(&sb)
+                        .copied()
+                        .unwrap_or(self.primed.then_some((0, 0)));
+                    let base = match reading {
+                        Reading::Counters(oom, pids) => {
+                            if let Some((old_oom, old_pids)) = old {
+                                for (kind, old, new) in [
+                                    (EventKind::OomKill, old_oom, oom),
+                                    (EventKind::PidsMax, old_pids, pids),
+                                ] {
+                                    // a lower value means a new cgroup, which again started at 0
+                                    let count = new.checked_sub(old).unwrap_or(new);
+                                    if count > 0 {
+                                        out.push(
+                                            UsageEvent::new(kind)
+                                                .sb(sb.as_str())
+                                                .ok(false)
+                                                .data(json!({"count": count})),
+                                        );
+                                    }
+                                }
+                            }
+                            Some((oom, pids))
+                        }
+                        Reading::Stopped => Some((0, 0)),
+                        Reading::Unreadable => {
+                            blind = Some("unreadable".into());
+                            old
+                        }
+                        Reading::NoPath => old,
+                    };
+                    counters.insert(sb, base);
+                }
+                if self.runtime_down {
+                    // the listing is empty or partial: forget nothing
+                    self.counters.extend(counters);
+                } else {
+                    self.counters = counters;
+                    self.primed = true;
                 }
             }
-            counters.insert(sb, (oom, pids));
         }
-        if !timed_out {
-            if self.runtime_down {
-                // the listing is empty or partial: forget nothing
-                self.counters.extend(counters);
-            } else {
-                self.counters = counters;
-                self.primed = true;
-            }
+        // a down runtime is already reported; otherwise record losing and regaining the signal once
+        if !self.runtime_down && blind.is_some() != self.cg_blind {
+            self.cg_blind = blind.is_some();
+            out.push(
+                UsageEvent::new(EventKind::HealthTick)
+                    .ok(!self.cg_blind)
+                    .data(json!({"cgroup_read": blind.as_deref().unwrap_or("recovered")})),
+            );
         }
 
         self.ticks += 1;
@@ -309,7 +406,6 @@ mod tests {
     use super::super::VecSink;
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
 
     #[derive(Default)]
     struct FakeProbe {
@@ -319,6 +415,7 @@ mod tests {
         cg_hang: AtomicBool,
         disk: Mutex<Option<(u64, u64)>>,
         cg: Mutex<Vec<(String, u64, u64)>>,
+        cg_bad: Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
@@ -338,11 +435,19 @@ mod tests {
         fn host_disk(&self) -> Option<(u64, u64)> {
             *self.disk.lock().unwrap()
         }
-        async fn cgroup_counters(&self) -> Vec<(String, u64, u64)> {
+        async fn cgroup_counters(&self) -> Result<Vec<(String, Reading)>, String> {
             if self.cg_hang.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
-            self.cg.lock().unwrap().clone()
+            let bad = self.cg_bad.lock().unwrap().clone();
+            let rows = self.cg.lock().unwrap().clone();
+            Ok(rows
+                .into_iter()
+                .map(|(sb, o, p)| match bad.contains(&sb) {
+                    true => (sb, Reading::Unreadable),
+                    false => (sb, Reading::Counters(o, p)),
+                })
+                .collect())
         }
     }
 
@@ -459,6 +564,36 @@ mod tests {
         p.cg_hang.store(false, Ordering::SeqCst);
         *p.cg.lock().unwrap() = vec![("l-a".into(), 1, 0)];
         run(&mut w, &p, &s, 1).await;
+        assert_eq!(
+            kinds(&s),
+            [EventKind::HealthTick, EventKind::OomKill, EventKind::HealthTick]
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_cgroup_signal_is_reported_once_and_keeps_baselines() {
+        let (p, s) = (FakeProbe::default(), VecSink::default());
+        let mut w = Watch::new(Instant::now());
+        *p.cg.lock().unwrap() = vec![("l-a".into(), 5, 0), ("l-b".into(), 7, 0)];
+        // l-b is unreadable from the very first tick: its first good reading is only a baseline
+        *p.cg_bad.lock().unwrap() = vec!["l-b".into()];
+        run(&mut w, &p, &s, 1).await;
+        *p.cg_bad.lock().unwrap() = vec!["l-a".into(), "l-b".into()];
+        run(&mut w, &p, &s, 3).await;
+        let got = drain(&s);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].ok, Some(false));
+        assert_eq!(got[0].data, json!({"cgroup_read": "unreadable"}));
+        p.cg_bad.lock().unwrap().clear();
+        run(&mut w, &p, &s, 2).await;
+        let got = drain(&s);
+        assert_eq!(got.len(), 1, "old counts are not reported again: {got:?}");
+        assert_eq!(got[0].data, json!({"cgroup_read": "recovered"}));
+        // gone from the listing: forgotten, so a later sandbox of that key counts from 0
+        p.cg.lock().unwrap().remove(0);
+        run(&mut w, &p, &s, 1).await;
+        p.cg.lock().unwrap().push(("l-a".into(), 5, 0));
+        run(&mut w, &p, &s, 1).await;
         assert_eq!(kinds(&s), [EventKind::OomKill]);
     }
 
@@ -526,6 +661,12 @@ mod tests {
             sandbox_cgroup_dir("/user.slice/libpod-abc.scope", "abc"),
             Some("/sys/fs/cgroup/user.slice/libpod-abc.scope".into())
         );
+        for own in ["/user.slice/app.slice/abc", "/machine.slice/crun-abc.scope", "/libpod_parent/libpod-abc"] {
+            assert!(sandbox_cgroup_dir(own, "abc").is_some(), "{own}");
+        }
+        // a short crun id must not match a shared parent or a neighbour that merely contains it
+        assert_eq!(sandbox_cgroup_dir("/user.slice/app.slice", "app"), None);
+        assert_eq!(sandbox_cgroup_dir("/user.slice/libpod-abcd.scope", "abc"), None);
         for bad in ["", "/", "/user.slice/app.slice", "abc", "/a/../abc"] {
             assert_eq!(sandbox_cgroup_dir(bad, "abc"), None, "{bad}");
         }
