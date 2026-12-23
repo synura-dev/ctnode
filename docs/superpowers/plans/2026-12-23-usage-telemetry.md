@@ -201,12 +201,12 @@ pub fn spawn(probe: std::sync::Arc<dyn HealthProbe>, sink: std::sync::Arc<dyn su
 
 **Files:** `crates/node/src/front/mcp.rs` (thêm `#[tool]` trong `#[tool_router] impl NodeTools`, `mcp.rs:558-800`), `README.md` (danh sách tool: 10 -> 11).
 
-- [ ] Grep test/README đếm cứng số tool (`tools/list`, "10 tool") và cập nhật.
-- [ ] Test đỏ (theo mẫu HTTP `mcp.rs:1123-1171`): hợp lệ => `{"seq":n}` và `VecSink` có `kind=outcome` với `task,status,purpose,note`; `task` sai charset/độ dài, `status` lạ, `note` > 200 => lỗi tham số; `sandbox` không tồn tại/không thuộc Local => "not found"; note chứa `\n` bị làm sạch; tính vào rate limit 60/min.
-- [ ] Mô tả tool: "Report the outcome of a task you ran on this node (no secrets in note)."
-- [ ] Sink lấy từ backend (`be.events()`); chế độ stdio (`be=None`) => gửi về daemon qua `op_sock` cần RpcOp mới — **không thêm RpcOp**: ở stdio trả lỗi "task_report needs the HTTP MCP frontend" (ghi `shortcut:`), trừ khi builder thấy cách rẻ hơn; báo lại.
-- [ ] Done-when: `T(front::mcp)` pass.
-- [ ] Commit: `feat(mcp): task_report tool writes outcome events`.
+- [x] Grep test/README đếm cứng số tool (`tools/list`, "10 tool") và cập nhật.
+- [x] Test đỏ (theo mẫu HTTP `mcp.rs:1123-1171`): hợp lệ => `{"seq":n}` và `VecSink` có `kind=outcome` với `task,status,purpose,note`; `task` sai charset/độ dài, `status` lạ, `note` > 200 => lỗi tham số; `sandbox` không tồn tại/không thuộc Local => "not found"; note chứa `\n` bị làm sạch; tính vào rate limit 60/min.
+- [x] Mô tả tool: "Report the outcome of a task you ran on this node (no secrets in note)."
+- [x] Sink lấy từ backend (`be.events()`); chế độ stdio (`be=None`) => gửi về daemon qua `op_sock` cần RpcOp mới — **không thêm RpcOp**: ở stdio trả lỗi "task_report needs the HTTP MCP frontend" (ghi `shortcut:`), trừ khi builder thấy cách rẻ hơn; báo lại.
+- [x] Done-when: `T(front::mcp)` pass.
+- [x] Commit: `feat(mcp): task_report tool writes outcome events`.
 
 ## Task 4: Health tick
 
