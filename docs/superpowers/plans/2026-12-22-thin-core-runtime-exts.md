@@ -156,11 +156,12 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 10: Chạy IT 3 runtime trên host + review bảo mật
 **Files:** không sửa code (chỉ thêm kết quả vào file bench).
-- [ ] Devbox: `cargo test -p ctnode --test it_runtimes --no-run --message-format=json` lấy đường dẫn binary test (build default có podman).
-- [ ] Host (ngoài devbox), có trần CPU/RAM: `CTNODE_IT_RUNTIMES=crun,podman,gvisor timeout 900 systemd-run --user --scope -p MemoryMax=4G -p CPUQuota=200% <bin-test> --test-threads=1` ; log ra file. gVisor: runsc lấy từ ext đã cài (`ctnode ext install gvisor` của r2) hoặc `~/.local/share/ctnode/store/runtimes/gvisor`.
-- [ ] Binary test bản gọn: chạy `CTNODE_IT_RUNTIMES=crun,gvisor` (podman_smoke không biên dịch).
-- [ ] `reviewer` duyệt diff T2-T8 theo mục rủi ro bên dưới.
+- [x] Devbox: `cargo test -p ctnode --test it_runtimes --no-run --message-format=json` lấy đường dẫn binary test (build default có podman).
+- [~] Host (ngoài devbox), có trần CPU/RAM: `CTNODE_IT_RUNTIMES=crun,podman,gvisor timeout 900 systemd-run --user --scope -p MemoryMax=4G -p CPUQuota=200% <bin-test> --test-threads=1` ; log ra file. gVisor: runsc lấy từ ext đã cài (`ctnode ext install gvisor` của r2) hoặc `~/.local/share/ctnode/store/runtimes/gvisor`.
+- [~] Binary test bản gọn: chạy `CTNODE_IT_RUNTIMES=crun,gvisor` (podman_smoke không biên dịch).
+- [x] `reviewer` duyệt diff T2-T8 theo mục rủi ro bên dưới.
 - Done-when: log có `test result: ok. 3 passed` (default) và `2 passed` (gọn); ghi bảng 3 runtime x (smoke, egress chặn, thời gian create) vào file bench.
+- Kết quả 2026-12-23 (main e9a4cf8, host Ubuntu rootless, không tải gì): crun PASS (default 6/6, gọn 5/6 do race exec EACCES -> sửa ở da95ad7, IT 10/10); podman PASS; gVisor FAIL cả 2 build: runsc_direct không cgroupsPath/--rootless + AppArmor unprivileged_userns (cần sudo) -> task ctnode-0029. Review tổng Cao=0 TB=5 (3 sửa ở da95ad7, 2 runsc-direct -> ctnode-0026). Bench: gọn -7,68% size, -5,39% RSS daemon.
 
 ## Rủi ro bắt buộc
 
