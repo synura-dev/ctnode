@@ -6,7 +6,7 @@
 use super::health::{self, HealthCfg, HealthProbe};
 use super::log::{self, LogCfg};
 use super::{from_node_event, EventKind, EventSink, NoopSink, UsageEvent};
-use crate::front::cli::{run_local, Backend, LocalErr};
+use crate::front::cli::{run_local, Backend, LocalErr, TELEMETRY_NS};
 use crate::front::Owner;
 use crate::monitor::{self, MonitorCfg};
 use ctcommon::proto::{RpcOk, RpcOp};
@@ -1300,6 +1300,44 @@ async fn stats_suite() {
     }
 }
 
+/// Node recipe + LocalPodman on the test socket; every container carries `ct.test.run=<tag>`.
+fn real_rt(sock: &str, tmp: &Path, tag: &str) -> (Arc<dyn Runtime>, Arc<monitor::WorkMeter>) {
+    let env = |k| std::env::var(k).unwrap_or_default();
+    let mut recipe = crate::recipe::NodeRecipe {
+        userns: String::new(),
+        allow_shared_userns_for_tests: true,
+        allow_crun_for_tests: true,
+        direct_egress_ready: true,
+        ..Default::default()
+    };
+    recipe.oci_runtime = Some(if env("CTNODE_IT_GVISOR") == "1" {
+        crate::recipe::GVISOR_RUNTIME.into()
+    } else {
+        "crun".into()
+    });
+    recipe.pkg_cache.enabled = false;
+    // the node-owned etc dir lives next to the pkg cache; the default is root-only
+    recipe.pkg_cache.dir = tmp.join("pkg").to_string_lossy().into_owned();
+    recipe
+        .extra_labels
+        .insert("ct.test.run".into(), tag.to_string());
+    // /work is measured with `du` on the volume dir; the recipe default is the rootful one
+    let info = std::process::Command::new("podman")
+        .args(["--url", &format!("unix://{sock}"), "info", "--format", "{{.Store.VolumePath}}"])
+        .output()
+        .expect("podman info");
+    recipe.volumes_dir = String::from_utf8_lossy(&info.stdout).trim().into();
+    assert!(recipe.volumes_dir.is_dir(), "volume dir not visible: {:?}", recipe.volumes_dir);
+    let work = Arc::new(monitor::WorkMeter::new(
+        recipe.volumes_dir.clone(),
+        MonitorCfg::default().interval,
+    ));
+    let rt: Arc<dyn Runtime> = Arc::new(
+        crate::local::LocalPodman::new(PathBuf::from(sock), recipe).with_work_meter(work.clone()),
+    );
+    (rt, work)
+}
+
 /// Real podman: exec timeout, OOM, pids, disk over, and `true` x 200 with/without the sink.
 /// Egress needs the node's proxy bring-up (root nft applier; under rootless podman an internal network cannot
 /// reach a listener of this host process), so it is reported as not run.
@@ -1319,38 +1357,7 @@ async fn real_runtime_faults() {
     let tmp = tempfile::tempdir().unwrap();
     let log = Log::open(tmp.path(), "real", 4 << 20, 4096);
     let tag = format!("ut6{:x}{:x}", std::process::id(), now_ms());
-    let mut recipe = crate::recipe::NodeRecipe {
-        userns: String::new(),
-        allow_shared_userns_for_tests: true,
-        allow_crun_for_tests: true,
-        direct_egress_ready: true,
-        ..Default::default()
-    };
-    recipe.oci_runtime = Some(if env("CTNODE_IT_GVISOR") == "1" {
-        crate::recipe::GVISOR_RUNTIME.into()
-    } else {
-        "crun".into()
-    });
-    recipe.pkg_cache.enabled = false;
-    // the node-owned etc dir lives next to the pkg cache; the default is root-only
-    recipe.pkg_cache.dir = tmp.path().join("pkg").to_string_lossy().into_owned();
-    recipe
-        .extra_labels
-        .insert("ct.test.run".into(), tag.clone());
-    // /work is measured with `du` on the volume dir; the recipe default is the rootful one
-    let info = std::process::Command::new("podman")
-        .args(["--url", &format!("unix://{sock}"), "info", "--format", "{{.Store.VolumePath}}"])
-        .output()
-        .expect("podman info");
-    recipe.volumes_dir = String::from_utf8_lossy(&info.stdout).trim().into();
-    assert!(recipe.volumes_dir.is_dir(), "volume dir not visible: {:?}", recipe.volumes_dir);
-    let work = Arc::new(monitor::WorkMeter::new(
-        recipe.volumes_dir.clone(),
-        MonitorCfg::default().interval,
-    ));
-    let rt: Arc<dyn Runtime> = Arc::new(
-        crate::local::LocalPodman::new(PathBuf::from(&sock), recipe).with_work_meter(work.clone()),
-    );
+    let (rt, work) = real_rt(&sock, tmp.path(), &tag);
     let be = Arc::new(Be {
         rt: rt.clone(),
         sink: log.sink.clone(),
@@ -1492,4 +1499,171 @@ async fn real_runtime_faults() {
     write_report("usage-stats-real", &report, &md);
     // the verdict is the report's; the run itself only insists on the synchronous exec signal
     assert_eq!(results[0].1, Some(true), "exec timeout not recorded");
+}
+
+// ---- G2 re-measure: interleaved A/B on the real runtime ----
+
+const G2_SEED: u64 = 0x5eed_2026_1223;
+const G2_ROUNDS: usize = 3;
+const G2_PAIRS: usize = 500;
+const G2_WARMUP: usize = 20;
+
+fn xorshift(s: &mut u64) -> u64 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    *s
+}
+
+fn load1() -> f64 {
+    let s = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    s.split(' ').next().and_then(|v| v.parse().ok()).unwrap_or(0.0)
+}
+
+/// Samples of one round (or pooled), us; `tel_ns` = telemetry code time of each sink-on exec.
+#[derive(Default)]
+struct Ab {
+    off: Vec<u64>,
+    on: Vec<u64>,
+    tel_ns: Vec<u64>,
+}
+
+impl Ab {
+    fn stats(&self) -> Value {
+        let (mut off, mut on, mut tel) = (self.off.clone(), self.on.clone(), self.tel_ns.clone());
+        let diff: Vec<i64> = on.iter().zip(&off).map(|(&a, &b)| a as i64 - b as i64).collect();
+        // `pct` is unsigned: shift by the minimum and back
+        let min = diff.iter().copied().min().unwrap_or(0);
+        let mut shifted: Vec<u64> = diff.iter().map(|d| (d - min) as u64).collect();
+        let (off95, on95) = (pct(&mut off, 95), pct(&mut on, 95));
+        json!({"n": self.off.len(), "off_p50_us": pct(&mut off, 50), "off_p95_us": off95,
+            "on_p50_us": pct(&mut on, 50), "on_p95_us": on95,
+            "overhead_p95_pct": overhead_pct(off95, on95),
+            "diff_p50_us": pct(&mut shifted, 50) as i64 + min,
+            "diff_p95_us": pct(&mut shifted, 95) as i64 + min,
+            "telemetry_p50_us": pct(&mut tel, 50) as f64 / 1e3,
+            "telemetry_p95_us": pct(&mut tel, 95) as f64 / 1e3})
+    }
+}
+
+/// Spec G2 on real podman: every pair runs one exec with the sink off and one with it on, order drawn from a fixed
+/// seed. Needs `--release`, `CTNODE_IT_SOCKET`, `CTNODE_STATS_PERF=1`; run alone (the telemetry probe is global).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_g2_interleaved() {
+    let env = |k| std::env::var(k).unwrap_or_default();
+    let sock = env("CTNODE_IT_SOCKET");
+    if sock.is_empty() || env("CTNODE_STATS_PERF") != "1" || cfg!(debug_assertions) {
+        println!("skip: needs --release, CTNODE_IT_SOCKET and CTNODE_STATS_PERF=1");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let log = Log::open(tmp.path(), "g2", 4 << 20, 4096);
+    let tag = format!("utg2{:x}{:x}", std::process::id(), now_ms());
+    let (rt, _work) = real_rt(&sock, tmp.path(), &tag);
+    let be = |sink: Arc<dyn EventSink>| {
+        Arc::new(Be {
+            rt: rt.clone(),
+            sink,
+        })
+    };
+    let off = be(Arc::new(NoopSink));
+    let on = be(log.sink.clone());
+    let key = format!("l-{tag}");
+    let spec: SandboxSpec = serde_json::from_value(json!({"key": key, "image": "docker.io/library/alpine:3.22.8",
+        "cpus": 0.5, "cpu_weight": 50, "memory_bytes": 64u64 << 20, "swap_bytes": 0, "pids": 32, "nofile": 1024,
+        "disk_bytes": 1u64 << 30, "egress": "direct", "labels": {"ct.test.run": tag}}))
+    .unwrap();
+    let id = match run_local(on.clone(), RpcOp::Create { spec }).await {
+        Ok(RpcOk::Id { id }) => id,
+        Err(LocalErr::Rt(e)) => panic!("create failed: {e}"),
+        Err(LocalErr::NotReady(e)) => panic!("create failed: {e:#}"),
+        Ok(_) => panic!("create failed: unexpected answer"),
+    };
+    // nothing may panic between create and remove
+    let _ = run_local(on.clone(), RpcOp::Start { id: id.clone() }).await;
+    let exec_true = || RpcOp::Exec {
+        id: id.clone(),
+        req: ExecReq {
+            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            workdir: None,
+            env: vec![],
+            timeout_secs: 10,
+            cap: 4096,
+        },
+    };
+    let (mut rng, mut failed) = (G2_SEED, 0usize);
+    let mut all = Ab::default();
+    let mut rounds = Vec::new();
+    for round in 1..=G2_ROUNDS {
+        let load_before = load1();
+        let waited = Instant::now();
+        while load1() > 3.0 && waited.elapsed() < Duration::from_secs(120) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let (load_start, wait_s) = (load1(), waited.elapsed().as_secs());
+        let mut ab = Ab::default();
+        for pair in 0..G2_WARMUP + G2_PAIRS {
+            // a broken sandbox would otherwise burn 10 s per exec
+            if failed > 5 {
+                break;
+            }
+            let on_first = xorshift(&mut rng) >> 63 == 1;
+            for with in [on_first, !on_first] {
+                TELEMETRY_NS.store(0, Ordering::Relaxed);
+                let be = if with { on.clone() } else { off.clone() };
+                let t = Instant::now();
+                let res = run_local(be, exec_true()).await;
+                let us = t.elapsed().as_micros() as u64;
+                let tel = TELEMETRY_NS.load(Ordering::Relaxed);
+                if !matches!(&res, Ok(RpcOk::Exec { out }) if out.exit_code == Some(0) && !out.timed_out) {
+                    failed += 1;
+                }
+                if pair < G2_WARMUP {
+                    continue;
+                }
+                if with {
+                    ab.on.push(us);
+                    ab.tel_ns.push(tel);
+                } else {
+                    ab.off.push(us);
+                }
+            }
+        }
+        let mut s = ab.stats();
+        s["round"] = json!(round);
+        s["load_before"] = json!(load_before);
+        s["load_start"] = json!(load_start);
+        s["load_after"] = json!(load1());
+        s["waited_s"] = json!(wait_s);
+        println!("{s}");
+        rounds.push(s);
+        all.off.extend(&ab.off);
+        all.on.extend(&ab.on);
+        all.tel_ns.extend(&ab.tel_ns);
+    }
+    let removed = run_local(
+        on.clone(),
+        RpcOp::Remove {
+            id: id.clone(),
+            purge_work: true,
+        },
+    )
+    .await
+    .is_ok();
+    let podman = crate::podman::Podman::new(PathBuf::from(&sock));
+    let (net, vol) = crate::net::names(&key);
+    let _ = podman.network_remove(&net).await;
+    let _ = podman.volume_remove(&vol).await;
+
+    let report = json!({"seed": format!("{G2_SEED:#x}"), "tag": tag, "warmup_pairs": G2_WARMUP,
+        "pooled": all.stats(), "rounds": rounds, "failed_execs": failed, "removed": removed,
+        "dropped": log.sink.dropped(),
+        "samples": {"off_us": all.off, "on_us": all.on, "telemetry_ns": all.tel_ns}});
+    let md = format!(
+        "pooled: {}\nrounds: {}\nfailed={failed} removed={removed}\n",
+        report["pooled"], report["rounds"]
+    );
+    write_report("usage-stats-g2-raw", &report, &md);
+    let n = G2_ROUNDS * G2_PAIRS;
+    assert_eq!((failed, all.off.len(), all.on.len()), (0, n, n));
 }
