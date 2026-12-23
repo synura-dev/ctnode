@@ -794,6 +794,16 @@ pub fn build_oci_spec(
                     "source": hosts_path.to_string_lossy(),
                     "options": ["rbind", "ro", "nosuid", "nodev"]
                 }));
+                // Direct only: the image may ship no resolv.conf, and the host stub (127.0.0.53) is unreachable
+                // under `--no-map-gw`. Allowlist gets no resolver: names are resolved by the proxy.
+                if ns.egress_mode == net::CrunEgressMode::Direct {
+                    mounts.push(json!({
+                        "destination": "/etc/resolv.conf",
+                        "type": "bind",
+                        "source": hosts_path.with_file_name("resolv.conf").to_string_lossy(),
+                        "options": ["rbind", "ro", "nosuid", "nodev"]
+                    }));
+                }
             }
         }
     }
@@ -2198,6 +2208,18 @@ impl Runtime for CrunDirectDriver {
                 rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
                 return Err(RtError::Other(format!("write bundle etc/hosts: {e}")));
             }
+            if egress_mode == net::CrunEgressMode::Direct {
+                // same resolvers the podman/gVisor drivers give Direct sandboxes
+                for (name, _, content) in crate::spec::etc_files(&spec.key, &[], EgressPolicy::Direct) {
+                    if name != "resolv.conf" {
+                        continue;
+                    }
+                    if let Err(e) = std::fs::write(etc_dir.join(name), content) {
+                        rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                        return Err(RtError::Other(format!("write bundle etc/resolv.conf: {e}")));
+                    }
+                }
+            }
             Some(hosts_path)
         } else {
             None
@@ -3224,6 +3246,27 @@ mod tests {
         let mut bad_key = sample_spec();
         bad_key.key = "../escape".into();
         assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).is_err());
+    }
+
+    #[test]
+    fn build_oci_spec_mounts_node_resolv_conf_only_for_direct_egress() {
+        let resolv = |egress_mode| {
+            let ns = CrunDirectNetSpec {
+                egress_mode,
+                proxy_port: 3128,
+                pkg_cache: None,
+                etc_hosts_path: Some(PathBuf::from("/tmp/bundle/etc/hosts")),
+                netns_path: None,
+                userns_path: None,
+            };
+            let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), true, None, None, Some(&ns), &[]).unwrap();
+            oci["mounts"].as_array().unwrap().iter().find(|m| m["destination"] == "/etc/resolv.conf").cloned()
+        };
+        let direct = resolv(net::CrunEgressMode::Direct).expect("Direct egress needs /etc/resolv.conf");
+        assert_eq!(direct["source"], "/tmp/bundle/etc/resolv.conf");
+        assert!(direct["options"].as_array().unwrap().iter().any(|o| o == "ro"));
+        assert!(resolv(net::CrunEgressMode::ProxyAllowlist).is_none());
+        assert!(resolv(net::CrunEgressMode::None).is_none());
     }
 
     #[test]
