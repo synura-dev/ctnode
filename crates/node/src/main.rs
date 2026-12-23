@@ -802,6 +802,8 @@ async fn amain() -> Result<()> {
             if let Some(w) = ctnode::doctor_pids_warning(&run.state) {
                 println!("warning: {w}");
             }
+            // the drop-in is podman configuration: a build without podman must not fail on it
+            #[cfg(feature = "runtime-podman")]
             if let Some(p) = ctnode::gvisor::probe::installed_runtime_problem() {
                 println!("gvisor: not ready ({p})");
                 let (txt, _) = print_doctor_paths(&run, &recipe);
@@ -810,7 +812,7 @@ async fn amain() -> Result<()> {
             }
             #[cfg(feature = "runtime-podman")]
             let (code, hard) = {
-                let canary = ctnode::local::PodmanCanary::new(run.sock.clone(), &recipe);
+                let canary = ctnode::local::PodmanCanary::for_doctor(run.sock.clone(), &recipe);
                 canary.cleanup_stale().await;
                 let res = ctnode::gvisor::probe::probe(view, &canary, &recipe.gvisor).await;
                 let (text, code) = ctnode::gvisor::probe::doctor_report(&res);
@@ -821,16 +823,53 @@ async fn amain() -> Result<()> {
                 (code, hard)
             };
             #[cfg(not(feature = "runtime-podman"))]
-            let (code, hard) = {
-                println!("gvisor: not probed (driver podman not built)");
-                (0, doctor_hard_cap(&recipe.disk_quota).await)
-            };
+            let (code, hard) = (0, doctor_hard_cap(&recipe.disk_quota).await);
             let kvm = ctnode::kvm::probe_system();
             println!("{}", kvm.doctor_line());
             for l in ctnode::kvm::probe_vm_deps_system().doctor_lines() {
                 println!("{l}");
             }
-            for l in ctnode::crun_direct::doctor_lines() {
+            let exts: Vec<(String, String)> = run
+                .ext_dir
+                .as_ref()
+                .and_then(|d| {
+                    ctnode::ext_host::ExtensionRegistry::load_dir(d, &run.ext_trusted_keys).ok()
+                })
+                .map(|r| {
+                    r.extensions()
+                        .iter()
+                        .filter_map(|e| {
+                            let d = e.runtime.as_ref()?;
+                            let level = serde_json::to_string(&d.isolation).unwrap_or_default();
+                            let level = level.trim_matches('"');
+                            Some((e.name.clone(), format!("runtime {} (declared {level})", d.name)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sock_ok = std::fs::metadata(&run.sock)
+                .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()));
+            let crun = ctnode::crun_direct::detect_crun_bin();
+            // same resolution as the runsc-direct runtime, then require that it exists
+            let runsc = which(ctnode::resolve_runsc_bin(
+                &run.state,
+                std::env::var_os("CTNODE_RUNSC_BIN"),
+            ));
+            print!(
+                "{}",
+                runtime_table(
+                    cfg!(feature = "runtime-podman"),
+                    crun.clone(),
+                    runsc.clone(),
+                    sock_ok.then(|| run.sock.clone()),
+                    &exts,
+                )
+            );
+            // crun and the runtime extensions are already in the table above
+            for l in ctnode::crun_direct::doctor_lines()
+                .iter()
+                .filter(|l| !l.starts_with("crun:") && !l.starts_with("runtime-ext "))
+            {
                 println!("{l}");
             }
             {
@@ -854,18 +893,14 @@ async fn amain() -> Result<()> {
                         if reg.extensions().iter().any(|e| e.runtime.is_some()) {
                             // the canary image is only used by the podman OCI probe
                             #[cfg(feature = "runtime-podman")]
-                            {
-                                use ctnode::gvisor::level_probe::RealExec;
-                                let (pre, img) = (
-                                    vec!["podman".to_string()],
+                            print!(
+                                "{}",
+                                canary_image_line(
+                                    &ctnode::gvisor::level_probe::RealExec,
                                     ctnode::gvisor::probe::criteria::DEFAULT_IMAGE,
-                                );
-                                print!(
-                                    "{}",
-                                    ctnode::runtime_ext::ensure_canary_image(&RealExec, &pre, img, 300)
-                                        .await
-                                );
-                            }
+                                )
+                                .await
+                            );
                             // Throwaway state dir under run.state (not a shared /tmp, which may be noexec): unpredictable name, exclusive create.
                             let _ = std::fs::create_dir_all(&run.state);
                             // shortcut: no pid-namespace/sudo handling for stale-dir liveness (kill(pid,0) only)
@@ -894,7 +929,19 @@ async fn amain() -> Result<()> {
             }
             let (txt, bad) = print_doctor_paths(&run, &recipe);
             print!("{txt}");
-            std::process::exit(if bad && code == 0 { 1 } else { code });
+            let unbuilt = driver_not_built(run.driver, cfg!(feature = "runtime-podman"));
+            if unbuilt {
+                eprintln!("doctor: driver podman not built (enable feature runtime-podman)");
+            }
+            let built = cfg!(feature = "runtime-podman");
+            std::process::exit(doctor_exit(
+                code,
+                bad,
+                run.driver,
+                built,
+                crun.is_some(),
+                runsc.is_some(),
+            ));
         }
         Cmd::Sb { cmd, run } => {
             if run.dial.is_some() {
@@ -937,6 +984,89 @@ async fn amain() -> Result<()> {
             std::process::exit(ctnode::ext_host::run_cli_extension(&args));
         }
         Cmd::Join { .. } | Cmd::Run { .. } | Cmd::Serve { .. } => unreachable!("handled above"),
+    }
+}
+
+/// Runtime table of `ctnode doctor`: what is present, not whether it isolates (that is the probe's job).
+/// `podman_sock` is Some only when the socket file exists.
+fn runtime_table(
+    built_podman: bool,
+    crun: Option<PathBuf>,
+    runsc: Option<PathBuf>,
+    podman_sock: Option<PathBuf>,
+    exts: &[(String, String)],
+) -> String {
+    let mut out = match crun {
+        Some(p) => format!("crun: ok ({}) [core]\n", p.display()),
+        None => "crun: not found [core]\n".to_string(),
+    };
+    out += &match (built_podman, podman_sock) {
+        (false, _) => "podman: not built\n".to_string(),
+        (true, Some(s)) => format!("podman: ok (socket {})\n", s.display()),
+        (true, None) => "podman: missing socket\n".to_string(),
+    };
+    out += &match runsc {
+        Some(p) => format!("runsc: ok ({})", p.display()),
+        None => "runsc: not found".to_string(),
+    };
+    if !built_podman {
+        out += "; host gVisor probe not checked (needs feature runtime-podman)";
+    }
+    out += "\n";
+    for (name, detail) in exts {
+        out += &format!("ext {name}: {detail}\n");
+    }
+    if !built_podman && !exts.is_empty() {
+        // conditional wording: doctor probes in a temp state dir, so `<state>/rootfs` is never seen there
+        out += "note: without podman an ext runtime probe may need a busybox rootfs; if it reports probe_image_missing, set CTNODE_ROOTFS_DIR to one\n";
+    }
+    out
+}
+
+/// A bare name is looked up in `PATH`, a path must be a file (as the runsc-direct runtime does).
+fn which(bin: PathBuf) -> Option<PathBuf> {
+    if bin.components().count() > 1 {
+        return bin.is_file().then_some(bin);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(&bin))
+        .find(|p| p.is_file())
+}
+
+/// 2 = probe says doctor could not run; 1 = not ready (bad paths, or the selected driver cannot start).
+fn doctor_exit(
+    code: i32,
+    paths_bad: bool,
+    driver: ctnode::driver::DriverKind,
+    built_podman: bool,
+    crun: bool,
+    runsc: bool,
+) -> i32 {
+    use ctnode::driver::DriverKind;
+    let missing = match driver {
+        DriverKind::CrunDirect => !crun,
+        DriverKind::RunscDirect => !runsc,
+        _ => false,
+    };
+    if code == 0 && (paths_bad || missing || driver_not_built(driver, built_podman)) {
+        1
+    } else {
+        code
+    }
+}
+
+fn driver_not_built(driver: ctnode::driver::DriverKind, built_podman: bool) -> bool {
+    driver == ctnode::driver::DriverKind::Podman && !built_podman
+}
+
+/// Image line for the extension-runtime probe; like the gVisor canary, doctor never downloads.
+#[cfg(feature = "runtime-podman")]
+async fn canary_image_line(exec: &dyn ctnode::gvisor::level_probe::Exec, image: &str) -> String {
+    let argv = ["podman", "image", "exists", image].map(String::from);
+    match exec.exec(&argv, 30).await {
+        Ok((Some(0), _)) => format!("canary image ok: {image}\n"),
+        _ => format!("warning: canary image missing or unreadable; run `podman pull {image}`\n"),
     }
 }
 
@@ -998,6 +1128,76 @@ mod tests {
     fn version_flag_parses() {
         let e = Cli::try_parse_from(["ctnode", "--version"]).err().unwrap();
         assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
+    }
+
+    #[test]
+    fn runtime_table_lines() {
+        let crun = Some(PathBuf::from("/usr/bin/crun"));
+        let lean = runtime_table(false, crun, None, None, &[]);
+        assert!(lean.contains("crun: ok (/usr/bin/crun) [core]\n"), "{lean}");
+        assert!(lean.contains("podman: not built\n"), "{lean}");
+        assert!(lean.contains("runsc: not found"), "{lean}");
+        assert!(!lean.contains("gvisor: "), "{lean}");
+        assert!(lean.contains("host gVisor probe not checked"), "{lean}");
+        // the rootfs note only matters when an ext runtime will be probed without podman
+        assert!(!lean.contains("CTNODE_ROOTFS_DIR"), "{lean}");
+        let ext = [("gv".to_string(), "runtime runsc".to_string())];
+        let lean = runtime_table(false, None, None, None, &ext);
+        assert!(lean.contains("set CTNODE_ROOTFS_DIR"), "{lean}");
+
+        let runsc = Some(PathBuf::from("/opt/runsc"));
+        let exts = [("gv".to_string(), "runtime runsc".to_string())];
+        let t = runtime_table(true, None, runsc.clone(), Some("/s/p.sock".into()), &exts);
+        assert!(t.contains("crun: not found [core]\n"), "{t}");
+        assert!(t.contains("podman: ok (socket /s/p.sock)\n"), "{t}");
+        assert!(t.contains("runsc: ok (/opt/runsc)\n"), "{t}");
+        assert!(!t.contains("not checked"), "{t}");
+        assert!(!t.contains("CTNODE_ROOTFS_DIR"), "{t}");
+        assert!(t.contains("ext gv: runtime runsc\n"), "{t}");
+
+        let t = runtime_table(true, None, runsc, None, &[]);
+        assert!(t.contains("podman: missing socket\n"), "{t}");
+    }
+
+    #[test]
+    fn doctor_exit_code() {
+        use ctnode::driver::DriverKind::*;
+        // (probe code, paths bad, driver, podman built, crun found, runsc found)
+        assert_eq!(doctor_exit(0, false, CrunDirect, false, true, false), 0);
+        assert_eq!(doctor_exit(0, false, CrunDirect, false, false, true), 1);
+        assert_eq!(doctor_exit(0, false, RunscDirect, false, true, false), 1);
+        assert_eq!(doctor_exit(0, false, RunscDirect, false, false, true), 0);
+        assert_eq!(doctor_exit(0, false, Podman, false, true, true), 1);
+        assert_eq!(doctor_exit(0, false, Podman, true, false, false), 0);
+        assert_eq!(doctor_exit(0, true, CrunDirect, true, true, true), 1);
+        assert_eq!(doctor_exit(2, true, CrunDirect, true, false, true), 2);
+    }
+
+    #[test]
+    fn podman_driver_without_feature_is_an_error() {
+        use ctnode::driver::DriverKind;
+        assert!(driver_not_built(DriverKind::Podman, false));
+        assert!(!driver_not_built(DriverKind::Podman, true));
+        assert!(!driver_not_built(DriverKind::CrunDirect, false));
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    #[tokio::test]
+    async fn doctor_canary_check_never_pulls() {
+        struct Missing(std::sync::Mutex<Vec<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl ctnode::gvisor::level_probe::Exec for Missing {
+            async fn exec(&self, a: &[String], _: u64) -> Result<(Option<i32>, String), String> {
+                self.0.lock().unwrap().push(a.to_vec());
+                Ok((Some(1), String::new()))
+            }
+        }
+        let e = Missing(Default::default());
+        let line = canary_image_line(&e, "img@sha256:x").await;
+        assert!(line.starts_with("warning: canary image missing"), "{line}");
+        let calls = e.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], ["podman", "image", "exists", "img@sha256:x"]);
     }
 
     #[test]

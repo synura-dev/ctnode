@@ -170,7 +170,7 @@ impl Exec for RealExec {
 
 /// Real canary: `<prefix> run --rm --pull=never --name ctnode-probe-<rand> --runtime <bin> ... sh -c <script>`.
 /// `prefix` is normally `["podman"]` (IT: `podman exec <ctr> podman --root ...`). The image must already be
-/// present (doctor/install pulls it): a missing image is `probe_image_missing`, never a pull at probe time.
+/// present (the operator pulls it): a missing image is `probe_image_missing`, never a pull at probe time.
 /// A timeout only kills the podman client (the container lives on under conmon), so the named container is
 /// removed with `rm -f` on every failure path.
 pub struct PodmanCanary<E: Exec = RealExec> {
@@ -244,7 +244,7 @@ impl<E: Exec> PodmanCanary<E> {
             Ok((Some(0), _)) => {}
             Ok((Some(1), _)) => {
                 return Err(format!(
-                    "{C_IMAGE_MISSING}: run `podman pull {}` (ctnode doctor/install pulls it)",
+                    "{C_IMAGE_MISSING}: run `podman pull {}`",
                     self.image
                 ));
             }
