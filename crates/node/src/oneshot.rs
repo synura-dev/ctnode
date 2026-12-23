@@ -7,7 +7,7 @@
 //! Output: one JSON line (`{"ok":..}` on stdout, `{"err":..}` on stderr); `exec` prints raw stdout/stderr and exits with the
 //! command's code; `logs` prints the raw log bytes.
 use crate::agent::AgentCfg;
-use crate::front::cli::{handle, Backend};
+use crate::front::cli::{handle, Backend, Tagged};
 use crate::standalone::local_key;
 use anyhow::{bail, Context, Result};
 use ctcommon::proto::{RpcOk, RpcOp};
@@ -439,8 +439,31 @@ where
         }
         Err(e) => return Err(e),
     };
-    let mut w = Wire::Local(local().await?);
-    exec_on(&mut w, cmd).await // `_lock` drops here
+    let be = local().await?;
+    recorded(state, be, |be| async move {
+        exec_on(&mut Wire::Local(be), cmd).await
+    })
+    .await // `_lock` drops here, after the flush
+}
+
+/// Runs `f` with usage events of `be` written to disk and flushed before returning. Needs the state lock held.
+// shortcut: extension rejections are not reported by one-shots (they would repeat on every `ls`)
+async fn recorded<T, F, Fut>(state: &Path, be: Arc<dyn Backend>, f: F) -> T
+where
+    F: FnOnce(Arc<dyn Backend>) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let Some((sink, log)) = crate::front::open_log(state) else {
+        return f(be).await;
+    };
+    let out = f(Arc::new(Tagged {
+        inner: be,
+        sink: Some(sink),
+        actor: None,
+    }))
+    .await;
+    crate::front::close_log(log).await;
+    out
 }
 
 /// Entry point of `ctnode sb`: prints the outcome, returns the process exit code.
@@ -657,6 +680,47 @@ mod tests {
         assert!(String::from_utf8(o.stdout).unwrap().contains("\"list\""));
         assert!(!d.path().join("cli").exists(), "no socket dir");
         crate::lock::StateLock::acquire(d.path()).expect("lock released after the op");
+    }
+
+    #[tokio::test]
+    async fn one_shot_events_are_on_disk_on_return() {
+        let d = tempfile::tempdir().unwrap();
+        let op = RpcOp::Remove {
+            id: "id-l-oneshot".into(),
+            purge_work: false,
+        };
+        let _ = recorded(d.path(), fake(), |be| crate::front::cli::run_local(be, op)).await;
+        let log = std::fs::read_to_string(d.path().join("events/events.jsonl")).unwrap();
+        assert!(
+            log.contains("id-l-oneshot") && log.contains("\"cli\""),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_lock_holder_opens_the_event_log() {
+        // no daemon: we take the lock, so we open it
+        let d = tempfile::tempdir().unwrap();
+        run_with(d.path(), &SbCmd::Ls, || async {
+            Ok(fake() as Arc<dyn Backend>)
+        })
+        .await
+        .unwrap();
+        assert!(d.path().join("events/events.jsonl").is_file());
+        // lock held elsewhere: not opened
+        let d = tempfile::tempdir().unwrap();
+        let _held = crate::lock::StateLock::acquire(d.path()).unwrap();
+        run_with(d.path(), &SbCmd::Ls, || async { bail!("no") })
+            .await
+            .unwrap();
+        assert!(!d.path().join("events").exists());
+        // a daemon answers: it owns the log
+        let d = tempfile::tempdir().unwrap();
+        daemon(d.path(), r#"{"ok":{"r":"list","items":[]}}"#);
+        run_with(d.path(), &SbCmd::Ls, || async { bail!("no") })
+            .await
+            .unwrap();
+        assert!(!d.path().join("events").exists());
     }
 
     #[tokio::test]

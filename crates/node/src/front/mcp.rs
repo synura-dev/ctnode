@@ -3,7 +3,7 @@
 //! `ensure_for` -> `dispatch` on the `Owner::Local` runtime -> `NodeHooks::after` (limits bookkeeping). Keys get the `l-`
 //! prefix (cli `localize`). create/exec/delete hold one `heavy()` permit; none left = immediate "busy".
 //! Errors never carry host paths: only fixed codes/messages reach the client, details go to the log.
-use super::cli::{run_local, Backend, LocalErr};
+use super::cli::{run_local, Backend, LocalErr, Tagged};
 use super::{Frontend, Owner};
 use crate::core::NodeCore;
 use crate::events::{clean_text, EventKind, UsageEvent, MAX_DATA_BYTES, MAX_NOTE_CHARS};
@@ -830,7 +830,6 @@ impl NodeTools {
     async fn task_report(
         &self,
         Parameters(a): Parameters<ReportArg>,
-        ctx: RequestContext<RoleServer>,
     ) -> Res {
         // shortcut: stdio has no RpcOp to hand the event to the daemon; add one if stdio clients need reports
         let Some(be) = self.be.clone() else {
@@ -873,12 +872,9 @@ impl NodeTools {
                 data["note"] = n.as_str().into();
             }
         }
-        let actor = ctx
-            .extensions
-            .get::<axum::http::request::Parts>()
-            .and_then(|p| p.extensions.get::<TokenId>())
-            .map_or_else(|| be.actor().to_string(), |t| t.0.clone());
-        let mut ev = UsageEvent::new(EventKind::Outcome).actor(actor).data(data);
+        let mut ev = UsageEvent::new(EventKind::Outcome)
+            .actor(be.actor())
+            .data(data);
         if let Some(sb) = sb {
             ev = ev.sb(sb);
         }
@@ -893,6 +889,29 @@ impl NodeTools {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for NodeTools {
+    /// Events of a tool call carry the verified token id (set by `gate`, out of the client's reach) as actor.
+    // shortcut: stdio mode has no token; the daemon records its socket ops as "cli"
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        let mut me = self.clone();
+        let id = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<TokenId>());
+        if let (Some(inner), Some(id)) = (&self.be, id) {
+            me.be = Some(Arc::new(Tagged {
+                inner: inner.clone(),
+                sink: None,
+                actor: Some(id.0.clone()),
+            }));
+        }
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(&me, request, context);
+        me.tool_router.call(tcc).await
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
@@ -2032,6 +2051,29 @@ mod tests {
             .filter(|e| e.kind == EventKind::Outcome)
             .cloned()
             .collect()
+    }
+
+    #[tokio::test]
+    async fn lifecycle_and_exec_events_carry_the_token_id() {
+        let u = up().await;
+        for (tool, args) in [
+            (
+                "sandbox_create",
+                serde_json::json!({"name": "x"}),
+            ),
+            (
+                "sandbox_exec",
+                serde_json::json!({"name": "x", "argv": ["true"]}),
+            ),
+            ("sandbox_delete", serde_json::json!({"name": "x"})),
+        ] {
+            call(&u, tool, args).await.unwrap();
+        }
+        let got = u.be.sink.0.lock().unwrap().clone();
+        assert_eq!(got.len(), 3, "{got:?}");
+        for e in &got {
+            assert_eq!(e.actor.as_deref(), Some(u.id.as_str()), "{:?}", e.kind);
+        }
     }
 
     #[tokio::test]

@@ -6,8 +6,10 @@ pub mod link;
 pub mod mcp;
 
 use crate::core::NodeCore;
-use crate::events::health;
+use crate::events::{health, log, EventSink};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 // shortcut: Local is unused until the cli/mcp frontends land (core/front are crate-private now)
@@ -52,6 +54,43 @@ pub trait Frontend: Send + Sync {
 /// Grace given to frontends to stop after `stop` fires, before they are aborted.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a shutting-down process waits for queued usage events to reach the disk.
+const FLUSH_GRACE: Duration = Duration::from_secs(5);
+
+/// Usage event log of `state`. The writer assumes one process per state dir: call only while holding its `StateLock`.
+/// `None` = events off (unwritable dir); the node runs anyway.
+pub(crate) fn open_log(state: &Path) -> Option<(Arc<dyn EventSink>, log::LogHandle)> {
+    log::open_sink_with_shutdown(&state.join("events"), log::LogCfg::from_env())
+        .map_err(|e| tracing::warn!("usage events off: {e}"))
+        .ok()
+}
+
+pub(crate) async fn close_log(handle: log::LogHandle) {
+    if let Err(e) = handle.shutdown(FLUSH_GRACE).await {
+        tracing::warn!("usage events not flushed: {e}");
+    }
+}
+
+/// Daemon sink: installed in the core (and process-wide); the handle flushes it at shutdown.
+fn open_events(core: &NodeCore) -> Option<log::LogHandle> {
+    // shortcut: replaces NodeCore::open_events (core.rs was owned by another change); delete it there with this line
+    let _ = NodeCore::open_events;
+    let (sink, handle) = open_log(&core.cfg.state_dir)?;
+    if core.events.set(sink.clone()).is_err() {
+        return None;
+    }
+    // unit tests share the process-global sink: only the real binary installs it
+    #[cfg(not(test))]
+    crate::events::set_global(sink.clone());
+    for (ext, code) in core.ext_mgr.registry().rejected() {
+        sink.emit(
+            crate::events::UsageEvent::new(crate::events::EventKind::ExtRejected)
+                .data(serde_json::json!({"ext": crate::events::clean_text(ext, 64), "code": code})),
+        );
+    }
+    Some(handle)
+}
+
 type Joined = (&'static str, anyhow::Result<()>);
 
 /// One task per frontend; an Err/panic in one is logged and the others keep running.
@@ -63,9 +102,9 @@ pub async fn supervise(
     stop: CancellationToken,
 ) -> anyhow::Result<()> {
     // usage events + health tick live exactly as long as the daemon's frontends
-    core.open_events();
+    let log = open_events(&core);
     let health_stop = stop.child_token();
-    health::spawn(
+    let health = health::spawn(
         Arc::new(health::CoreProbe::new(core.clone())),
         core.events(),
         health::HealthCfg::from_env(),
@@ -78,7 +117,10 @@ pub async fn supervise(
     }
     let out = drain(set, stop, STOP_GRACE).await;
     health_stop.cancel();
-    // shortcut: shutdown sink here (flush the usage-event writer) once events::log exposes a handle
+    let _ = health.await; // no emitter may outlive the writer
+    if let Some(log) = log {
+        close_log(log).await;
+    }
     out
 }
 
@@ -135,6 +177,60 @@ mod tests {
     use tokio::task::JoinSet;
 
     const G: Duration = Duration::from_millis(200);
+
+    struct LastWords;
+    #[async_trait::async_trait]
+    impl Frontend for LastWords {
+        fn name(&self) -> &'static str {
+            "last-words"
+        }
+        fn owner(&self) -> Owner {
+            Owner::Local
+        }
+        async fn run(
+            self: Box<Self>,
+            core: Arc<NodeCore>,
+            _: CancellationToken,
+        ) -> anyhow::Result<()> {
+            core.events().emit(
+                crate::events::UsageEvent::new(crate::events::EventKind::Audit)
+                    .actor("t-last-words"),
+            );
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn event_emitted_right_before_shutdown_is_on_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = crate::agent::AgentCfg {
+            creds: crate::join::NodeCreds {
+                server: "https://s.example/node".parse().unwrap(),
+                node_id: "n".into(),
+                node_token: "t".into(),
+                server_secret: "s".into(),
+            },
+            recipe: Default::default(),
+            sock: d.path().join("no.sock"),
+            monitor: crate::monitor::MonitorCfg::default(),
+            state_dir: d.path().to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::Burst,
+            driver: crate::driver::DriverKind::Podman,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: None,
+            ext_trusted_keys: vec![],
+        };
+        let core = NodeCore::start(cfg).await.unwrap();
+        supervise(core, vec![Box::new(LastWords)], CancellationToken::new())
+            .await
+            .unwrap();
+        // read with no await in between: only an explicit flush can have written it
+        let log = std::fs::read_to_string(d.path().join("events/events.jsonl")).unwrap();
+        assert!(log.contains("t-last-words"), "{log}");
+    }
 
     #[tokio::test]
     async fn drain_ok_when_all_end_ok() {
