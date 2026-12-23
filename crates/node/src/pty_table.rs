@@ -248,7 +248,7 @@ impl Session {
                 let e = match e {
                     RtError::NotFound => e,
                     RtError::Rejected(ref s)
-                        if s == "sandbox_stopped" || s.starts_with(UNSUPPORTED_PREFIX) =>
+                        if s == "sandbox_stopped" || s == UNSUPPORTED_CODE =>
                     {
                         e
                     }
@@ -334,7 +334,8 @@ fn map_open_err(e: &anyhow::Error) -> RtError {
     }
 }
 
-const UNSUPPORTED_PREFIX: &str = "pty unsupported: ";
+/// Server-side allowlisted code (ctmgr `PTY_CODES`); anything else reaches the browser as `internal`.
+const UNSUPPORTED_CODE: &str = "terminal_unsupported";
 
 /// Backend for drivers without a PTY path: every open fails closed (never falls back to Podman).
 // shortcut: runsc-direct PTY (`runsc exec -t`) is not implemented yet.
@@ -342,14 +343,15 @@ pub struct UnsupportedPty(String);
 
 impl UnsupportedPty {
     pub fn new(driver: impl std::fmt::Display) -> Self {
-        Self(format!("{UNSUPPORTED_PREFIX}{driver}"))
+        Self(driver.to_string())
     }
 }
 
 #[async_trait::async_trait]
 impl PtyBackend for UnsupportedPty {
     async fn open(&self, _id: &str, _cols: u16, _rows: u16) -> Result<PtyConn, RtError> {
-        Err(RtError::Rejected(self.0.clone()))
+        tracing::warn!("pty unsupported: {}", self.0); // driver name stays in the node log
+        Err(RtError::Rejected(UNSUPPORTED_CODE.into()))
     }
 }
 
@@ -1062,7 +1064,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let t = PtyTable::new(Arc::new(UnsupportedPty::new("runsc-direct")), tx);
         t.handle(7, open("c1", 60)).await;
-        let want = RtError::Rejected("pty unsupported: runsc-direct".into());
+        let want = RtError::Rejected("terminal_unsupported".into());
         assert_eq!(next(&mut rx).await, (7, PtyEv::Error { e: want }));
         wait_until(|| t.is_empty()).await;
     }

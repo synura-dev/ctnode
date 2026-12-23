@@ -115,6 +115,7 @@ impl NodeCore {
         egress_table: Arc<crate::wire::SandboxTable>,
         pkgcache_ready: Arc<AtomicBool>,
         owner: crate::front::Owner,
+        detect_crun: fn() -> Option<std::path::PathBuf>,
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
         let mut reg = crate::driver::DriverRegistry::empty();
         if cfg.driver == crate::driver::DriverKind::Podman {
@@ -162,7 +163,7 @@ impl NodeCore {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| cfg.state_dir.join("rootfs"));
         if cfg.driver == crate::driver::DriverKind::CrunDirect {
-            let Some(crun_bin) = crate::crun_direct::detect_crun_bin() else {
+            let Some(crun_bin) = detect_crun() else {
                 return Err(ctcommon::RtError::Rejected(
                     "crun-direct requires crun binary (not found; install crun or set CTNODE_CRUN_BIN)".into(),
                 ));
@@ -187,7 +188,7 @@ impl NodeCore {
             }
             reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
         } else if cfg.recipe.allow_unsafe_crun {
-            if let Some(crun_bin) = crate::crun_direct::detect_crun_bin() {
+            if let Some(crun_bin) = detect_crun() {
                 let mut ccfg = crate::crun_direct::CrunDirectCfg::new(
                     cfg.state_dir.join("crun"),
                     crun_rootfs_dir,
@@ -254,6 +255,7 @@ impl NodeCore {
             Arc::new(crate::wire::SandboxTable::default()),
             Arc::new(AtomicBool::new(false)),
             owner,
+            crate::crun_direct::detect_crun_bin,
         )
     }
 
@@ -536,6 +538,7 @@ impl NodeCore {
             real.egress.table.clone(),
             real.pkgcache_ready.clone(),
             crate::front::Owner::Server,
+            crate::crun_direct::detect_crun_bin,
         )
         .and_then(|reg| reg.for_kind(cfg.driver))
         .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
@@ -1273,22 +1276,18 @@ mod tests {
     #[test]
     fn crun_direct_registry_does_not_build_podman_driver() {
         use crate::driver::DriverKind;
-        use std::os::unix::fs::PermissionsExt;
-        let (d, mut c) = core(Arc::new(Count::default()));
+        let (_d, mut c) = core(Arc::new(Count::default()));
         Arc::get_mut(&mut c).unwrap().cfg.driver = DriverKind::CrunDirect;
-        // fake crun only when the machine has none, so detection succeeds
-        let fake = d.path().join("crun");
-        let set = crate::crun_direct::detect_crun_bin().is_none();
-        if set {
-            std::fs::write(&fake, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::env::set_var("CTNODE_CRUN_BIN", &fake);
-        }
-        let reg = c.driver_registry(crate::front::Owner::Server);
-        if set {
-            std::env::remove_var("CTNODE_CRUN_BIN");
-        }
-        let reg = reg.unwrap();
+        let reg = NodeCore::build_driver_registry(
+            &c.cfg,
+            &c.lp,
+            &c.runtimes,
+            Default::default(),
+            Default::default(),
+            crate::front::Owner::Server,
+            || Some("/nonexistent/crun".into()), // never executed here
+        )
+        .unwrap();
         assert!(reg.for_kind(DriverKind::CrunDirect).is_ok());
         for r in [reg.for_kind(DriverKind::Podman), reg.for_name("podman")] {
             let e = r.err().expect("podman must not be built under crun");
@@ -1306,7 +1305,7 @@ mod tests {
             let e = pty.open("sb", 80, 24).await.err().expect("must refuse");
             assert_eq!(
                 e,
-                ctcommon::RtError::Rejected(format!("pty unsupported: {kind}"))
+                ctcommon::RtError::Rejected("terminal_unsupported".into())
             );
         }
     }
