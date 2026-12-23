@@ -212,11 +212,11 @@ pub fn spawn(probe: std::sync::Arc<dyn HealthProbe>, sink: std::sync::Arc<dyn su
 
 **Files:** `crates/node/src/events/health.rs`, `crates/node/src/ext_mgr.rs` (thêm `pub(crate) async fn probe_children(&self) -> Vec<(String, Option<String>)>` dùng `try_wait` trên `runners`, `ext_mgr.rs:56-68`).
 
-- [ ] Spike 15 phút: xác định đường dẫn cgroup v2 của sandbox theo driver (podman / crun-direct / runsc-direct; grep `cgroup` trong `crun_direct/`, `podman/`). Có => hiện thực `cgroup_counters`; không => trả rỗng, ghi lý do trong commit và báo main (G1r sẽ thiếu OOM/pids).
-- [ ] Test đỏ với `FakeProbe`: edge-trigger (lỗi liên tiếp 3 tick => 1 sự kiện; hồi => 1 `*_recovered`); `runtime_ok` treo > timeout => `runtime_unresponsive` trong ≤ interval + timeout; disk free 5% => `host_disk_low`; counter oom tăng => `oom_kill{sb}`; `health_tick` tóm tắt mỗi 10 phút (clock tiêm); stop token dừng ≤ 1 s.
-- [ ] `CoreProbe`: `ext_mgr.probe_children()`, `active_runtime().list()` bọc timeout, `nix::sys::statvfs`/`libc::statvfs` trên `state_dir` (kiểm crate sẵn có trong Cargo.toml, không thêm dependency nếu tránh được).
-- [ ] Done-when: `T(events::health)` và `T(ext_mgr)` pass.
-- [ ] Commit: `feat(events): edge-triggered health tick`.
+- [x] Spike 15 phút: xác định đường dẫn cgroup v2 của sandbox theo driver (podman / crun-direct / runsc-direct; grep `cgroup` trong `crun_direct/`, `podman/`). Có => hiện thực `cgroup_counters`; không => trả rỗng, ghi lý do trong commit và báo main (G1r sẽ thiếu OOM/pids).
+- [x] Test đỏ với `FakeProbe`: edge-trigger (lỗi liên tiếp 3 tick => 1 sự kiện; hồi => 1 `*_recovered`); `runtime_ok` treo > timeout => `runtime_unresponsive` trong ≤ interval + timeout; disk free 5% => `host_disk_low`; counter oom tăng => `oom_kill{sb}`; `health_tick` tóm tắt mỗi 10 phút (clock tiêm); stop token dừng ≤ 1 s.
+- [x] `CoreProbe`: `ext_mgr.probe_children()`, `active_runtime().list()` bọc timeout, `nix::sys::statvfs`/`libc::statvfs` trên `state_dir` (kiểm crate sẵn có trong Cargo.toml, không thêm dependency nếu tránh được).
+- [x] Done-when: `T(events::health)` và `T(ext_mgr)` pass.
+- [x] Commit: `feat(events): edge-triggered health tick`.
 
 ## Task 5: Admin `events_tail` + tee audit
 
