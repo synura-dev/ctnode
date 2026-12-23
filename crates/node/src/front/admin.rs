@@ -6,6 +6,7 @@
 
 use super::{Frontend, Owner};
 use crate::core::NodeCore;
+use crate::events::{emit_global, EventKind, UsageEvent};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -71,17 +72,22 @@ pub(crate) fn record_audit(action: impl Into<String>, actor: impl Into<String>, 
         }
         _ => detail,
     };
+    let action = action.into();
+    let tee = UsageEvent::new(EventKind::Audit)
+        .actor(actor_s.as_str())
+        .data(json!({ "action": action, "detail": bounded_detail }));
     if let Ok(mut q) = audit_ring().lock() {
         if q.len() >= MAX_AUDIT_EVENTS {
             q.pop_front();
         }
         q.push_back(AuditEvent {
             ts_ms: now_ms(),
-            action: action.into(),
+            action,
             actor: actor_s,
             detail: bounded_detail,
         });
     }
+    emit_global(tee);
 }
 
 pub(crate) fn audit_count() -> usize {
@@ -482,11 +488,25 @@ fn required_permission_for_op(op: &str) -> Option<&'static str> {
         | "ext_set_permissions"
         | "ext_set_config"
         | "ext_restart" => Some("ext:manage"),
-        "node_info" | "doctor" | "pkgcache_stats" | "audit_recent" | "telemetry_snapshot" => {
-            Some("admin")
-        }
+        "node_info" | "doctor" | "pkgcache_stats" | "audit_recent" | "telemetry_snapshot"
+        | "events_tail" => Some("admin"),
         _ => None,
     }
+}
+
+/// `events_tail{after_seq?, limit?, kinds?}`: reading is deliberately not audited.
+fn events_tail(state_dir: &Path, params: &Value) -> Result<Value, String> {
+    let after = params.get("after_seq").and_then(Value::as_u64).unwrap_or(0);
+    let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    let kinds: Vec<EventKind> = match params.get("kinds") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            Deserialize::deserialize(v).map_err(|e| format!("invalid parameter: kinds: {e}"))?
+        }
+    };
+    let t = crate::events::log::tail(&state_dir.join("events"), after, limit, &kinds)
+        .map_err(|e| format!("read events: {e}"))?;
+    Ok(json!({ "events": t.events, "next_seq": t.next_seq, "truncated": t.truncated }))
 }
 
 async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> AdminResp {
@@ -567,6 +587,7 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
             let events = recent_audit(limit);
             Ok(json!({ "events": events, "count": events.len() }))
         }
+        "events_tail" => events_tail(&core.cfg.state_dir, &params),
         "egress_set" => {
             let list_res: Result<Vec<String>, String> = params
                 .get("allowlist")
@@ -1273,5 +1294,153 @@ mod tests {
 
         assert!(parse_ctnode_app_scope_line("other-unit.scope loaded active running").is_none());
         assert!(parse_ctnode_app_scope_line("").is_none());
+    }
+
+    fn events_core(td: &Path) -> NodeCore {
+        let cfg = AgentCfg {
+            creds: crate::join::NodeCreds {
+                server: "http://127.0.0.1:1".parse().unwrap(),
+                node_id: "test-node".into(),
+                node_token: "test-token".into(),
+                server_secret: "test-secret".into(),
+            },
+            recipe: crate::recipe::NodeRecipe::default(),
+            sock: td.join("podman.sock"),
+            monitor: crate::monitor::MonitorCfg::default(),
+            state_dir: td.to_path_buf(),
+            dial: None,
+            roles: vec![],
+            tier: ctcommon::NodeTier::default(),
+            driver: crate::driver::DriverKind::Podman,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: None,
+            ext_trusted_keys: vec![],
+        };
+        let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
+        let limits = Arc::new(LimitStore::open(td.join("limits.json")));
+        let mut core = Arc::try_unwrap(NodeCore::assemble(
+            cfg,
+            lp,
+            limits,
+            Default::default(),
+            Default::default(),
+            Arc::new(NoopBoot),
+        ))
+        .ok()
+        .unwrap();
+        let ext = |name: &str, perm: &str| crate::ext_host::LoadedExtension {
+            name: name.into(),
+            features: vec![],
+            ro_mounts: vec![],
+            env: BTreeMap::new(),
+            binary_path: None,
+            sig_path: None,
+            pubkey: None,
+            limits: AppLimits::default(),
+            startup_timeout_ms: 2000,
+            runtime: None,
+            gpu: None,
+            permissions: vec![perm.into()],
+            settings: vec![],
+        };
+        core.ext_mgr = Arc::new(crate::ext_mgr::test_manager(
+            td,
+            vec![ext("ev-admin", "admin"), ext("ev-reader", "sandbox:read")],
+        ));
+        core
+    }
+
+    async fn tail_as(core: &NodeCore, ext: &str, params: Value) -> AdminResp {
+        let req = AdminReq {
+            id: "1".into(),
+            op: "events_tail".into(),
+            params,
+            ext_id: None,
+        };
+        handle(core, req, Some(ext)).await
+    }
+
+    #[tokio::test]
+    async fn events_tail_needs_admin_and_reads_after_cursor() {
+        use crate::events::{EventKind, UsageEvent};
+        let td = tempfile::tempdir().unwrap();
+        let core = events_core(td.path());
+        for (id, perm) in [("ev-admin", "admin"), ("ev-reader", "sandbox:read")] {
+            let granted = vec![perm.to_string()];
+            core.ext_mgr.set_permissions(id, granted).await.unwrap();
+            core.ext_mgr.set_enabled(id, true).await.unwrap();
+        }
+        std::fs::create_dir(td.path().join("events")).unwrap();
+        let log: String = (1..=600)
+            .map(|seq| {
+                let kind = if seq == 600 {
+                    EventKind::SbCreate
+                } else {
+                    EventKind::Exec
+                };
+                let mut ev = UsageEvent::new(kind);
+                ev.seq = seq;
+                serde_json::to_string(&ev).unwrap() + "\n"
+            })
+            .collect();
+        std::fs::write(td.path().join("events").join("events.jsonl"), log).unwrap();
+        let audited = |actor: &str| -> Vec<AuditEvent> {
+            let mut all = recent_audit(0);
+            all.retain(|e| e.actor == actor);
+            all
+        };
+
+        let r = tail_as(&core, "ev-reader", json!({})).await;
+        assert!(!r.ok);
+        assert!(audited("ext:ev-reader")
+            .iter()
+            .any(|e| e.action == "permission_denied" && e.detail["op"] == "events_tail"));
+
+        let r = tail_as(&core, "ev-admin", json!({"after_seq": 2, "limit": 10000})).await;
+        assert!(r.ok, "{:?}", r.error);
+        let d = r.data.unwrap();
+        let events = d["events"].as_array().unwrap();
+        assert_eq!(events.len(), 500);
+        assert_eq!(events[0]["seq"], 3);
+        assert_eq!(d["next_seq"], 502);
+        assert_eq!(d["truncated"], true);
+
+        let r = tail_as(&core, "ev-admin", json!({"kinds": ["sb_create"]})).await;
+        let d = r.data.unwrap();
+        assert_eq!(d["events"].as_array().unwrap().len(), 1);
+        assert_eq!(d["events"][0]["kind"], "sb_create");
+
+        for bad in [json!(["bogus"]), json!("exec")] {
+            let r = tail_as(&core, "ev-admin", json!({ "kinds": bad })).await;
+            assert!(!r.ok);
+            assert!(r.error.unwrap().contains("kinds"));
+        }
+        // reading the log is not itself audited
+        assert!(audited("ext:ev-admin").is_empty());
+    }
+
+    #[test]
+    fn audit_is_teed_to_event_log() {
+        use crate::events::{set_global, EventKind, VecSink};
+        let sink = Arc::new(VecSink::default());
+        // the sink is process-wide and other tests replace it: retry until ours got the event
+        for _ in 0..100 {
+            set_global(sink.clone());
+            record_audit("t5_tee", "t5-tee-actor", json!({ "k": "x".repeat(600) }));
+            if !sink.0.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        let got = sink.0.lock().unwrap();
+        let ev = got
+            .iter()
+            .find(|e| e.actor.as_deref() == Some("t5-tee-actor"))
+            .expect("audit event reaches the sink");
+        assert_eq!(ev.kind, EventKind::Audit);
+        assert_eq!(ev.data["action"], "t5_tee");
+        assert!(ev.data["detail"].as_str().unwrap().len() <= 260);
+        // the ring keeps its own copy
+        assert!(recent_audit(0).iter().any(|e| e.action == "t5_tee"));
     }
 }
