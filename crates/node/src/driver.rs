@@ -156,6 +156,9 @@ impl Runtime for PodmanDriver {
     async fn stats(&self, id: &str) -> RtResult<serde_json::Value> {
         self.inner.stats(id).await
     }
+    async fn cgroup_dir(&self, id: &str) -> Option<std::path::PathBuf> {
+        self.inner.cgroup_dir(id).await
+    }
     async fn disk_used(&self, id: &str) -> RtResult<Option<u64>> {
         self.inner.disk_used(id).await
     }

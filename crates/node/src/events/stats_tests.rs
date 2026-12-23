@@ -28,6 +28,8 @@ const EXEC_DELAY: Duration = Duration::from_millis(5);
 struct FakeRt {
     keys: Mutex<BTreeSet<String>>,
     disk: Mutex<HashMap<String, u64>>,
+    /// fake cgroupfs: `<dir>/<id>/{memory.events,pids.events}`
+    cgroups: Option<PathBuf>,
 }
 
 impl FakeRt {
@@ -99,6 +101,9 @@ impl Runtime for FakeRt {
     }
     async fn disk_used(&self, id: &str) -> Result<Option<u64>, RtError> {
         Ok(self.disk.lock().unwrap().get(id).copied())
+    }
+    async fn cgroup_dir(&self, id: &str) -> Option<PathBuf> {
+        self.cgroups.as_ref().map(|d| d.join(id))
     }
     async fn exec(&self, id: &str, r: ExecReq) -> Result<ExecOut, RtError> {
         self.known(id)?;
@@ -402,6 +407,7 @@ async fn egress_faults(root: &Path) -> Class {
 struct Probe {
     children: Mutex<Vec<(String, std::process::Child)>>,
     hang: AtomicBool,
+    rt: Option<Arc<dyn Runtime>>,
 }
 
 #[async_trait::async_trait]
@@ -427,8 +433,10 @@ impl HealthProbe for Probe {
         None
     }
     async fn cgroup_counters(&self) -> Vec<(String, u64, u64)> {
-        // what `CoreProbe` returns today
-        Vec::new()
+        match &self.rt {
+            Some(rt) => health::counters_of(&**rt).await,
+            None => Vec::new(),
+        }
     }
 }
 
@@ -507,16 +515,51 @@ async fn runtime_faults(root: &Path) -> Class {
     class
 }
 
-/// Faults with no signal path: counted as 0 of N, never dropped from the denominator.
-fn unsupported(name: &'static str) -> Class {
-    Class {
-        name,
-        injected: N,
-        lat_ms: Vec::new(),
-        unsupported: Some(
-            "không hỗ trợ: CoreProbe::cgroup_counters trả rỗng, NodeEvent không có biến thể OOM/pids",
-        ),
+/// The real health loop reading counter files laid out the way the kernel writes them.
+async fn cgroup_faults(root: &Path, name: &'static str, kind: EventKind) -> Class {
+    let log = Log::open(root, name, 4 << 20, 4096);
+    let dir = root.join(format!("{name}-cg"));
+    let cg = dir.join("id-l-cg");
+    std::fs::create_dir_all(&cg).unwrap();
+    let write = |n: usize| {
+        let (oom, pids) = if kind == EventKind::OomKill { (n, 0) } else { (0, n) };
+        let mem = format!("low 0\noom {oom}\noom_kill {oom}\n");
+        std::fs::write(cg.join("memory.events"), mem).unwrap();
+        std::fs::write(cg.join("pids.events"), format!("max {pids}\n")).unwrap();
+    };
+    write(0);
+    let probe = Arc::new(Probe {
+        rt: Some(Arc::new(FakeRt {
+            keys: Mutex::new(BTreeSet::from(["l-cg".to_string()])),
+            cgroups: Some(dir.clone()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = health::spawn(probe, log.sink.clone(), health_cfg(), stop.clone());
+    // let the first tick take the baseline
+    tokio::time::sleep(HEALTH_INTERVAL / 2).await;
+    let mut class = Class::new(name);
+    for i in 1..=N {
+        let before = log::tail(&log.dir, 0, 500, &[]).map_or(0, |t| t.next_seq);
+        let t0 = now_ms();
+        write(i);
+        let ev = log
+            .wait_for(Duration::from_secs(5), |e| {
+                e.seq > before && e.kind == kind && e.sb.as_deref() == Some("l-cg")
+            })
+            .await;
+        let missed = ev.is_none();
+        class.saw(t0, ev);
+        if missed {
+            break;
+        }
     }
+    class.injected = N;
+    stop.cancel();
+    task.await.unwrap();
+    class
 }
 
 // ---- overhead ----
@@ -897,11 +940,13 @@ async fn stats_suite() {
     let mut classes = exec_faults(root).await;
     classes.push(disk_faults(root).await);
     classes.push(egress_faults(root).await);
-    let (ext, runtime) = tokio::join!(ext_faults(root), runtime_faults(root));
-    classes.push(ext);
-    classes.push(runtime);
-    classes.push(unsupported("oom_kill_background"));
-    classes.push(unsupported("pids_max"));
+    let (ext, runtime, oom, pids) = tokio::join!(
+        ext_faults(root),
+        runtime_faults(root),
+        cgroup_faults(root, "oom_kill_background", EventKind::OomKill),
+        cgroup_faults(root, "pids_max", EventKind::PidsMax),
+    );
+    classes.extend([ext, runtime, oom, pids]);
     let size = size(root).await;
     let done = completeness(root).await;
     let (hits, scanned) = marker_hits(root);
@@ -1174,6 +1219,8 @@ async fn real_runtime_faults() {
         "crun".into()
     });
     recipe.pkg_cache.enabled = false;
+    // the node-owned etc dir lives next to the pkg cache; the default is root-only
+    recipe.pkg_cache.dir = tmp.path().join("pkg").to_string_lossy().into_owned();
     recipe
         .extra_labels
         .insert("ct.test.run".into(), tag.clone());
@@ -1194,8 +1241,11 @@ async fn real_runtime_faults() {
         "cpus": 0.5, "cpu_weight": 50, "memory_bytes": 64u64 << 20, "swap_bytes": 0, "pids": 32, "nofile": 1024,
         "disk_bytes": 1u64 << 30, "egress": "direct", "labels": {"ct.test.run": tag}}))
     .unwrap();
-    let Ok(RpcOk::Id { id }) = run_local(be.clone(), RpcOp::Create { spec }).await else {
-        panic!("create failed");
+    let id = match run_local(be.clone(), RpcOp::Create { spec }).await {
+        Ok(RpcOk::Id { id }) => id,
+        Err(LocalErr::Rt(e)) => panic!("create failed: {e}"),
+        Err(LocalErr::NotReady(e)) => panic!("create failed: {e:#}"),
+        Ok(_) => panic!("create failed: unexpected answer"),
     };
     // nothing may panic between create and remove
     let _ = run_local(be.clone(), RpcOp::Start { id: id.clone() }).await;
@@ -1209,24 +1259,41 @@ async fn real_runtime_faults() {
             cap: 4096,
         },
     };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let probe = Arc::new(Probe {
+        rt: Some(rt.clone()),
+        ..Default::default()
+    });
+    let cfg = HealthCfg {
+        runtime_timeout: Duration::from_secs(5),
+        ..health_cfg()
+    };
+    let health = health::spawn(probe, log.sink.clone(), cfg, stop.clone());
+    // let the first tick take the baseline
+    tokio::time::sleep(HEALTH_INTERVAL * 2).await;
     let mut results: Vec<(&str, Option<bool>)> = Vec::new();
     for (name, cmd, secs) in [
         ("exec_timeout", "sleep 10", 1),
         ("oom", "x=$(head -c 200000000 /dev/zero | tr '\\0' a); echo ${#x}", 30),
-        ("pids", "for i in $(seq 100); do sleep 3 & done; wait", 30),
+        ("pids", "for i in $(seq 200); do sleep 3 & done; wait", 30),
     ] {
         let before = log::tail(&log.dir, 0, 500, &[]).map_or(0, |t| t.next_seq);
         run(&be, sh(cmd, secs)).await;
         let ev = log
-            .wait_for(Duration::from_secs(5), |e| e.seq > before)
+            .wait_for(Duration::from_secs(5), |e| {
+                e.seq > before
+                    && match name {
+                        "exec_timeout" => e.data["timed_out"] == true,
+                        "oom" => e.kind == EventKind::OomKill,
+                        _ => e.kind == EventKind::PidsMax,
+                    }
+            })
             .await;
-        let found = ev.is_some_and(|e| match name {
-            "exec_timeout" => e.data["timed_out"] == true,
-            "oom" => e.data["exit_code"] == 137 || e.kind == EventKind::OomKill,
-            _ => e.kind == EventKind::PidsMax,
-        });
+        let found = ev.is_some();
         results.push((name, Some(found)));
     }
+    stop.cancel();
+    let _ = health.await;
     run(&be, sh("head -c 50000000 /dev/zero > /tmp/f", 30)).await;
     let limits = HashMap::from([(key.clone(), (1u64 << 20, false))]);
     for ev in monitor::tick(&*rt, &limits, &mut HashMap::new(), &MonitorCfg::default()).await {

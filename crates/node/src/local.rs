@@ -1413,6 +1413,12 @@ impl Runtime for LocalPodman {
         self.podman.stats(&id).await.map_err(map_err)
     }
 
+    async fn cgroup_dir(&self, id: &str) -> Option<std::path::PathBuf> {
+        let (id, v) = self.managed(id).await.ok()?;
+        // empty while stopped (libpod removes the scope with the container)
+        crate::events::health::sandbox_cgroup_dir(v.pointer("/State/CgroupPath")?.as_str()?, &id)
+    }
+
     /// Writable layer + /work volume (everything the sandbox can write).
     async fn disk_used(&self, id: &str) -> RtResult<Option<u64>> {
         let (id, v) = self.managed(id).await?;
