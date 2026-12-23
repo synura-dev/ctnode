@@ -1,3 +1,4 @@
+use crate::guards::NodeGuards;
 use crate::net::{names, network_spec};
 use crate::podman::{is_not_found, Podman};
 use crate::recipe::{NodeRecipe, GVISOR_RUNTIME};
@@ -55,8 +56,6 @@ fn write_marker(p: &std::path::Path, m: &crate::workshift::Mark) -> std::io::Res
     Ok(())
 }
 
-type GvGate = Option<(bool, Vec<String>, String)>;
-
 /// Podman-backed `Runtime`. Every id argument must belong to a managed container (label),
 /// otherwise the answer is `NotFound` (no oracle for foreign containers).
 pub struct LocalPodman {
@@ -64,20 +63,11 @@ pub struct LocalPodman {
     pub recipe: NodeRecipe,
     podman: Podman,
     gate: Option<Arc<dyn Gate>>,
-    work: Arc<crate::monitor::WorkMeter>,
     busy: BusySet,
-    /// Late gvisor gate (ready, probe_unsupported) set by `set_gvisor`; None = the base recipe's.
-    gv: Arc<std::sync::RwLock<GvGate>>,
-    /// Late direct-egress readiness set by `set_direct_egress` (e.g. after lazy nft auto-probe); None = the base recipe's.
-    direct_egress: Arc<std::sync::RwLock<Option<bool>>>,
     /// None = sees every managed container (node internals); Some = only that owner's (`core.runtime(owner)`).
     owner: Option<crate::front::Owner>,
-    quota: Arc<crate::disk_quota::QuotaState>,
-    /// None = no file transfer (no `xfer1` in Hello).
-    staging: Option<Arc<crate::xfer::staging::FsStaging>>,
-    /// Local-sandbox counter (set once by `NodeCore::standalone`, shared by every scoped handle): the owner=Server view of
-    /// `capacity()` is the total minus what it holds. Unset = nothing local is accounted (link-only node).
-    local_use: Arc<std::sync::OnceLock<Arc<crate::standalone::Standalone>>>,
+    /// Safety state (gvisor/egress gates, quota, staging, local use, /work meter) shared with every scoped handle.
+    guards: NodeGuards,
     /// VRAM source for GPU admission (nvidia-smi on a real node).
     gpu_inv: Arc<dyn crate::gpu::GpuInventory>,
 }
@@ -159,14 +149,9 @@ impl LocalPodman {
             recipe,
             podman,
             gate: None,
-            work,
             busy: Default::default(),
-            gv: Default::default(),
-            direct_egress: Default::default(),
             owner: None,
-            quota: Default::default(),
-            staging: None,
-            local_use: Default::default(),
+            guards: NodeGuards::new(work),
             gpu_inv: Arc::new(crate::gpu::inventory::NvidiaSmi::default()),
         }
     }
@@ -180,15 +165,12 @@ impl LocalPodman {
     /// Enables the xfer1 ops, staging files under `dir`.
     /// An unusable dir leaves transfer off (fail closed, no `xfer1`).
     pub fn with_staging(mut self, dir: PathBuf) -> Self {
-        match crate::xfer::staging::FsStaging::new(dir) {
-            Ok(s) => self.staging = Some(Arc::new(s)),
-            Err(e) => tracing::error!("xfer disabled: cannot create staging dir: {e}"),
-        }
+        self.guards = self.guards.with_staging(dir);
         self
     }
 
     pub fn staging(&self) -> Option<&Arc<crate::xfer::staging::FsStaging>> {
-        self.staging.as_ref()
+        self.guards.staging()
     }
 
     /// Handle over the same podman/gate/quota/busy state that only sees containers of `owner`
@@ -199,14 +181,9 @@ impl LocalPodman {
             recipe: self.recipe.clone(),
             podman: self.podman.clone(),
             gate: self.gate.clone(),
-            work: self.work.clone(),
             busy: self.busy.clone(),
-            gv: self.gv.clone(),
-            direct_egress: self.direct_egress.clone(),
             owner: Some(owner),
-            quota: self.quota.clone(),
-            staging: self.staging.clone(),
-            local_use: self.local_use.clone(),
+            guards: self.guards.clone(),
             gpu_inv: self.gpu_inv.clone(),
         }
     }
@@ -225,7 +202,7 @@ impl LocalPodman {
 
     /// Registers the local-sandbox counter once (first one wins).
     pub(crate) fn set_local_use(&self, sa: Arc<crate::standalone::Standalone>) {
-        let _ = self.local_use.set(sa);
+        self.guards.set_local_use(sa);
     }
 
     /// `scoped = false`: any owner counts (a key is one namespace across owners).
@@ -280,7 +257,7 @@ impl LocalPodman {
 
     /// Share the node's /work meter (cache filled by the disk task).
     pub fn with_work_meter(mut self, w: Arc<crate::monitor::WorkMeter>) -> Self {
-        self.work = w;
+        self.guards = self.guards.with_work_meter(w);
         self
     }
 
@@ -340,30 +317,17 @@ impl LocalPodman {
 
     /// Late probe PASS: from now on creates see the gvisor gate of `r` (shared by every clone of the Arc).
     pub fn set_gvisor(&self, r: &NodeRecipe) {
-        *self.gv.write().unwrap() = Some((
-            r.gvisor_ready,
-            r.probe_unsupported.clone(),
-            r.gvisor_reason.clone(),
-        ));
+        self.guards.set_gvisor(r);
     }
 
     /// Late nft applier probe: updates `direct_egress_ready` for every clone/scoped handle of this runtime.
     pub fn set_direct_egress(&self, ready: bool) {
-        *self.direct_egress.write().unwrap() = Some(ready);
+        self.guards.set_direct_egress(ready);
     }
 
     /// The recipe with the current gvisor and direct-egress gates (base recipe until a late update).
     pub fn effective_recipe(&self) -> NodeRecipe {
-        let mut r = self.recipe.clone();
-        if let Some((ready, unsup, why)) = self.gv.read().unwrap().clone() {
-            r.gvisor_ready = ready;
-            r.probe_unsupported = unsup;
-            r.gvisor_reason = why;
-        }
-        if let Some(ready) = *self.direct_egress.read().unwrap() {
-            r.direct_egress_ready = ready;
-        }
-        r
+        self.guards.effective_recipe(&self.recipe)
     }
 
     pub fn podman(&self) -> &Podman {
@@ -451,12 +415,12 @@ impl LocalPodman {
 
     /// Shares the node's persisted key -> project state (the monitor and the Hello features read it).
     pub fn with_quota_state(mut self, q: Arc<crate::disk_quota::QuotaState>) -> Self {
-        self.quota = q;
+        self.guards = self.guards.with_quota_state(q);
         self
     }
 
     pub fn quota_state(&self) -> &Arc<crate::disk_quota::QuotaState> {
-        &self.quota
+        self.guards.quota_state()
     }
 
     /// GPU admission for create (see `gpu_lock_admit`).
@@ -548,11 +512,11 @@ impl LocalPodman {
         // volume is uncapped on such nodes (applies to every sandbox of this owner+image); `ctnode doctor` flags it
         if let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) {
             let data = self.recipe.volumes_dir.join(&name).join("_data");
-            let pid = self.quota.alloc(&name);
+            let pid = self.guards.quota_state().alloc(&name);
             match dq.set(&data, pid, JIT_CAP_BYTES).await {
-                Ok(()) => self.quota.confirm(&name),
+                Ok(()) => self.guards.quota_state().confirm(&name),
                 Err(e) => {
-                    self.quota.abort(&name);
+                    self.guards.quota_state().abort(&name);
                     return Err(RtError::Unavailable(format!("gpu jit volume quota: {e}")));
                 }
             }
@@ -595,7 +559,7 @@ impl LocalPodman {
             .parent()
             .ok_or_else(|| fail("UpperDir has no parent".into()))?;
         let data = self.recipe.volumes_dir.join(names(key).1).join("_data");
-        let pid = self.quota.alloc(key);
+        let pid = self.guards.quota_state().alloc(key);
         let both = async {
             dq.set(&data, pid, bytes).await?;
             dq.set(overlay_dir, pid, bytes).await
@@ -606,11 +570,11 @@ impl LocalPodman {
             .unwrap_or_else(|_| Err("helper timeout (create budget)".to_string()));
         match r {
             Ok(()) => {
-                self.quota.confirm(key);
+                self.guards.quota_state().confirm(key);
                 Ok(())
             }
             Err(e) => {
-                self.quota.abort(key);
+                self.guards.quota_state().abort(key);
                 Err(fail(e))
             }
         }
@@ -626,11 +590,11 @@ impl LocalPodman {
         if bytes == 0 {
             return Ok(());
         }
-        let pid = self.quota.alloc(key);
+        let pid = self.guards.quota_state().alloc(key);
         match dq.set(dir, pid, bytes).await {
             Ok(()) => Ok(()),
             Err(e) => {
-                self.quota.abort(key);
+                self.guards.quota_state().abort(key);
                 Err(RtError::Unavailable(format!("disk quota: etc dir: {e}")))
             }
         }
@@ -642,12 +606,12 @@ impl LocalPodman {
         let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&self.recipe.disk_quota) else {
             return;
         };
-        if let Some(pid) = self.quota.clear_target(key) {
+        if let Some(pid) = self.guards.quota_state().clear_target(key) {
             if let Err(e) = dq.clear(pid).await {
                 tracing::warn!("disk quota clear {key}: {e}");
             }
         }
-        self.quota.forget(key);
+        self.guards.quota_state().forget(key);
     }
 
     /// Agent start (best effort): re-applies the cap to managed containers without a confirmed record (created before the
@@ -673,7 +637,7 @@ impl LocalPodman {
                 .get("ct.key")
                 .cloned()
                 .unwrap_or_else(|| c.name.trim_start_matches('/').to_string());
-            if self.quota.is_confirmed(&key) {
+            if self.guards.quota_state().is_confirmed(&key) {
                 continue;
             }
             // a create/start of the same key is running: skip (it sets the cap itself)
@@ -778,8 +742,8 @@ fn xfer_err(e: anyhow::Error) -> RtError {
 
 impl LocalPodman {
     fn stage(&self) -> RtResult<&Arc<crate::xfer::staging::FsStaging>> {
-        self.staging
-            .as_ref()
+        self.guards
+            .staging()
             .ok_or_else(|| RtError::Rejected("xfer_unsupported".into()))
     }
 
@@ -821,7 +785,7 @@ impl LocalPodman {
             }
             return Err(xfer_err(e));
         }
-        self.work.bump(&Self::key_of(&v), size);
+        self.guards.work().bump(&Self::key_of(&v), size);
         Ok((size, unpacked))
     }
 }
@@ -1424,7 +1388,7 @@ impl Runtime for LocalPodman {
         let (id, v) = self.managed(id).await?;
         let rw = self.podman.size_rw(&id).await.map_err(map_err)?;
         // cached /work size (fresh within 2 x interval), else one bounded du; unknown -> None (monitor keeps its counter)
-        let Ok(work) = self.work.work(&Self::key_of(&v)).await else {
+        let Ok(work) = self.guards.work().work(&Self::key_of(&v)).await else {
             return Ok(None);
         };
         Ok(Some(crate::monitor::total_used(rw, Some(work))))
@@ -1471,7 +1435,7 @@ impl Runtime for LocalPodman {
             }
             return Err(map_err(e));
         }
-        self.work.bump(&Self::key_of(&v), n); // cache sees the write before the next du pass
+        self.guards.work().bump(&Self::key_of(&v), n); // cache sees the write before the next du pass
         Ok(())
     }
 
@@ -1551,7 +1515,7 @@ impl Runtime for LocalPodman {
     async fn capacity(&self) -> RtResult<NodeCapacity> {
         let total = self.raw_capacity().await?;
         // THE one place the server's view is reduced (Hello and RpcOp::Capacity both land here): owner=Local sees the total
-        match (self.owner, self.local_use.get()) {
+        match (self.owner, self.guards.local_use()) {
             (Some(crate::front::Owner::Server), Some(sa)) => {
                 let used = sa.used(&self.scoped(crate::front::Owner::Local)).await?;
                 Ok(crate::standalone::advertised(total, used))
@@ -1577,7 +1541,12 @@ impl LocalPodman {
                 None
             }
         };
-        let disk = crate::disk_quota::advertised_disk(self.quota.is_ready(), total, used, images);
+        let disk = crate::disk_quota::advertised_disk(
+            self.guards.quota_state().is_ready(),
+            total,
+            used,
+            images,
+        );
         Ok(NodeCapacity {
             cpus: i
                 .pointer("/host/cpus")

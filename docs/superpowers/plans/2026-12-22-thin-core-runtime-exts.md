@@ -102,10 +102,10 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 4: Tách `NodeGuards` khỏi `LocalPodman` (không đổi hành vi) — sau khi r2-gvisor-ext merge
 **Files:** tạo `crates/node/src/guards.rs`; sửa `crates/node/src/local.rs`, `crates/node/src/lib.rs`.
-- [ ] Rebase lên main mới (có r2). Đọc lại `local.rs` struct (hiện `:62-83`) và các hàm `with_staging`, `staging`, `quota_state`, `set_local_use`, `set_gvisor`, `set_direct_egress`, `effective_recipe`, `with_work_meter`.
-- [ ] Test đỏ `guards.rs`: `NodeGuards` clone chia sẻ trạng thái (set_gvisor trên một bản thấy ở bản kia; `set_local_use` chỉ đặt một lần; `staging()` None khi không cấu hình).
-- [ ] `pub struct NodeGuards { gv, direct_egress, quota, staging, local_use, work }` (Arc bên trong). `LocalPodman` giữ `guards: NodeGuards` và các hàm cũ ủy quyền sang; `scoped*` clone guards.
-- [ ] Commit.
+- [x] (bỏ rebase r2 theo quyết định người dùng: làm trên main hiện tại) Đọc lại `local.rs` struct (hiện `:62-83`) và các hàm `with_staging`, `staging`, `quota_state`, `set_local_use`, `set_gvisor`, `set_direct_egress`, `effective_recipe`, `with_work_meter`.
+- [x] Test đỏ `guards.rs`: `NodeGuards` clone chia sẻ trạng thái (set_gvisor trên một bản thấy ở bản kia; `set_local_use` chỉ đặt một lần; `staging()` None khi không cấu hình).
+- [x] `pub struct NodeGuards { gv, direct_egress, quota, staging, local_use, work }` (Arc bên trong). `LocalPodman` giữ `guards: NodeGuards` và các hàm cũ ủy quyền sang; `scoped*` clone guards.
+- [x] Commit.
 - Done-when: `cargo test -p ctnode --lib guards::` và `--lib local::` pass; `cargo test -p ctnode --lib` toàn bộ pass (một lần, log ra file).
 
 ### Task 5: Server link + NodeCore dùng `NodeGuards`, không cần `LocalPodman`
