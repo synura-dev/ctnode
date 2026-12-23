@@ -852,16 +852,20 @@ async fn amain() -> Result<()> {
                     Ok(reg) => {
                         print!("{}", reg.rejected_report());
                         if reg.extensions().iter().any(|e| e.runtime.is_some()) {
-                            use ctnode::gvisor::level_probe::RealExec;
-                            let (pre, img) = (
-                                vec!["podman".to_string()],
-                                ctnode::gvisor::probe::criteria::DEFAULT_IMAGE,
-                            );
-                            print!(
-                                "{}",
-                                ctnode::runtime_ext::ensure_canary_image(&RealExec, &pre, img, 300)
-                                    .await
-                            );
+                            // the canary image is only used by the podman OCI probe
+                            #[cfg(feature = "runtime-podman")]
+                            {
+                                use ctnode::gvisor::level_probe::RealExec;
+                                let (pre, img) = (
+                                    vec!["podman".to_string()],
+                                    ctnode::gvisor::probe::criteria::DEFAULT_IMAGE,
+                                );
+                                print!(
+                                    "{}",
+                                    ctnode::runtime_ext::ensure_canary_image(&RealExec, &pre, img, 300)
+                                        .await
+                                );
+                            }
                             // Throwaway state dir under run.state (not a shared /tmp, which may be noexec): unpredictable name, exclusive create.
                             let _ = std::fs::create_dir_all(&run.state);
                             // shortcut: no pid-namespace/sudo handling for stale-dir liveness (kill(pid,0) only)
