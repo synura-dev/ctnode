@@ -4,7 +4,7 @@
 //! dispatch; the `link` frontend calls `eager()` so `ctnode run/join` behaves as before.
 //! shortcut: the xfer staging dir is still created at construction (it decides the `xfer1` Hello tag); only the sweeper is lazy.
 use crate::agent::*;
-use crate::events::{clean_text, from_node_event, log, EventKind, EventSink, NoopSink, UsageEvent};
+use crate::events::{clean_text, from_node_event, EventKind, EventSink, NoopSink, UsageEvent};
 use crate::egress::proxy::{self, ProxyCfg};
 use crate::local::LocalPodman;
 use crate::monitor::{self, LimitStore, WorkMeter};
@@ -46,7 +46,7 @@ fn sink_of(cell: &EventCell) -> Arc<dyn EventSink> {
 }
 
 /// One `ext_rejected` per extension the registry refused (name + static code only).
-fn report_rejected(sink: &dyn EventSink, rejected: &[(String, &'static str)]) {
+pub(crate) fn report_rejected(sink: &dyn EventSink, rejected: &[(String, &'static str)]) {
     for (ext, code) in rejected {
         sink.emit(
             UsageEvent::new(EventKind::ExtRejected)
@@ -62,7 +62,7 @@ pub(crate) struct NodeCore {
     pub(crate) limits: Arc<LimitStore>,
     pub(crate) gv_changed: Arc<tokio::sync::Notify>,
     pub(crate) outbox: Outbox,
-    /// Usage event sink: empty (discard) until the daemon opens it (`open_events`).
+    /// Usage event sink: empty (discard) until the daemon opens it (`front::open_events`).
     pub(crate) events: EventCell,
     pub pty: Arc<dyn PtyBackend>,
     pub(crate) ext_features: Vec<String>,
@@ -563,24 +563,6 @@ impl NodeCore {
 
     pub(crate) fn events(&self) -> Arc<dyn EventSink> {
         sink_of(&self.events)
-    }
-
-    /// Daemon only (state lock held for its whole life): the writer assumes one process per state dir, and a one-shot
-    /// cli would exit before its flush.
-    // shortcut: ops of a one-shot `ctnode sb` (no daemon) are not recorded; needs a flush/close on the sink
-    pub(crate) fn open_events(&self) {
-        let dir = self.cfg.state_dir.join("events");
-        match log::open_sink(&dir, log::LogCfg::from_env()) {
-            Ok(sink) => {
-                if self.events.set(sink.clone()).is_ok() {
-                    // unit tests share the process-global sink: only the real binary installs it
-                    #[cfg(not(test))]
-                    crate::events::set_global(sink.clone());
-                    report_rejected(&*sink, self.ext_mgr.registry().rejected());
-                }
-            }
-            Err(e) => tracing::warn!("usage events off: {e}"),
-        }
     }
 
     /// Egress bring_up + proxy + resync + pkgcache, once. A failed bring_up (fail closed) is retried by the next caller.
@@ -1156,15 +1138,6 @@ mod tests {
                 secrets: vec![],
             },
         }
-    }
-
-    #[tokio::test]
-    async fn events_are_discarded_until_the_daemon_opens_them() {
-        let (d, c) = core(Default::default());
-        assert!(c.events.get().is_none());
-        c.open_events();
-        assert!(c.events.get().is_some());
-        assert!(d.path().join("events/events.jsonl").is_file());
     }
 
     #[test]
