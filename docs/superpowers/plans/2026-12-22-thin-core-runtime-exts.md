@@ -76,11 +76,11 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 1: Đo baseline size + RSS (main 03c7ffa)
 **Files:** tạo `docs/superpowers/specs/2026-12-23-thin-core-bench.md`.
-- [ ] `df -h` ổ chứa target slot; cần > 10 GB trống, thiếu thì dừng báo.
-- [ ] `timeout 1800 devbox env CARGO_TARGET_DIR=<slot> cargo build --release -p ctnode` (log ra file); ghi `stat -c %s target/release/ctnode`.
-- [ ] RSS lúc rảnh: chạy daemon cục bộ không link (xác nhận tên lệnh trong `Cmd` ở `crates/node/src/main.rs`, vd `serve`) với `--driver crun`, state dir tạm trong scratchpad, `sleep 10`, đọc `VmRSS`/`VmHWM` từ `/proc/<pid>/status`, rồi kill. Lặp 3 lần lấy trung vị. Thêm `/usr/bin/time -v ctnode doctor --driver crun` (Max RSS).
-- [ ] Ghi bảng: commit, lệnh, size, RSS daemon, RSS doctor, thời gian build.
-- [ ] Commit `docs: thin-core baseline bench`.
+- [x] `df -h` ổ chứa target slot; cần > 10 GB trống, thiếu thì dừng báo.
+- [x] `timeout 1800 devbox env CARGO_TARGET_DIR=<slot> cargo build --release -p ctnode` (log ra file); ghi `stat -c %s target/release/ctnode`.
+- [x] RSS lúc rảnh: chạy daemon cục bộ không link (xác nhận tên lệnh trong `Cmd` ở `crates/node/src/main.rs`, vd `serve`) với `--driver crun`, state dir tạm trong scratchpad, `sleep 10`, đọc `VmRSS`/`VmHWM` từ `/proc/<pid>/status`, rồi kill. Lặp 3 lần lấy trung vị. Thêm `/usr/bin/time -v ctnode doctor --driver crun` (Max RSS).
+- [x] Ghi bảng: commit, lệnh, size, RSS daemon, RSS doctor, thời gian build.
+- [x] Commit `docs: thin-core baseline bench`.
 - Done-when: file bench có hàng `baseline 03c7ffa` với đủ 3 số; không còn tiến trình ctnode của Task chạy (`pgrep -f <state-tạm>` rỗng).
 
 ### Task 2: `DriverRegistry` dựng default theo `DriverKind`
