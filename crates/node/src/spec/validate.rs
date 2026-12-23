@@ -13,6 +13,8 @@ pub fn shares(weight: u32) -> u64 {
 /// starts the sandbox, so we use a 128 floor. Reaching the cap kills the sandbox (fail-safe: no guest-visible fork errors).
 pub const MIN_PIDS: u32 = 128;
 
+// shortcut: the podman path (libpod spec, admission accounting) still raises a low request to the floor
+// silently; runsc-direct rejects it instead. Make podman reject too once no caller relies on the raise.
 pub fn effective_pids(requested: u32) -> u32 {
     requested.max(MIN_PIDS)
 }
