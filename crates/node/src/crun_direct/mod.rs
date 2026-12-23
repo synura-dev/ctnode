@@ -1219,7 +1219,6 @@ pub struct CrunDirectDriver {
     /// Disk use per sandbox, cached and shared by all scoped handles.
     pub(crate) disk_meter: Arc<WorkMeter>,
     /// Disk use per `/data` volume (by `vol_id`), shared like `disk_meter`.
-    #[allow(dead_code)] // the monitor pass in core.rs is the consumer
     pub(crate) volume_meter: Arc<WorkMeter>,
     loopback_pool: Arc<net::LoopbackPool>,
     active_guards: Arc<Mutex<HashMap<String, ActiveSandboxGuards>>>,
@@ -1547,7 +1546,6 @@ impl CrunDirectDriver {
     }
 
     /// Disk limit per sandbox visible to this handle: `(ceiling bytes, egress is the allowlist proxy)`.
-    #[allow(dead_code)] // the monitor pass in core.rs is the consumer
     pub(crate) fn disk_limits(&self) -> HashMap<String, (u64, bool)> {
         let Ok(rd) = std::fs::read_dir(self.cfg.state_root.join("bundles")) else {
             return HashMap::new();
@@ -1565,7 +1563,6 @@ impl CrunDirectDriver {
     }
 
     /// `/data` volume of a sandbox and its ceiling.
-    #[allow(dead_code)] // the volume pass is the consumer
     pub(crate) fn volume_of(&self, id: &str) -> Option<(String, u64)> {
         self.check(id).ok()?;
         let meta = read_meta(&self.bundle_dir(id));
@@ -1600,6 +1597,10 @@ impl SandboxDriver for CrunDirectDriver {
 
     fn scoped(&self, owner: Option<Owner>) -> Option<Arc<dyn SandboxDriver>> {
         Some(Arc::new(self.scoped_to(owner)))
+    }
+
+    fn crun_unscoped(&self) -> Option<Arc<CrunDirectDriver>> {
+        Some(Arc::new(self.scoped_to(None)))
     }
 }
 
