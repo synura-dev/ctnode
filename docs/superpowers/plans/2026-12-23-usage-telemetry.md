@@ -246,7 +246,7 @@ pub fn spawn(probe: std::sync::Arc<dyn HealthProbe>, sink: std::sync::Arc<dyn su
 ## Task 7: Full suite một lần + kết luận
 
 - [x] Trong worktree đã merge T0..T6: `df -h`, rồi `timeout 2400 devbox env CARGO_TARGET_DIR=$SLOT CARGO_BUILD_JOBS=4 cargo test --workspace > $SLOT/ut-full.log 2>&1` (chạy nền, không poll; đọc `tail -60` khi xong).
-- [ ] (Kết luận 2026-12-23: **NO-GO** do G2 runtime thật 4.13% > 3%; G1, G1r, G3-G5 đạt. Chưa đổi mặc định, chờ main/người dùng.) Kết luận go/no-go theo spec 5.3; no-go => đổi mặc định `CTNODE_EVENTS=off`, báo người dùng kèm `usage-stats.md`.
+- [x] (Kết luận 2026-12-23: lần đo 1 **NO-GO** do G2 runtime thật 4.13% > 3% (tuần tự, n=200). Người dùng duyệt đo lại xen kẽ A/B theo phương án chốt trước: G2r gộp +2.12% (n=1500/nhánh) PASS → **GO**, giữ mặc định bật. Nhiễu exec lớn hơn hiệu ứng (2/3 vòng > 3%); chi phí telemetry đo trực tiếp p95 32.6 µs/exec.) Kết luận go/no-go theo spec 5.3; no-go => đổi mặc định `CTNODE_EVENTS=off`, báo người dùng kèm `usage-stats.md`.
 - G2r đo lại (lần 2, xen kẽ A/B, phương án chốt trước, n=3x500): p95 gộp +2.12% <= 3% PASS (từng vòng -0.15/+8.38/+3.96%, nhiễu lớn); telemetry trên đường exec p95 33 us; thay G2 thật bằng lần 2 => GO.
 - [ ] Main: `mem_task update ctnode-0021`, chắt bài học, xoá spec/plan theo quy ước hub khi xong.
 
