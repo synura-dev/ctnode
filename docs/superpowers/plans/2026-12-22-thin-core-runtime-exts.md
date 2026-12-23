@@ -71,7 +71,7 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 ---
 
 ### Task 0: Commit đợt trước (main làm)
-- [ ] `git -C <repo> status --short docs/superpowers exts/ext-runtime-podman exts/ext-runtime-gvisor`; file nào untracked thì commit (plan này + manifest/script ext) để worktree builder thấy.
+- [x] `git -C <repo> status --short docs/superpowers exts/ext-runtime-podman exts/ext-runtime-gvisor`; file nào untracked thì commit (plan này + manifest/script ext) để worktree builder thấy.
 - Done-when: `git -C <repo> ls-files docs/superpowers/plans/2026-12-22-thin-core-runtime-exts.md` in ra đường dẫn.
 
 ### Task 1: Đo baseline size + RSS (main 03c7ffa)
@@ -144,9 +144,9 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 9a: Integration test 3 runtime (viết sớm, chạy ở T10)
 **Files:** tạo `crates/node/tests/it_runtimes.rs`.
-- [ ] 3 test: `crun_direct_smoke`, `podman_smoke` (`#[cfg(feature = "runtime-podman")]`), `gvisor_ext_smoke`: create → exec `echo ok` → stop → remove; kiểm egress bị chặn (curl ra ngoài fail) và không đọc được file host ngoài mount.
-- [ ] Gate bằng env `CTNODE_IT_RUNTIMES=crun,podman,gvisor`: test trong danh sách mà thiếu binary (crun/podman socket/runsc) thì **panic**, không skip im lặng (lỗi đã biết ở `scripts/cargo.sh:3-5`). Không có env thì `eprintln!` "skipped: set CTNODE_IT_RUNTIMES" và return.
-- [ ] Commit.
+- [x] 3 test: `crun_direct_smoke`, `podman_smoke` (`#[cfg(feature = "runtime-podman")]`), `gvisor_ext_smoke`: create → exec `echo ok` → stop → remove; kiểm egress bị chặn (curl ra ngoài fail) và không đọc được file host ngoài mount.
+- [x] Gate bằng env `CTNODE_IT_RUNTIMES=crun,podman,gvisor`: test trong danh sách mà thiếu binary (crun/podman socket/runsc) thì **panic**, không skip im lặng (lỗi đã biết ở `scripts/cargo.sh:3-5`). Không có env thì `eprintln!` "skipped: set CTNODE_IT_RUNTIMES" và return.
+- [x] Commit.
 - Done-when: `cargo test -p ctnode --test it_runtimes --no-run` exit 0 (devbox).
 
 ### Task 9b: Đo sau
