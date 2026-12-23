@@ -1371,6 +1371,7 @@ async fn cgroup_limits(rt: &dyn Runtime, id: &str) -> String {
     )
 }
 
+#[cfg(feature = "runtime-podman")]
 /// Node recipe + LocalPodman on the test socket; every container carries `ct.test.run=<tag>`.
 async fn real_rt(sock: &str, tmp: &Path, tag: &str) -> (Arc<dyn Runtime>, Arc<monitor::WorkMeter>) {
     if it_crun() {
@@ -1463,6 +1464,7 @@ async fn crun_egress_blocked(be: &Arc<Be>, log: &Log, tag: &str) -> bool {
     ev.is_some()
 }
 
+#[cfg(feature = "runtime-podman")]
 /// Real podman: exec timeout, OOM, pids, disk over, and `true` x 200 with/without the sink.
 /// Egress needs the node's proxy bring-up (root nft applier; under rootless podman an internal network cannot
 /// reach a listener of this host process), so it is reported as not run.
@@ -1688,6 +1690,7 @@ impl Ab {
     }
 }
 
+#[cfg(feature = "runtime-podman")]
 /// Spec G2 on real podman: every pair runs one exec with the sink off and one with it on, order drawn from a fixed
 /// seed. Needs `--release`, `CTNODE_IT_SOCKET`, `CTNODE_STATS_PERF=1`; run alone (the telemetry probe is global).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

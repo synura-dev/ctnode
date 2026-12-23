@@ -194,6 +194,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn event_emitted_right_before_shutdown_is_on_disk() {
         let d = tempfile::tempdir().unwrap();

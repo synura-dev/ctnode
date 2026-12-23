@@ -2,6 +2,7 @@
 use crate::egress::proxy::{SystemResolver, TcpConnector};
 use crate::join::NodeCreds;
 use crate::guards::NodeGuards;
+#[cfg(feature = "runtime-podman")]
 use crate::local::LocalPodman;
 use crate::monitor::{LimitStore, MonitorCfg};
 use crate::pkgcache::{
@@ -12,7 +13,9 @@ use crate::recipe::NodeRecipe;
 use crate::spec::{aptroot_cfg_dir, aptroot_cfg_files, pkgcache_cfg_dir, pkgcache_cfg_files};
 #[cfg(test)]
 use crate::wire::Applier;
-use crate::wire::{self, Egress, SandboxTable};
+use crate::wire::SandboxTable;
+#[cfg(feature = "runtime-podman")]
+use crate::wire::{self, Egress};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ctcommon::proto::{
@@ -641,7 +644,7 @@ pub fn gate_direct(recipe: &mut NodeRecipe, applied: bool) {
 }
 
 /// The creating handle must carry the probed recipe (gvisor_ready gate used by check_create).
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-podman"))]
 pub(crate) fn with_recipe(mut lp: LocalPodman, recipe: &NodeRecipe) -> Arc<LocalPodman> {
     lp.recipe = recipe.clone();
     Arc::new(lp)
@@ -650,6 +653,7 @@ pub(crate) fn with_recipe(mut lp: LocalPodman, recipe: &NodeRecipe) -> Arc<Local
 /// Hard disk cap bring-up (no-op when `[disk_quota]` is off): ping the helper until it answers prjquota=true, then mark the
 /// feature ready (`disk-hard` in the next Hello, forced by `changed`) and re-apply the cap to existing containers that have no
 /// confirmed record. Until then (or if a re-apply fails) those keys stay under the soft monitor.
+#[cfg(feature = "runtime-podman")]
 pub(crate) fn start_disk_quota(lp: Arc<LocalPodman>, changed: Arc<tokio::sync::Notify>) {
     let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&lp.recipe.disk_quota) else {
         return;
@@ -754,7 +758,8 @@ impl Hooks for NodeHooks {
 }
 
 /// Startup egress: state from container labels first, then ONE apply; on failure nothing was applied.
-// shortcut: still Podman-only (egress rebuild reads container labels); Task 6 gates it with `runtime-podman`.
+// shortcut: Podman-only (egress rebuild reads container labels).
+#[cfg(feature = "runtime-podman")]
 pub async fn bring_up(egress: &Egress, lp: &LocalPodman) -> Result<Vec<wire::Found>> {
     egress
         .rebuild(lp)
@@ -1193,6 +1198,7 @@ mod tests {
         assert!(!hooks.limits.snapshot().contains_key("gone"));
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn hello_features_xfer1_only_with_staging() {
         let d = tempfile::tempdir().unwrap();
@@ -1540,6 +1546,7 @@ mod tests {
         assert!(!session_idle(0, 0, 1), "pty open");
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn late_probe_pass_opens_the_create_gate() {
         use crate::gvisor::fakes::{C, V};
@@ -1558,6 +1565,7 @@ mod tests {
         assert!(crate::spec::check_create(&s, &lp.effective_recipe()).is_ok());
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn hello_features_keep_pkgcache_and_add_gvisor_tags() {
         use crate::gvisor::fakes::{C, V};
@@ -1664,6 +1672,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn startup_failed_rebuild_applies_nothing() {
         let a = Arc::new(CountApply(Mutex::new(0)));

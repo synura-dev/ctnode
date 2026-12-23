@@ -1,3 +1,4 @@
+#![cfg(feature = "runtime-podman")]
 mod common;
 use ctnode::podman::{is_not_found, Podman};
 use serde_json::json;

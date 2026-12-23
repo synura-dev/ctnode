@@ -2463,7 +2463,7 @@ impl Runtime for CrunDirectDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::{DriverRegistry, PodmanDriver};
+    use crate::driver::DriverRegistry;
     use ctcommon::EgressPolicy;
     use std::sync::Arc;
 
@@ -2864,12 +2864,7 @@ mod tests {
         let cfg = CrunDirectCfg::new(tmp.path().join("crun"), tmp.path().join("rootfs"));
         let crun_driver: Arc<dyn SandboxDriver> = Arc::new(CrunDirectDriver::new(cfg));
 
-        let lp = Arc::new(crate::local::LocalPodman::new(
-            tmp.path().join("podman.sock"),
-            crate::recipe::NodeRecipe::default(),
-        ));
-        let podman: Arc<dyn SandboxDriver> = Arc::new(PodmanDriver::new(lp));
-        let reg = DriverRegistry::new(podman).with_crun_direct(crun_driver);
+        let reg = DriverRegistry::empty().with_crun_direct(crun_driver);
 
         let d = reg.for_kind(DriverKind::CrunDirect).unwrap();
         assert_eq!(d.kind(), DriverKind::CrunDirect);
@@ -3081,10 +3076,7 @@ mod tests {
         for id in ["l-a", "l-old"] {
             assert!(matches!(pty.open(id, 80, 24).await, Err(RtError::NotFound)), "pty {id}");
         }
-        let reg = DriverRegistry::new(Arc::new(PodmanDriver::new(Arc::new(
-            crate::local::LocalPodman::new(tmp.path().join("no.sock"), Default::default()),
-        ))))
-        .with_crun_direct(Arc::new(all.scoped_to(Some(Owner::Server))));
+        let reg = DriverRegistry::empty().with_crun_direct(Arc::new(all.scoped_to(Some(Owner::Server))));
         let server = reg.for_kind(DriverKind::CrunDirect).unwrap();
         assert!(server.find("l-a").await.unwrap().is_none());
         // what `active_runtime_for(Local)` hands the local frontend

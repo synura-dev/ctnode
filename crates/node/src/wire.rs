@@ -7,11 +7,14 @@ use crate::egress::{
     nft,
     proxy::{PolicyLookup, SourcePolicy},
 };
-use crate::local::{Gate, LocalPodman, NetRef};
+#[cfg(feature = "runtime-podman")]
+use crate::local::LocalPodman;
 use crate::net::names;
 use crate::recipe::NodeRecipe;
 use anyhow::{bail, Context, Result};
-use ctcommon::{EgressPolicy, Runtime};
+#[cfg(feature = "runtime-podman")]
+use ctcommon::Runtime;
+use ctcommon::EgressPolicy;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, RwLock};
@@ -409,6 +412,7 @@ impl Egress {
         self.push(&mut st, true).await
     }
 
+    #[cfg(feature = "runtime-podman")]
     /// Startup: re-learn subnets, policies, allowlists, IPs from managed containers (labels `ct.*`), then apply ONCE.
     /// Any list/inspect failure is an error and nothing is applied (existing kernel rules stay).
     pub async fn rebuild(&self, lp: &LocalPodman) -> Result<Vec<Found>> {
@@ -533,6 +537,36 @@ impl Egress {
         st.rebuilt = true;
         Ok(found)
     }
+}
+
+/// A managed sandbox network as the gate needs it: subnet, bridge interface (for the `iifname` INPUT drop) and gateway IP.
+#[derive(Debug, Clone)]
+pub struct NetRef {
+    pub subnet: (IpAddr, u8),
+    pub bridge: Option<String>,
+    pub gateway: Option<IpAddr>,
+}
+
+/// Node-side egress filter hook. The sandbox network's subnet is registered (and the host rules applied)
+/// BEFORE the container is started; any error means: do not start.
+#[async_trait::async_trait]
+pub trait Gate: Send + Sync {
+    async fn add(
+        &self,
+        key: &str,
+        net: NetRef,
+        egress: EgressPolicy,
+        allow: &[String],
+    ) -> Result<(), String>;
+    /// After the container started (the bridge exists only now): the rules must act on the netns holding the gateway.
+    async fn verify(&self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Re-applies the rules; must succeed before a (re)start.
+    async fn ready(&self, key: &str) -> Result<(), String>;
+    /// Container address after start (proxy source lookup).
+    async fn bind(&self, key: &str, ip: IpAddr);
+    async fn remove(&self, key: &str) -> Result<(), String>;
 }
 
 #[async_trait::async_trait]
@@ -795,6 +829,7 @@ mod tests {
             "NetworkSettings":{"Networks":{ names("k1").0: {"IPAddress":"10.89.1.2"}}}})
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn startup_never_applies_empty_over_running() {
         let rec = Arc::new(Rec {

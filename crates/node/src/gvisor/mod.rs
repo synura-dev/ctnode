@@ -108,6 +108,7 @@ pub fn ensure_installed(state: &Path, cfg: &crate::recipe::GvisorCfg) {
 /// Canary cleanup cap (own timeout, separate from the probe budget).
 const CLEANUP_CAP: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[cfg(feature = "runtime-podman")]
 /// Node probe (startup and every retry): old-canary cleanup (capped), then a fresh canary so its deadline starts after the cleanup.
 pub async fn probe_node(
     sock: &Path,
@@ -345,6 +346,7 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[test]
     fn only_old_or_foreign_named_canaries_are_stale() {
         let now = 10_000u64;

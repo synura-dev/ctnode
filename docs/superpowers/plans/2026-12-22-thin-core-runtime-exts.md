@@ -118,10 +118,10 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 6: Cargo feature `runtime-podman`
 **Files:** `crates/node/Cargo.toml`, `lib.rs`, `driver.rs`, `pty_table.rs`, `local.rs`, `core.rs`, `agent.rs`, `wire.rs`, `main.rs` (chỉ cfg-gate, không đổi logic).
-- [ ] `Cargo.toml`: `runtime-podman = []`, `default = ["front-mcp", "front-link", "runtime-podman"]`.
-- [ ] Test đỏ `driver.rs` (chạy với build không feature): `"podman".parse::<DriverKind>()` vẫn Ok nhưng `build_driver_registry` với `driver=Podman` trả `Rejected("driver podman not built (enable feature runtime-podman)")`.
-- [ ] Gate: `pub mod podman; pub mod local;` trong `lib.rs`; `PodmanDriver`; `PodmanBackend`; `RealBoot.lp/lp_mon` + nhánh Podman trong `net()/gvisor()/monitor()` (`core.rs:796-935`); `bring_up` (`agent.rs:757`); `Egress::rebuild` (`wire.rs:414`); main.rs: lệnh `gvisor install` drop-in podman (`:277`, `:537-552`), doctor `PodmanCanary` (`:802`, `:839`). Test nào dùng `LocalPodman` (`front/admin.rs:895+`, `telemetry.rs:102+`, `tests/it_{local,gate,guard}.rs`) thêm `#[cfg(feature = "runtime-podman")]`.
-- [ ] Commit.
+- [x] `Cargo.toml`: `runtime-podman = []`, `default = ["front-mcp", "front-link", "runtime-podman"]`.
+- [x] Test đỏ `driver.rs` (chạy với build không feature): `"podman".parse::<DriverKind>()` vẫn Ok nhưng `build_driver_registry` với `driver=Podman` trả `Rejected("driver podman not built (enable feature runtime-podman)")`.
+- [x] Gate: `pub mod podman; pub mod local;` trong `lib.rs`; `PodmanDriver`; `PodmanBackend`; `RealBoot.lp/lp_mon` + nhánh Podman trong `net()/gvisor()/monitor()` (`core.rs:796-935`); `bring_up` (`agent.rs:757`); `Egress::rebuild` (`wire.rs:414`); main.rs: lệnh `gvisor install` drop-in podman (`:277`, `:537-552`), doctor `PodmanCanary` (`:802`, `:839`). Test nào dùng `LocalPodman` (`front/admin.rs:895+`, `telemetry.rs:102+`, `tests/it_{local,gate,guard}.rs`) thêm `#[cfg(feature = "runtime-podman")]`.
+- [x] Commit.
 - Done-when (cả 3, devbox, timeout 1200 mỗi lệnh):
   - `cargo check -p ctnode --no-default-features --features front-mcp,front-link` exit 0;
   - `cargo test -p ctnode --lib --no-default-features --features front-mcp,front-link` pass;

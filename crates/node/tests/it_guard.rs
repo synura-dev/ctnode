@@ -1,6 +1,7 @@
 //! ctmgr-0026 end to end: self-host (gateway_guard) sandbox create goes core/local -> wire::Egress -> REAL `nft` applier.
 //! Needs CTNODE_IT_SOCKET and `nft` with CAP_NET_ADMIN in THIS netns (run inside the it-node: the bridge gateway is local there);
 //! otherwise it prints SKIPPED and passes, unless CTNODE_IT_REQUIRE=1 (the gate to use for the real run): then it FAILS.
+#![cfg(feature = "runtime-podman")]
 mod common;
 use ctcommon::*;
 use ctnode::local::LocalPodman;

@@ -99,6 +99,7 @@ mod tests {
     use super::*;
     use crate::agent::AgentCfg;
     use crate::core::{Boot, GvState, NetState};
+    #[cfg(feature = "runtime-podman")]
     use crate::local::LocalPodman;
     use crate::monitor::LimitStore;
 
@@ -145,6 +146,7 @@ mod tests {
         assert_eq!(*hub.snapshot(), snap2);
     }
 
+    #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn refresher_updates_snapshot_and_stops_cleanly() {
         let td = tempfile::tempdir().unwrap();

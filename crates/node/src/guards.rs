@@ -37,7 +37,7 @@ impl NodeGuards {
 
     /// Enables the xfer1 ops, staging files under `dir`.
     /// An unusable dir leaves transfer off (fail closed, no `xfer1`).
-    pub fn with_staging(mut self, dir: PathBuf) -> Self {
+    pub(crate) fn with_staging(mut self, dir: PathBuf) -> Self {
         match crate::xfer::staging::FsStaging::new(dir) {
             Ok(s) => self.staging = Some(Arc::new(s)),
             Err(e) => tracing::error!("xfer disabled: cannot create staging dir: {e}"),
@@ -50,7 +50,7 @@ impl NodeGuards {
     }
 
     /// Shares the node's persisted key -> project state.
-    pub fn with_quota_state(mut self, q: Arc<crate::disk_quota::QuotaState>) -> Self {
+    pub(crate) fn with_quota_state(mut self, q: Arc<crate::disk_quota::QuotaState>) -> Self {
         self.quota = q;
         self
     }
@@ -59,8 +59,9 @@ impl NodeGuards {
         &self.quota
     }
 
+    #[cfg(test)]
     /// Shares the node's /work meter (cache filled by the disk task).
-    pub fn with_work_meter(mut self, w: Arc<crate::monitor::WorkMeter>) -> Self {
+    pub(crate) fn with_work_meter(mut self, w: Arc<crate::monitor::WorkMeter>) -> Self {
         self.work = w;
         self
     }
