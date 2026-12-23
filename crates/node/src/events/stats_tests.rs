@@ -1300,8 +1300,82 @@ async fn stats_suite() {
     }
 }
 
+/// `CTNODE_IT_DRIVER=crun-direct` runs the real tests on the core driver (no podman socket); default is podman.
+fn it_crun() -> bool {
+    std::env::var("CTNODE_IT_DRIVER").as_deref() == Ok("crun-direct")
+}
+
+/// crun-direct with every path under `tmp` and an egress proxy on an ephemeral loopback port.
+async fn crun_rt(tmp: &Path) -> (Arc<dyn Runtime>, Arc<monitor::WorkMeter>) {
+    println!("{}", crate::crun_direct::doctor_lines().join("\n"));
+    assert!(crate::crun_direct::detect_crun_bin().is_some(), "crun missing");
+    assert!(crate::crun_direct::detect_pasta_bin().is_some(), "pasta missing");
+    let table = Arc::new(crate::wire::SandboxTable::default());
+    let pc = crate::egress::proxy::ProxyCfg::new(([127, 0, 0, 1], 0).into());
+    let (addr, _proxy) = crate::egress::proxy::serve_bound(pc, table.clone())
+        .await
+        .expect("egress proxy");
+    let mut cfg = crate::crun_direct::CrunDirectCfg::new(tmp.join("crun"), tmp.join("rootfs"));
+    cfg.layout = Some(crate::layout::HomeLayout {
+        home_dir: tmp.join("home"),
+        cache_dir: tmp.join("home/cache"),
+        runtime_dir: tmp.join("run"),
+    });
+    cfg.secrets_dir = Some(tmp.join("secrets"));
+    cfg.egress_table = Some(table);
+    cfg.proxy_port = addr.port();
+    let work = Arc::new(monitor::WorkMeter::new(
+        tmp.join("volumes"),
+        MonitorCfg::default().interval,
+    ));
+    let rt: Arc<dyn Runtime> = Arc::new(crate::crun_direct::CrunDirectDriver::new(cfg));
+    (rt, work)
+}
+
+/// Mounts, processes and bundles still pointing into `tmp`.
+fn crun_leftovers(tmp: &Path) -> Vec<String> {
+    let mark = tmp.to_string_lossy().into_owned();
+    let mut left: Vec<String> = std::fs::read_to_string("/proc/self/mounts")
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(&mark))
+        .map(|l| format!("mount: {l}"))
+        .collect();
+    for p in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let cmd = std::fs::read(p.path().join("cmdline")).unwrap_or_default();
+        let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+        if cmd.contains(&mark) && p.file_name().to_string_lossy() != std::process::id().to_string() {
+            left.push(format!("proc: {cmd}"));
+        }
+    }
+    for dir in ["crun/bundles", "crun/root"] {
+        for e in std::fs::read_dir(tmp.join(dir)).into_iter().flatten().flatten() {
+            left.push(format!("{dir}: {:?}", e.file_name()));
+        }
+    }
+    left
+}
+
+/// The limits the kernel actually holds for this sandbox (rootless cgroups can be silently absent).
+async fn cgroup_limits(rt: &dyn Runtime, id: &str) -> String {
+    let Some(dir) = rt.cgroup_dir(id).await else {
+        return "no cgroup dir".into();
+    };
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default().trim().to_string();
+    format!(
+        "{} memory.max={} pids.max={} cpu.max={}",
+        dir.display(),
+        read("memory.max"),
+        read("pids.max"),
+        read("cpu.max")
+    )
+}
+
 /// Node recipe + LocalPodman on the test socket; every container carries `ct.test.run=<tag>`.
-fn real_rt(sock: &str, tmp: &Path, tag: &str) -> (Arc<dyn Runtime>, Arc<monitor::WorkMeter>) {
+async fn real_rt(sock: &str, tmp: &Path, tag: &str) -> (Arc<dyn Runtime>, Arc<monitor::WorkMeter>) {
+    if it_crun() {
+        return crun_rt(tmp).await;
+    }
     let env = |k| std::env::var(k).unwrap_or_default();
     let mut recipe = crate::recipe::NodeRecipe {
         userns: String::new(),
@@ -1338,6 +1412,57 @@ fn real_rt(sock: &str, tmp: &Path, tag: &str) -> (Arc<dyn Runtime>, Arc<monitor:
     (rt, work)
 }
 
+/// Sandbox with an allowlist, one request to a host outside it through the node's proxy.
+async fn crun_egress_blocked(be: &Arc<Be>, log: &Log, tag: &str) -> bool {
+    let _guard = super::test_global_lock();
+    super::set_global(log.sink.clone());
+    let spec: SandboxSpec = serde_json::from_value(json!({"key": format!("l-{tag}-eg"),
+        "image": "docker.io/library/alpine:3.22.8", "cpus": 0.5, "cpu_weight": 50,
+        "memory_bytes": 64u64 << 20, "swap_bytes": 0, "pids": 32, "nofile": 1024, "disk_bytes": 1u64 << 30,
+        "egress": "proxy_allowlist", "egress_allow": ["allowed.stats-suite.invalid"], "labels": {"ct.test.run": tag}}))
+    .unwrap();
+    let id = match run_local(be.clone(), RpcOp::Create { spec }).await {
+        Ok(RpcOk::Id { id }) => id,
+        other => {
+            let why = match other {
+                Err(LocalErr::Rt(e)) => e.to_string(),
+                Err(LocalErr::NotReady(e)) => format!("{e:#}"),
+                Ok(_) => "unexpected answer".into(),
+            };
+            println!("egress: create failed: {why}");
+            super::set_global(Arc::new(NoopSink));
+            return false;
+        }
+    };
+    let res = run_local(
+        be.clone(),
+        RpcOp::Exec {
+            id: id.clone(),
+            req: ExecReq {
+                argv: ["/bin/sh", "-c", "wget -T 5 -O- http://blocked.stats-suite.invalid/ 2>&1"]
+                    .map(String::from)
+                    .to_vec(),
+                workdir: None,
+                env: vec![],
+                timeout_secs: 15,
+                cap: 4096,
+            },
+        },
+    )
+    .await;
+    if let Ok(RpcOk::Exec { out }) = &res {
+        println!("egress exec: {:?} {}", out.exit_code, String::from_utf8_lossy(&out.stdout));
+    }
+    let ev = log
+        .wait_for(Duration::from_secs(5), |e| {
+            e.kind == EventKind::EgressBlocked && e.data["host"] == "blocked.stats-suite.invalid"
+        })
+        .await;
+    run(be, RpcOp::Remove { id, purge_work: true }).await;
+    super::set_global(Arc::new(NoopSink));
+    ev.is_some()
+}
+
 /// Real podman: exec timeout, OOM, pids, disk over, and `true` x 200 with/without the sink.
 /// Egress needs the node's proxy bring-up (root nft applier; under rootless podman an internal network cannot
 /// reach a listener of this host process), so it is reported as not run.
@@ -1345,7 +1470,7 @@ fn real_rt(sock: &str, tmp: &Path, tag: &str) -> (Arc<dyn Runtime>, Arc<monitor:
 async fn real_runtime_faults() {
     let env = |k| std::env::var(k).unwrap_or_default();
     let sock = env("CTNODE_IT_SOCKET");
-    if sock.is_empty() {
+    if sock.is_empty() && !it_crun() {
         assert_ne!(
             env("CTNODE_IT_REQUIRE"),
             "1",
@@ -1357,7 +1482,7 @@ async fn real_runtime_faults() {
     let tmp = tempfile::tempdir().unwrap();
     let log = Log::open(tmp.path(), "real", 4 << 20, 4096);
     let tag = format!("ut6{:x}{:x}", std::process::id(), now_ms());
-    let (rt, work) = real_rt(&sock, tmp.path(), &tag);
+    let (rt, work) = real_rt(&sock, tmp.path(), &tag).await;
     let be = Arc::new(Be {
         rt: rt.clone(),
         sink: log.sink.clone(),
@@ -1399,6 +1524,7 @@ async fn real_runtime_faults() {
         ..health_cfg()
     };
     let health = health::spawn(probe, log.sink.clone(), cfg, stop.clone());
+    println!("limits: {}", cgroup_limits(&*rt, &id).await);
     // let the first tick take the baseline
     tokio::time::sleep(HEALTH_INTERVAL * 2).await;
     let mut results: Vec<(&str, Option<bool>)> = Vec::new();
@@ -1438,9 +1564,19 @@ async fn real_runtime_faults() {
         .wait_for(Duration::from_secs(5), |e| e.kind == EventKind::DiskOver)
         .await;
     results.push(("disk_over", Some(disk.is_some())));
-    results.push(("egress_blocked", None));
+    let egress = if it_crun() {
+        Some(crun_egress_blocked(&be, &log, &tag).await)
+    } else {
+        None
+    };
+    results.push(("egress_blocked", egress));
 
-    let _ = run_local(be.clone(), RpcOp::Start { id: id.clone() }).await;
+    // a stopped crun container cannot be started again: restart it
+    if it_crun() {
+        rt.restart(&id).await.expect("restart");
+    } else {
+        let _ = run_local(be.clone(), RpcOp::Start { id: id.clone() }).await;
+    }
     let (mut t_off, mut t_on) = (Vec::new(), Vec::new());
     for i in 0..400 {
         let (b, times) = if i % 2 == 0 {
@@ -1460,10 +1596,16 @@ async fn real_runtime_faults() {
         },
     )
     .await;
-    let podman = crate::podman::Podman::new(PathBuf::from(&sock));
-    let (net, vol) = crate::net::names(&key);
-    let _ = podman.network_remove(&net).await;
-    let _ = podman.volume_remove(&vol).await;
+    if it_crun() {
+        let left = crun_leftovers(tmp.path());
+        println!("leftovers: {left:?}");
+        assert!(left.is_empty(), "{left:?}");
+    } else {
+        let podman = crate::podman::Podman::new(PathBuf::from(&sock));
+        let (net, vol) = crate::net::names(&key);
+        let _ = podman.network_remove(&net).await;
+        let _ = podman.volume_remove(&vol).await;
+    }
 
     let (off95, on95) = (pct(&mut t_off, 95), pct(&mut t_on, 95));
     let overhead = (on95 as f64 - off95 as f64) * 100.0 / off95.max(1) as f64;
@@ -1552,14 +1694,14 @@ impl Ab {
 async fn real_g2_interleaved() {
     let env = |k| std::env::var(k).unwrap_or_default();
     let sock = env("CTNODE_IT_SOCKET");
-    if sock.is_empty() || env("CTNODE_STATS_PERF") != "1" || cfg!(debug_assertions) {
+    if (sock.is_empty() && !it_crun()) || env("CTNODE_STATS_PERF") != "1" || cfg!(debug_assertions) {
         println!("skip: needs --release, CTNODE_IT_SOCKET and CTNODE_STATS_PERF=1");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
     let log = Log::open(tmp.path(), "g2", 4 << 20, 4096);
     let tag = format!("utg2{:x}{:x}", std::process::id(), now_ms());
-    let (rt, _work) = real_rt(&sock, tmp.path(), &tag);
+    let (rt, _work) = real_rt(&sock, tmp.path(), &tag).await;
     let be = |sink: Arc<dyn EventSink>| {
         Arc::new(Be {
             rt: rt.clone(),
@@ -1650,10 +1792,16 @@ async fn real_g2_interleaved() {
     )
     .await
     .is_ok();
-    let podman = crate::podman::Podman::new(PathBuf::from(&sock));
-    let (net, vol) = crate::net::names(&key);
-    let _ = podman.network_remove(&net).await;
-    let _ = podman.volume_remove(&vol).await;
+    if it_crun() {
+        let left = crun_leftovers(tmp.path());
+        println!("leftovers: {left:?}");
+        assert!(left.is_empty(), "{left:?}");
+    } else {
+        let podman = crate::podman::Podman::new(PathBuf::from(&sock));
+        let (net, vol) = crate::net::names(&key);
+        let _ = podman.network_remove(&net).await;
+        let _ = podman.volume_remove(&vol).await;
+    }
 
     let report = json!({"seed": format!("{G2_SEED:#x}"), "tag": tag, "warmup_pairs": G2_WARMUP,
         "pooled": all.stats(), "rounds": rounds, "failed_execs": failed, "removed": removed,
