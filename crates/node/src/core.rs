@@ -4,6 +4,7 @@
 //! dispatch; the `link` frontend calls `eager()` so `ctnode run/join` behaves as before.
 //! shortcut: the xfer staging dir is still created at construction (it decides the `xfer1` Hello tag); only the sweeper is lazy.
 use crate::agent::*;
+use crate::events::{clean_text, from_node_event, log, EventKind, EventSink, NoopSink, UsageEvent};
 use crate::egress::proxy::{self, ProxyCfg};
 use crate::local::LocalPodman;
 use crate::monitor::{self, LimitStore, WorkMeter};
@@ -38,6 +39,22 @@ pub(crate) trait Boot: Send + Sync {
     async fn has_running(&self) -> Result<bool>;
 }
 
+pub(crate) type EventCell = Arc<std::sync::OnceLock<Arc<dyn EventSink>>>;
+
+fn sink_of(cell: &EventCell) -> Arc<dyn EventSink> {
+    cell.get().cloned().unwrap_or_else(|| Arc::new(NoopSink))
+}
+
+/// One `ext_rejected` per extension the registry refused (name + static code only).
+fn report_rejected(sink: &dyn EventSink, rejected: &[(String, &'static str)]) {
+    for (ext, code) in rejected {
+        sink.emit(
+            UsageEvent::new(EventKind::ExtRejected)
+                .data(serde_json::json!({"ext": clean_text(ext, 64), "code": code})),
+        );
+    }
+}
+
 pub(crate) struct NodeCore {
     pub(crate) cfg: AgentCfg,
     pub(crate) lp: Arc<LocalPodman>,
@@ -45,6 +62,8 @@ pub(crate) struct NodeCore {
     pub(crate) limits: Arc<LimitStore>,
     pub(crate) gv_changed: Arc<tokio::sync::Notify>,
     pub(crate) outbox: Outbox,
+    /// Usage event sink: empty (discard) until the daemon opens it (`open_events`).
+    pub(crate) events: EventCell,
     pub pty: Arc<dyn PtyBackend>,
     pub(crate) ext_features: Vec<String>,
     pub(crate) ext_mgr: Arc<crate::ext_mgr::ExtensionManager>,
@@ -404,6 +423,7 @@ impl NodeCore {
             limits,
             gv_changed,
             outbox,
+            events: Default::default(),
             pty,
             ext_features: vec![],
             ext_mgr,
@@ -512,6 +532,7 @@ impl NodeCore {
         .and_then(|reg| reg.for_kind(cfg.driver))
         .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
         real.active_rt = Some(active_driver.clone());
+        let events = real.events.clone();
         let pty = Self::make_pty_backend(&cfg, &lp);
         let core = Arc::new(NodeCore {
             cfg,
@@ -520,6 +541,7 @@ impl NodeCore {
             limits,
             gv_changed: gvc,
             outbox,
+            events,
             pty,
             ext_features,
             ext_mgr,
@@ -537,6 +559,28 @@ impl NodeCore {
             tokio::spawn(crate::gpu::keeper::run(core.cfg.state_dir.clone(), "/dev".into(), core.cfg.recipe.gpu.clone(), Box::new(crate::gpu::inventory::NvidiaSmi::default())));
         }
         Ok(core)
+    }
+
+    pub(crate) fn events(&self) -> Arc<dyn EventSink> {
+        sink_of(&self.events)
+    }
+
+    /// Daemon only (state lock held for its whole life): the writer assumes one process per state dir, and a one-shot
+    /// cli would exit before its flush.
+    // shortcut: ops of a one-shot `ctnode sb` (no daemon) are not recorded; needs a flush/close on the sink
+    pub(crate) fn open_events(&self) {
+        let dir = self.cfg.state_dir.join("events");
+        match log::open_sink(&dir, log::LogCfg::from_env()) {
+            Ok(sink) => {
+                if self.events.set(sink.clone()).is_ok() {
+                    // unit tests share the process-global sink: only the real binary installs it
+                    #[cfg(not(test))]
+                    crate::events::set_global(sink.clone());
+                    report_rejected(&*sink, self.ext_mgr.registry().rejected());
+                }
+            }
+            Err(e) => tracing::warn!("usage events off: {e}"),
+        }
     }
 
     /// Egress bring_up + proxy + resync + pkgcache, once. A failed bring_up (fail closed) is retried by the next caller.
@@ -653,6 +697,7 @@ struct RealBoot {
     lp_mon: Arc<LocalPodman>,
     limits: Arc<LimitStore>,
     outbox: Outbox,
+    events: EventCell,
     gv_changed: Arc<tokio::sync::Notify>,
 }
 
@@ -712,6 +757,7 @@ impl RealBoot {
             lp_mon,
             limits,
             outbox: Default::default(),
+            events: Default::default(),
             gv_changed: Default::default(),
         }
     }
@@ -914,6 +960,7 @@ impl Boot for RealBoot {
         );
         let skip_work_du =
             self.topology == crate::recipe::Topology::Sibling && !self.recipe.volumes_dir.is_dir();
+        let events = self.events.clone();
         // disk task: du of /work (<= 3 at a time) then the limit check; never blocks the egress loop
         tokio::spawn(async move {
             let mut fails = Default::default();
@@ -939,10 +986,12 @@ impl Boot for RealBoot {
                     )
                     .await
                     {
+                        sink_of(&events).emit(from_node_event(&ev));
                         outbox.push(ev);
                     }
                 }
                 for ev in monitor::tick(&*lp, &soft, &mut fails, &mcfg).await {
+                    sink_of(&events).emit(from_node_event(&ev));
                     outbox.push(ev);
                 }
             }
@@ -1107,6 +1156,28 @@ mod tests {
                 secrets: vec![],
             },
         }
+    }
+
+    #[tokio::test]
+    async fn events_are_discarded_until_the_daemon_opens_them() {
+        let (d, c) = core(Default::default());
+        assert!(c.events.get().is_none());
+        c.open_events();
+        assert!(c.events.get().is_some());
+        assert!(d.path().join("events/events.jsonl").is_file());
+    }
+
+    #[test]
+    fn each_refused_extension_is_reported_once_with_its_code() {
+        let sink = crate::events::VecSink::default();
+        report_rejected(&sink, &[("bad\n".into(), "manifest_invalid")]);
+        let got = sink.0.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, EventKind::ExtRejected);
+        assert_eq!(
+            got[0].data,
+            serde_json::json!({"ext": "bad", "code": "manifest_invalid"})
+        );
     }
 
     #[test]

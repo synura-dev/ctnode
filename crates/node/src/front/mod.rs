@@ -6,6 +6,7 @@ pub mod link;
 pub mod mcp;
 
 use crate::core::NodeCore;
+use crate::events::health;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -61,12 +62,24 @@ pub async fn supervise(
     fronts: Vec<Box<dyn Frontend>>,
     stop: CancellationToken,
 ) -> anyhow::Result<()> {
+    // usage events + health tick live exactly as long as the daemon's frontends
+    core.open_events();
+    let health_stop = stop.child_token();
+    health::spawn(
+        Arc::new(health::CoreProbe::new(core.clone())),
+        core.events(),
+        health::HealthCfg::from_env(),
+        health_stop.clone(),
+    );
     let mut set = tokio::task::JoinSet::new();
     for f in fronts {
         let (name, core, stop) = (f.name(), core.clone(), stop.child_token());
         set.spawn(async move { (name, f.run(core, stop).await) });
     }
-    drain(set, stop, STOP_GRACE).await
+    let out = drain(set, stop, STOP_GRACE).await;
+    health_stop.cancel();
+    // shortcut: shutdown sink here (flush the usage-event writer) once events::log exposes a handle
+    out
 }
 
 fn note(r: Result<Joined, tokio::task::JoinError>, failed: &mut Vec<String>) {
