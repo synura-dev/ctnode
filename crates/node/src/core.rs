@@ -182,7 +182,9 @@ impl NodeCore {
                 ccfg.pkgcache_routes = cfg.recipe.pkg_cache.routes.clone();
                 ccfg.pkgcache_cfg_dir = Some(crate::spec::pkgcache_cfg_dir(&cfg.recipe));
             }
-            reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
+            reg = reg.with_crun_direct(Arc::new(
+                crate::crun_direct::CrunDirectDriver::new(ccfg).scoped_to(Some(owner)),
+            ));
         } else if cfg.recipe.allow_unsafe_crun {
             if let Some(crun_bin) = crate::crun_direct::detect_crun_bin() {
                 let mut ccfg = crate::crun_direct::CrunDirectCfg::new(
@@ -203,7 +205,9 @@ impl NodeCore {
                     ccfg.pkgcache_routes = cfg.recipe.pkg_cache.routes.clone();
                     ccfg.pkgcache_cfg_dir = Some(crate::spec::pkgcache_cfg_dir(&cfg.recipe));
                 }
-                reg = reg.with_crun_direct(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
+                reg = reg.with_crun_direct(Arc::new(
+                crate::crun_direct::CrunDirectDriver::new(ccfg).scoped_to(Some(owner)),
+            ));
             }
         }
         // Register verified extension runtimes alongside the default driver (never overriding default).
@@ -368,7 +372,7 @@ impl NodeCore {
         self.active_driver.clone()
     }
 
-    /// Owner-scoped runtime for frontends: preserves `Owner` isolation on Podman, uses `active_driver` on `RunscDirect`.
+    /// Owner-scoped runtime for frontends: preserves `Owner` isolation on Podman and crun, uses `active_driver` on `RunscDirect`.
     pub(crate) fn active_runtime_for(
         &self,
         owner: crate::front::Owner,
@@ -377,9 +381,11 @@ impl NodeCore {
             crate::driver::DriverKind::Podman => {
                 Arc::new(crate::driver::PodmanDriver::new(self.runtime(owner)))
             }
-            crate::driver::DriverKind::RunscDirect
-            | crate::driver::DriverKind::CrunDirect
-            | crate::driver::DriverKind::External => {
+            crate::driver::DriverKind::CrunDirect => match self.active_driver.scoped(Some(owner)) {
+                Some(d) => d,
+                None => self.active_runtime(),
+            },
+            crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::External => {
                 self.active_runtime()
             }
         }
@@ -531,7 +537,11 @@ impl NodeCore {
         )
         .and_then(|reg| reg.for_kind(cfg.driver))
         .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
-        real.active_rt = Some(active_driver.clone());
+        // unscoped: `has_running` must also see local sandboxes
+        real.active_rt = Some(match active_driver.scoped(None) {
+            Some(d) => d,
+            None => active_driver.clone(),
+        });
         let events = real.events.clone();
         let pty = Self::make_pty_backend(&cfg, &lp);
         let core = Arc::new(NodeCore {

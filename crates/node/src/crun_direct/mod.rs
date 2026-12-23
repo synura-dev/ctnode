@@ -8,6 +8,7 @@ pub mod uidmap;
 pub mod volumes;
 
 use crate::driver::{DriverKind, SandboxDriver};
+use crate::front::Owner;
 use crate::hostmem;
 use crate::layout::HomeLayout;
 use crate::wire::SandboxTable;
@@ -936,21 +937,81 @@ async fn read_url_bytes(allowed_dir: &Path, url: &str) -> RtResult<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Owner of sandbox `id`, stored in `meta.json` at create. No stored owner (sandbox from before the field,
+/// or meta removed by `remove` without purge): derived from the key namespace (`l-*` = local, as `create` enforces).
+pub(crate) fn sandbox_owner(state_root: &Path, id: &str) -> Owner {
+    std::fs::read(state_root.join("bundles").join(id).join("meta.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|m| m.get("owner").and_then(Value::as_str).map(|o| Owner::of(Some(o))))
+        .unwrap_or_else(|| key_owner(id))
+}
+
+fn key_owner(key: &str) -> Owner {
+    if key.starts_with("l-") {
+        Owner::Local
+    } else {
+        Owner::Server
+    }
+}
+
 pub struct CrunDirectDriver {
     cfg: CrunDirectCfg,
     loopback_pool: Arc<net::LoopbackPool>,
-    active_guards: Mutex<HashMap<String, ActiveSandboxGuards>>,
-    xfer: Arc<ops::XferStore>,
+    active_guards: Arc<Mutex<HashMap<String, ActiveSandboxGuards>>>,
+    /// `[server/unscoped, local]`: transfer sessions are addressed by name only, so owners never share a store.
+    xfers: [Arc<ops::XferStore>; 2],
+    /// None = sees every sandbox (node internals); Some = only that owner's, anything else is NotFound.
+    owner: Option<Owner>,
 }
 
 impl CrunDirectDriver {
     pub fn new(cfg: CrunDirectCfg) -> Self {
-        let xfer_dir = cfg.state_root.join("xfer");
+        let xfers = ["xfer", "xfer-local"].map(|d| Arc::new(ops::XferStore::new(cfg.state_root.join(d))));
         Self {
             cfg,
             loopback_pool: Arc::new(net::LoopbackPool::new()),
-            active_guards: Mutex::new(HashMap::new()),
-            xfer: Arc::new(ops::XferStore::new(xfer_dir)),
+            active_guards: Default::default(),
+            xfers,
+            owner: None,
+        }
+    }
+
+    /// Handle over the same sandboxes, guards and IP pool that only sees `owner` (None = all).
+    pub(crate) fn scoped_to(&self, owner: Option<Owner>) -> Self {
+        Self {
+            cfg: self.cfg.clone(),
+            loopback_pool: self.loopback_pool.clone(),
+            active_guards: self.active_guards.clone(),
+            xfers: self.xfers.clone(),
+            owner,
+        }
+    }
+
+    fn owns(&self, id: &str) -> bool {
+        self.owner
+            .is_none_or(|o| sandbox_owner(&self.cfg.state_root, id) == o)
+    }
+
+    /// Gate of every per-sandbox operation: valid name and visible to this handle's owner.
+    fn check(&self, id: &str) -> RtResult<()> {
+        validate_name(id)?;
+        if self.owns(id) {
+            Ok(())
+        } else {
+            Err(RtError::NotFound)
+        }
+    }
+
+    fn xfer(&self) -> &Arc<ops::XferStore> {
+        &self.xfers[usize::from(self.owner == Some(Owner::Local))]
+    }
+
+    /// Volumes carry no owner: the local owner gets no data operations (as on Podman).
+    fn data_layout(&self) -> RtResult<&HomeLayout> {
+        match &self.cfg.layout {
+            Some(l) if self.owner != Some(Owner::Local) => Ok(l),
+            _ => Err(RtError::Rejected("data_unsupported".into())),
         }
     }
 
@@ -1198,7 +1259,7 @@ impl CrunDirectDriver {
 
     /// Freeze an idle sandbox via `crun pause` (cgroup.freeze).
     pub async fn freeze_sandbox(&self, id: &str) -> RtResult<()> {
-        validate_name(id)?;
+        self.check(id)?;
         let out = self.run_crun(&["pause", id], self.cfg.cmd_timeout).await?;
         if !out.status.success() {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1209,7 +1270,7 @@ impl CrunDirectDriver {
 
     /// Thaw a frozen sandbox via `crun resume`.
     pub async fn thaw_sandbox(&self, id: &str) -> RtResult<()> {
-        validate_name(id)?;
+        self.check(id)?;
         let out = self.run_crun(&["resume", id], self.cfg.cmd_timeout).await?;
         if !out.status.success() {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1230,6 +1291,10 @@ impl SandboxDriver for CrunDirectDriver {
 
     fn supports_fast_lane(&self) -> bool {
         true
+    }
+
+    fn scoped(&self, owner: Option<Owner>) -> Option<Arc<dyn SandboxDriver>> {
+        Some(Arc::new(self.scoped_to(owner)))
     }
 }
 
@@ -1252,7 +1317,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn update(&self, id: &str, patch: ResourceUpdate) -> RtResult<()> {
-        validate_name(id)?;
+        self.check(id)?;
         if !self.bundle_dir(id).is_dir() {
             return Err(RtError::NotFound);
         }
@@ -1310,9 +1375,10 @@ impl Runtime for CrunDirectDriver {
         max: u64,
         pause: bool,
     ) -> RtResult<(u64, String)> {
-        let Some(ref layout) = self.cfg.layout else {
-            return Err(RtError::Rejected("data_unsupported".into()));
-        };
+        let layout = self.data_layout()?;
+        if !id.is_empty() {
+            self.check(id)?;
+        }
         let volumes_dir = layout.volumes_dir();
         let vol_id = vol.to_string();
         let data_dir = volumes::volume_data_dir(&volumes_dir, &vol_id)
@@ -1350,9 +1416,7 @@ impl Runtime for CrunDirectDriver {
         url: &str,
         unpacked_max: u64,
     ) -> RtResult<(u64, String)> {
-        let Some(ref layout) = self.cfg.layout else {
-            return Err(RtError::Rejected("data_unsupported".into()));
-        };
+        let layout = self.data_layout()?;
         let snap_dir = layout.volumes_dir().join("snapshots");
         let archive_bytes = read_url_bytes(&snap_dir, url).await?;
         let sha256 = hex_sha256(&archive_bytes);
@@ -1372,9 +1436,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn data_purge(&self, vol: &str) -> RtResult<()> {
-        let Some(ref layout) = self.cfg.layout else {
-            return Err(RtError::Rejected("data_unsupported".into()));
-        };
+        let layout = self.data_layout()?;
         let volumes_dir = layout.volumes_dir();
         let vol_id = vol.to_string();
         tokio::task::spawn_blocking(move || volumes::purge_volume(&volumes_dir, &vol_id))
@@ -1385,6 +1447,10 @@ impl Runtime for CrunDirectDriver {
 
     async fn create(&self, spec: &SandboxSpec) -> RtResult<String> {
         validate_name(&spec.key)?;
+        // as on Podman: local keys are `l-*`, server keys never are; unscoped handles are unchecked
+        if self.owner.is_some_and(|o| key_owner(&spec.key) != o) {
+            return Err(RtError::Rejected("key prefix does not match owner".into()));
+        }
         let lowerdirs = match resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image) {
             Ok(dir) => vec![dir],
             Err(local_err) => {
@@ -1663,6 +1729,7 @@ impl Runtime for CrunDirectDriver {
         };
         let meta = json!({
             "key": spec.key,
+            "owner": self.owner.unwrap_or_else(|| key_owner(&spec.key)).as_str(),
             "image": spec.image,
             "cpus": spec.cpus,
             "memory_bytes": spec.memory_bytes,
@@ -1718,7 +1785,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn start(&self, id: &str) -> RtResult<()> {
-        validate_name(id)?;
+        self.check(id)?;
         let out = self.run_crun(&["start", id], self.cfg.cmd_timeout).await?;
         if !out.status.success() {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1728,7 +1795,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn stop(&self, id: &str, timeout_secs: u64) -> RtResult<()> {
-        validate_name(id)?;
+        self.check(id)?;
         let _ = self
             .run_crun(&["kill", id, "TERM"], self.cfg.cmd_timeout)
             .await;
@@ -1769,7 +1836,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn restart(&self, id: &str) -> RtResult<()> {
-        validate_name(id)?;
+        self.check(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -1976,7 +2043,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn remove(&self, id: &str, purge_work: bool) -> RtResult<()> {
-        validate_name(id)?;
+        self.check(id)?;
         let _ = self
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
@@ -2055,7 +2122,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn find(&self, key: &str) -> RtResult<Option<String>> {
-        if validate_name(key).is_err() {
+        if self.check(key).is_err() {
             return Ok(None);
         }
         if self.bundle_dir(key).is_dir() {
@@ -2076,7 +2143,7 @@ impl Runtime for CrunDirectDriver {
             let Some(name) = entry.file_name().to_str().map(String::from) else {
                 continue;
             };
-            if validate_name(&name).is_err() {
+            if self.check(&name).is_err() {
                 continue;
             }
             let state = match self.state_json(&name).await {
@@ -2097,7 +2164,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn inspect(&self, id: &str) -> RtResult<SandboxInfo> {
-        validate_name(id)?;
+        self.check(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2129,7 +2196,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn logs(&self, id: &str, tail: u32) -> RtResult<Vec<u8>> {
-        validate_name(id)?;
+        self.check(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2150,7 +2217,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn stats(&self, id: &str) -> RtResult<Value> {
-        validate_name(id)?;
+        self.check(id)?;
         if !self.bundle_dir(id).is_dir() {
             return Err(RtError::NotFound);
         }
@@ -2171,7 +2238,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn cgroup_dir(&self, id: &str) -> Option<PathBuf> {
-        validate_name(id).ok()?;
+        self.check(id).ok()?;
         // written by `crun create`, kept until `crun delete`: independent of the init pid
         let status = std::fs::read(self.crun_root().join(id).join("status")).ok()?;
         let status: Value = serde_json::from_slice(&status).ok()?;
@@ -2179,7 +2246,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn disk_used(&self, id: &str) -> RtResult<Option<u64>> {
-        validate_name(id)?;
+        self.check(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2195,7 +2262,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut> {
-        validate_name(id)?;
+        self.check(id)?;
         if req.argv.is_empty() {
             return Err(RtError::Rejected("crun-direct: empty argv".into()));
         }
@@ -2260,7 +2327,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn archive_put(&self, id: &str, dir: &str, tar: Vec<u8>) -> RtResult<()> {
-        validate_name(id)?;
+        self.check(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2273,11 +2340,11 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn xfer_put_open(&self, xfer: &str, max: u64) -> RtResult<()> {
-        self.xfer.put_open(xfer, max)
+        self.xfer().put_open(xfer, max)
     }
 
     async fn xfer_put_chunk(&self, xfer: &str, seq: u32, data: Vec<u8>) -> RtResult<()> {
-        self.xfer.put_chunk(xfer, seq, &data)
+        self.xfer().put_chunk(xfer, seq, &data)
     }
 
     async fn xfer_put_commit(
@@ -2288,12 +2355,12 @@ impl Runtime for CrunDirectDriver {
         archive: bool,
         unpacked_max: u64,
     ) -> RtResult<(u64, u64)> {
-        validate_name(id)?;
+        self.check(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
         }
-        let store = self.xfer.clone();
+        let store = self.xfer().clone();
         let xfer = xfer.to_string();
         let work = bundle.join("work");
         let path = path.to_string();
@@ -2312,12 +2379,12 @@ impl Runtime for CrunDirectDriver {
         archive: bool,
         max: u64,
     ) -> RtResult<u64> {
-        validate_name(id)?;
+        self.check(id)?;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
         }
-        let store = self.xfer.clone();
+        let store = self.xfer().clone();
         let xfer = xfer.to_string();
         let work = bundle.join("work");
         let path = path.to_string();
@@ -2327,7 +2394,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn xfer_get_read(&self, xfer: &str, offset: u64, len: u32) -> RtResult<Vec<u8>> {
-        let store = self.xfer.clone();
+        let store = self.xfer().clone();
         let xfer = xfer.to_string();
         tokio::task::spawn_blocking(move || store.get_read(&xfer, offset, len))
             .await
@@ -2335,7 +2402,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     async fn xfer_close(&self, xfer: &str) -> RtResult<()> {
-        self.xfer.close(xfer)
+        self.xfer().close(xfer)
     }
 
     async fn capacity(&self) -> RtResult<NodeCapacity> {
@@ -2808,6 +2875,129 @@ mod tests {
         assert!(resolve_rootfs_path(&rootfs_dir, "alpine").is_ok());
         assert!(resolve_rootfs_path(&rootfs_dir, outside.to_str().unwrap()).is_err());
         assert!(resolve_rootfs_path(&rootfs_dir, "escape").is_err());
+    }
+
+    /// Two bundles with a stored owner and two legacy ones (no `owner` in meta).
+    fn owner_fixture() -> (tempfile::TempDir, CrunDirectDriver) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("crun");
+        for (id, meta) in [
+            ("u1-a", r#"{"owner":"server"}"#),
+            ("l-a", r#"{"owner":"local"}"#),
+            ("u1-old", "{}"),
+            ("l-old", "{}"),
+        ] {
+            let b = root.join("bundles").join(id);
+            std::fs::create_dir_all(b.join("work")).unwrap();
+            std::fs::write(b.join("meta.json"), meta).unwrap();
+            std::fs::write(b.join("console.log"), b"secret line\n").unwrap();
+        }
+        let mut cfg = CrunDirectCfg::new(root, tmp.path().join("rootfs"));
+        cfg.crun_bin = PathBuf::from("/bin/false");
+        cfg.layout = Some(HomeLayout {
+            home_dir: tmp.path().join("home"),
+            cache_dir: tmp.path().join("home/cache"),
+            runtime_dir: tmp.path().join("run"),
+        });
+        (tmp, CrunDirectDriver::new(cfg))
+    }
+
+    #[tokio::test]
+    async fn owner_scoped_handle_cannot_reach_the_other_owners_sandboxes() {
+        let (tmp, all) = owner_fixture();
+        for (owner, mine, theirs) in [
+            (Owner::Server, ["u1-a", "u1-old"], ["l-a", "l-old"]),
+            (Owner::Local, ["l-a", "l-old"], ["u1-a", "u1-old"]),
+        ] {
+            let d = all.scoped_to(Some(owner));
+            let mut seen: Vec<_> = d.list().await.unwrap().into_iter().map(|s| s.id).collect();
+            seen.sort();
+            assert_eq!(seen, mine, "{owner:?} list");
+            for id in mine {
+                assert_eq!(d.find(id).await.unwrap().as_deref(), Some(id));
+                assert!(d.inspect(id).await.is_ok());
+            }
+            for id in theirs {
+                assert_eq!(d.find(id).await.unwrap(), None, "find {id}");
+                let req = ExecReq {
+                    argv: vec!["true".into()],
+                    env: Default::default(),
+                    workdir: None,
+                    timeout_secs: 5,
+                    cap: 0,
+                };
+                let vol = "0123456789abcdef0123456789abcdef";
+                let snap = match d.data_snapshot(id, vol, "file:///x", 1, true).await {
+                    // the local owner has no data operations at all
+                    Err(RtError::Rejected(m)) if m == "data_unsupported" => Err(RtError::NotFound),
+                    r => r.map(drop),
+                };
+                let denied = [
+                    ("inspect", d.inspect(id).await.map(drop)),
+                    ("logs", d.logs(id, 0).await.map(drop)),
+                    ("stats", d.stats(id).await.map(drop)),
+                    ("disk_used", d.disk_used(id).await.map(drop)),
+                    ("exec", d.exec(id, req).await.map(drop)),
+                    ("start", d.start(id).await),
+                    ("stop", d.stop(id, 0).await),
+                    ("restart", d.restart(id).await),
+                    ("pause", d.pause(id).await),
+                    ("unpause", d.unpause(id).await),
+                    ("update", d.update(id, Default::default()).await),
+                    ("archive_put", d.archive_put(id, "/work", vec![]).await),
+                    ("put_commit", d.xfer_put_commit(id, "x", "f", false, 1).await.map(drop)),
+                    ("get_open", d.xfer_get_open(id, "x", "console.log", false, 1).await.map(drop)),
+                    ("data_snapshot", snap),
+                    ("remove", d.remove(id, true).await),
+                ];
+                for (op, res) in denied {
+                    assert!(matches!(res, Err(RtError::NotFound)), "{owner:?} {op} {id}: {res:?}");
+                }
+                assert!(d.cgroup_dir(id).await.is_none());
+                assert!(tmp.path().join("crun/bundles").join(id).join("meta.json").is_file());
+            }
+        }
+        assert_eq!(all.list().await.unwrap().len(), 4, "unscoped sees all");
+    }
+
+    #[tokio::test]
+    async fn owner_scoped_handle_guards_create_transfers_and_volumes() {
+        let (_tmp, all) = owner_fixture();
+        let (server, local) = (all.scoped_to(Some(Owner::Server)), all.scoped_to(Some(Owner::Local)));
+        for (d, key) in [(&server, "l-new"), (&local, "u1-new")] {
+            let mut spec = sample_spec();
+            spec.key = key.into();
+            let err = d.create(&spec).await.unwrap_err();
+            assert!(matches!(err, RtError::Rejected(ref m) if m == "key prefix does not match owner"), "{err}");
+        }
+        local.xfer_put_open("up", 16).await.unwrap();
+        assert!(matches!(server.xfer_put_chunk("up", 0, vec![1]).await, Err(RtError::NotFound)));
+        assert!(matches!(server.xfer_put_commit("u1-a", "up", "f", false, 16).await, Err(RtError::NotFound)));
+        // sessions survive across handles of the same owner
+        all.scoped_to(Some(Owner::Local)).xfer_put_chunk("up", 0, vec![1]).await.unwrap();
+        let vol = "0123456789abcdef0123456789abcdef";
+        assert!(matches!(local.data_purge(vol).await, Err(RtError::Rejected(m)) if m == "data_unsupported"));
+        assert!(matches!(local.data_restore(vol, "file:///x", 1).await, Err(RtError::Rejected(m)) if m == "data_unsupported"));
+    }
+
+    #[tokio::test]
+    async fn registry_crun_runtime_is_scoped_and_pty_hides_local() {
+        use crate::pty_table::PtyBackend;
+        let (tmp, all) = owner_fixture();
+        let root = tmp.path().join("crun").join("root");
+        let pty = crate::pty_table::CrunPtyBackend::new(PathBuf::from("/bin/false"), root);
+        for id in ["l-a", "l-old"] {
+            assert!(matches!(pty.open(id, 80, 24).await, Err(RtError::NotFound)), "pty {id}");
+        }
+        let reg = DriverRegistry::new(Arc::new(PodmanDriver::new(Arc::new(
+            crate::local::LocalPodman::new(tmp.path().join("no.sock"), Default::default()),
+        ))))
+        .with_crun_direct(Arc::new(all.scoped_to(Some(Owner::Server))));
+        let server = reg.for_kind(DriverKind::CrunDirect).unwrap();
+        assert!(server.find("l-a").await.unwrap().is_none());
+        // what `active_runtime_for(Local)` hands the local frontend
+        let local = server.scoped(Some(Owner::Local)).unwrap();
+        assert!(local.find("l-a").await.unwrap().is_some() && local.find("u1-a").await.unwrap().is_none());
     }
 
     #[tokio::test]
