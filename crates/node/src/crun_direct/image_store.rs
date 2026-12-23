@@ -377,6 +377,27 @@ impl ImageStore {
         Ok(Some(meta))
     }
 
+    /// Returns cached image metadata without touching the network if the ref JSON exists
+    /// and every unpacked layer directory is present on disk.
+    pub fn get_cached(&self, raw_ref: &str) -> Result<Option<ImageMeta>> {
+        let Some(meta) = self.get_ref(raw_ref)? else {
+            return Ok(None);
+        };
+        if meta.layers.is_empty() {
+            return Ok(None);
+        }
+        for hex in &meta.layers {
+            let dir = match self.layer_dir(hex) {
+                Ok(d) => d,
+                Err(_) => return Ok(None),
+            };
+            if !dir.is_dir() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(meta))
+    }
+
     /// Pulls an OCI image (idempotently), verifies all blob `sha256` digests, unpacks layers
     /// atomically under per-digest `flock`, and saves ref metadata to `store/images/refs/`.
     pub async fn pull(&self, raw_ref: &str) -> Result<ImageMeta> {
@@ -1777,5 +1798,35 @@ mod tests {
         assert_eq!(parsed.realm, "https://auth.example/token");
         assert_eq!(parsed.service.as_deref(), Some("reg"));
         assert_eq!(parsed.scope.as_deref(), Some("repository:org/app:pull,push"));
+    }
+
+    #[test]
+    fn get_cached_returns_some_without_network_and_none_if_layer_missing() {
+        let (_tmp, layout) = temp_layout();
+        let store = ImageStore::new(layout.clone());
+        let img_ref = "https://127.0.0.1:1/offline/demo:v1";
+        let parsed = ImageRef::parse(img_ref).unwrap();
+
+        let l1 = "a".repeat(64);
+        let l2 = "b".repeat(64);
+        let l1_dir = store.layer_dir(&l1).unwrap();
+        let l2_dir = store.layer_dir(&l2).unwrap();
+        fs::create_dir_all(&l1_dir).unwrap();
+        fs::create_dir_all(&l2_dir).unwrap();
+
+        let meta = ImageMeta {
+            image: img_ref.to_string(),
+            manifest_digest: format!("sha256:{}", "c".repeat(64)),
+            layers: vec![l1.clone(), l2.clone()],
+            config: ImageConfig::default(),
+        };
+        store.save_ref_meta(&parsed, &meta).unwrap();
+
+        // Cache hit: returns Some without any network call
+        assert_eq!(store.get_cached(img_ref).unwrap(), Some(meta));
+
+        // Cache miss: removing one layer dir invalidates cache
+        fs::remove_dir_all(&l2_dir).unwrap();
+        assert_eq!(store.get_cached(img_ref).unwrap(), None);
     }
 }

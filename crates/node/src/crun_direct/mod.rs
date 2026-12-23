@@ -1387,9 +1387,12 @@ impl Runtime for CrunDirectDriver {
                     return Err(local_err);
                 };
                 let store = image_store::ImageStore::new(layout.clone());
-                let meta = store.pull(&spec.image).await.map_err(|e| {
-                    RtError::Other(format!("crun-direct: pull image {:?}: {e}", spec.image))
-                })?;
+                let meta = match store.get_cached(&spec.image) {
+                    Ok(Some(cached)) => cached,
+                    Ok(None) | Err(_) => store.pull(&spec.image).await.map_err(|e| {
+                        RtError::Other(format!("crun-direct: pull image {:?}: {e}", spec.image))
+                    })?,
+                };
                 let mut dirs = Vec::with_capacity(meta.layers.len());
                 // ImageMeta.layers is base -> top; overlayfs lowerdir is top -> base.
                 for hex in meta.layers.iter().rev() {
