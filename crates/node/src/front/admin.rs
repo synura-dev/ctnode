@@ -587,7 +587,13 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
             let events = recent_audit(limit);
             Ok(json!({ "events": events, "count": events.len() }))
         }
-        "events_tail" => events_tail(&core.cfg.state_dir, &params),
+        "events_tail" => {
+            // reads up to a few MiB with blocking IO: keep it off the async workers
+            let (dir, params) = (core.cfg.state_dir.clone(), params.clone());
+            tokio::task::spawn_blocking(move || events_tail(&dir, &params))
+                .await
+                .unwrap_or_else(|e| Err(format!("read events: {e}")))
+        }
         "egress_set" => {
             let list_res: Result<Vec<String>, String> = params
                 .get("allowlist")
@@ -1423,22 +1429,17 @@ mod tests {
     #[test]
     fn audit_is_teed_to_event_log() {
         use crate::events::{set_global, EventKind, VecSink};
+        let _guard = crate::events::test_global_lock();
         let sink = Arc::new(VecSink::default());
-        // the sink is process-wide and other tests replace it: retry until ours got the event
-        for _ in 0..100 {
-            set_global(sink.clone());
-            record_audit("t5_tee", "t5-tee-actor", json!({ "k": "x".repeat(600) }));
-            if !sink.0.lock().unwrap().is_empty() {
-                break;
-            }
-        }
+        set_global(sink.clone());
+        record_audit("t5_tee", "t5-tee-actor", json!({ "k": "x".repeat(600) }));
+        // other tests emit into the same process-wide sink: pick ours by actor and action
         let got = sink.0.lock().unwrap();
         let ev = got
             .iter()
-            .find(|e| e.actor.as_deref() == Some("t5-tee-actor"))
+            .find(|e| e.actor.as_deref() == Some("t5-tee-actor") && e.data["action"] == "t5_tee")
             .expect("audit event reaches the sink");
         assert_eq!(ev.kind, EventKind::Audit);
-        assert_eq!(ev.data["action"], "t5_tee");
         assert!(ev.data["detail"].as_str().unwrap().len() <= 260);
         // the ring keeps its own copy
         assert!(recent_audit(0).iter().any(|e| e.action == "t5_tee"));

@@ -136,6 +136,13 @@ pub fn set_global(sink: Arc<dyn EventSink>) {
     *GLOBAL.write().unwrap_or_else(|e| e.into_inner()) = Some(sink);
 }
 
+/// Tests that replace the global sink hold this so they do not steal each other's sink.
+#[cfg(test)]
+pub(crate) fn test_global_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// no-op when unset
 pub fn emit_global(ev: UsageEvent) {
     // clone out so the sink runs without the lock held
@@ -287,6 +294,7 @@ mod tests {
 
     #[test]
     fn global_sink_receives() {
+        let _guard = super::test_global_lock();
         let sink = Arc::new(VecSink::default());
         set_global(sink.clone());
         emit_global(UsageEvent::new(EventKind::Audit).actor("t0-global-test"));
