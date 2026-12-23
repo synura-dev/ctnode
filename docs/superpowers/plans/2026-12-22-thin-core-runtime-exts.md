@@ -151,7 +151,7 @@ r2-gvisor-ext merge -> T4 -> T5 -> T6 -> {T7, T8} song song -> T9b -> T10
 
 ### Task 9b: Đo sau
 **Files:** `docs/superpowers/specs/2026-12-23-thin-core-bench.md`.
-- [ ] Lặp quy trình Task 1 cho 2 build: default (có podman) và gọn (`--no-default-features --features front-mcp,front-link`); thêm hàng, cột chênh lệch % so với baseline.
+- [x] Lặp quy trình Task 1 cho 2 build: default (có podman) và gọn (`--no-default-features --features front-mcp,front-link`); thêm hàng, cột chênh lệch % so với baseline.
 - Done-when: file có 3 hàng (baseline, default-sau, gọn-sau); tiến trình đo đã dừng.
 
 ### Task 10: Chạy IT 3 runtime trên host + review bảo mật
