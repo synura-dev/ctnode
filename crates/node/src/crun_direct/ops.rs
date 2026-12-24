@@ -8,11 +8,15 @@
 use ctcommon::runtime::{RtError, RtResult};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::FileExt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Default maximum unpacked bytes for `archive_put_tar` (256 MiB).
 pub const DEFAULT_ARCHIVE_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -254,39 +258,172 @@ fn sanitize_rel_path(raw: &Path) -> RtResult<PathBuf> {
     Ok(clean)
 }
 
-/// Ensure `target` lies strictly within `canon_root` and no existing ancestor
-/// inside `canon_root` is a symlink (checked via `symlink_metadata`, never following symlinks).
-fn verify_within_root(canon_root: &Path, target: &Path) -> RtResult<()> {
-    let rel = target.strip_prefix(canon_root).map_err(|_| {
-        RtError::Rejected(format!("path escapes root: {}", target.display()))
+// ---------------------------------------------------------------------------
+// fd-anchored filesystem access. The sandbox owns everything under `work/` and can swap any component for a
+// symlink at any time, so nothing there is checked by name and then used by name: each step is an openat2 on the
+// previous fd that refuses symlinks. A kernel without openat2 returns ENOSYS and the operation fails.
+// ---------------------------------------------------------------------------
+
+/// Deepest directory tree `xfer_get` packs (one open fd and one stack frame per level).
+const MAX_PACK_DEPTH: usize = 128;
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+fn cstr(s: &OsStr) -> io::Result<CString> {
+    CString::new(s.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+fn cvt(rc: libc::c_long) -> io::Result<libc::c_long> {
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc)
+    }
+}
+
+/// Open the single component `name` of `dir`; a symlink is ELOOP (with `O_PATH|O_NOFOLLOW`: the link itself).
+fn open_at(dir: &File, name: &OsStr, flags: libc::c_int, mode: u32) -> io::Result<File> {
+    let name = cstr(name)?;
+    let how = OpenHow {
+        flags: (flags | libc::O_CLOEXEC) as u64,
+        mode: mode as u64,
+        resolve: libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
+    };
+    // SAFETY: `name` and `how` outlive the call; the size is that of `how`.
+    let fd = cvt(unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
     })?;
-    let comps: Vec<_> = rel.components().collect();
-    let mut cur = canon_root.to_path_buf();
-    for (idx, comp) in comps.iter().enumerate() {
-        match comp {
-            Component::Normal(c) => cur.push(c),
-            Component::CurDir => continue,
-            _ => {
-                return Err(RtError::Rejected(format!(
-                    "path traversal rejected: {}",
-                    target.display()
-                )));
-            }
-        }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() && idx + 1 < comps.len() {
-                    return Err(RtError::Rejected(format!(
-                        "symlink ancestor rejected: {}",
-                        cur.display()
-                    )));
+    // SAFETY: a fresh fd that nothing else owns.
+    Ok(unsafe { File::from_raw_fd(fd as libc::c_int) })
+}
+
+/// Walk the absolute `path` from `/` without following any symlink, optionally creating missing directories.
+fn open_dir(path: &Path, create: bool) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_PATH | libc::O_DIRECTORY;
+    let mut cur = OpenOptions::new().read(true).custom_flags(flags).open("/")?;
+    for comp in path.components() {
+        let name = match comp {
+            Component::RootDir => continue,
+            Component::Normal(c) => c,
+            _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        };
+        cur = match open_at(&cur, name, flags, 0) {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                let c = cstr(name)?;
+                // SAFETY: valid fd and NUL-terminated name.
+                let made = cvt(unsafe { libc::mkdirat(cur.as_raw_fd(), c.as_ptr(), 0o777) }.into());
+                match made {
+                    Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                    _ => open_at(&cur, name, flags, 0)?,
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-            Err(e) => {
-                return Err(RtError::Other(format!("stat {}: {e}", cur.display())));
-            }
+            r => r?,
+        };
+    }
+    Ok(cur)
+}
+
+/// Open the parent directory of `path`; also returns the final component.
+fn open_parent(path: &Path, create: bool) -> io::Result<(File, &OsStr)> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    };
+    Ok((open_dir(parent, create)?, name))
+}
+
+fn unlink_at(dir: &File, name: &OsStr) -> io::Result<()> {
+    let name = cstr(name)?;
+    // SAFETY: valid fd and NUL-terminated name.
+    cvt(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) }.into()).map(drop)
+}
+
+fn read_link_at(dir: &File, name: &OsStr) -> io::Result<PathBuf> {
+    let name = cstr(name)?;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: valid fd and name; the length is that of `buf`.
+    let n = unsafe {
+        libc::readlinkat(dir.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+    };
+    buf.truncate(cvt(n as libc::c_long)? as usize);
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+}
+
+fn fs_err(what: &str, path: &Path, e: io::Error) -> RtError {
+    match e.raw_os_error() {
+        Some(libc::ENOENT) => RtError::NotFound,
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EXDEV) => {
+            RtError::Rejected(format!("symlink or non-directory rejected: {}", path.display()))
         }
+        _ => RtError::Other(format!("{what} {}: {e}", path.display())),
+    }
+}
+
+/// Append the entries of the open directory `dir` under `prefix`. Symlinks are stored as links, never followed.
+fn pack_dir<W: Write>(
+    tar: &mut tar::Builder<W>,
+    dir: &File,
+    prefix: &Path,
+    depth: usize,
+    budget: &mut u64,
+) -> io::Result<()> {
+    if depth > MAX_PACK_DEPTH {
+        return Err(io::Error::other("directory tree too deep"));
+    }
+    // /proc/self/fd lists the directory this fd holds, whatever its name points to now
+    let names = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    for name in names {
+        pack_entry(tar, dir, &name, &prefix.join(&name), depth, budget)?;
+    }
+    Ok(())
+}
+
+fn pack_entry<W: Write>(
+    tar: &mut tar::Builder<W>,
+    dir: &File,
+    name: &OsStr,
+    as_path: &Path,
+    depth: usize,
+    budget: &mut u64,
+) -> io::Result<()> {
+    let mut header = tar::Header::new_gnu();
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let file = match open_at(dir, name, flags, 0) {
+        Ok(f) => f,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            let link = open_at(dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+            header.set_metadata(&link.metadata()?);
+            return tar.append_link(&mut header, as_path, read_link_at(dir, name)?);
+        }
+        // a unix socket has nothing to pack
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    header.set_metadata(&meta);
+    if meta.is_dir() {
+        tar.append_data(&mut header, as_path, io::empty())?;
+        pack_dir(tar, &file, as_path, depth + 1, budget)?;
+    } else if meta.is_file() {
+        let len = meta.len();
+        *budget = budget
+            .checked_sub(len)
+            .ok_or_else(|| io::Error::other("archive exceeds max size"))?;
+        // exactly `len` bytes even if the file changes under us, or the tar stream would be corrupt
+        tar.append_data(&mut header, as_path, file.chain(io::repeat(0)).take(len))?;
     }
     Ok(())
 }
@@ -312,10 +449,10 @@ fn normalize_lexical(path: &Path) -> Option<PathBuf> {
 /// Safely extract a tar stream into `dest_dir`, blocking `..`, absolute paths,
 /// symlink/hardlink escapes, special device nodes, and enforcing `max_bytes`.
 fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path, max_bytes: u64) -> RtResult<u64> {
-    fs::create_dir_all(dest_dir)
-        .map_err(|e| RtError::Other(format!("create dest dir {}: {e}", dest_dir.display())))?;
-    let canon_root = fs::canonicalize(dest_dir)
-        .map_err(|e| RtError::Other(format!("canonicalize dest dir {}: {e}", dest_dir.display())))?;
+    // not canonicalized: callers pass a resolved path, and a symlink swapped in since then must fail
+    let canon_root = std::path::absolute(dest_dir)
+        .map_err(|e| RtError::Other(format!("dest dir {}: {e}", dest_dir.display())))?;
+    open_dir(&canon_root, true).map_err(|e| fs_err("create dest dir", &canon_root, e))?;
 
     let mut archive = tar::Archive::new(reader);
     let entries = archive
@@ -337,22 +474,11 @@ fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path, max_bytes: u64) -> RtRes
         }
 
         let target = canon_root.join(&rel);
-        verify_within_root(&canon_root, &target)?;
 
         let entry_type = entry.header().entry_type();
         match entry_type {
             tar::EntryType::Directory => {
-                if let Ok(m) = fs::symlink_metadata(&target) {
-                    if m.file_type().is_symlink() {
-                        return Err(RtError::Rejected(format!(
-                            "directory entry collides with symlink: {}",
-                            rel.display()
-                        )));
-                    }
-                }
-                fs::create_dir_all(&target).map_err(|e| {
-                    RtError::Other(format!("create dir {}: {e}", target.display()))
-                })?;
+                open_dir(&target, true).map_err(|e| fs_err("create dir", &target, e))?;
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 let size = entry.size();
@@ -361,22 +487,19 @@ fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path, max_bytes: u64) -> RtRes
                         "archive exceeds max unpacked size ({max_bytes} bytes)"
                     )));
                 }
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        RtError::Other(format!("create parent {}: {e}", parent.display()))
-                    })?;
-                    verify_within_root(&canon_root, parent)?;
-                }
-                // Remove existing symlink at target to avoid writing through it.
-                if let Ok(m) = fs::symlink_metadata(&target) {
-                    if m.file_type().is_symlink() {
-                        let _ = fs::remove_file(&target);
+                let (parent, name) =
+                    open_parent(&target, true).map_err(|e| fs_err("create parent of", &target, e))?;
+                // O_NONBLOCK: a FIFO planted at the target must fail, not hang
+                let flags =
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+                let mut out = match open_at(&parent, name, flags, 0o666) {
+                    // replace an existing symlink instead of writing through it
+                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                        unlink_at(&parent, name).and_then(|()| open_at(&parent, name, flags, 0o666))
                     }
+                    r => r,
                 }
-                let mut out = File::create(&target).map_err(|e| {
-                    RtError::Other(format!("create file {}: {e}", target.display()))
-                })?;
-                let mut written: u64 = 0;
+                .map_err(|e| fs_err("create file", &target, e))?;
                 let mut buf = [0u8; 16 * 1024];
                 loop {
                     let n = entry.read(&mut buf).map_err(|e| {
@@ -385,10 +508,9 @@ fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path, max_bytes: u64) -> RtRes
                     if n == 0 {
                         break;
                     }
-                    written = written.saturating_add(n as u64);
                     total_unpacked = total_unpacked.saturating_add(n as u64);
                     if max_bytes > 0 && total_unpacked > max_bytes {
-                        let _ = fs::remove_file(&target);
+                        let _ = unlink_at(&parent, name);
                         return Err(RtError::Rejected(format!(
                             "archive exceeds max unpacked size ({max_bytes} bytes)"
                         )));
@@ -397,11 +519,9 @@ fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path, max_bytes: u64) -> RtRes
                         RtError::Other(format!("write file {}: {e}", target.display()))
                     })?;
                 }
-                let _ = written;
-                #[cfg(unix)]
                 if let Ok(mode) = entry.header().mode() {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777));
+                    let _ = out.set_permissions(fs::Permissions::from_mode(mode & 0o777));
                 }
             }
             tar::EntryType::Symlink => {
@@ -429,17 +549,15 @@ fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path, max_bytes: u64) -> RtRes
                         link_name.display()
                     )));
                 }
-                fs::create_dir_all(parent).map_err(|e| {
-                    RtError::Other(format!("create parent {}: {e}", parent.display()))
-                })?;
-                verify_within_root(&canon_root, parent)?;
-                if fs::symlink_metadata(&target).is_ok() {
-                    let _ = fs::remove_file(&target);
-                }
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&link_name, &target).map_err(|e| {
-                    RtError::Other(format!("create symlink {}: {e}", target.display()))
-                })?;
+                let (dir, name) =
+                    open_parent(&target, true).map_err(|e| fs_err("create parent of", &target, e))?;
+                let _ = unlink_at(&dir, name);
+                let (from, to) = cstr(link_name.as_os_str())
+                    .and_then(|f| Ok((f, cstr(name)?)))
+                    .map_err(|e| fs_err("create symlink", &target, e))?;
+                // SAFETY: valid fd and NUL-terminated strings.
+                cvt(unsafe { libc::symlinkat(from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) }.into())
+                    .map_err(|e| fs_err("create symlink", &target, e))?;
             }
             tar::EntryType::Link => {
                 let link_name = entry
@@ -447,21 +565,21 @@ fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path, max_bytes: u64) -> RtRes
                     .map_err(|e| RtError::Rejected(format!("invalid hardlink target: {e}")))?
                     .ok_or_else(|| RtError::Rejected("hardlink missing target".into()))?
                     .into_owned();
-                let link_rel = sanitize_rel_path(&link_name)?;
-                let link_target = canon_root.join(&link_rel);
-                verify_within_root(&canon_root, &link_target)?;
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        RtError::Other(format!("create parent {}: {e}", parent.display()))
-                    })?;
-                    verify_within_root(&canon_root, parent)?;
+                let link_target = canon_root.join(sanitize_rel_path(&link_name)?);
+                let (src_dir, src) = open_parent(&link_target, false)
+                    .map_err(|e| fs_err("open hardlink source", &link_target, e))?;
+                let (dir, name) =
+                    open_parent(&target, true).map_err(|e| fs_err("create parent of", &target, e))?;
+                let _ = unlink_at(&dir, name);
+                let (from, to) = cstr(src)
+                    .and_then(|f| Ok((f, cstr(name)?)))
+                    .map_err(|e| fs_err("create hardlink", &target, e))?;
+                // SAFETY: valid fds and names; flags 0 links a symlink itself, not what it points to.
+                cvt(unsafe {
+                    libc::linkat(src_dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr(), 0)
                 }
-                if fs::symlink_metadata(&target).is_ok() {
-                    let _ = fs::remove_file(&target);
-                }
-                fs::hard_link(&link_target, &target).map_err(|e| {
-                    RtError::Other(format!("create hardlink {}: {e}", target.display()))
-                })?;
+                .into())
+                .map_err(|e| fs_err("create hardlink", &target, e))?;
             }
             tar::EntryType::GNULongName
             | tar::EntryType::GNULongLink
@@ -501,9 +619,9 @@ struct PutSession {
 }
 
 struct GetSession {
-    path: PathBuf,
+    /// Opened and checked by `get_open`; reads never go back to the path.
+    file: Arc<File>,
     size: u64,
-    delete_on_close: bool,
     last_active: std::time::Instant,
 }
 
@@ -522,15 +640,8 @@ impl XferSession {
     }
 
     fn cleanup(&self) {
-        match self {
-            XferSession::Put(s) => {
-                let _ = fs::remove_file(&s.tmp_path);
-            }
-            XferSession::Get(s) => {
-                if s.delete_on_close {
-                    let _ = fs::remove_file(&s.path);
-                }
-            }
+        if let XferSession::Put(s) = self {
+            let _ = fs::remove_file(&s.tmp_path);
         }
     }
 }
@@ -577,7 +688,7 @@ impl XferStore {
             .join(format!(".{prefix}.{}.{seq}.tmp", std::process::id())))
     }
 
-    /// Resolve `rel_path` strictly inside `work_dir` (blocking `..`, absolute paths, symlink escapes).
+    /// Join `rel_path` under `work_dir`, blocking `..`; symlinks are refused when the result is opened.
     fn resolve_work_path(work_dir: &Path, rel_path: &str) -> RtResult<(PathBuf, PathBuf)> {
         fs::create_dir_all(work_dir)
             .map_err(|e| RtError::Other(format!("create work_dir {}: {e}", work_dir.display())))?;
@@ -591,7 +702,6 @@ impl XferStore {
         } else {
             canon_work.join(&rel)
         };
-        verify_within_root(&canon_work, &target)?;
         Ok((canon_work, target))
     }
 
@@ -693,37 +803,40 @@ impl XferStore {
                 if target == canon_work {
                     return Err(RtError::Rejected("cannot overwrite work root as file".into()));
                 }
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        RtError::Other(format!("create parent {}: {e}", parent.display()))
-                    })?;
-                    verify_within_root(&canon_work, parent)?;
-                }
-                // Atomic rename into target: if staging_dir is on another filesystem,
-                // copy to a sibling temp file in target's parent and rename atomically.
-                match fs::rename(&sess.tmp_path, &target) {
-                    Ok(()) => Ok((sess.written, sess.written)),
-                    Err(_) => {
-                        let parent = target.parent().unwrap_or(&canon_work);
-                        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                        let sibling =
-                            parent.join(format!(".xfer.commit.{}.{seq}.tmp", std::process::id()));
-                        fs::copy(&sess.tmp_path, &sibling).map_err(|e| {
-                            let _ = fs::remove_file(&sibling);
-                            RtError::Other(format!("copy xfer tmp to work: {e}"))
-                        })?;
-                        fs::rename(&sibling, &target).map_err(|e| {
-                            let _ = fs::remove_file(&sibling);
-                            RtError::Other(format!("atomic rename xfer target: {e}"))
-                        })?;
-                        Ok((sess.written, sess.written))
-                    }
-                }
+                Self::move_into(&sess.tmp_path, &target)
+                    .map_err(|e| fs_err("write xfer target", &target, e))?;
+                Ok((sess.written, sess.written))
             }
         })();
 
         let _ = fs::remove_file(&sess.tmp_path);
         result
+    }
+
+    /// Move `tmp` onto `target`, replacing (never following) whatever is at the final name.
+    fn move_into(tmp: &Path, target: &Path) -> io::Result<()> {
+        let (dir, name) = open_parent(target, true)?;
+        let (from, to) = (cstr(tmp.as_os_str())?, cstr(name)?);
+        let rename = |from_fd: libc::c_int, from: &CString| {
+            // SAFETY: valid fds and NUL-terminated names.
+            cvt(unsafe { libc::renameat(from_fd, from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) }.into())
+        };
+        if rename(libc::AT_FDCWD, &from).is_ok() {
+            return Ok(());
+        }
+        // staging_dir on another filesystem: copy to a sibling, then rename atomically
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let sibling = format!(".xfer.commit.{}.{seq}.tmp", std::process::id());
+        let sibling = OsStr::new(&sibling);
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+        let mut out = open_at(&dir, sibling, flags, 0o666)?;
+        let res = File::open(tmp)
+            .and_then(|mut f| io::copy(&mut f, &mut out))
+            .and_then(|_| rename(dir.as_raw_fd(), &cstr(sibling)?));
+        if res.is_err() {
+            let _ = unlink_at(&dir, sibling);
+        }
+        res.map(drop)
     }
 
     pub fn get_open(
@@ -737,42 +850,51 @@ impl XferStore {
         if xfer.is_empty() {
             return Err(RtError::Rejected("empty xfer id".into()));
         }
-        let (_, target) = Self::resolve_work_path(work_dir, rel_path)?;
-        if !target.exists() {
-            return Err(RtError::NotFound);
-        }
+        let (canon_work, target) = Self::resolve_work_path(work_dir, rel_path)?;
+        let open_err = |e| fs_err("open xfer get target", &target, e);
+        // the work root has a host-only parent, so it is a plain component of its own walk
+        let (dir, name) = open_parent(&target, false).map_err(open_err)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let source = open_at(&dir, name, flags, 0).map_err(open_err)?;
+        let meta = source.metadata().map_err(open_err)?;
 
-        let (path, size, delete_on_close) = if archive {
+        let (file, size) = if archive {
             let tmp_path = self.next_tmp_path("get")?;
-            let f = File::create(&tmp_path).map_err(|e| {
-                RtError::Other(format!("create xfer get tmp {}: {e}", tmp_path.display()))
-            })?;
-            let mut builder = tar::Builder::new(f);
-            builder.follow_symlinks(false);
-            let pack_res = if target.is_dir() {
-                builder.append_dir_all(".", &target)
+            let tmp = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    RtError::Other(format!("create xfer get tmp {}: {e}", tmp_path.display()))
+                })?;
+            // unlinked at once: the session holds the fd, so nothing is left to clean up
+            let _ = fs::remove_file(&tmp_path);
+            let mut builder = tar::Builder::new(&tmp);
+            let mut budget = if max > 0 { max } else { u64::MAX };
+            let pack_res = if meta.is_dir() {
+                pack_dir(&mut builder, &source, Path::new(""), 0, &mut budget)
+            } else if target == canon_work {
+                Err(io::Error::other("work root is not a directory"))
             } else {
-                let name = target
-                    .file_name()
-                    .ok_or_else(|| RtError::Rejected("invalid file name".into()))?;
-                builder.append_path_with_name(&target, name)
+                pack_entry(&mut builder, &dir, name, Path::new(name), 0, &mut budget)
             };
-            if let Err(e) = pack_res.and_then(|()| builder.finish()) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(RtError::Other(format!("pack xfer get tar: {e}")));
-            }
-            let sz = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+            pack_res
+                .and_then(|()| builder.finish())
+                .map_err(|e| RtError::Other(format!("pack xfer get tar: {e}")))?;
+            drop(builder);
+            let sz = tmp
+                .metadata()
+                .map_err(|e| RtError::Other(format!("stat xfer get tar: {e}")))?
+                .len();
             if max > 0 && sz > max {
-                let _ = fs::remove_file(&tmp_path);
                 return Err(RtError::Rejected(format!(
                     "xfer get archive exceeds max size ({sz} > {max})"
                 )));
             }
-            (tmp_path, sz, true)
+            (tmp, sz)
         } else {
-            let meta = fs::symlink_metadata(&target)
-                .map_err(|e| RtError::Other(format!("stat {}: {e}", target.display())))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if !meta.is_file() {
                 return Err(RtError::Rejected("xfer get target is not a regular file".into()));
             }
             let sz = meta.len();
@@ -781,29 +903,22 @@ impl XferStore {
                     "xfer get file exceeds max size ({sz} > {max})"
                 )));
             }
-            (target, sz, false)
+            (source, sz)
         };
 
         let mut map = self.sessions.lock().unwrap();
         Self::sweep_expired(&mut map);
         if map.len() >= MAX_XFER_SESSIONS {
-            if delete_on_close {
-                let _ = fs::remove_file(&path);
-            }
             return Err(RtError::Rejected("too many active xfer sessions".into()));
         }
         if map.contains_key(xfer) {
-            if delete_on_close {
-                let _ = fs::remove_file(&path);
-            }
             return Err(RtError::Rejected(format!("xfer already open: {xfer}")));
         }
         map.insert(
             xfer.to_string(),
             XferSession::Get(GetSession {
-                path,
+                file: Arc::new(file),
                 size,
-                delete_on_close,
                 last_active: std::time::Instant::now(),
             }),
         );
@@ -811,10 +926,10 @@ impl XferStore {
     }
 
     pub fn get_read(&self, xfer: &str, offset: u64, len: u32) -> RtResult<Vec<u8>> {
-        let (path, size) = {
+        let (file, size) = {
             let map = self.sessions.lock().unwrap();
             match map.get(xfer) {
-                Some(XferSession::Get(s)) => (s.path.clone(), s.size),
+                Some(XferSession::Get(s)) => (s.file.clone(), s.size),
                 Some(_) => return Err(RtError::Rejected("xfer is not a get session".into())),
                 None => return Err(RtError::NotFound),
             }
@@ -823,15 +938,11 @@ impl XferStore {
             return Ok(Vec::new());
         }
         let to_read = (len as u64).min(size - offset) as usize;
-        let mut f = File::open(&path)
-            .map_err(|e| RtError::Other(format!("open xfer get file: {e}")))?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(|e| RtError::Other(format!("seek xfer get file: {e}")))?;
         let mut buf = vec![0u8; to_read];
         let mut total = 0;
         while total < to_read {
-            let n = f
-                .read(&mut buf[total..])
+            let n = file
+                .read_at(&mut buf[total..], offset + total as u64)
                 .map_err(|e| RtError::Other(format!("read xfer get file: {e}")))?;
             if n == 0 {
                 break;
@@ -845,16 +956,7 @@ impl XferStore {
     pub fn close(&self, xfer: &str) -> RtResult<()> {
         let removed = self.sessions.lock().unwrap().remove(xfer);
         if let Some(sess) = removed {
-            match sess {
-                XferSession::Put(s) => {
-                    let _ = fs::remove_file(&s.tmp_path);
-                }
-                XferSession::Get(s) => {
-                    if s.delete_on_close {
-                        let _ = fs::remove_file(&s.path);
-                    }
-                }
-            }
+            sess.cleanup();
         }
         Ok(())
     }
@@ -1055,5 +1157,72 @@ mod tests {
             .flatten()
             .collect();
         assert!(leftover.is_empty(), "temp files should be cleaned on close");
+    }
+
+    /// A secret outside `work`, and an open store over an empty `work`.
+    fn swap_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, XferStore) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (work, host) = (tmp.path().join("work"), tmp.path().join("host"));
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("secret"), b"TOPSECRET").unwrap();
+        let store = XferStore::new(tmp.path().join("staging"));
+        (tmp, work, host, store)
+    }
+
+    #[test]
+    fn xfer_get_read_ignores_symlink_swapped_in_after_open() {
+        let (_tmp, work, host, store) = swap_fixture();
+        fs::write(work.join("f"), b"harmless!").unwrap();
+        store.get_open("g", &work, "f", false, 64).unwrap();
+        fs::remove_file(work.join("f")).unwrap();
+        std::os::unix::fs::symlink(host.join("secret"), work.join("f")).unwrap();
+        assert_eq!(store.get_read("g", 0, 64).unwrap(), b"harmless!");
+    }
+
+    #[test]
+    fn xfer_archive_ops_do_not_follow_a_symlinked_target() {
+        let (_tmp, work, host, store) = swap_fixture();
+        std::os::unix::fs::symlink(&host, work.join("d")).unwrap();
+        let got = store.get_open("g", &work, "d", true, 0).is_ok();
+
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(3);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, "pwn", &b"pwn"[..]).unwrap();
+        let tar = tar.into_inner().unwrap();
+
+        store.put_open("p", 0).unwrap();
+        store.put_chunk("p", 0, &tar).unwrap();
+        let put = store.put_commit("p", &work, "d", true, 0).is_ok();
+        // the dest dir of archive_put, swapped after the driver resolved it
+        let ap = archive_put_tar(&work.join("d"), &tar).is_ok();
+        assert_eq!(
+            (got, put, ap, host.join("pwn").exists()),
+            (false, false, false, false),
+            "(get packed host dir, put unpacked through link, archive_put followed link, host written)"
+        );
+    }
+
+    #[test]
+    fn xfer_get_archive_keeps_nested_files_and_links_as_links() {
+        let (_tmp, work, host, store) = swap_fixture();
+        fs::create_dir_all(work.join("a/b")).unwrap();
+        fs::write(work.join("a/b/f"), b"val").unwrap();
+        std::os::unix::fs::symlink(&host, work.join("a/out")).unwrap();
+        let n = store.get_open("g", &work, "a", true, 0).unwrap();
+        let data = store.get_read("g", 0, n as u32).unwrap();
+        let mut seen = Vec::new();
+        for e in tar::Archive::new(&data[..]).entries().unwrap() {
+            let e = e.unwrap();
+            let p = e.path().unwrap().display().to_string();
+            seen.push((p.trim_end_matches('/').to_string(), e.header().entry_type()));
+        }
+        seen.retain(|(p, _)| p != "." && !p.is_empty());
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
+        use tar::EntryType as T;
+        let want = [("b", T::Directory), ("b/f", T::Regular), ("out", T::Symlink)];
+        assert_eq!(seen, want.map(|(p, t)| (p.to_string(), t)));
     }
 }
