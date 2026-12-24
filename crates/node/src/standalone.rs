@@ -339,6 +339,10 @@ struct StandaloneFile {
     max_disk_bytes: Option<u64>,
     max_total_pids: Option<u64>,
     images: Option<Vec<String>>,
+    /// MiB of host RAM each sandbox costs beyond its own limit (network helpers), per egress; 0..=256
+    overhead_mib_direct: Option<i64>,
+    overhead_mib_allowlist: Option<i64>,
+    overhead_mib_none: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -358,6 +362,8 @@ pub(crate) struct StandaloneCfg {
     /// the node's whole pid space (before the host share), for diagnostics
     pub node_pids: u64,
     pub images: Vec<String>,
+    /// bytes charged per sandbox on top of its memory limit, indexed by `EgressPolicy as usize`
+    pub overhead: [u64; 3],
 }
 
 /// Old fixed values, kept only so unit tests of the other modules keep their numbers.
@@ -375,6 +381,7 @@ impl Default for StandaloneCfg {
             total_pids: u64::MAX,
             node_pids: u64::MAX,
             images: vec!["docker.io/library/*".into()],
+            overhead: [0; 3],
         }
     }
 }
@@ -413,7 +420,24 @@ impl StandaloneCfg {
         if total_pids < crate::spec::MIN_PIDS as u64 {
             w.push(format!("total pids {total_pids} is below the {} one sandbox needs (max_total_pids / this machine's pid space): every create will be rejected", crate::spec::MIN_PIDS));
         }
+        // defaults from the measured RSS per sandbox (scripts/bench/small-hw/budget.toml), in EgressPolicy order
+        let overhead = [
+            ("allowlist", f.overhead_mib_allowlist, 3),
+            ("direct", f.overhead_mib_direct, 24),
+            ("none", f.overhead_mib_none, 3),
+        ]
+        .map(|(name, set, default)| {
+            let v: i64 = set.unwrap_or(default);
+            let ok = v.clamp(0, 256);
+            if ok != v {
+                w.push(format!(
+                    "standalone.toml: overhead_mib_{name} {v} is outside 0..=256; using {ok}"
+                ));
+            }
+            ok as u64 * MIB
+        });
         let cfg = StandaloneCfg {
+            overhead,
             max_sandboxes: f.max_sandboxes,
             max_cpus,
             max_memory_bytes: max_mem.min(u.mem),
@@ -509,8 +533,8 @@ impl StandaloneCfg {
             .max_sandboxes
             .map_or("none (hardware-bound)".to_string(), |n| n.to_string());
         format!(
-            "standalone limits: max_sandboxes: {}; per-sandbox cpus<={:.1} mem<={}MiB disk<={}MiB; total cpus={:.1} mem={}MiB disk={}MiB pids={}; images={:?}",
-            count, self.max_cpus, self.max_memory_bytes / MIB, self.max_disk_bytes / MIB, self.total_cpus, self.total_memory_bytes / MIB, self.total_disk_bytes / MIB, self.total_pids, self.images
+            "standalone limits: max_sandboxes: {}; per-sandbox cpus<={:.1} mem<={}MiB disk<={}MiB; total cpus={:.1} mem={}MiB disk={}MiB pids={}; memory overhead per sandbox allowlist/direct/none={:?}MiB; images={:?}",
+            count, self.max_cpus, self.max_memory_bytes / MIB, self.max_disk_bytes / MIB, self.total_cpus, self.total_memory_bytes / MIB, self.total_disk_bytes / MIB, self.total_pids, self.overhead.map(|b| b / MIB), self.images
         )
     }
 }
@@ -651,6 +675,7 @@ struct Entry {
     mem: u64,
     disk: u64,
     pids: u64,
+    overhead: u64,
     pending: bool,
 }
 
@@ -749,8 +774,16 @@ impl Standalone {
             let (mut c, mut m) = (fc, fm);
             let (mut d, mut p) = (fd, fp);
             let (mut missing, mut invalid) = (Vec::new(), Vec::new());
+            // unknown egress (podman inspect carries none) is charged the largest overhead
+            let mut o = self.cfg.overhead.into_iter().max().unwrap_or(0);
             match rt.inspect(&s.id).await {
                 Ok(i) => {
+                    if let Some(e) = i.limits["egress"]
+                        .as_str()
+                        .and_then(ctcommon::EgressPolicy::parse)
+                    {
+                        o = self.cfg.overhead[e as usize];
+                    }
                     // 1) the ceilings the node recorded in labels at create, 2) podman's real memory/cpu, 3) the ceiling
                     let (lc, lm, ld, lp) = Self::granted(&i.limits["cap"]);
                     // label absent = old sandbox; present but not a positive integer = forged/broken
@@ -803,6 +836,7 @@ impl Standalone {
                     mem: m,
                     disk: d,
                     pids: p,
+                    overhead: o,
                     pending: false,
                 },
             ));
@@ -831,11 +865,16 @@ impl Standalone {
             return Err(rej(format!("sandbox limit reached ({max})")));
         }
         let pids = crate::spec::effective_pids(spec.pids) as u64;
-        let mut tot = (Some(spec.memory_bytes), Some(spec.disk_bytes), Some(pids));
-        let mut cpus = spec.cpus;
+        let overhead = self.cfg.overhead[spec.egress as usize];
+        let mem = spec.memory_bytes.checked_add(overhead);
+        let mut tot = (mem, Some(spec.disk_bytes), Some(pids));
+        let (mut cpus, mut extra) = (spec.cpus, overhead);
         for e in g.map.values() {
+            extra = extra.saturating_add(e.overhead);
             tot = (
-                tot.0.and_then(|t| t.checked_add(e.mem)),
+                tot.0
+                    .and_then(|t| t.checked_add(e.mem))
+                    .and_then(|t| t.checked_add(e.overhead)),
                 tot.1.and_then(|t| t.checked_add(e.disk)),
                 tot.2.and_then(|t| t.checked_add(e.pids)),
             );
@@ -850,6 +889,12 @@ impl Standalone {
             tot.1,
             tot.2,
         ) {
+            if e.contains(": memory (") {
+                let extra = extra / MIB;
+                return Err(rej(format!(
+                    "{e}; need includes {extra} MiB per-sandbox network overhead"
+                )));
+            }
             return Err(rej(e));
         }
         g.map.insert(
@@ -859,6 +904,7 @@ impl Standalone {
                 mem: spec.memory_bytes,
                 disk: spec.disk_bytes,
                 pids,
+                overhead,
                 pending: true,
             },
         );
@@ -1706,5 +1752,20 @@ mod tests {
         let lines = legacy_state_lines(d.path());
         assert!(lines[0].contains("u1, u2, u3, u4, u5 +2"), "{lines:?}");
         assert!(!lines[0].contains("u6"), "{lines:?}");
+    }
+
+    #[test]
+    fn overhead_outside_0_256_is_clamped_with_one_warning_each() {
+        let m = Machine {
+            mem: GIB,
+            cpus: 1.0,
+            disk: 100 * GIB,
+            pids: 32768,
+        };
+        let (c, w) = loaded(None, m);
+        assert_eq!((c.overhead, w.len()), ([3 * MIB, 24 * MIB, 3 * MIB], 0));
+        let t = "overhead_mib_direct = 999\noverhead_mib_allowlist = -5\noverhead_mib_none = 7";
+        let (c, w) = loaded(Some(t), m);
+        assert_eq!((c.overhead, w.len()), ([0, 256 * MIB, 7 * MIB], 2), "{w:?}");
     }
 }

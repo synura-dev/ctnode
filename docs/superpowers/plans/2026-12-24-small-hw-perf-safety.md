@@ -149,12 +149,12 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 ## Task 5: Admission tính overhead mỗi sandbox
 - **Phụ thuộc**: T4. Song song T6/T7.
 - **File**: `crates/node/src/standalone.rs` (cfg toml, `Entry`, `reserve`, `seed`, `used`), test cùng file; `crates/node/src/front/cli.rs` chỉ nếu test admission ở đó cần dựng lại.
-- [ ] Cfg mới `overhead_mib_direct` (mặc định 24, kẹp 0..=256), `overhead_mib_allowlist` (mặc định 4 sau T3b), `overhead_mib_none` (mặc định 3). Giá trị ngoài khoảng -> kẹp + 1 cảnh báo (theo "tunables in data, self-heal").
-- [ ] `reserve`: tổng mem = Σ(memory_bytes + overhead theo egress). `seed` sandbox có sẵn: egress đọc từ inspect/label; không đọc được -> dùng overhead lớn nhất (an toàn).
-- [ ] `used()`/hiển thị: báo riêng phần overhead để người dùng hiểu vì sao còn ít hơn.
-- [ ] TDD: máy giả usable 512 MiB, sandbox 128 MiB Direct: 4 cái = 608 > 512 -> cái thứ 4 bị từ chối (code cũ nhận 4 -> đỏ); None 3 MiB -> 3 cái vẫn vừa.
+- [x] Cfg mới `overhead_mib_direct` (mặc định 24, kẹp 0..=256), `overhead_mib_allowlist` (mặc định 4 sau T3b), `overhead_mib_none` (mặc định 3). Giá trị ngoài khoảng -> kẹp + 1 cảnh báo (theo "tunables in data, self-heal").
+- [x] `reserve`: tổng mem = Σ(memory_bytes + overhead theo egress). `seed` sandbox có sẵn: egress đọc từ inspect/label; không đọc được -> dùng overhead lớn nhất (an toàn).
+- [x] `used()`/hiển thị: báo riêng phần overhead để người dùng hiểu vì sao còn ít hơn.
+- [x] TDD: máy giả usable 512 MiB, sandbox 128 MiB Direct: 4 cái = 608 > 512 -> cái thứ 4 bị từ chối (code cũ nhận 4 -> đỏ); None 3 MiB -> 3 cái vẫn vừa.
 - **Done-when**: `cargo test --offline -p ctnode standalone::` + `front::cli` pass.
-- [ ] Commit `fix(standalone): admission counts per-sandbox network overhead`.
+- [x] Commit `fix(standalone): admission counts per-sandbox network overhead`.
 
 ## Task 6: Monitor đĩa rẻ hơn
 - **Phụ thuộc**: T1 (init thức 1 lần/giờ). Song song T2-T5 (khác hàm; xung đột text -> rebase).
