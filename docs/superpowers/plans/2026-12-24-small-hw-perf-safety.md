@@ -54,7 +54,7 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 
 ## Task 0: Chuẩn bị (builder nhỏ + main)
 - **File**: `scripts/bench/small-hw/` (mới): `bench.py`, `run.sh`, `daemon.sh`, `wrap.sh`, `probe.py`, `extra.py`, `trace.py` copy từ `/tmp/claude-1000/s/310411449116/scratchpad/perf/`; `scripts/bench/small-hw/README.md`.
-- [ ] Main: commit plan này; xác nhận core-cut T5 đã merge (`git log --oneline -1` trên main ghi vào báo cáo).
+- [x] Main: commit plan này (2bda61f; core-cut merged 3dff464); xác nhận core-cut T5 đã merge (`git log --oneline -1` trên main ghi vào báo cáo).
 - [x] Bỏ đường dẫn cứng: script nhận `CTNODE_BIN`, `CTNODE_HOME`, `OUT` qua env; mặc định in usage và thoát 2. Không copy `home/`, `state/`, log. (`daemon.sh`/`probe.py`/`extra.py`/`trace.py` gộp vào `bench.py` + `wrap.sh`.)
 - [x] README: lệnh đo create/exec/stop (n=12), RAM (RSS daemon + pasta + helper), CPU nền 60 s (N=8, có/không 20k file); exec `cpus>=1` + `nr_throttled`.
 - [x] Chạy 1 lần trên main (bin release) -> bảng "trước" trong README.
