@@ -977,7 +977,6 @@ mod tests {
             egress: ctcommon::EgressPolicy::ProxyAllowlist,
             egress_allow: vec![],
             labels: Default::default(),
-            data: None,
             cpuset_cpus: None,
             io_weight: None,
             nice: None,

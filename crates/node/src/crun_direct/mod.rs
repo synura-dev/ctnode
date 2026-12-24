@@ -5,7 +5,6 @@ pub mod net;
 pub mod ops;
 pub mod storage;
 pub mod uidmap;
-pub mod volumes;
 
 use crate::driver::{DriverKind, SandboxDriver};
 use crate::front::Owner;
@@ -18,9 +17,7 @@ use ctcommon::runtime::{
     ExecOut, ExecReq, NodeCapacity, ResourceUpdate, RtError, RtResult, Runtime, SandboxInfo,
     SandboxState,
 };
-use ctcommon::storage::FEATURE_DATA;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
@@ -49,7 +46,6 @@ pub struct CrunDirectCfg {
     pub rootless: bool,
     pub cmd_timeout: Duration,
     pub layout: Option<HomeLayout>,
-    pub node_id: String,
     pub upper_mode: storage::UpperMode,
     pub egress_table: Option<Arc<SandboxTable>>,
     pub proxy_port: u16,
@@ -81,7 +77,6 @@ impl std::fmt::Debug for CrunDirectCfg {
             .field("rootless", &self.rootless)
             .field("cmd_timeout", &self.cmd_timeout)
             .field("layout", &self.layout)
-            .field("node_id", &self.node_id)
             .field("upper_mode", &self.upper_mode)
             .field("has_egress_table", &self.egress_table.is_some())
             .field("proxy_port", &self.proxy_port)
@@ -144,7 +139,6 @@ impl CrunDirectCfg {
             rootless,
             cmd_timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
             layout: None,
-            node_id: "local".to_string(),
             upper_mode: detect_upper_mode_from_env(),
             egress_table: None,
             proxy_port: 3128,
@@ -540,7 +534,6 @@ pub fn build_oci_spec(
     rootfs: &Path,
     workdir: &Path,
     rootless: bool,
-    data_mount: Option<&volumes::VolumeHandle>,
     id_map: Option<&uidmap::IdMapPlan>,
     net_spec: Option<&CrunDirectNetSpec>,
     staged_secrets: &[(String, PathBuf)],
@@ -705,9 +698,6 @@ pub fn build_oci_spec(
             "options": ["rbind", "rw", "nosuid", "nodev"]
         }),
     ];
-    if let Some(vol) = data_mount {
-        mounts.push(vol.oci_data_mount_json());
-    }
     for (name, host_path) in staged_secrets {
         mounts.push(json!({
             "destination": format!("{}/{name}", crate::secrets::SANDBOX_SECRETS_MOUNT),
@@ -851,7 +841,7 @@ fn disk_cap_line(upper: storage::UpperMode) -> String {
         storage::UpperMode::Disk => "",
     };
     format!(
-        "disk cap: soft (measured every {} s, stop on exceed: disk_bytes per sandbox, volume quota for /data; may overshoot within one interval); disk cap enforced only while daemon runs; hard: /tmp tmpfs only{ram}",
+        "disk cap: soft (measured every {} s, stop on exceed: disk_bytes per sandbox; may overshoot within one interval); disk cap enforced only while daemon runs; hard: /tmp tmpfs only{ram}",
         monitor::MonitorCfg::default().interval.as_secs()
     )
 }
@@ -906,13 +896,11 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 
 struct ActiveSandboxGuards {
     rootfs: Option<storage::RootfsMount>,
-    vol_lock: Option<volumes::VolumeLockGuard>,
     net_guard: Option<net::NetGuard>,
 }
 
 async fn rollback_create(
     rootfs_mount: storage::RootfsMount,
-    vol_lock: Option<volumes::VolumeLockGuard>,
     net_guard: Option<net::NetGuard>,
     bundle: PathBuf,
 ) {
@@ -929,7 +917,6 @@ async fn rollback_create(
     })
     .await
     .unwrap_or(false);
-    drop(vol_lock);
     crate::secrets::clean_sandbox_dir(&bundle);
     if unmount_ok {
         let _ =
@@ -937,12 +924,6 @@ async fn rollback_create(
     }
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
 
 fn resolve_archive_dest(work_dir: &Path, dir: &str) -> RtResult<PathBuf> {
     let trimmed = if dir == "/work" || dir == "/work/" {
@@ -1006,103 +987,6 @@ fn resolve_archive_dest(work_dir: &Path, dir: &str) -> RtResult<PathBuf> {
     Ok(dest)
 }
 
-fn resolve_snapshot_file_path(allowed_dir: &Path, url: &str) -> RtResult<PathBuf> {
-    let Some(raw) = url.strip_prefix("file://") else {
-        return Err(RtError::Rejected(format!(
-            "crun-direct: unsupported snapshot url scheme: {url}"
-        )));
-    };
-    let req_path = Path::new(raw);
-    if req_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(RtError::Rejected(format!(
-            "crun-direct: path traversal in snapshot url: {url}"
-        )));
-    }
-    std::fs::create_dir_all(allowed_dir)
-        .map_err(|e| RtError::Other(format!("crun-direct: create snapshots dir: {e}")))?;
-    let canon_allowed = std::fs::canonicalize(allowed_dir)
-        .map_err(|e| RtError::Other(format!("crun-direct: canonicalize snapshots dir: {e}")))?;
-    let parent = req_path.parent().ok_or_else(|| {
-        RtError::Rejected(format!("crun-direct: invalid snapshot path: {url}"))
-    })?;
-    let file_name = req_path.file_name().ok_or_else(|| {
-        RtError::Rejected(format!("crun-direct: missing snapshot filename: {url}"))
-    })?;
-    let canon_parent = std::fs::canonicalize(parent).map_err(|_| {
-        RtError::Rejected(format!(
-            "crun-direct: snapshot path outside allowed dir: {url}"
-        ))
-    })?;
-    if !canon_parent.starts_with(&canon_allowed) {
-        return Err(RtError::Rejected(format!(
-            "crun-direct: snapshot path escapes allowed dir: {url}"
-        )));
-    }
-    let target = canon_parent.join(file_name);
-    if let Ok(meta) = std::fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
-            return Err(RtError::Rejected(format!(
-                "crun-direct: snapshot target must not be a symlink: {url}"
-            )));
-        }
-    }
-    Ok(target)
-}
-
-async fn write_url_bytes(allowed_dir: &Path, url: &str, data: &[u8]) -> RtResult<()> {
-    let p = resolve_snapshot_file_path(allowed_dir, url)?;
-    let bytes = data.to_vec();
-    tokio::task::spawn_blocking(move || std::fs::write(&p, &bytes))
-        .await
-        .map_err(|e| RtError::Other(format!("crun-direct: write snapshot task: {e}")))?
-        .map_err(|e| RtError::Other(format!("crun-direct: write snapshot file: {e}")))?;
-    Ok(())
-}
-
-async fn read_url_bytes(allowed_dir: &Path, url: &str) -> RtResult<Vec<u8>> {
-    let p = resolve_snapshot_file_path(allowed_dir, url)?;
-    let bytes = tokio::task::spawn_blocking(move || -> RtResult<Vec<u8>> {
-        use std::io::Read;
-        let meta = std::fs::symlink_metadata(&p).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                RtError::NotFound
-            } else {
-                RtError::Other(format!("crun-direct: stat restore file: {e}"))
-            }
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(RtError::Rejected(
-                "crun-direct: restore source is not a regular file".into(),
-            ));
-        }
-        if meta.len() > ops::DEFAULT_SNAPSHOT_MAX_BYTES {
-            return Err(RtError::Rejected(format!(
-                "crun-direct: restore file exceeds max size ({} > {})",
-                meta.len(),
-                ops::DEFAULT_SNAPSHOT_MAX_BYTES
-            )));
-        }
-        let f = std::fs::File::open(&p)
-            .map_err(|e| RtError::Other(format!("crun-direct: open restore file: {e}")))?;
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        f.take(ops::DEFAULT_SNAPSHOT_MAX_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| RtError::Other(format!("crun-direct: read restore file: {e}")))?;
-        if buf.len() as u64 > ops::DEFAULT_SNAPSHOT_MAX_BYTES {
-            return Err(RtError::Rejected(
-                "crun-direct: restore file exceeds max size".into(),
-            ));
-        }
-        Ok(buf)
-    })
-    .await
-    .map_err(|e| RtError::Other(format!("crun-direct: read restore task: {e}")))??;
-    Ok(bytes)
-}
-
 /// Owner of sandbox `id`: its `l-` key namespace, which the owner stored in `meta.json` must agree with.
 /// `None` (hidden from every handle, fail closed): meta unreadable or unparsable, or an owner value that is not
 /// exactly `local`/`server` or contradicts the key. No meta or no field: see the migration note on
@@ -1156,7 +1040,7 @@ fn key_owner(key: &str) -> Owner {
 /// Largest `console.log` (and largest rotated copy) kept per sandbox.
 const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Disk ceiling of a sandbox or `/data` volume that names none (missing or 0).
+/// Disk ceiling of a sandbox that names none (missing or 0).
 const DEFAULT_DISK: u64 = ctcommon::sbspec::DEFAULT_DISK_BYTES as u64;
 
 fn disk_ceiling(v: &Value, field: &str) -> u64 {
@@ -1180,7 +1064,7 @@ fn bundle_meta(spec: &SandboxSpec, owner: Owner) -> Value {
         EgressPolicy::Direct => "direct",
         EgressPolicy::ProxyAllowlist => "proxy_allowlist",
     };
-    let mut meta = json!({
+    let meta = json!({
         "key": spec.key,
         "owner": owner.as_str(),
         "image": spec.image,
@@ -1192,10 +1076,6 @@ fn bundle_meta(spec: &SandboxSpec, owner: Owner) -> Value {
         "egress_allow": spec.egress_allow,
         "secrets": spec.secrets,
     });
-    if let Some(ref dm) = spec.data {
-        meta["vol_id"] = json!(dm.vol_id);
-        meta["quota_bytes"] = json!(dm.quota_bytes);
-    }
     meta
 }
 
@@ -1282,45 +1162,10 @@ fn disk_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
     Arc::new(WorkMeter::with_paths(dirs, interval).with_access(access))
 }
 
-/// Meter over the `/data` volumes. A volume is read through any running sandbox that mounts it.
-fn volume_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
-    let volumes_dir = cfg.layout.as_ref().map(|l| l.volumes_dir());
-    let interval = cfg.monitor_interval;
-    let cfg = Arc::new(cfg.clone());
-    let access: monitor::AccessFn = Arc::new(move |vol| Box::pin(volume_access(cfg.clone(), vol)));
-    volumes::volume_meter(volumes_dir, access, interval)
-}
-
-/// `du_access` of the first running sandbox mounting `vol_id`; none running = it cannot grow.
-async fn volume_access(
-    cfg: Arc<CrunDirectCfg>,
-    vol_id: String,
-) -> Result<monitor::DuAccess, String> {
-    let rd = std::fs::read_dir(cfg.state_root.join("bundles")).map_err(|e| e.to_string())?;
-    let mut failed = None;
-    for id in rd.flatten().filter_map(|e| e.file_name().into_string().ok()) {
-        let meta = read_meta(&cfg.state_root.join("bundles").join(&id));
-        if meta.get("vol_id").and_then(Value::as_str) != Some(vol_id.as_str()) {
-            continue;
-        }
-        match du_access(cfg.clone(), id).await {
-            Ok(run @ monitor::DuAccess::Run(_)) => return Ok(run),
-            Ok(monitor::DuAccess::Stopped { .. }) => {}
-            Err(e) => failed = Some(e),
-        }
-    }
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(monitor::DuAccess::Stopped { ceiling: 0 }),
-    }
-}
-
 pub struct CrunDirectDriver {
     cfg: CrunDirectCfg,
     /// Disk use per sandbox, cached and shared by all scoped handles.
     pub(crate) disk_meter: Arc<WorkMeter>,
-    /// Disk use per `/data` volume (by `vol_id`), shared like `disk_meter`.
-    pub(crate) volume_meter: Arc<WorkMeter>,
     loopback_pool: Arc<net::LoopbackPool>,
     active_guards: Arc<Mutex<HashMap<String, ActiveSandboxGuards>>>,
     /// `[server/unscoped, local]`: transfer sessions are addressed by name only, so owners never share a store.
@@ -1343,7 +1188,6 @@ impl CrunDirectDriver {
         }
         Self {
             disk_meter: disk_meter(&cfg),
-            volume_meter: volume_meter(&cfg),
             cfg,
             loopback_pool: Arc::new(net::LoopbackPool::new()),
             active_guards: Default::default(),
@@ -1363,7 +1207,6 @@ impl CrunDirectDriver {
         Self {
             cfg: self.cfg.clone(),
             disk_meter: self.disk_meter.clone(),
-            volume_meter: self.volume_meter.clone(),
             loopback_pool: self.loopback_pool.clone(),
             active_guards: self.active_guards.clone(),
             xfers: self.xfers.clone(),
@@ -1403,14 +1246,6 @@ impl CrunDirectDriver {
 
     fn xfer(&self) -> &Arc<ops::XferStore> {
         &self.xfers[usize::from(self.owner == Some(Owner::Local))]
-    }
-
-    /// Volumes carry no owner: the local owner gets no data operations (as on Podman).
-    fn data_layout(&self) -> RtResult<&HomeLayout> {
-        match &self.cfg.layout {
-            Some(l) if self.owner != Some(Owner::Local) => Ok(l),
-            _ => Err(RtError::Rejected("data_unsupported".into())),
-        }
     }
 
     fn secrets_store_dir(&self) -> PathBuf {
@@ -1827,14 +1662,6 @@ impl CrunDirectDriver {
         .await;
     }
 
-    /// `/data` volume of a sandbox and its ceiling.
-    pub(crate) fn volume_of(&self, id: &str) -> Option<(String, u64)> {
-        self.check(id).ok()?;
-        let meta = read_meta(&self.bundle_dir(id));
-        let vol = meta.get("vol_id")?.as_str()?.to_string();
-        Some((vol, disk_ceiling(&meta, "quota_bytes")))
-    }
-
     /// Thaw a frozen sandbox via `crun resume`.
     pub async fn thaw_sandbox(&self, id: &str) -> RtResult<()> {
         self.check(id)?;
@@ -1876,7 +1703,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     fn supports(&self, feature: &str) -> bool {
-        feature == "xfer1" || (feature == FEATURE_DATA && self.cfg.layout.is_some())
+        feature == "xfer1"
     }
 
     async fn pause(&self, id: &str) -> RtResult<()> {
@@ -1939,93 +1766,11 @@ impl Runtime for CrunDirectDriver {
         Ok(())
     }
 
-    async fn data_snapshot(
-        &self,
-        id: &str,
-        vol: &str,
-        url: &str,
-        max: u64,
-        pause: bool,
-    ) -> RtResult<(u64, String)> {
-        let layout = self.data_layout()?;
-        if !id.is_empty() {
-            self.check(id)?;
-        }
-        let volumes_dir = layout.volumes_dir();
-        let vol_id = vol.to_string();
-        let data_dir = volumes::volume_data_dir(&volumes_dir, &vol_id)
-            .map_err(|e| RtError::Rejected(format!("crun-direct: data_snapshot: {e}")))?;
-
-        let paused = if pause && !id.is_empty() {
-            self.freeze_sandbox(id).await?;
-            true
-        } else {
-            false
-        };
-
-        let snap_res = tokio::task::spawn_blocking(move || {
-            let _lock = volumes::acquire_volume_lock(&volumes_dir, &vol_id)
-                .map_err(|e| RtError::Rejected(format!("crun-direct: lock volume {vol_id}: {e}")))?;
-            ops::data_snapshot_tar_zstd(&data_dir, max)
-        })
-        .await;
-
-        if paused {
-            let _ = self.thaw_sandbox(id).await;
-        }
-
-        let bytes = snap_res
-            .map_err(|e| RtError::Other(format!("crun-direct: data_snapshot task: {e}")))??;
-        let sha256 = hex_sha256(&bytes);
-        let snap_dir = layout.volumes_dir().join("snapshots");
-        write_url_bytes(&snap_dir, url, &bytes).await?;
-        Ok((bytes.len() as u64, sha256))
-    }
-
-    async fn data_restore(
-        &self,
-        vol: &str,
-        url: &str,
-        unpacked_max: u64,
-    ) -> RtResult<(u64, String)> {
-        let layout = self.data_layout()?;
-        let snap_dir = layout.volumes_dir().join("snapshots");
-        let archive_bytes = read_url_bytes(&snap_dir, url).await?;
-        let sha256 = hex_sha256(&archive_bytes);
-        let volumes_dir = layout.volumes_dir();
-        let vol_id = vol.to_string();
-        let node_id = self.cfg.node_id.clone();
-        let unpacked = tokio::task::spawn_blocking(move || {
-            let _lock = volumes::acquire_volume_lock(&volumes_dir, &vol_id)
-                .map_err(|e| RtError::Rejected(format!("crun-direct: lock volume {vol_id}: {e}")))?;
-            let handle = volumes::ensure_volume(&volumes_dir, &vol_id, &node_id, 0)
-                .map_err(|e| RtError::Rejected(format!("crun-direct: ensure volume {vol_id}: {e}")))?;
-            ops::data_restore_tar_zstd(&handle.data_dir, &archive_bytes, unpacked_max)
-        })
-        .await
-        .map_err(|e| RtError::Other(format!("crun-direct: data_restore task: {e}")))??;
-        Ok((unpacked, sha256))
-    }
-
-    async fn data_purge(&self, vol: &str) -> RtResult<()> {
-        let layout = self.data_layout()?;
-        let volumes_dir = layout.volumes_dir();
-        let vol_id = vol.to_string();
-        tokio::task::spawn_blocking(move || volumes::purge_volume(&volumes_dir, &vol_id))
-            .await
-            .map_err(|e| RtError::Other(format!("crun-direct: data_purge task: {e}")))?
-            .map_err(|e| RtError::Rejected(format!("crun-direct: data_purge: {e}")))
-    }
-
     async fn create(&self, spec: &SandboxSpec) -> RtResult<String> {
         validate_name(&spec.key)?;
         // as on Podman: local keys are `l-*`, server keys never are; unscoped handles are unchecked
         if self.owner.is_some_and(|o| key_owner(&spec.key) != o) {
             return Err(RtError::Rejected("key prefix does not match owner".into()));
-        }
-        // volumes carry no owner (see `data_layout`)
-        if self.owner == Some(Owner::Local) && spec.data.is_some() {
-            return Err(RtError::Rejected("data_unsupported".into()));
         }
         self.floor(key_owner(&spec.key))?;
         // before anything is written (image pull, bundle, rootfs)
@@ -2126,50 +1871,11 @@ impl Runtime for CrunDirectDriver {
             };
         let rootfs = rootfs_mount.merged_dir().to_path_buf();
 
-        let (vol_handle, vol_lock) = if let Some(ref dm) = spec.data {
-            let Some(ref layout) = self.cfg.layout else {
-                rollback_create(rootfs_mount, None, None, bundle).await;
-                return Err(RtError::Rejected(
-                    "crun-direct: persistent /data volume requires HomeLayout".into(),
-                ));
-            };
-            let volumes_dir = layout.volumes_dir();
-            // Acquire shared volume lock BEFORE ensure_volume to prevent races with data_purge.
-            let lock = match volumes::acquire_volume_lock(&volumes_dir, &dm.vol_id) {
-                Ok(l) => l,
-                Err(e) => {
-                    rollback_create(rootfs_mount, None, None, bundle).await;
-                    return Err(RtError::Rejected(format!(
-                        "crun-direct: lock volume {}: {e}",
-                        dm.vol_id
-                    )));
-                }
-            };
-            let handle = match volumes::ensure_volume(
-                &volumes_dir,
-                &dm.vol_id,
-                &self.cfg.node_id,
-                dm.quota_bytes,
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    rollback_create(rootfs_mount, Some(lock), None, bundle).await;
-                    return Err(RtError::Rejected(format!(
-                        "crun-direct: volume {}: {e}",
-                        dm.vol_id
-                    )));
-                }
-            };
-            (Some(handle), Some(lock))
-        } else {
-            (None, None)
-        };
-
         let sandbox_ip = if egress_mode == net::CrunEgressMode::ProxyAllowlist {
             match self.loopback_pool.alloc() {
                 Ok(ip) => Some(ip),
                 Err(e) => {
-                    rollback_create(rootfs_mount, vol_lock, None, bundle).await;
+                    rollback_create(rootfs_mount, None, bundle).await;
                     return Err(e);
                 }
             }
@@ -2192,7 +1898,7 @@ impl Runtime for CrunDirectDriver {
         let etc_hosts_path = if egress_mode != net::CrunEgressMode::None {
             let etc_dir = bundle.join("etc");
             if let Err(e) = std::fs::create_dir_all(&etc_dir) {
-                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                rollback_create(rootfs_mount, net_guard, bundle).await;
                 return Err(RtError::Other(format!("create bundle etc dir: {e}")));
             }
             let hosts_path = etc_dir.join("hosts");
@@ -2205,7 +1911,7 @@ impl Runtime for CrunDirectDriver {
                 format!("127.0.0.1 localhost\n::1 localhost\n127.0.1.1 {hostname}\n")
             };
             if let Err(e) = std::fs::write(&hosts_path, hosts_content) {
-                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                rollback_create(rootfs_mount, net_guard, bundle).await;
                 return Err(RtError::Other(format!("write bundle etc/hosts: {e}")));
             }
             if egress_mode == net::CrunEgressMode::Direct {
@@ -2215,7 +1921,7 @@ impl Runtime for CrunDirectDriver {
                         continue;
                     }
                     if let Err(e) = std::fs::write(etc_dir.join(name), content) {
-                        rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                        rollback_create(rootfs_mount, net_guard, bundle).await;
                         return Err(RtError::Other(format!("write bundle etc/resolv.conf: {e}")));
                     }
                 }
@@ -2259,7 +1965,7 @@ impl Runtime for CrunDirectDriver {
                     net_guard = attached;
                 }
                 Err(e) => {
-                    rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                    rollback_create(rootfs_mount, net_guard, bundle).await;
                     return Err(e);
                 }
             }
@@ -2286,7 +1992,7 @@ impl Runtime for CrunDirectDriver {
                         let euid = unsafe { libc::geteuid() };
                         let egid = unsafe { libc::getegid() };
                         if let Err(e) = crate::secrets::shift_sandbox_dir(&bundle, euid, egid) {
-                            rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                            rollback_create(rootfs_mount, net_guard, bundle).await;
                             return Err(RtError::Other(format!(
                                 "crun-direct: shift secrets dir: {e}"
                             )));
@@ -2295,7 +2001,7 @@ impl Runtime for CrunDirectDriver {
                     staged
                 }
                 Err(e) => {
-                    rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                    rollback_create(rootfs_mount, net_guard, bundle).await;
                     return Err(RtError::Rejected(format!("crun-direct: stage secrets: {e:?}")));
                 }
             }
@@ -2308,19 +2014,18 @@ impl Runtime for CrunDirectDriver {
             &rootfs,
             &workdir,
             self.cfg.rootless,
-            vol_handle.as_ref(),
             id_map.as_ref(),
             Some(&net_spec),
             &staged_secrets,
         ) {
             Ok(v) => v,
             Err(e) => {
-                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                rollback_create(rootfs_mount, net_guard, bundle).await;
                 return Err(e);
             }
         };
         if let Err(e) = write_config(&bundle, &oci) {
-            rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+            rollback_create(rootfs_mount, net_guard, bundle).await;
             return Err(e);
         }
 
@@ -2341,14 +2046,14 @@ impl Runtime for CrunDirectDriver {
                 let msg = ops::tail_log_bytes(&bundle.join("console.log"), Some(20))
                     .map(|b| String::from_utf8_lossy(&b).trim().to_string())
                     .unwrap_or_default();
-                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                rollback_create(rootfs_mount, net_guard, bundle).await;
                 return Err(RtError::Other(format!("crun create failed: {msg}")));
             }
             Err(e) => {
                 let _ = self
                     .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                     .await;
-                rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+                rollback_create(rootfs_mount, net_guard, bundle).await;
                 return Err(e);
             }
         }
@@ -2357,7 +2062,7 @@ impl Runtime for CrunDirectDriver {
             let _ = self
                 .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                 .await;
-            rollback_create(rootfs_mount, vol_lock, net_guard, bundle).await;
+            rollback_create(rootfs_mount, net_guard, bundle).await;
             return Err(e);
         }
 
@@ -2365,7 +2070,6 @@ impl Runtime for CrunDirectDriver {
             id.clone(),
             ActiveSandboxGuards {
                 rootfs: Some(rootfs_mount),
-                vol_lock,
                 net_guard,
             },
         );
@@ -2597,7 +2301,6 @@ impl Runtime for CrunDirectDriver {
                     id.to_string(),
                     ActiveSandboxGuards {
                         rootfs: None,
-                        vol_lock: None,
                         net_guard: Some(ng),
                     },
                 );
@@ -2619,7 +2322,6 @@ impl Runtime for CrunDirectDriver {
         let guard = self.active_guards.lock().unwrap().remove(id);
         if let Some(ActiveSandboxGuards {
             rootfs,
-            vol_lock,
             net_guard,
         }) = guard
         {
@@ -2631,14 +2333,12 @@ impl Runtime for CrunDirectDriver {
             if let Some(rootfs) = rootfs {
                 match tokio::task::spawn_blocking(move || rootfs.unmount()).await {
                     Ok(Ok(())) => {
-                        drop(vol_lock);
                     }
                     Ok(Err((mount, e))) => {
                         self.active_guards.lock().unwrap().insert(
                             id.to_string(),
                             ActiveSandboxGuards {
                                 rootfs: Some(mount),
-                                vol_lock,
                                 net_guard: None,
                             },
                         );
@@ -2653,7 +2353,6 @@ impl Runtime for CrunDirectDriver {
                     }
                 }
             } else {
-                drop(vol_lock);
             }
         } else {
             if let Some(ref table) = self.cfg.egress_table {
@@ -3011,7 +2710,6 @@ mod tests {
             egress: EgressPolicy::ProxyAllowlist,
             egress_allow: vec![],
             labels: Default::default(),
-            data: None,
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
@@ -3090,9 +2788,6 @@ mod tests {
     #[test]
     fn build_oci_spec_generates_valid_rootless_config() {
         let spec = sample_spec();
-        let tmp = tempfile::tempdir().unwrap();
-        let vol_id = "0123456789abcdef0123456789abcdef";
-        let vol = volumes::ensure_volume(tmp.path(), vol_id, "node-1", 128 << 20).unwrap();
         let plan = uidmap::build_id_map_plan(
             1000,
             1000,
@@ -3107,7 +2802,6 @@ mod tests {
             Path::new("/var/lib/ctnode/rootfs/alpine"),
             Path::new("/var/lib/ctnode/crun/bundles/sb-crun-1/work"),
             true,
-            Some(&vol),
             Some(&plan),
             None,
             &[],
@@ -3166,9 +2860,6 @@ mod tests {
         assert!(tmp_opts.contains(&"noexec"), "missing /tmp noexec");
         assert!(mounts.iter().any(|m| m["destination"] == "/work"
             && m["source"] == "/var/lib/ctnode/crun/bundles/sb-crun-1/work"));
-        let data_m = mounts.iter().find(|m| m["destination"] == "/data").unwrap();
-        assert_eq!(data_m["type"], "bind");
-        assert_eq!(data_m["source"], vol.data_dir.to_string_lossy().as_ref());
 
         assert_eq!(oci["linux"]["resources"]["memory"]["limit"], 256 << 20);
         assert_eq!(oci["linux"]["resources"]["pids"]["limit"], 256);
@@ -3180,13 +2871,13 @@ mod tests {
         for pids in [8u32, 32, 127, 128, 512] {
             let mut spec = sample_spec();
             spec.pids = pids;
-            let oci = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).unwrap();
+            let oci = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, None, &[]).unwrap();
             assert_eq!(oci["linux"]["resources"]["pids"]["limit"], pids, "pids {pids}");
         }
         for pids in [1u32, 2, 3] {
             let mut spec = sample_spec();
             spec.pids = pids;
-            let err = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).unwrap_err();
+            let err = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, None, &[]).unwrap_err();
             assert!(format!("{err}").contains(">= 4"), "{err}");
         }
     }
@@ -3237,15 +2928,15 @@ mod tests {
     fn build_oci_spec_rejects_invalid_limits_and_keys() {
         let mut bad_mem = sample_spec();
         bad_mem.memory_bytes = 0;
-        assert!(build_oci_spec(&bad_mem, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).is_err());
+        assert!(build_oci_spec(&bad_mem, Path::new("/r"), Path::new("/w"), true, None, None, &[]).is_err());
 
         let mut bad_pids = sample_spec();
         bad_pids.pids = 0;
-        assert!(build_oci_spec(&bad_pids, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).is_err());
+        assert!(build_oci_spec(&bad_pids, Path::new("/r"), Path::new("/w"), true, None, None, &[]).is_err());
 
         let mut bad_key = sample_spec();
         bad_key.key = "../escape".into();
-        assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true, None, None, None, &[]).is_err());
+        assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true, None, None, &[]).is_err());
     }
 
     #[test]
@@ -3259,7 +2950,7 @@ mod tests {
                 netns_path: None,
                 userns_path: None,
             };
-            let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), true, None, None, Some(&ns), &[]).unwrap();
+            let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), true, None, Some(&ns), &[]).unwrap();
             oci["mounts"].as_array().unwrap().iter().find(|m| m["destination"] == "/etc/resolv.conf").cloned()
         };
         let direct = resolv(net::CrunEgressMode::Direct).expect("Direct egress needs /etc/resolv.conf");
@@ -3291,7 +2982,6 @@ mod tests {
             Path::new("/w"),
             true,
             None,
-            None,
             Some(&none_net),
             &[],
         )
@@ -3322,7 +3012,6 @@ mod tests {
             Path::new("/r"),
             Path::new("/w"),
             true,
-            None,
             None,
             Some(&direct_net),
             &[],
@@ -3365,7 +3054,6 @@ mod tests {
             Path::new("/r"),
             Path::new("/w"),
             true,
-            None,
             None,
             Some(&proxy_net),
             &[],
@@ -3443,36 +3131,6 @@ mod tests {
         assert!(crate::egress::proxy::PolicyLookup::policy_for(&*table, IpAddr::V4(ip)).is_none());
         driver.loopback_pool().release(ip);
         assert_eq!(driver.loopback_pool().allocated_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn supports_feature_data_and_data_purge() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg_no_layout = CrunDirectCfg::new(tmp.path().join("crun"), tmp.path().join("rootfs"));
-        let driver_no_layout = CrunDirectDriver::new(cfg_no_layout);
-        assert!(!driver_no_layout.supports(FEATURE_DATA));
-        assert!(driver_no_layout
-            .data_purge("0123456789abcdef0123456789abcdef")
-            .await
-            .is_err());
-
-        let layout = HomeLayout::new(
-            tmp.path().join("home"),
-            tmp.path().join("cache"),
-            tmp.path().join("run"),
-        );
-        layout.ensure_base_dirs().unwrap();
-        let mut cfg = CrunDirectCfg::new(tmp.path().join("crun"), tmp.path().join("rootfs"));
-        cfg.layout = Some(layout.clone());
-        let driver = CrunDirectDriver::new(cfg);
-        assert!(driver.supports(FEATURE_DATA));
-        assert!(!driver.supports("unknown_feature"));
-
-        let vol_id = "0123456789abcdef0123456789abcdef";
-        let handle = volumes::ensure_volume(&layout.volumes_dir(), vol_id, "local", 4096).unwrap();
-        assert!(handle.data_dir.is_dir());
-        driver.data_purge(vol_id).await.unwrap();
-        assert!(!handle.root_dir.exists());
     }
 
     #[test]
@@ -3663,22 +3321,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_handle_create_with_a_volume_is_rejected() {
-        let (_tmp, all) = owner_fixture();
-        let mut spec = sample_spec();
-        spec.key = "l-vol".into();
-        spec.data = Some(ctcommon::storage::DataMount {
-            vol_id: "v1".into(),
-            quota_bytes: 1 << 20,
-        });
-        let e = all.scoped_to(Some(Owner::Local)).create(&spec).await;
-        assert!(
-            matches!(&e, Err(RtError::Rejected(m)) if m == "data_unsupported"),
-            "{e:?}"
-        );
-    }
-
-    #[tokio::test]
     async fn owner_scoped_handle_cannot_reach_the_other_owners_sandboxes() {
         let (tmp, all) = owner_fixture();
         for (owner, mine, theirs) in [
@@ -3702,12 +3344,6 @@ mod tests {
                     timeout_secs: 5,
                     cap: 0,
                 };
-                let vol = "0123456789abcdef0123456789abcdef";
-                let snap = match d.data_snapshot(id, vol, "file:///x", 1, true).await {
-                    // the local owner has no data operations at all
-                    Err(RtError::Rejected(m)) if m == "data_unsupported" => Err(RtError::NotFound),
-                    r => r.map(drop),
-                };
                 let denied = [
                     ("inspect", d.inspect(id).await.map(drop)),
                     ("logs", d.logs(id, 0).await.map(drop)),
@@ -3723,7 +3359,6 @@ mod tests {
                     ("archive_put", d.archive_put(id, "/work", vec![]).await),
                     ("put_commit", d.xfer_put_commit(id, "x", "f", false, 1).await.map(drop)),
                     ("get_open", d.xfer_get_open(id, "x", "console.log", false, 1).await.map(drop)),
-                    ("data_snapshot", snap),
                     ("remove", d.remove(id, true).await),
                 ];
                 for (op, res) in denied {
@@ -3737,7 +3372,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_scoped_handle_guards_create_transfers_and_volumes() {
+    async fn owner_scoped_handle_guards_create_and_transfers() {
         let (_tmp, all) = owner_fixture();
         let (server, local) = (all.scoped_to(Some(Owner::Server)), all.scoped_to(Some(Owner::Local)));
         for (d, key) in [(&server, "l-new"), (&local, "u1-new")] {
@@ -3751,9 +3386,6 @@ mod tests {
         assert!(matches!(server.xfer_put_commit("u1-a", "up", "f", false, 16).await, Err(RtError::NotFound)));
         // sessions survive across handles of the same owner
         all.scoped_to(Some(Owner::Local)).xfer_put_chunk("up", 0, vec![1]).await.unwrap();
-        let vol = "0123456789abcdef0123456789abcdef";
-        assert!(matches!(local.data_purge(vol).await, Err(RtError::Rejected(m)) if m == "data_unsupported"));
-        assert!(matches!(local.data_restore(vol, "file:///x", 1).await, Err(RtError::Rejected(m)) if m == "data_unsupported"));
     }
 
     #[tokio::test]
@@ -3825,7 +3457,6 @@ mod tests {
             Path::new("/r"),
             Path::new("/w"),
             true,
-            None,
             None,
             None,
             &staged,
@@ -4092,16 +3723,9 @@ wait"#,
 
     #[test]
     fn meta_records_the_disk_ceilings() {
-        let mut spec = sample_spec();
+        let spec = sample_spec();
         let m = bundle_meta(&spec, Owner::Server);
         assert_eq!(m["disk_bytes"], 512u64 << 20);
-        assert!(m.get("vol_id").is_none() && m.get("quota_bytes").is_none());
-        spec.data = Some(ctcommon::storage::DataMount {
-            vol_id: "v1".into(),
-            quota_bytes: 7,
-        });
-        let m = bundle_meta(&spec, Owner::Local);
-        assert_eq!((&m["vol_id"], &m["quota_bytes"]), (&json!("v1"), &json!(7)));
     }
 
     #[tokio::test]
@@ -4112,7 +3736,7 @@ wait"#,
         bundle_with_meta(
             &root,
             "l-new",
-            r#"{"owner":"local","disk_bytes":5,"vol_id":"v1","quota_bytes":0}"#,
+            r#"{"owner":"local","disk_bytes":5}"#,
         );
         let mut cfg = CrunDirectCfg::new(root, tmp.path().join("rootfs"));
         cfg.crun_bin = PathBuf::from("/bin/false");
@@ -4120,13 +3744,10 @@ wait"#,
         let all = driver.disk_limits();
         assert_eq!(all["u1-old"], (2 << 30, false));
         assert_eq!(all["l-new"], (5, true));
-        assert_eq!(driver.volume_of("l-new"), Some(("v1".into(), 2 << 30)));
-        assert_eq!(driver.volume_of("u1-old"), None);
         // no container: stopped and never measured, so the ceiling
         assert_eq!(driver.disk_used("u1-old").await.unwrap(), Some(2 << 30));
         let local = driver.scoped_to(Some(Owner::Local));
         assert_eq!(local.disk_limits().into_keys().collect::<Vec<_>>(), ["l-new"]);
-        assert_eq!(local.volume_of("u1-old"), None);
         assert_eq!(local.disk_used("u1-old").await, Err(RtError::NotFound));
     }
 
@@ -4208,48 +3829,6 @@ wait"#,
         assert_eq!(
             driver.cgroup_dir("sb-1").await,
             Some("/sys/fs/cgroup/user.slice/app.slice/sb-1".into())
-        );
-    }
-
-    #[tokio::test]
-    async fn data_snapshot_and_restore_roundtrip_on_driver() {
-        let tmp = tempfile::tempdir().unwrap();
-        let layout = HomeLayout::new(
-            tmp.path().join("home"),
-            tmp.path().join("cache"),
-            tmp.path().join("run"),
-        );
-        layout.ensure_base_dirs().unwrap();
-        let mut cfg = CrunDirectCfg::new(tmp.path().join("crun"), tmp.path().join("rootfs"));
-        cfg.layout = Some(layout.clone());
-        let driver = CrunDirectDriver::new(cfg);
-
-        let vol_src = "0123456789abcdef0123456789abcdef";
-        let vol_dst = "fedcba9876543210fedcba9876543210";
-        let h_src = volumes::ensure_volume(&layout.volumes_dir(), vol_src, "local", 0).unwrap();
-        std::fs::write(h_src.data_dir.join("state.txt"), b"persisted-data").unwrap();
-
-        let snap_dir = layout.volumes_dir().join("snapshots");
-        std::fs::create_dir_all(&snap_dir).unwrap();
-        let snap_file = snap_dir.join("snap.tar.gz");
-        let snap_url = format!("file://{}", snap_file.display());
-        let (snap_bytes, snap_sha) = driver
-            .data_snapshot("", vol_src, &snap_url, 1024 * 1024, false)
-            .await
-            .unwrap();
-        assert!(snap_bytes > 0);
-        assert_eq!(snap_sha.len(), 64);
-
-        let (unpacked, restore_sha) = driver
-            .data_restore(vol_dst, &snap_url, 1024 * 1024)
-            .await
-            .unwrap();
-        assert_eq!(restore_sha, snap_sha);
-        assert_eq!(unpacked, 14);
-        let dst_data = volumes::volume_data_dir(&layout.volumes_dir(), vol_dst).unwrap();
-        assert_eq!(
-            std::fs::read(dst_data.join("state.txt")).unwrap(),
-            b"persisted-data"
         );
     }
 }

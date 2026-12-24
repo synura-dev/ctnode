@@ -122,10 +122,6 @@ impl HomeLayout {
         self.images_dir().join("refs")
     }
 
-    pub fn volumes_dir(&self) -> PathBuf {
-        self.home_dir.join("volumes")
-    }
-
     pub fn packages_dir(&self) -> PathBuf {
         self.home_dir.join("store/packages")
     }
@@ -343,7 +339,6 @@ impl HomeLayout {
             self.image_layers_dir(),
             self.image_refs_dir(),
             self.packages_dir(),
-            self.volumes_dir(),
             self.home_dir.join("extensions"),
             self.home_dir.join("sandboxes"),
             self.downloads_dir(),
@@ -416,7 +411,6 @@ mod tests {
         assert!(layout.images_dir().is_dir());
         assert!(layout.image_layers_dir().is_dir());
         assert!(layout.image_refs_dir().is_dir());
-        assert!(layout.volumes_dir().is_dir());
         assert!(layout.packages_dir().is_dir());
         assert!(layout.downloads_dir().is_dir());
         assert!(layout.runtime_dir().is_dir());
@@ -430,7 +424,6 @@ mod tests {
             layout.image_refs_dir(),
             tmp.path().join("home/store/images/refs")
         );
-        assert_eq!(layout.volumes_dir(), tmp.path().join("home/volumes"));
 
         assert_eq!(
             layout.runtime_version_dir("crun", "1.18").unwrap(),

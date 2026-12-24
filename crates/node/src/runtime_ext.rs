@@ -447,7 +447,6 @@ impl crate::gvisor::level_probe::LevelCanary for RunscCanary {
             egress: ctcommon::limits::EgressPolicy::ProxyAllowlist,
             egress_allow: vec![],
             labels: Default::default(),
-            data: None,
             cpuset_cpus: None,
             io_weight: None,
             nice: None,

@@ -218,27 +218,6 @@ impl Runtime for PodmanDriver {
     async fn xfer_close(&self, xfer: &str) -> RtResult<()> {
         self.inner.xfer_close(xfer).await
     }
-    async fn data_snapshot(
-        &self,
-        id: &str,
-        vol: &str,
-        url: &str,
-        max: u64,
-        pause: bool,
-    ) -> RtResult<(u64, String)> {
-        self.inner.data_snapshot(id, vol, url, max, pause).await
-    }
-    async fn data_restore(
-        &self,
-        vol: &str,
-        url: &str,
-        unpacked_max: u64,
-    ) -> RtResult<(u64, String)> {
-        self.inner.data_restore(vol, url, unpacked_max).await
-    }
-    async fn data_purge(&self, vol: &str) -> RtResult<()> {
-        self.inner.data_purge(vol).await
-    }
 }
 
 #[cfg(feature = "runtime-podman")]
