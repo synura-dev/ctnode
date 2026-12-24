@@ -11,6 +11,8 @@
 //! sandboxes enter the LimitStore (disk quota/monitor) and removed ones are cleaned.
 //! Keys: the local namespace is `l-*`. A key given without the `l-` prefix gets it added (create/find), so `ctnode`
 //! users write plain names; a key that already has `l-` is left alone. Container ids are never touched.
+use crate::crun_direct::SHELL_PAUSED;
+use crate::front::fdpass::TmpFile;
 use super::{fdpass, Frontend};
 use crate::agent::{dispatch, Hooks, NodeHooks};
 use crate::core::NodeCore;
@@ -35,6 +37,8 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 const MAX_CONNS: usize = 16;
+/// Open shells on the whole daemon: each holds a connection slot, the rest stay free for admin ops.
+const MAX_SHELL_TOTAL: usize = MAX_CONNS - 4;
 const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_SHELLS: usize = 8;
 /// Open shells per sandbox id.
@@ -46,6 +50,9 @@ struct ShellSlot(Shells, String);
 impl ShellSlot {
     fn take(shells: &Shells, id: &str) -> Option<ShellSlot> {
         let mut m = shells.lock().unwrap_or_else(|e| e.into_inner());
+        if m.values().sum::<usize>() >= MAX_SHELL_TOTAL {
+            return None;
+        }
         let n = m.entry(id.to_string()).or_default();
         if *n >= MAX_SHELLS {
             return None;
@@ -100,14 +107,14 @@ pub(crate) trait Backend: Send + Sync {
     fn actor(&self) -> &str {
         "cli"
     }
-    /// A shell on a new PTY inside sandbox `id`: (PTY master, process that ends with the shell).
+    /// A shell on a new PTY inside sandbox `id`: (PTY master, process that ends with the shell, its pid file).
     async fn shell(
         &self,
         _id: &str,
         _argv: Vec<String>,
         _term: &str,
         _size: (u16, u16),
-    ) -> Result<(OwnedFd, Child), RtError> {
+    ) -> Result<(OwnedFd, Child, TmpFile), RtError> {
         Err(RtError::Rejected("shell unsupported".into()))
     }
 }
@@ -387,7 +394,7 @@ impl Backend for NodeCore {
         argv: Vec<String>,
         term: &str,
         size: (u16, u16),
-    ) -> Result<(OwnedFd, Child), RtError> {
+    ) -> Result<(OwnedFd, Child, TmpFile), RtError> {
         let crun = self.active_driver.crun_handle().ok_or_else(|| {
             RtError::Rejected("shell needs the crun-direct runtime".into())
         })?;
@@ -541,7 +548,7 @@ async fn conn(s: UnixStream, be: Arc<dyn Backend>, idle: std::time::Duration, sh
 }
 
 /// Serves `RpcOp::Shell`: the reply line carries the PTY master, so the daemon is not in the data
-/// path; `{"exit":code}` follows. A client that closes the connection gets its `crun exec` killed.
+/// path; `{"exit":code}` follows. A client that closes the connection gets its shell a SIGHUP.
 async fn shell(
     mut rd: BufReader<OwnedReadHalf>,
     mut wr: OwnedWriteHalf,
@@ -564,10 +571,20 @@ async fn shell(
     let slot = ShellSlot::take(shells, &id);
     let started = match (&ready, &slot) {
         (Err(e), _) => Err(RtError::Unavailable(format!("node not ready: {e:#}"))),
-        (_, None) => Err(RtError::Rejected("too many shells for this sandbox".into())),
-        _ => be.shell(&id, argv, &term, (rows, cols)).await,
+        (_, None) => Err(RtError::Rejected("too many shells open".into())),
+        _ => match be.shell(&id, argv.clone(), &term, (rows, cols)).await {
+            // thawed by the normal op path (hooks, usage event), then opened again
+            Err(RtError::Rejected(m)) if m == SHELL_PAUSED => {
+                match run_local(be.clone(), RpcOp::Unpause { id: id.clone() }).await {
+                    Ok(_) => be.shell(&id, argv, &term, (rows, cols)).await,
+                    Err(LocalErr::Rt(e)) => Err(e),
+                    Err(LocalErr::NotReady(e)) => Err(RtError::Unavailable(format!("{e:#}"))),
+                }
+            }
+            r => r,
+        },
     };
-    let (master, mut child) = match started {
+    let (master, mut child, pid) = match started {
         Ok(x) => x,
         Err(e) => {
             if let Some(rec) = rec.take() {
@@ -593,7 +610,12 @@ async fn shell(
     let mut ignored = [0u8; 64];
     let code = tokio::select! {
         st = child.wait() => st.ok().and_then(|s| s.code().or_else(|| s.signal().map(|n| 128 + n))),
-        _ = async { while matches!(rd.read(&mut ignored).await, Ok(1..)) {} } => None,
+        _ = async { while matches!(rd.read(&mut ignored).await, Ok(1..)) {} } => {
+            // killing `crun exec` leaves the shell running: hang it up first
+            pid.hangup();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+            None
+        }
     };
     drop(slot);
     if let Some(rec) = rec {
@@ -704,9 +726,12 @@ mod tests {
             argv: Vec<String>,
             _: &str,
             _: (u16, u16),
-        ) -> Result<(OwnedFd, Child), RtError> {
-            if id != "id-l-a" {
+        ) -> Result<(OwnedFd, Child, TmpFile), RtError> {
+            if !matches!(id, "id-l-a" | "id-l-b" | "id-l-frozen") {
                 return Err(RtError::NotFound);
+            }
+            if id == "id-l-frozen" && !self.1.lock().unwrap().contains(&"unpaused") {
+                return Err(RtError::Rejected(SHELL_PAUSED.into()));
             }
             let (master, inside) = std::os::unix::net::UnixStream::pair().unwrap();
             let child = tokio::process::Command::new("sh")
@@ -716,7 +741,12 @@ mod tests {
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
-            Ok((master.into(), child))
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let name = format!("ctn-sh-{}-{seq}", std::process::id());
+            let pid = TmpFile(std::env::temp_dir().join(name));
+            std::fs::write(&pid.0, child.id().unwrap().to_string()).unwrap();
+            Ok((master.into(), child, pid))
         }
         async fn ensure(&self, op: &RpcOp) -> Result<()> {
             if matches!(op, RpcOp::Create { .. }) {
@@ -729,6 +759,9 @@ mod tests {
         }
         // mirrors NodeHooks::after: create -> limits.set(key); remove -> drop keys no longer live
         async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
+            if matches!(op, RpcOp::Unpause { .. }) {
+                self.1.lock().unwrap().push("unpaused");
+            }
             match (op, &res) {
                 (RpcOp::Create { spec }, Ok(_)) => self.2.lock().unwrap().push(spec.key.clone()),
                 (RpcOp::Remove { .. }, Ok(_)) => {
@@ -749,6 +782,9 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl Runtime for FakeRt {
+        async fn unpause(&self, _: &str) -> Result<(), RtError> {
+            Ok(())
+        }
         async fn create(&self, s: &SandboxSpec) -> Result<String, RtError> {
             use std::sync::atomic::Ordering::SeqCst;
             tokio::task::yield_now().await;
@@ -1084,6 +1120,57 @@ mod tests {
             assert!(i < 100, "{r}");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn open_shells_leave_connections_for_admin_ops() {
+        let u = up().await;
+        let mut open = Vec::new();
+        for i in 0..16 {
+            let (s, r, fd) = shell(&u.sock, ["id-l-a", "id-l-b"][i % 2], "sleep 20").await;
+            if r["ok"].is_object() {
+                open.push((s, fd));
+            }
+        }
+        let r = ask(&u.sock, r#"{"op":"list"}"#).await;
+        assert!(r["ok"].is_object(), "{r}");
+        assert_eq!(open.len(), 12);
+    }
+
+    #[tokio::test]
+    async fn shell_of_a_closed_client_gets_sighup() {
+        let u = up().await;
+        let d = tempfile::tempdir().unwrap();
+        let (ready, hup) = (d.path().join("up"), d.path().join("hup"));
+        let script = format!(
+            "trap 'touch {}; exit' HUP; touch {}; sleep 5 >/dev/null 2>&1 & wait",
+            hup.display(),
+            ready.display()
+        );
+        let wait_for = |p: PathBuf| async move {
+            for _ in 0..100 {
+                if p.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            p.exists()
+        };
+        let (s, r, fd) = shell(&u.sock, "id-l-a", &script).await;
+        assert!(r["ok"].is_object(), "{r}");
+        assert!(wait_for(ready).await);
+        drop(s); // the PTY stays open: only the connection is closed
+        assert!(wait_for(hup).await, "shell not hung up");
+        drop(fd);
+    }
+
+    #[tokio::test]
+    async fn shell_of_a_frozen_sandbox_goes_through_the_unpause_op() {
+        let u = up().await;
+        let (mut s, r, _fd) = shell(&u.sock, "id-l-frozen", "exit 0").await;
+        assert!(r["ok"].is_object(), "{r}");
+        assert_eq!(*u.be.1.lock().unwrap(), ["unpaused"], "the after hook saw it");
+        assert_eq!(line_of(&mut s).await, json!({"exit": 0}));
     }
 
     #[tokio::test]
