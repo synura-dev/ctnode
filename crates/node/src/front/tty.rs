@@ -64,10 +64,20 @@ fn winsize(fd: &OwnedFd) -> (u16, u16) {
     }
 }
 
+/// A signal (a burst of SIGWINCH) must not end a pump. (`write_all` already retries.)
+fn retry<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match f() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            r => return r,
+        }
+    }
+}
+
 fn pump_in(mut from: File, mut to: File, pipe: bool) {
     let mut buf = [0u8; 4096];
     let mut last = b'\n';
-    while let Ok(n @ 1..) = from.read(&mut buf) {
+    while let Ok(n @ 1..) = retry(|| from.read(&mut buf)) {
         if to.write_all(&buf[..n]).is_err() {
             return;
         }
@@ -100,10 +110,11 @@ fn pump_out(mut from: File, mut to: File, exited: &AtomicBool) {
         match unsafe { libc::poll(&mut p, 1, 20) } {
             0 if stop_at.is_some() => return,
             0 => continue,
+            n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
             n if n < 0 => return,
             _ => {}
         }
-        match from.read(&mut buf) {
+        match retry(|| from.read(&mut buf)) {
             Ok(n @ 1..) if to.write_all(&buf[..n]).is_ok() => {}
             _ => return,
         }
@@ -305,5 +316,38 @@ mod tests {
     async fn session_returns_the_exit_code_or_the_signal_and_restores_the_terminal() {
         assert_eq!(run(false).await, 3);
         assert_eq!(run(true).await, 128 + libc::SIGTERM);
+    }
+
+    #[test]
+    fn a_signal_does_not_stop_the_pumps() {
+        extern "C" fn nop(_: libc::c_int) {}
+        // SAFETY: an empty handler without SA_RESTART, so blocking calls return EINTR.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = nop as *const () as usize;
+            assert_eq!(libc::sigaction(libc::SIGUSR2, &sa, std::ptr::null_mut()), 0);
+        }
+        let file = |s: StdStream| File::from(OwnedFd::from(s));
+        for out in [true, false] {
+            let (mut src, from) = StdStream::pair().unwrap();
+            let (to, mut dst) = StdStream::pair().unwrap();
+            let (from, to) = (file(from), file(to));
+            let pump = std::thread::spawn(move || match out {
+                true => pump_out(from, to, &AtomicBool::new(false)),
+                false => pump_in(from, to, false),
+            });
+            let id = std::os::unix::thread::JoinHandleExt::as_pthread_t(&pump);
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                // SAFETY: the thread is not joined yet, so its id is valid.
+                unsafe { libc::pthread_kill(id, libc::SIGUSR2) };
+            }
+            let _ = src.write_all(b"x");
+            dst.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut got = [0u8; 1];
+            dst.read_exact(&mut got).expect("still flowing");
+            drop(src);
+            pump.join().unwrap();
+        }
     }
 }

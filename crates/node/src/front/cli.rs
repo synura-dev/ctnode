@@ -744,7 +744,7 @@ mod tests {
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let name = format!("ctn-sh-{}-{seq}", std::process::id());
-            let pid = TmpFile(std::env::temp_dir().join(name));
+            let pid = TmpFile::fresh(std::env::temp_dir().join(name)).unwrap();
             std::fs::write(&pid.0, child.id().unwrap().to_string()).unwrap();
             Ok((master.into(), child, pid))
         }
