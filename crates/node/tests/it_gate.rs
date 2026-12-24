@@ -150,7 +150,7 @@ async fn cleanup(s: PathBuf, key: &str) {
 #[tokio::test]
 async fn direct_never_runs_before_rules() {
     let Some(s) = sock() else { return };
-    let key = format!("t8-ok-{}", rnd());
+    let key = format!("l-t8-ok-{}", rnd());
     let (rt, probe) = setup(s.clone(), &key, false);
     let id = rt.create(&spec(&key)).await.unwrap();
     assert_eq!(
@@ -182,7 +182,7 @@ async fn direct_never_runs_before_rules() {
 #[tokio::test]
 async fn gate_failure_on_create_leaves_nothing() {
     let Some(s) = sock() else { return };
-    let key = format!("t8-bad-{}", rnd());
+    let key = format!("l-t8-bad-{}", rnd());
     let (rt, probe) = setup(s.clone(), &key, true);
     assert!(rt.create(&spec(&key)).await.is_err());
     let p = Podman::new(s.clone());
@@ -203,7 +203,7 @@ async fn gate_failure_on_create_leaves_nothing() {
 #[tokio::test]
 async fn rollback_keeps_rules_until_container_gone() {
     let Some(s) = sock() else { return };
-    let key = format!("t8-rb-{}", rnd());
+    let key = format!("l-t8-rb-{}", rnd());
     let mut r = NodeRecipe {
         userns: String::new(),
         allow_shared_userns_for_tests: true,

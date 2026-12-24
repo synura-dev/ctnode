@@ -180,7 +180,7 @@ async fn guard_applied_blocks_other_gateway_listeners_but_not_proxy_or_pkgcache(
         Some(Arc::new(CmdApplier(cmd))),
     ));
     let lp = LocalPodman::new(s.clone(), r).with_gate(egress);
-    let k = format!("t02-on-{}", rnd());
+    let k = format!("l-t02-on-{}", rnd());
     let _c = Cleanup {
         sock: s.clone(),
         key: k.clone(),
@@ -344,7 +344,7 @@ async fn no_applier_networked_sandbox_is_refused_with_nothing_left() {
     let r = recipe(3128, 3129, td.path());
     let egress = Arc::new(Egress::new(r.clone(), Default::default(), None));
     let lp = LocalPodman::new(s.clone(), r).with_gate(egress);
-    let k = format!("t02-off-{}", rnd());
+    let k = format!("l-t02-off-{}", rnd());
     let _c = Cleanup {
         sock: s.clone(),
         key: k.clone(),

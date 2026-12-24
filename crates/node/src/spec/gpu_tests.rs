@@ -53,7 +53,7 @@ fn gpu_none_unchanged_even_when_off() {
         ..NodeRecipe::default()
     };
     assert!(check_create(&spec("l-a", None), &r).is_ok());
-    assert!(check_create(&spec("u1-a", None), &r).is_ok());
+    assert!(check_create(&spec("l-a", None), &r).is_ok());
 }
 
 #[test]
@@ -169,4 +169,44 @@ fn gpu_mem_range() {
             "{mb}"
         );
     }
+}
+
+/// Preservation (standalone cut T5): the `l-` gates for GPU, GUI and swap.
+#[test]
+fn keep_gpu_gui_swap_local_key_gate() {
+    let gui = ctcommon::GuiSpec {
+        wayland_socket: Some("/run/user/1000/wayland-0".into()),
+        pipewire_socket: None,
+        dri_render: false,
+        fonts_ro: true,
+        shm_size_bytes: Some(64 << 20),
+    };
+    let with_gui = |key: &str| {
+        let mut s = spec(key, None);
+        s.gui = Some(gui.clone());
+        s
+    };
+    // host recipe whose runtime is crun (gui needs it)
+    let r = NodeRecipe {
+        oci_runtime: Some("crun".into()),
+        ..rec()
+    };
+    assert!(check_create(&spec("l-a", g(512, None)), &r).is_ok());
+    assert_eq!(check_create(&with_gui("l-a"), &r), Ok(()));
+    for k in ["u1-x", "x"] {
+        assert!(check_create(&spec(k, g(512, None)), &r).is_err(), "gpu {k}");
+        assert!(check_create(&with_gui(k), &r).is_err(), "gui {k}");
+    }
+    // without the crun opt-in a local key gets neither
+    let closed = NodeRecipe {
+        allow_crun_for_tests: false,
+        gvisor_ready: true,
+        ..r.clone()
+    };
+    assert!(check_create(&spec("l-a", g(512, None)), &closed).is_err());
+    assert!(check_create(&with_gui("l-a"), &closed).is_err());
+    let mut s = spec("l-a", None);
+    s.swap_bytes = 1 << 30;
+    let res = super::validate::resources(&s);
+    assert_eq!(res["memory"]["swap"], res["memory"]["limit"]);
 }

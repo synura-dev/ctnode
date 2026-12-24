@@ -1,7 +1,6 @@
 //! Fast-lane sandbox driver calling `runsc` (gVisor) directly on pre-built read-only rootfs.
 //! No Podman/conmon, no image pulls, no fallback to `crun` (fail-closed).
 use crate::driver::{DriverKind, SandboxDriver};
-use crate::front::Owner;
 use crate::hostmem;
 use ctcommon::limits::SandboxSpec;
 use ctcommon::runtime::{
@@ -11,7 +10,6 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -281,31 +279,17 @@ pub(crate) fn platform_arg(args: &[String]) -> Option<String> {
 
 pub struct RunscDirectDriver {
     cfg: RunscDirectCfg,
-    /// None = both owners (boot `has_running`, runtime probe); Some = only that owner's key namespace.
-    /// Either way a sandbox with a corrupt or mismatched `meta.json` belongs to nobody.
-    owner: Option<Owner>,
 }
 
 impl RunscDirectDriver {
     pub fn new(cfg: RunscDirectCfg) -> Self {
-        Self { cfg, owner: None }
+        Self { cfg }
     }
 
-    /// Only `owner`'s sandboxes are visible (same rule as crun-direct: `l-` keys are local).
-    pub(crate) fn scoped_to(mut self, owner: Option<Owner>) -> Self {
-        self.owner = owner;
-        self
-    }
-
-    fn owns(&self, id: &str) -> bool {
-        crate::crun_direct::sandbox_owner(&self.cfg.state_root, id)
-            .is_some_and(|actual| self.owner.is_none_or(|o| o == actual))
-    }
-
-    /// Gate of every per-sandbox operation: valid name and visible to this handle's owner.
+    /// Gate of every per-sandbox operation: valid name and one of ours (`l-*`).
     fn gate(&self, id: &str) -> RtResult<()> {
         validate_name(id)?;
-        if !self.owns(id) {
+        if !crate::standalone::is_local_key(id) {
             return Err(RtError::NotFound);
         }
         Ok(())
@@ -394,9 +378,6 @@ impl SandboxDriver for RunscDirectDriver {
         true
     }
 
-    fn scoped(&self, owner: Option<Owner>) -> Option<Arc<dyn SandboxDriver>> {
-        Some(Arc::new(Self::new(self.cfg.clone()).scoped_to(owner)))
-    }
 }
 
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
@@ -424,8 +405,8 @@ impl Runtime for RunscDirectDriver {
 
     async fn create(&self, spec: &SandboxSpec) -> RtResult<String> {
         validate_name(&spec.key)?;
-        if !self.owns(&spec.key) {
-            return Err(RtError::Rejected("key prefix does not match owner".into()));
+        if !crate::standalone::is_local_key(&spec.key) {
+            return Err(RtError::Rejected("sandbox key must start with l-".into()));
         }
         let image_name = resolve_rootfs_name(&self.cfg.rootfs_dir, &spec.image)?;
 
@@ -636,7 +617,7 @@ impl Runtime for RunscDirectDriver {
             .into_iter()
             .filter_map(|v| {
                 let id = v.get("id")?.as_str()?.to_string();
-                if !self.owns(&id) {
+                if !crate::standalone::is_local_key(&id) {
                     return None;
                 }
                 let state = v
@@ -859,6 +840,7 @@ impl Runtime for RunscDirectDriver {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Arc;
     use super::*;
     use crate::driver::DriverRegistry;
     use ctcommon::limits::EgressPolicy;
@@ -891,7 +873,7 @@ pub(crate) mod tests {
     #[test]
     fn pids_below_gvisor_floor_is_rejected_not_raised() {
         let build = |pids| {
-            let mut s = sample_spec("sb-1", "alpine");
+            let mut s = sample_spec("l-sb-1", "alpine");
             s.pids = pids;
             build_oci_spec(&s, Path::new("/r"), Path::new("/w"))
         };
@@ -910,7 +892,7 @@ pub(crate) mod tests {
 
     #[test]
     fn validate_name_rules() {
-        for ok in ["sb-1", "u12_foo.bar", "A0-z9.x"] {
+        for ok in ["l-sb-1", "u12_foo.bar", "A0-z9.x"] {
             assert!(validate_name(ok).is_ok(), "{ok}");
         }
         for bad in [
@@ -961,7 +943,7 @@ pub(crate) mod tests {
             .any(|m| m["destination"] == "/work" && m["type"] == "bind"));
 
         // Fail-closed: memory_bytes == 0 rejected
-        let mut zero_mem = sample_spec("sb-1", "alpine");
+        let mut zero_mem = sample_spec("l-sb-1", "alpine");
         zero_mem.memory_bytes = 0;
         assert!(matches!(
             build_oci_spec(&zero_mem, Path::new("/r"), Path::new("/w")),
@@ -969,7 +951,7 @@ pub(crate) mod tests {
         ));
 
         // Fail-closed: pids == 0 rejected
-        let mut zero_pids = sample_spec("sb-1", "alpine");
+        let mut zero_pids = sample_spec("l-sb-1", "alpine");
         zero_pids.pids = 0;
         assert!(matches!(
             build_oci_spec(&zero_pids, Path::new("/r"), Path::new("/w")),
@@ -978,7 +960,7 @@ pub(crate) mod tests {
 
         // Fail-closed: cpus <= 0.0 or non-finite rejected
         for bad_cpu in [0.0, -0.5, f64::NAN, f64::INFINITY] {
-            let mut s = sample_spec("sb-1", "alpine");
+            let mut s = sample_spec("l-sb-1", "alpine");
             s.cpus = bad_cpu;
             assert!(
                 matches!(
@@ -1085,9 +1067,9 @@ esac
         script
     }
 
-    /// Corrupt or foreign `meta.json` = nobody's sandbox, for scoped and unscoped handles alike.
+    /// A non-`l-` bundle is nobody's sandbox, whatever its `meta.json` says.
     #[tokio::test]
-    async fn corrupt_or_mismatched_meta_belongs_to_nobody() {
+    async fn foreign_bundles_belong_to_nobody() {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("state");
         let mut cfg = RunscDirectCfg::new(state.clone(), tmp.path().join("rootfs"));
@@ -1095,41 +1077,39 @@ esac
         std::fs::create_dir_all(state.join("root/state")).unwrap();
         for (id, meta) in [
             ("u1-junk", "not json"),
-            ("l-odd", r#"{"owner":"Local"}"#),
+            ("u1-odd", r#"{"owner":"Local"}"#),
             ("u1-cross", r#"{"owner":"local"}"#),
         ] {
             std::fs::create_dir_all(state.join("bundles").join(id)).unwrap();
             std::fs::write(state.join("bundles").join(id).join("meta.json"), meta).unwrap();
             std::fs::write(state.join("root/state").join(id), "running").unwrap();
         }
-        for owner in [None, Some(Owner::Server), Some(Owner::Local)] {
-            let d = RunscDirectDriver::new(cfg.clone()).scoped_to(owner);
-            assert!(d.list().await.unwrap().is_empty(), "{owner:?}");
-            for id in ["u1-junk", "l-odd", "u1-cross"] {
+        {
+            let d = RunscDirectDriver::new(cfg.clone());
+            assert!(d.list().await.unwrap().is_empty(), "list");
+            for id in ["u1-junk", "u1-odd", "u1-cross"] {
                 let r = d.inspect(id).await.map(|_| ());
-                assert!(matches!(r, Err(RtError::NotFound)), "{owner:?} {id}: {r:?}");
+                assert!(matches!(r, Err(RtError::NotFound)), "{id}: {r:?}");
                 let r = d.remove(id, true).await;
-                assert!(matches!(r, Err(RtError::NotFound)), "{owner:?} {id}: {r:?}");
+                assert!(matches!(r, Err(RtError::NotFound)), "{id}: {r:?}");
             }
         }
     }
 
     #[tokio::test]
-    async fn owner_scope_hides_other_owners_sandboxes() {
+    async fn non_local_sandboxes_are_hidden() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs_dir = tmp.path().join("rootfs");
         std::fs::create_dir_all(rootfs_dir.join("alpine")).unwrap();
         let mut cfg = RunscDirectCfg::new(tmp.path().join("state"), rootfs_dir);
         cfg.runsc_bin = write_fake_runsc(tmp.path());
-        let local = RunscDirectDriver::new(cfg.clone()).scoped_to(Some(Owner::Local));
-        let server = RunscDirectDriver::new(cfg).scoped_to(Some(Owner::Server));
-        server.create(&sample_spec("u1-a", "alpine")).await.unwrap();
+        let d = RunscDirectDriver::new(cfg.clone());
         assert!(matches!(
-            local.create(&sample_spec("u1-b", "alpine")).await,
+            d.create(&sample_spec("u1-b", "alpine")).await,
             Err(RtError::Rejected(_))
         ));
-        assert!(local.list().await.unwrap().is_empty());
-        assert_eq!(local.find("u1-a").await.unwrap(), None);
+        assert!(d.list().await.unwrap().is_empty());
+        assert_eq!(d.find("u1-a").await.unwrap(), None);
         let req = ExecReq {
             argv: vec!["true".into()],
             workdir: None,
@@ -1138,17 +1118,16 @@ esac
             cap: 0,
         };
         for r in [
-            local.inspect("u1-a").await.map(|_| ()),
-            local.start("u1-a").await,
-            local.stop("u1-a", 0).await,
-            local.pause("u1-a").await,
-            local.unpause("u1-a").await,
-            local.remove("u1-a", true).await,
-            local.exec("u1-a", req).await.map(|_| ()),
+            d.inspect("u1-a").await.map(|_| ()),
+            d.start("u1-a").await,
+            d.stop("u1-a", 0).await,
+            d.pause("u1-a").await,
+            d.unpause("u1-a").await,
+            d.remove("u1-a", true).await,
+            d.exec("u1-a", req).await.map(|_| ()),
         ] {
             assert!(matches!(r, Err(RtError::NotFound)), "{r:?}");
         }
-        assert_eq!(server.list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1167,19 +1146,19 @@ esac
         assert!(drv.supports_fast_lane());
 
         // Fail-closed when rootfs is missing
-        let missing = drv.create(&sample_spec("sb-bad", "no-such-image")).await;
+        let missing = drv.create(&sample_spec("l-sb-bad", "no-such-image")).await;
         assert!(matches!(missing, Err(RtError::Rejected(ref m)) if m.contains("rootfs not found")));
 
         // create() creates and starts container
-        let id = drv.create(&sample_spec("sb-1", "alpine")).await.unwrap();
-        assert_eq!(id, "sb-1");
+        let id = drv.create(&sample_spec("l-sb-1", "alpine")).await.unwrap();
+        assert_eq!(id, "l-sb-1");
         assert_eq!(drv.inspect(&id).await.unwrap().state, "running");
-        assert_eq!(drv.find("sb-1").await.unwrap(), Some("sb-1".into()));
+        assert_eq!(drv.find("l-sb-1").await.unwrap(), Some("l-sb-1".into()));
 
         // Duplicate create() rejects and preserves existing bundle
         let sentinel = drv.bundle_dir(&id).join("work").join("keep.txt");
         std::fs::write(&sentinel, b"alive").unwrap();
-        let dup = drv.create(&sample_spec("sb-1", "alpine")).await;
+        let dup = drv.create(&sample_spec("l-sb-1", "alpine")).await;
         assert!(matches!(dup, Err(RtError::Rejected(ref m)) if m.contains("already exists")));
         assert!(
             sentinel.exists(),
@@ -1222,8 +1201,8 @@ esac
         );
 
         // Re-creating the same key reuses preserved work/
-        let id2 = drv.create(&sample_spec("sb-1", "alpine")).await.unwrap();
-        assert_eq!(id2, "sb-1");
+        let id2 = drv.create(&sample_spec("l-sb-1", "alpine")).await.unwrap();
+        assert_eq!(id2, "l-sb-1");
         assert!(
             sentinel.exists(),
             "work/ must survive recreate after remove(false)"
@@ -1259,14 +1238,14 @@ esac
             "docker.io/library/alpine",
             "docker.io/library/alpine:latest",
         ] {
-            let spec = sample_spec("sb-1", ok_img);
+            let spec = sample_spec("l-sb-1", ok_img);
             assert!(
                 build_oci_spec(&spec, rootfs, work).is_ok(),
                 "expected ok for image {ok_img:?}"
             );
         }
         for bad_img in ["", "../etc", "a/../../b", "docker.io/library/.."] {
-            let spec = sample_spec("sb-1", bad_img);
+            let spec = sample_spec("l-sb-1", bad_img);
             assert!(
                 matches!(
                     build_oci_spec(&spec, rootfs, work),

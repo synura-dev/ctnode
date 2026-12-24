@@ -2,7 +2,7 @@
 //! local-sandbox accounting and the /work meter. Kept apart from `LocalPodman` so it outlives any single driver.
 use crate::recipe::NodeRecipe;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 /// (ready, probe_unsupported, reason)
 type GvGate = Option<(bool, Vec<String>, String)>;
@@ -17,9 +17,6 @@ pub struct NodeGuards {
     quota: Arc<crate::disk_quota::QuotaState>,
     /// None = no file transfer (no `xfer1` in Hello).
     staging: Option<Arc<crate::xfer::staging::FsStaging>>,
-    /// Local-sandbox counter (set once by `NodeCore::standalone`, shared by every scoped handle): the owner=Server view of
-    /// `capacity()` is the total minus what it holds. Unset = nothing local is accounted (link-only node).
-    local_use: Arc<OnceLock<Arc<crate::standalone::Standalone>>>,
     work: Arc<crate::monitor::WorkMeter>,
 }
 
@@ -30,7 +27,6 @@ impl NodeGuards {
             direct_egress: Default::default(),
             quota: Default::default(),
             staging: None,
-            local_use: Default::default(),
             work,
         }
     }
@@ -70,15 +66,6 @@ impl NodeGuards {
         &self.work
     }
 
-    /// Registers the local-sandbox counter once (first one wins).
-    pub(crate) fn set_local_use(&self, sa: Arc<crate::standalone::Standalone>) {
-        let _ = self.local_use.set(sa);
-    }
-
-    pub(crate) fn local_use(&self) -> Option<&Arc<crate::standalone::Standalone>> {
-        self.local_use.get()
-    }
-
     /// Late probe PASS: from now on creates see the gvisor gate of `r` (shared by every clone).
     pub fn set_gvisor(&self, r: &NodeRecipe) {
         *self.gv.write().unwrap() = Some((
@@ -111,7 +98,6 @@ impl NodeGuards {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::standalone::{Standalone, StandaloneCfg};
 
     fn guards() -> NodeGuards {
         NodeGuards::new(Arc::new(crate::monitor::WorkMeter::new(
@@ -136,17 +122,6 @@ mod tests {
         let r = b.effective_recipe(&base);
         assert!(r.gvisor_ready && r.direct_egress_ready);
         assert_eq!(r.gvisor_reason, "ok");
-    }
-
-    #[test]
-    fn local_use_is_set_once_and_shared() {
-        let a = guards();
-        let b = a.clone();
-        let first = Standalone::new(StandaloneCfg::default());
-        a.set_local_use(first.clone());
-        b.set_local_use(Standalone::new(StandaloneCfg::default()));
-        assert!(Arc::ptr_eq(a.local_use().unwrap(), &first));
-        assert!(Arc::ptr_eq(b.local_use().unwrap(), &first));
     }
 
     #[test]

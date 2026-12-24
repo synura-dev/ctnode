@@ -221,7 +221,7 @@ pub fn create_spec_with(
         env.entry(k.clone()).or_insert_with(|| json!(v));
     }
     if let Some(ref gui) = s.gui {
-        if sel.name == "crun" && s.key.starts_with("l-") {
+        if sel.name == "crun" {
             if gui.wayland_socket.is_some() || gui.pipewire_socket.is_some() {
                 env.insert("XDG_RUNTIME_DIR".into(), json!("/run/ctnode-gui"));
             }

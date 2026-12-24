@@ -48,7 +48,7 @@ fn key(t: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .subsec_nanos();
-    format!("t9-{t}-{:x}{n:x}", std::process::id())
+    format!("l-t9-{t}-{:x}{n:x}", std::process::id())
 }
 
 fn spec(key: &str) -> SandboxSpec {

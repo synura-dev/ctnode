@@ -200,7 +200,7 @@ pub(crate) fn start_disk_quota(lp: Arc<LocalPodman>) {
 
 /// Per-sandbox limits bookkeeping (egress state lives in `Egress`, driven by LocalPodman).
 pub(crate) struct NodeHooks {
-    /// Runtime of the active driver, already owner-scoped by the caller; there is no unscoped fallback.
+    /// Runtime of the active driver, given by the caller; there is no fallback.
     pub(crate) rt: Arc<dyn Runtime>,
     pub(crate) limits: Arc<LimitStore>,
     pub(crate) pk: Option<Arc<PkgCacheHandle>>,
@@ -445,7 +445,7 @@ mod tests {
         async fn inspect(&self, _: &str) -> Result<SandboxInfo, RtError> {
             self.n("inspect");
             Ok(SandboxInfo {
-                key: "k".into(),
+                key: "l-k".into(),
                 image: "i".into(),
                 state: "running".into(),
                 started_at: None,
@@ -618,7 +618,7 @@ mod tests {
 
     fn spec() -> SandboxSpec {
         SandboxSpec {
-            key: "k".into(),
+            key: "l-k".into(),
             image: "i".into(),
             cpus: 1.0,
             cpu_weight: 1,
@@ -671,7 +671,7 @@ mod tests {
                 RpcOk::Unit {},
             ),
             (
-                RpcOp::Find { key: "k".into() },
+                RpcOp::Find { key: "l-k".into() },
                 RpcOk::MaybeId {
                     id: Some("c1".into()),
                 },
@@ -800,8 +800,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let d = tempfile::tempdir().unwrap();
         let table = Arc::new(SandboxTable::default());
-        table.set("k", EgressPolicy::ProxyAllowlist, &[]);
-        table.bind("k", "127.0.0.1".parse().unwrap());
+        table.set("l-k", EgressPolicy::ProxyAllowlist, &[]);
+        table.bind("l-k", "127.0.0.1".parse().unwrap());
         let h = start_pkgcache_with(
             &pk_recipe(true, 0, d.path()),
             table,
@@ -842,8 +842,8 @@ mod tests {
     async fn pkgcache_rpc_stats_keys_and_set_override() {
         let d = tempfile::tempdir().unwrap();
         let table = Arc::new(SandboxTable::default());
-        table.set("k", EgressPolicy::ProxyAllowlist, &[]);
-        table.bind("k", "127.0.0.1".parse().unwrap());
+        table.set("l-k", EgressPolicy::ProxyAllowlist, &[]);
+        table.bind("l-k", "127.0.0.1".parse().unwrap());
         let h = start_pkgcache_with(
             &pk_recipe(true, 0, d.path()),
             table,

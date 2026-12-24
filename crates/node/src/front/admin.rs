@@ -4,7 +4,7 @@
 //! - Request:  `{"id":"1","op":"<op>","params":{...}}`
 //! - Response: `{"id":"1","ok":true,"data":...}` or `{"id":"1","ok":false,"error":"..."}`
 
-use super::{Frontend, Owner};
+use super::Frontend;
 use crate::core::NodeCore;
 use crate::events::{emit_global, EventKind, UsageEvent};
 use anyhow::{bail, Context, Result};
@@ -166,9 +166,6 @@ impl AdminResp {
 impl Frontend for Admin {
     fn name(&self) -> &'static str {
         "admin"
-    }
-    fn owner(&self) -> Owner {
-        Owner::Local
     }
     async fn run(self: Box<Self>, core: Arc<NodeCore>, stop: CancellationToken) -> Result<()> {
         let c = core.clone();
@@ -620,7 +617,7 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
             })
         }
         "sandbox_list" => {
-            let rt = core.active_runtime_for(Owner::Local);
+            let rt = core.active_runtime();
             let mut items: Vec<Value> = match rt.list().await {
                 Ok(list) => match serde_json::to_value(list) {
                     Ok(Value::Array(mut arr)) => {
@@ -657,7 +654,7 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
             Ok(Value::Array(items))
         }
         "sandbox_stats" => {
-            let rt = core.active_runtime_for(Owner::Local);
+            let rt = core.active_runtime();
             let target = params
                 .get("name")
                 .or_else(|| params.get("id"))
@@ -721,7 +718,7 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                         .get("purge_work")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let rt = core.active_runtime_for(Owner::Local);
+                    let rt = core.active_runtime();
                     rt.remove(sb_id, purge_work)
                         .await
                         .map(|_| json!({ "deleted": sb_id }))
@@ -746,7 +743,7 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                         .await
                         .map(|text| json!({ "id": sb_id, "logs": text }))
                 } else {
-                    let rt = core.active_runtime_for(Owner::Local);
+                    let rt = core.active_runtime();
                     rt.logs(sb_id, tail)
                         .await
                         .map(|bytes| {

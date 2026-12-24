@@ -54,75 +54,12 @@ pub(crate) fn report_rejected(sink: &dyn EventSink, rejected: &[(String, &'stati
 #[cfg(not(feature = "runtime-podman"))]
 const PODMAN_NOT_BUILT: &str = "driver podman not built (enable feature runtime-podman)";
 
-/// Podman handle of a build without podman: every call is refused (start already rejects the driver).
-#[cfg(not(feature = "runtime-podman"))]
-struct NoPodman;
-
-#[cfg(not(feature = "runtime-podman"))]
-fn no_podman<T>() -> ctcommon::runtime::RtResult<T> {
-    Err(ctcommon::RtError::Rejected(PODMAN_NOT_BUILT.into()))
-}
-
-#[cfg(not(feature = "runtime-podman"))]
-#[async_trait::async_trait]
-impl Runtime for NoPodman {
-    fn isolated_ready(&self) -> bool {
-        false
-    }
-    async fn create(&self, _: &ctcommon::limits::SandboxSpec) -> ctcommon::runtime::RtResult<String> {
-        no_podman()
-    }
-    async fn start(&self, _: &str) -> ctcommon::runtime::RtResult<()> {
-        no_podman()
-    }
-    async fn stop(&self, _: &str, _: u64) -> ctcommon::runtime::RtResult<()> {
-        no_podman()
-    }
-    async fn restart(&self, _: &str) -> ctcommon::runtime::RtResult<()> {
-        no_podman()
-    }
-    async fn remove(&self, _: &str, _: bool) -> ctcommon::runtime::RtResult<()> {
-        no_podman()
-    }
-    async fn find(&self, _: &str) -> ctcommon::runtime::RtResult<Option<String>> {
-        no_podman()
-    }
-    async fn list(&self) -> ctcommon::runtime::RtResult<Vec<ctcommon::runtime::SandboxState>> {
-        no_podman()
-    }
-    async fn inspect(&self, _: &str) -> ctcommon::runtime::RtResult<ctcommon::runtime::SandboxInfo> {
-        no_podman()
-    }
-    async fn logs(&self, _: &str, _: u32) -> ctcommon::runtime::RtResult<Vec<u8>> {
-        no_podman()
-    }
-    async fn stats(&self, _: &str) -> ctcommon::runtime::RtResult<serde_json::Value> {
-        no_podman()
-    }
-    async fn disk_used(&self, _: &str) -> ctcommon::runtime::RtResult<Option<u64>> {
-        no_podman()
-    }
-    async fn exec(&self, _: &str, _: ctcommon::runtime::ExecReq) -> ctcommon::runtime::RtResult<ctcommon::runtime::ExecOut> {
-        no_podman()
-    }
-    async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> ctcommon::runtime::RtResult<()> {
-        no_podman()
-    }
-    async fn capacity(&self) -> ctcommon::runtime::RtResult<ctcommon::runtime::NodeCapacity> {
-        no_podman()
-    }
-}
-
-/// crun is below every isolation floor unless the owner opted in (`spec::select_runtime`).
-fn crun_refuses_server(r: &crate::recipe::NodeRecipe) -> bool {
-    !(r.allow_unsafe_crun || r.allow_crun_for_tests)
-}
-
 pub(crate) struct NodeCore {
     pub(crate) cfg: AgentCfg,
-    #[cfg(feature = "runtime-podman")]
+    #[cfg(all(test, feature = "runtime-podman"))]
     pub(crate) lp: Arc<LocalPodman>,
     /// Safety state: one source, cloned into every driver handle.
+    #[cfg(test)]
     pub(crate) guards: NodeGuards,
     pub(crate) active_driver: Arc<dyn crate::driver::SandboxDriver>,
     pub(crate) limits: Arc<LimitStore>,
@@ -153,14 +90,7 @@ impl NodeCore {
             &self.cfg.state_dir,
         )?);
         *g = Some(s.clone());
-        self.guards.set_local_use(s.clone());
         Ok(s)
-    }
-
-    /// Runtime handle that only sees (and creates) containers of `owner`; frontends use this, never `lp` directly.
-    #[cfg(feature = "runtime-podman")]
-    pub(crate) fn runtime(&self, owner: crate::front::Owner) -> Arc<LocalPodman> {
-        Arc::new(self.lp.scoped(owner))
     }
 
     /// Non-blocking accessor for the package cache handle, if initialized.
@@ -168,7 +98,7 @@ impl NodeCore {
         self.net.get().and_then(|n| n.pk.clone())
     }
 
-    /// Builds a `DriverRegistry` for `owner`, attaching verified extension runtimes in parallel
+    /// Builds a `DriverRegistry`, attaching verified extension runtimes in parallel
     /// without overriding the default `gvisor`/Podman driver (built only when `cfg.driver == Podman`).
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
@@ -178,7 +108,6 @@ impl NodeCore {
         runtimes: &crate::runtime_ext::RuntimeRegistry,
         egress_table: Arc<crate::wire::SandboxTable>,
         pkgcache_ready: Arc<AtomicBool>,
-        owner: crate::front::Owner,
         detect_crun: fn() -> Option<std::path::PathBuf>,
         // `CTNODE_ROOTFS_DIR`; None = `<state_dir>/rootfs`.
         rootfs_env: Option<std::path::PathBuf>,
@@ -191,9 +120,7 @@ impl NodeCore {
         let mut reg = crate::driver::DriverRegistry::empty();
         #[cfg(feature = "runtime-podman")]
         if cfg.driver == crate::driver::DriverKind::Podman {
-            reg = reg.with_default(Arc::new(crate::driver::PodmanDriver::new(Arc::new(
-                lp.scoped(owner),
-            ))));
+            reg = reg.with_default(Arc::new(crate::driver::PodmanDriver::new(lp.clone())));
         }
         if cfg.driver == crate::driver::DriverKind::RunscDirect {
             let rootfs_dir = rootfs_env
@@ -230,7 +157,7 @@ impl NodeCore {
                 rcfg.ignore_cgroups = true;
             }
             reg = reg.with_fast_lane(Arc::new(
-                crate::runsc_direct::RunscDirectDriver::new(rcfg).scoped_to(Some(owner)),
+                crate::runsc_direct::RunscDirectDriver::new(rcfg),
             ));
         }
         let crun_rootfs_dir = rootfs_env
@@ -247,7 +174,6 @@ impl NodeCore {
                 crun_rootfs_dir,
             );
             ccfg.crun_bin = crun_bin;
-            ccfg.refuse_server = crun_refuses_server(&cfg.recipe);
             ccfg.monitor_interval = cfg.monitor.interval;
             ccfg.layout = Some(crate::layout::HomeLayout::from_env());
             ccfg.egress_table = Some(egress_table.clone());
@@ -262,7 +188,7 @@ impl NodeCore {
             reg = reg.with_crun_direct(Arc::new(
                 crate::crun_direct::CrunDirectDriver::new(ccfg)
                     .with_guards(guards.clone())
-                    .scoped_to(Some(owner)),
+                    ,
             ));
         } else if cfg.recipe.allow_unsafe_crun {
             if let Some(crun_bin) = detect_crun() {
@@ -285,7 +211,7 @@ impl NodeCore {
                 reg = reg.with_crun_direct(Arc::new(
                 crate::crun_direct::CrunDirectDriver::new(ccfg)
                     .with_guards(guards.clone())
-                    .scoped_to(Some(owner)),
+                    ,
             ));
             }
         }
@@ -307,7 +233,7 @@ impl NodeCore {
             }
             // Non-podman node: a gVisor OCI runtime runs directly. Anything else needs the PodmanDriver below.
             // shortcut: the default build probes with PodmanCanary but this path runs the binary as runsc.
-            let direct = ext_direct_driver(cfg, rt, rootfs_env.as_deref(), owner);
+            let direct = ext_direct_driver(cfg, rt, rootfs_env.as_deref());
             if cfg.driver != crate::driver::DriverKind::Podman {
                 if let Ok(d) = &direct {
                     if let Err(e) = reg.register_extension_with_kind(
@@ -330,8 +256,8 @@ impl NodeCore {
                 ext_recipe.ext_runtimes = vec![rt.clone()];
                 ext_recipe.runtime_prefs = vec![rt.name.clone()];
                 ext_recipe.allow_unsafe_crun = false;
-                // Inherit all guards (egress gate, quota state, work meter, staging, local_use, busy, gv, direct_egress).
-                let ext_lp = Arc::new(lp.scoped_with_recipe(owner, ext_recipe));
+                // Inherit all guards (egress gate, quota state, work meter, staging, busy, gv, direct_egress).
+                let ext_lp = Arc::new(lp.with_recipe(ext_recipe));
                 let ext_driver: Arc<dyn crate::driver::SandboxDriver> =
                     Arc::new(crate::driver::PodmanDriver::new(ext_lp));
                 let ext_kind = if crate::kvm::is_vm_runtime_name(&rt.name) {
@@ -348,13 +274,12 @@ impl NodeCore {
         Ok(reg)
     }
 
-    /// Builds a `DriverRegistry` for `owner`.
+    /// Builds a `DriverRegistry`.
     /// Fail-closed: if `cfg.driver == RunscDirect`, verifies rootfs dir and `runsc` binary exist;
     /// never silently falls back to Podman.
     #[cfg(all(test, feature = "runtime-podman"))]
     pub(crate) fn driver_registry(
         &self,
-        owner: crate::front::Owner,
     ) -> Result<crate::driver::DriverRegistry, ctcommon::RtError> {
         Self::build_driver_registry(
             &self.cfg,
@@ -362,7 +287,6 @@ impl NodeCore {
             &self.runtimes,
             Arc::new(crate::wire::SandboxTable::default()),
             Arc::new(AtomicBool::new(false)),
-            owner,
             crate::crun_direct::detect_crun_bin,
             std::env::var_os("CTNODE_ROOTFS_DIR").map(std::path::PathBuf::from),
             &self.guards,
@@ -426,17 +350,15 @@ impl NodeCore {
     }
 
     #[cfg(feature = "runtime-podman")]
-    /// Resolve a runtime driver for `owner` and an optional explicit runtime name.
-    /// Defaults to `active_runtime_for(owner)` (`gvisor`/Podman or `runsc-direct`);
+    /// Resolve a runtime driver for an optional explicit runtime name.
+    /// Defaults to `active_runtime()` (`gvisor`/Podman or `runsc-direct`);
     /// explicit unknown/rejected names or unavailable KVM runtimes fail closed with a clear error.
     #[cfg(test)]
     pub(crate) fn runtime_for(
         &self,
-        owner: crate::front::Owner,
         requested: Option<&str>,
     ) -> Result<Arc<dyn ctcommon::runtime::Runtime + Send + Sync>, ctcommon::RtError> {
         self.runtime_for_with_kvm_device(
-            owner,
             requested,
             std::path::Path::new(crate::kvm::DEFAULT_KVM_DEVICE),
         )
@@ -446,12 +368,11 @@ impl NodeCore {
     #[cfg(test)]
     pub(crate) fn runtime_for_with_kvm_device(
         &self,
-        owner: crate::front::Owner,
         requested: Option<&str>,
         kvm_device: &std::path::Path,
     ) -> Result<Arc<dyn ctcommon::runtime::Runtime + Send + Sync>, ctcommon::RtError> {
         let Some(name) = requested else {
-            return Ok(self.active_runtime_for(owner));
+            return Ok(self.active_runtime());
         };
         let trimmed = name.trim();
         if matches!(trimmed, "gvisor" | crate::gvisor::RUNTIME_NAME) {
@@ -460,7 +381,7 @@ impl NodeCore {
         if crate::kvm::is_kvm_runtime_name(trimmed) {
             crate::kvm::ensure_kvm_ready(kvm_device, trimmed)?;
         }
-        let reg = self.driver_registry(owner)?;
+        let reg = self.driver_registry()?;
         reg.for_name(trimmed)
             .map(|d| d as Arc<dyn ctcommon::runtime::Runtime + Send + Sync>)
             .map_err(|orig| {
@@ -480,66 +401,9 @@ impl NodeCore {
         self.active_driver.clone()
     }
 
-    /// Daemon boot: server sandboxes still running on crun-direct below the floor (created before it was enforced, or
-    /// while the policy allowed crun) are stopped. Not for one-shot CLI calls, whose policy may differ from the daemon's.
-    pub(crate) async fn stop_below_floor(&self) {
-        if self.cfg.driver != crate::driver::DriverKind::CrunDirect
-            || !crun_refuses_server(&self.cfg.recipe)
-        {
-            return;
-        }
-        let rt = self.active_runtime(); // server-scoped
-        let list = match rt.list().await {
-            Ok(l) => l,
-            Err(e) => return tracing::error!("isolation floor: cannot list server sandboxes: {e}"),
-        };
-        for s in list {
-            // a frozen sandbox ignores TERM: kill at once
-            let wait = match s.state.as_str() {
-                "running" => 10,
-                "paused" => 0,
-                _ => continue,
-            };
-            tracing::warn!(target: "audit", "stopping server sandbox {} running below the isolation floor", s.id);
-            if let Err(e) = rt.stop(&s.id, wait).await {
-                tracing::error!("isolation floor: stop {}: {e}", s.id);
-            }
-        }
-    }
-
     /// Active runtime selected at `NodeCore::start` according to `cfg.driver`.
     pub fn active_runtime(&self) -> Arc<dyn ctcommon::runtime::Runtime + Send + Sync> {
         self.active_driver.clone()
-    }
-
-    /// Owner-scoped runtime for frontends: preserves `Owner` isolation on Podman, crun and runsc.
-    pub(crate) fn active_runtime_for(
-        &self,
-        owner: crate::front::Owner,
-    ) -> Arc<dyn ctcommon::runtime::Runtime + Send + Sync> {
-        match self.cfg.driver {
-            #[cfg(feature = "runtime-podman")]
-            crate::driver::DriverKind::Podman => {
-                Arc::new(crate::driver::PodmanDriver::new(self.runtime(owner)))
-            }
-            #[cfg(not(feature = "runtime-podman"))]
-            crate::driver::DriverKind::Podman => Arc::new(NoPodman),
-            crate::driver::DriverKind::CrunDirect | crate::driver::DriverKind::RunscDirect => {
-                match self.active_driver.scoped(Some(owner)) {
-                    Some(d) => d,
-                    None => self.active_runtime(),
-                }
-            }
-            crate::driver::DriverKind::External => self.active_runtime(),
-        }
-    }
-
-    /// Runtime `has_running` lists: unscoped, so local sandboxes count too.
-    fn boot_runtime(driver: &Arc<dyn crate::driver::SandboxDriver>) -> Arc<dyn Runtime> {
-        match driver.scoped(None) {
-            Some(d) => d,
-            None => driver.clone(),
-        }
     }
 
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
@@ -565,7 +429,7 @@ impl NodeCore {
         Arc::new(NodeCore {
             cfg,
             guards,
-            #[cfg(feature = "runtime-podman")]
+            #[cfg(all(test, feature = "runtime-podman"))]
             lp,
             active_driver,
             limits,
@@ -594,7 +458,7 @@ impl NodeCore {
     ) -> Arc<NodeCore> {
         #[cfg(feature = "runtime-podman")]
         let active_driver: Arc<dyn crate::driver::SandboxDriver> = Arc::new(
-            crate::driver::PodmanDriver::new(Arc::new(lp.scoped(crate::front::Owner::Server))),
+            crate::driver::PodmanDriver::new(lp.clone()),
         );
         #[cfg(not(feature = "runtime-podman"))]
         let active_driver: Arc<dyn crate::driver::SandboxDriver> = Arc::new(
@@ -683,7 +547,6 @@ impl NodeCore {
             &runtime_reg,
             real.egress.table.clone(),
             real.pkgcache_ready.clone(),
-            crate::front::Owner::Server,
             crate::crun_direct::detect_crun_bin,
             std::env::var_os("CTNODE_ROOTFS_DIR").map(std::path::PathBuf::from),
             &real.guards,
@@ -691,14 +554,14 @@ impl NodeCore {
         .and_then(|reg| Ok((reg.for_kind(cfg.driver)?, crun_monitor_handle(&reg))))
         .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
         let (active_driver, crun_mon) = active_driver;
-        // unscoped: `has_running` must also see local sandboxes
-        real.active_rt = Some(Self::boot_runtime(&active_driver));
+        real.active_rt = Some(active_driver.clone());
         real.crun_mon = crun_mon;
         let events = real.events.clone();
         let core = Arc::new(NodeCore {
             cfg,
+            #[cfg(test)]
             guards: real.guards.clone(),
-            #[cfg(feature = "runtime-podman")]
+            #[cfg(all(test, feature = "runtime-podman"))]
             lp,
             active_driver,
             limits,
@@ -839,7 +702,7 @@ fn crun_monitor_handle(
 ) -> Option<Arc<crate::crun_direct::CrunDirectDriver>> {
     reg.for_kind(crate::driver::DriverKind::CrunDirect)
         .ok()?
-        .crun_unscoped()
+        .crun_handle()
 }
 
 /// Every monitor event goes to the usage log.
@@ -1332,7 +1195,6 @@ mod tests {
             &Default::default(),
             Arc::new(crate::wire::SandboxTable::default()),
             Arc::new(AtomicBool::new(false)),
-            crate::front::Owner::Server,
             || None,
             None,
             &NodeGuards::new(Arc::new(WorkMeter::new(
@@ -1364,7 +1226,7 @@ mod tests {
         assert!(boot.guards.effective_recipe(&base).gvisor_ready);
         #[cfg(feature = "runtime-podman")]
         {
-            let scoped = boot.lp.scoped(crate::front::Owner::Local);
+            let scoped = boot.lp.clone();
             assert!(scoped.effective_recipe().gvisor_ready);
             assert!(Arc::ptr_eq(
                 scoped.guards().staging().unwrap(),
@@ -1373,22 +1235,11 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "runtime-podman")]
-    #[test]
-    fn standalone_limits_reach_scoped_runtime_handles() {
-        let (_d, c) = core(Default::default());
-        let server = c.runtime(crate::front::Owner::Server);
-        assert!(server.guards().local_use().is_none());
-        let sa = c.standalone().unwrap();
-        assert!(Arc::ptr_eq(server.guards().local_use().unwrap(), &sa));
-        assert!(Arc::ptr_eq(c.guards.local_use().unwrap(), &sa));
-    }
-
     #[cfg(not(feature = "runtime-podman"))]
     #[tokio::test]
     async fn podman_runtime_handle_rejects_instead_of_panicking() {
         let (_d, c) = core(Arc::new(Count::default()));
-        let rt = c.active_runtime_for(crate::front::Owner::Local);
+        let rt = c.active_runtime();
         assert!(!rt.isolated_ready());
         assert!(matches!(
             rt.list().await,
@@ -1407,7 +1258,7 @@ mod tests {
     fn create() -> RpcOp {
         RpcOp::Create {
             spec: ctcommon::SandboxSpec {
-                key: "k".into(),
+                key: "l-k".into(),
                 image: "i".into(),
                 cpus: 1.0,
                 cpu_weight: 1,
@@ -1556,7 +1407,7 @@ mod tests {
         }
     }
 
-    /// Extension OCI gVisor runtime on a non-podman node: runsc-direct with the verified binary, owner-scoped.
+    /// Extension OCI gVisor runtime on a non-podman node: runsc-direct with the verified binary.
     #[tokio::test]
     async fn crun_direct_registry_runs_gvisor_ext_without_podman() {
         use crate::driver::DriverKind;
@@ -1582,7 +1433,6 @@ mod tests {
             &exts,
             Default::default(),
             Default::default(),
-            crate::front::Owner::Server,
             || Some("/nonexistent/crun".into()),
             None,
             &c.guards,
@@ -1591,16 +1441,15 @@ mod tests {
         let drv = reg.for_name("ct-gv").unwrap();
         assert_eq!(drv.kind(), DriverKind::RunscDirect);
         // the fake runsc at `rt.path` is what actually runs; the server handle refuses local keys
-        let id = drv.create(&sample_spec("u1-a", "alpine")).await.unwrap();
-        assert_eq!(id, "u1-a");
+        let id = drv.create(&sample_spec("l-a", "alpine")).await.unwrap();
+        assert_eq!(id, "l-a");
         assert!(drv.create(&sample_spec("l-a", "alpine")).await.is_err());
     }
 
-    /// `--driver runsc-direct`: the link handle is Server-scoped, the local frontend gets its own Local scope.
+    /// `--driver runsc-direct`: only `l-` keys exist.
     #[tokio::test]
-    async fn runsc_direct_handles_are_owner_scoped() {
+    async fn runsc_direct_handle_only_sees_local_keys() {
         use crate::driver::DriverKind;
-        use crate::front::Owner;
         use crate::runsc_direct::tests::{sample_spec, write_fake_runsc};
         let (_d, mut c) = core(Arc::new(Count::default()));
         let tmp = tempfile::tempdir().unwrap();
@@ -1618,7 +1467,6 @@ mod tests {
             &Default::default(),
             Default::default(),
             Default::default(),
-            Owner::Server,
             || None,
             None,
             &core_mut.guards,
@@ -1626,22 +1474,12 @@ mod tests {
         .unwrap();
         core_mut.active_driver = reg.for_kind(DriverKind::RunscDirect).unwrap();
 
-        let link = c.active_runtime();
-        let local = c.active_runtime_for(Owner::Local);
-        link.create(&sample_spec("u1-a", "alpine")).await.unwrap();
-        assert!(link.create(&sample_spec("l-a", "alpine")).await.is_err());
-        local.create(&sample_spec("l-b", "alpine")).await.unwrap();
-        let keys = |v: Vec<ctcommon::runtime::SandboxState>| {
-            v.into_iter().map(|s| s.key).collect::<Vec<_>>()
-        };
-        assert_eq!(keys(local.list().await.unwrap()), ["l-b"]);
-        assert_eq!(keys(link.list().await.unwrap()), ["u1-a"]);
-        let server = c.active_runtime_for(Owner::Server);
-        assert_eq!(keys(server.list().await.unwrap()), ["u1-a"]);
-        assert!(local.remove("u1-a", true).await.is_err());
-        // `has_running` sees both owners
-        let boot = NodeCore::boot_runtime(&c.active_driver);
-        assert_eq!(boot.list().await.unwrap().len(), 2);
+        let rt = c.active_runtime();
+        assert!(rt.create(&sample_spec("u1-a", "alpine")).await.is_err());
+        rt.create(&sample_spec("l-b", "alpine")).await.unwrap();
+        let keys: Vec<_> = rt.list().await.unwrap().into_iter().map(|s| s.key).collect();
+        assert_eq!(keys, ["l-b"]);
+        assert!(rt.remove("u1-a", true).await.is_err());
     }
 
     /// Without a direct path (VM, driver protocol, below gVisor) the refusal says why.
@@ -1656,7 +1494,7 @@ mod tests {
             ("ct-weak", K::Oci, L::UsernsContainer, "needs_podman"),
         ] {
             let rt = ext_rt(name, "/nonexistent/rt".into(), kind, level);
-            let e = ext_direct_driver(&c.cfg, &rt, None, crate::front::Owner::Server)
+            let e = ext_direct_driver(&c.cfg, &rt, None)
                 .err()
                 .unwrap();
             assert!(e.to_string().contains(why), "{name}: {e}");
@@ -1681,7 +1519,6 @@ mod tests {
             &exts,
             Default::default(),
             Default::default(),
-            crate::front::Owner::Server,
             || Some("/nonexistent/crun".into()),
             None,
             &c.guards,
@@ -1689,7 +1526,7 @@ mod tests {
         .unwrap();
         assert!(reg.for_name("ct-gv").is_err(), "below floor must not register");
         let why = |cfg: &AgentCfg, rt| {
-            ext_direct_driver(cfg, rt, None, crate::front::Owner::Server)
+            ext_direct_driver(cfg, rt, None)
                 .err()
                 .map(|e| e.to_string())
                 .unwrap_or_default()
@@ -1713,7 +1550,6 @@ mod tests {
             &c.runtimes,
             Default::default(),
             Default::default(),
-            crate::front::Owner::Server,
             || Some("/nonexistent/crun".into()), // never executed here
             None,
             &c.guards,
@@ -1733,7 +1569,7 @@ mod tests {
         assert_eq!(c.active_driver().kind(), crate::driver::DriverKind::Podman);
         assert_eq!(c.active_driver().name(), "podman");
         assert!(!c.active_driver().supports_fast_lane());
-        let reg = c.driver_registry(crate::front::Owner::Server).unwrap();
+        let reg = c.driver_registry().unwrap();
         assert_eq!(
             reg.for_kind(crate::driver::DriverKind::Podman)
                 .unwrap()
@@ -1745,7 +1581,7 @@ mod tests {
             .is_err());
         let _rt: Arc<dyn ctcommon::runtime::Runtime + Send + Sync> = c.active_runtime();
         let _rt_local: Arc<dyn ctcommon::runtime::Runtime + Send + Sync> =
-            c.active_runtime_for(crate::front::Owner::Local);
+            c.active_runtime();
     }
 
     /// NodeCore over a real CrunDirect driver (server-scoped, as the registry builds it), a temp state dir and a
@@ -1757,7 +1593,7 @@ mod tests {
             ("u1-a", r#"{"owner":"server"}"#),
             ("l-a", r#"{"owner":"local"}"#),
             ("u1-junk", "not json"),
-            ("l-odd", r#"{"owner":"Local"}"#),
+            ("u1-odd", r#"{"owner":"Local"}"#),
         ] {
             let b = state_root.join("bundles").join(id);
             std::fs::create_dir_all(&b).unwrap();
@@ -1773,8 +1609,7 @@ mod tests {
         let mut ccfg = crate::crun_direct::CrunDirectCfg::new(state_root, d.join("rootfs"));
         ccfg.crun_bin = crun;
         let drv: Arc<dyn crate::driver::SandboxDriver> = Arc::new(
-            crate::crun_direct::CrunDirectDriver::new(ccfg)
-                .scoped_to(Some(crate::front::Owner::Server)),
+            crate::crun_direct::CrunDirectDriver::new(ccfg),
         );
         let cfg = || AgentCfg { driver: crate::driver::DriverKind::CrunDirect, ..AgentCfg::test(d) };
         #[cfg(feature = "runtime-podman")]
@@ -1798,25 +1633,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn node_core_crun_splits_owners_and_boot_sees_both() {
-        use crate::front::Owner;
+    async fn node_core_crun_sees_only_local_sandboxes() {
         let d = tempfile::tempdir().unwrap();
         let (c, cfg) = crun_core(d.path());
 
-        let local = c.active_runtime_for(Owner::Local);
-        assert_eq!(keys(&local).await, ["l-a"]);
-        let link = c.active_runtime();
-        assert_eq!(keys(&link).await, ["u1-a"]);
-        for bad in ["u1-junk", "l-odd"] {
-            for rt in [&local, &link] {
-                assert!(matches!(rt.inspect(bad).await, Err(ctcommon::runtime::RtError::NotFound)));
-            }
+        let rt = c.active_runtime();
+        assert_eq!(keys(&rt).await, ["l-a"]);
+        for bad in ["u1-a", "u1-junk"] {
+            assert!(matches!(rt.inspect(bad).await, Err(ctcommon::runtime::RtError::NotFound)));
         }
 
-        // the only running sandbox is local
         let mut boot = RealBoot::new(&cfg);
-        boot.active_rt = Some(NodeCore::boot_runtime(&c.active_driver));
-        assert_eq!(keys(boot.active_rt.as_ref().unwrap()).await, ["l-a", "u1-a"]);
+        boot.active_rt = Some(c.active_driver.clone());
+        assert_eq!(keys(boot.active_rt.as_ref().unwrap()).await, ["l-a"]);
         assert!(boot.has_running().await.unwrap());
     }
 
@@ -1853,8 +1682,7 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         ccfg
     }
 
-    /// The daemon's monitor enforces the soft cap on local and server sandboxes, through the server-scoped
-    /// registry driver, and only tells the server about its own.
+    /// The daemon's monitor enforces the soft cap through the registry driver.
     #[tokio::test]
     async fn crun_monitor_stops_over_cap() {
         use crate::events::{EventKind, VecSink};
@@ -1862,29 +1690,28 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         let ccfg = disk_fixture(
             d.path(),
             &[
-                ("u1-a", r#"{"owner":"server","disk_bytes":4096}"#),
+                ("l-b", r#"{"owner":"server","disk_bytes":4096}"#),
                 ("l-a", r#"{"owner":"local","disk_bytes":4096}"#),
-                ("u1-ok", r#"{"owner":"server"}"#),
+                ("l-ok", r#"{"owner":"server"}"#),
             ],
         );
-        for id in ["u1-a", "l-a", "u1-ok"] {
+        for id in ["l-b", "l-a", "l-ok"] {
             let f = ccfg.state_root.join("bundles").join(id).join("upper/f");
             std::fs::write(f, vec![7u8; 100_000]).unwrap();
         }
         let drv: Arc<dyn crate::driver::SandboxDriver> = Arc::new(
-            crate::crun_direct::CrunDirectDriver::new(ccfg)
-                .scoped_to(Some(crate::front::Owner::Server)),
+            crate::crun_direct::CrunDirectDriver::new(ccfg),
         );
         let mut cfg = joint_cfg(d.path(), crate::driver::DriverKind::CrunDirect);
         cfg.monitor.interval = Duration::from_millis(50);
         let mut boot = RealBoot::new(&cfg);
-        boot.crun_mon = drv.crun_unscoped();
+        boot.crun_mon = drv.crun_handle();
         let sink = Arc::new(VecSink::default());
         assert!(boot.events.set(sink.clone()).is_ok());
 
         boot.monitor();
         let stopped = || {
-            ["u1-a", "l-a"]
+            ["l-b", "l-a"]
                 .iter()
                 .all(|id| d.path().join(format!("{id}.dead")).exists())
         };
@@ -1895,7 +1722,7 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(stopped(), "over-cap sandboxes must be stopped");
-        assert!(!d.path().join("u1-ok.dead").exists(), "under the 2 GiB default");
+        assert!(!d.path().join("l-ok.dead").exists(), "under the 2 GiB default");
         let mut over: Vec<String> = sink
             .0
             .lock()
@@ -1905,7 +1732,7 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
             .filter_map(|e| e.sb.clone())
             .collect();
         over.sort();
-        assert_eq!(over, ["l-a", "u1-a"]);
+        assert_eq!(over, ["l-a", "l-b"]);
         assert!(!boot.guards.quota_state().is_ready(), "a soft cap never advertises disk-hard");
     }
 
@@ -1916,8 +1743,8 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
             return; // root reads everything
         }
         let d = tempfile::tempdir().unwrap();
-        let ccfg = disk_fixture(d.path(), &[("u1-a", r#"{"owner":"server"}"#)]);
-        let locked = ccfg.state_root.join("bundles/u1-a/upper/locked");
+        let ccfg = disk_fixture(d.path(), &[("l-a", r#"{"owner":"server"}"#)]);
+        let locked = ccfg.state_root.join("bundles/l-a/upper/locked");
         std::fs::create_dir(&locked).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
         let crun = crate::crun_direct::CrunDirectDriver::new(ccfg);
@@ -1925,7 +1752,7 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         // the node-wide default (6) does not apply to crun-direct
         let cfg = monitor::MonitorCfg::default();
         let mut fails = CrunFails::default();
-        let dead = d.path().join("u1-a.dead");
+        let dead = d.path().join("l-a.dead");
         let mut ev = vec![];
         for _ in 0..2 {
             assert!(!dead.exists(), "stopped too early: {ev:?}");
@@ -1951,14 +1778,14 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         let mut ccfg = disk_fixture(
             d.path(),
             &[
-                ("u1-slow", r#"{"owner":"server"}"#),
-                ("u1-big", r#"{"owner":"server","disk_bytes":4096}"#),
+                ("l-slow", r#"{"owner":"server"}"#),
+                ("l-big", r#"{"owner":"server","disk_bytes":4096}"#),
             ],
         );
         ccfg.monitor_interval = Duration::from_secs(5);
         std::fs::write(&ccfg.nsenter_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::write(ccfg.state_root.join("bundles/u1-big/upper/f"), vec![7u8; 100_000]).unwrap();
-        let locked = ccfg.state_root.join("bundles/u1-slow/upper/locked");
+        std::fs::write(ccfg.state_root.join("bundles/l-big/upper/f"), vec![7u8; 100_000]).unwrap();
+        let locked = ccfg.state_root.join("bundles/l-slow/upper/locked");
         std::fs::create_dir(&locked).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
         let crun = crate::crun_direct::CrunDirectDriver::new(ccfg);
@@ -1970,11 +1797,11 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         let t = std::time::Instant::now();
         crun_disk_pass(&crun, &limits, &mut fails, &cfg).await;
         let first = t.elapsed();
-        let after_first = (dead("u1-big"), dead("u1-slow"));
+        let after_first = (dead("l-big"), dead("l-slow"));
         crun_disk_pass(&crun, &limits, &mut fails, &cfg).await;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(after_first, (true, false));
-        assert!(dead("u1-slow"));
+        assert!(dead("l-slow"));
         assert!(first < Duration::from_secs(8), "du timeout must follow the interval: {first:?}");
     }
 
@@ -1983,15 +1810,15 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
     #[tokio::test]
     async fn crun_sandboxes_are_capped_when_the_default_driver_is_podman() {
         let d = tempfile::tempdir().unwrap();
-        let ccfg = disk_fixture(d.path(), &[("u1-a", r#"{"owner":"server","disk_bytes":4096}"#)]);
-        std::fs::write(ccfg.state_root.join("bundles/u1-a/upper/f"), vec![7u8; 100_000]).unwrap();
+        let ccfg = disk_fixture(d.path(), &[("l-a", r#"{"owner":"server","disk_bytes":4096}"#)]);
+        std::fs::write(ccfg.state_root.join("bundles/l-a/upper/f"), vec![7u8; 100_000]).unwrap();
         let mut cfg = joint_cfg(d.path(), crate::driver::DriverKind::Podman);
         cfg.monitor.interval = Duration::from_millis(50);
         let mut boot = RealBoot::new(&cfg);
         boot.crun_mon = Some(Arc::new(crate::crun_direct::CrunDirectDriver::new(ccfg)));
         assert!(boot.has_running().await.unwrap(), "running crun sandbox needs the monitor");
         boot.monitor();
-        let dead = d.path().join("u1-a.dead");
+        let dead = d.path().join("l-a.dead");
         for _ in 0..100 {
             if dead.exists() {
                 break;
@@ -2014,7 +1841,6 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
                 &crate::runtime_ext::RuntimeRegistry::default(),
                 Arc::new(crate::wire::SandboxTable::default()),
                 Arc::new(AtomicBool::new(false)),
-                crate::front::Owner::Server,
                 || Some("/bin/true".into()),
                 None,
                 &RealBoot::new(cfg).guards,
@@ -2038,21 +1864,21 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         let mut ccfg = disk_fixture(
             d.path(),
             &[
-                ("u1-slow", r#"{"owner":"server"}"#),
-                ("u1-big", r#"{"owner":"server","disk_bytes":4096}"#),
+                ("l-slow", r#"{"owner":"server"}"#),
+                ("l-big", r#"{"owner":"server","disk_bytes":4096}"#),
             ],
         );
         ccfg.monitor_interval = Duration::from_secs(5);
         std::fs::write(&ccfg.nsenter_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::write(ccfg.state_root.join("bundles/u1-big/upper/f"), vec![7u8; 100_000]).unwrap();
-        let locked = ccfg.state_root.join("bundles/u1-slow/upper/locked");
+        std::fs::write(ccfg.state_root.join("bundles/l-big/upper/f"), vec![7u8; 100_000]).unwrap();
+        let locked = ccfg.state_root.join("bundles/l-slow/upper/locked");
         std::fs::create_dir(&locked).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
         let crun = crate::crun_direct::CrunDirectDriver::new(ccfg);
         let limits = LimitStore::open(d.path().join("l.json"));
         let cfg = monitor::MonitorCfg::default();
         let mut fails = CrunFails::default();
-        let dead = d.path().join("u1-big.dead");
+        let dead = d.path().join("l-big.dead");
         let t = std::time::Instant::now();
         let pass = async {
             crun_disk_pass(&crun, &limits, &mut fails, &cfg).await;
@@ -2077,8 +1903,8 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
     async fn crun_disk_pass_rotates_the_console_log_and_counts_it() {
         let d = tempfile::tempdir().unwrap();
         let meta = r#"{"owner":"server","disk_bytes":400000}"#;
-        let ccfg = disk_fixture(d.path(), &[("u1-a", meta)]);
-        let bundle = ccfg.state_root.join("bundles/u1-a");
+        let ccfg = disk_fixture(d.path(), &[("l-a", meta)]);
+        let bundle = ccfg.state_root.join("bundles/l-a");
         std::fs::write(bundle.join("console.log"), vec![7u8; 1_000_000]).unwrap();
         let crun = crate::crun_direct::CrunDirectDriver::new(ccfg);
         let limits = LimitStore::open(d.path().join("l.json"));
@@ -2086,13 +1912,13 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         assert!(ev.is_empty(), "{ev:?}");
         assert_eq!(std::fs::metadata(bundle.join("console.log")).unwrap().len(), 0);
         assert_eq!(std::fs::metadata(bundle.join("console.log.1")).unwrap().len(), 100_000);
-        assert!(crun.disk_meter.work("u1-a").await.unwrap() >= 100_000);
+        assert!(crun.disk_meter.work("l-a").await.unwrap() >= 100_000);
     }
 
     #[test]
     fn node_events_go_to_the_usage_log() {
         let sink = crate::events::VecSink::default();
-        let ev = ["l-a", "u1-a"]
+        let ev = ["l-a", "l-a"]
             .into_iter()
             .flat_map(|k| {
                 let key = k.to_string();
@@ -2108,150 +1934,7 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         report_node_events(ev, &sink);
         assert_eq!(sink.0.lock().unwrap().len(), 10);
         let got: Vec<_> = sink.0.lock().unwrap().iter().filter_map(|e| e.sb.clone()).collect();
-        assert!(got.iter().any(|k| k == "l-a") && got.iter().any(|k| k == "u1-a"), "{got:?}");
-    }
-
-    /// A linked node that also runs local sandboxes must not advertise what they hold to the server.
-    #[tokio::test]
-    async fn crun_server_capacity_subtracts_local_use() {
-        use crate::front::Owner;
-        let d = tempfile::tempdir().unwrap();
-        let (mut c, _) = crun_core(d.path());
-        let reg = NodeCore::build_driver_registry(
-            &c.cfg,
-            #[cfg(feature = "runtime-podman")]
-            &c.lp,
-            &c.runtimes,
-            Default::default(),
-            Default::default(),
-            Owner::Server,
-            || Some("/bin/true".into()),
-            None,
-            &c.guards,
-        )
-        .unwrap();
-        Arc::get_mut(&mut c).unwrap().active_driver =
-            reg.for_kind(crate::driver::DriverKind::CrunDirect).unwrap();
-        let sa = c.standalone().unwrap();
-        let local = c.active_runtime_for(Owner::Local);
-        // the seeded `l-a` sandbox is what local use holds
-        let used = sa.used(&*local).await.unwrap();
-        assert!(used.0 > 0.0 && used.1 > 0, "{used:?}");
-
-        let total = local.capacity().await.unwrap();
-        let server = c.active_runtime().capacity().await.unwrap();
-        assert_eq!(server.memory_bytes, total.memory_bytes - used.1);
-        assert_eq!(server.cpus, (total.cpus - used.0).max(0.0));
-        // free space may move a little between the two calls, far less than the local disk limit
-        assert!(used.2 > 1 << 30, "{used:?}");
-        assert!(
-            server.disk_bytes.abs_diff(total.disk_bytes) < used.2 / 2,
-            "server={} total={} local={}",
-            server.disk_bytes,
-            total.disk_bytes,
-            used.2
-        );
-    }
-
-    /// Default policy (min_isolation = gvisor, no allow_unsafe): crun-direct refuses server sandboxes (create, start,
-    /// restart) and still runs local ones.
-    #[tokio::test]
-    async fn crun_direct_server_honours_isolation_floor() {
-        use crate::front::Owner;
-        use crate::runsc_direct::tests::sample_spec;
-        let d = tempfile::tempdir().unwrap();
-        // local rootfs + existing bundles: a create that passes the floor stops at "already exists", no pull
-        std::fs::create_dir_all(d.path().join("rootfs/alpine")).unwrap();
-        for id in ["u1-new", "l-new"] {
-            std::fs::create_dir_all(d.path().join("crun/bundles").join(id)).unwrap();
-        }
-        let (mut c, _) = crun_core(d.path());
-        // (policy allow_unsafe crun, test switch)
-        for (unsafe_crun, for_tests) in [(false, false), (true, false), (false, true)] {
-            let recipe = &mut Arc::get_mut(&mut c).unwrap().cfg.recipe;
-            (recipe.allow_unsafe_crun, recipe.allow_crun_for_tests) = (unsafe_crun, for_tests);
-            let allow = unsafe_crun || for_tests;
-            let reg = NodeCore::build_driver_registry(
-                &c.cfg,
-                #[cfg(feature = "runtime-podman")]
-                &c.lp,
-                &c.runtimes,
-                Default::default(),
-                Default::default(),
-                Owner::Server,
-                || Some("/bin/true".into()),
-                None,
-                &c.guards,
-            )
-            .unwrap();
-            let link = reg.for_kind(crate::driver::DriverKind::CrunDirect).unwrap();
-            let local = link.scoped(Some(Owner::Local)).unwrap();
-            for (rt, id) in [(link.scoped(Some(Owner::Server)).unwrap(), "u1-new"), (local, "l-new")] {
-                let e = rt.create(&sample_spec(id, "alpine")).await.unwrap_err();
-                let refused = !allow && id == "u1-new";
-                let want = if refused { "isolation_below_floor" } else { "already exists" };
-                assert!(e.to_string().contains(want), "allow={allow} {id}: {e}");
-                for r in [rt.start(id).await, rt.restart(id).await] {
-                    let got = r.err().map(|e| e.to_string()).unwrap_or_default();
-                    assert_eq!(got.contains("isolation_below_floor"), refused, "allow={allow} {id}: {got}");
-                }
-            }
-        }
-    }
-
-    /// Server sandboxes left over below the floor: no op runs or feeds them, and daemon boot stops the running ones.
-    #[tokio::test]
-    async fn crun_server_leftovers_below_floor_are_refused_and_stopped() {
-        use crate::front::Owner;
-        use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
-        let (mut c, _) = crun_core(d.path());
-        let log = d.path().join("calls");
-        let crun = d.path().join("logging-crun");
-        std::fs::write(
-            &crun,
-            format!(
-                "#!/bin/sh\necho \"$*\" >> {}\ncase \"$*\" in *\" state \"*) echo '{{\"status\":\"running\"}}';; esac\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&crun, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for allow in [true, false] {
-            std::fs::write(&log, "").unwrap();
-            Arc::get_mut(&mut c).unwrap().cfg.recipe.allow_unsafe_crun = allow;
-            let crun = crun.clone();
-            let mut ccfg = crate::crun_direct::CrunDirectCfg::new(d.path().join("crun"), d.path().join("rootfs"));
-            ccfg.crun_bin = crun;
-            ccfg.refuse_server = !allow;
-            Arc::get_mut(&mut c).unwrap().active_driver = Arc::new(
-                crate::crun_direct::CrunDirectDriver::new(ccfg).scoped_to(Some(Owner::Server)),
-            );
-            c.stop_below_floor().await;
-            let calls = std::fs::read_to_string(&log).unwrap();
-            assert_eq!(calls.contains("kill u1-a"), !allow, "allow={allow}: {calls}");
-            assert!(!calls.contains("l-a"), "local sandboxes are left alone: {calls}");
-
-            let rt = c.active_runtime();
-            let req = ctcommon::ExecReq {
-                argv: vec!["true".into()],
-                env: Default::default(),
-                workdir: None,
-                timeout_secs: 5,
-                cap: 1024,
-            };
-            let results = [
-                ("exec", rt.exec("u1-a", req).await.err()),
-                ("unpause", rt.unpause("u1-a").await.err()),
-                ("archive_put", rt.archive_put("u1-a", "/work", vec![]).await.err()),
-                ("xfer_put_commit", rt.xfer_put_commit("u1-a", "x", "/work/f", false, 1).await.err()),
-                ("xfer_get_open", rt.xfer_get_open("u1-a", "x", "/work/f", false, 1).await.err()),
-            ];
-            for (op, e) in results {
-                let got = e.map(|e| e.to_string()).unwrap_or_default();
-                assert_eq!(got.contains("isolation_below_floor"), !allow, "allow={allow} {op}: {got}");
-            }
-        }
+        assert!(got.iter().any(|k| k == "l-a") && got.iter().any(|k| k == "l-a"), "{got:?}");
     }
 
     #[test]
@@ -2289,7 +1972,7 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         assert!(c.active_driver().supports_fast_lane());
         let rt = c.active_runtime();
         assert!(rt.isolated_ready());
-        let rt_local = c.active_runtime_for(crate::front::Owner::Local);
+        let rt_local = c.active_runtime();
         assert!(rt_local.isolated_ready());
     }
 
@@ -2459,7 +2142,7 @@ HELPER_ON = "1"
         let mut r = core.cfg.recipe.clone();
         r.gvisor_ready = false;
         let s = ctcommon::SandboxSpec {
-            key: "k".into(),
+            key: "l-k".into(),
             image: "i".into(),
             cpus: 1.0,
             cpu_weight: 1,
@@ -2505,7 +2188,7 @@ HELPER_ON = "1"
         };
         let cfg = AgentCfg { recipe, ..AgentCfg::test(d.path()) };
         let boot = RealBoot::new(&cfg);
-        let scoped = boot.lp.scoped(crate::front::Owner::Local);
+        let scoped = boot.lp.clone();
         assert!(!boot.lp.effective_recipe().direct_egress_ready);
         assert!(!scoped.effective_recipe().direct_egress_ready);
 
@@ -2543,7 +2226,7 @@ HELPER_ON = "1"
             "{err}"
         );
         let err = core
-            .runtime_for(crate::front::Owner::Server, Some("gvisor"))
+            .runtime_for(Some("gvisor"))
             .err()
             .expect("explicit gvisor when not ready must fail closed");
         assert!(
@@ -2559,24 +2242,24 @@ HELPER_ON = "1"
         assert_eq!(default_rt.name, crate::gvisor::RUNTIME_NAME);
         assert_eq!(default_rt.oci.as_deref(), Some(crate::gvisor::RUNTIME_NAME));
         assert!(core
-            .runtime_for(crate::front::Owner::Server, Some("gvisor"))
+            .runtime_for(Some("gvisor"))
             .is_ok());
 
         // Extension runtime is registered in parallel and only selected when explicitly requested.
         let fake_kvm = d.path().join("fake-kvm");
         std::fs::write(&fake_kvm, b"").unwrap();
-        let reg = core.driver_registry(crate::front::Owner::Server).unwrap();
+        let reg = core.driver_registry().unwrap();
         assert_eq!(reg.extension_names(), vec!["ct-kvm"]);
         assert_eq!(reg.default_driver().unwrap().name(), "podman");
         assert!(core
-            .runtime_for_with_kvm_device(crate::front::Owner::Server, Some("ct-kvm"), &fake_kvm,)
+            .runtime_for_with_kvm_device(Some("ct-kvm"), &fake_kvm,)
             .is_ok());
 
         // Extension driver must inherit direct_egress guard state from core.lp.
         core.lp.set_direct_egress(true);
         let ext_lp = core
             .lp
-            .scoped_with_recipe(crate::front::Owner::Server, core.cfg.recipe.clone());
+            .with_recipe(core.cfg.recipe.clone());
         assert!(ext_lp.effective_recipe().direct_egress_ready);
         assert!(ext_lp.effective_recipe().gvisor_ready);
 
@@ -2589,7 +2272,7 @@ HELPER_ON = "1"
             "{err}"
         );
         let err = core
-            .runtime_for(crate::front::Owner::Server, Some("no-such-rt"))
+            .runtime_for(Some("no-such-rt"))
             .err()
             .expect("unknown driver runtime must fail closed");
         assert!(
@@ -2600,7 +2283,7 @@ HELPER_ON = "1"
         // Explicit KVM runtime must fail closed when /dev/kvm is unavailable (never downgrade to gvisor/runc).
         let missing_kvm = d.path().join("no-kvm");
         let err = core
-            .runtime_for_with_kvm_device(crate::front::Owner::Server, Some("ct-kvm"), &missing_kvm)
+            .runtime_for_with_kvm_device(Some("ct-kvm"), &missing_kvm)
             .err()
             .expect("ct-kvm without /dev/kvm must fail closed");
         assert!(
@@ -2611,7 +2294,6 @@ HELPER_ON = "1"
         // Explicit unregistered VM runtime must also fail closed even when /dev/kvm is accessible.
         let err = core
             .runtime_for_with_kvm_device(
-                crate::front::Owner::Server,
                 Some("firecracker"),
                 &fake_kvm,
             )
@@ -2631,7 +2313,7 @@ HELPER_ON = "1"
             "{err}"
         );
         let err = core
-            .runtime_for(crate::front::Owner::Server, Some("ct-badsha"))
+            .runtime_for(Some("ct-badsha"))
             .err()
             .expect("rejected driver runtime must fail closed");
         assert!(
@@ -2733,14 +2415,13 @@ fn ext_direct_refusal(rt: &crate::runtime_ext::RegisteredRuntime) -> Option<&'st
 
 /// Direct driver for an extension OCI runtime, used when it does not go through Podman: only a runtime
 /// verified at gVisor level speaks the runsc CLI. It runs the verified copy (`rt.path`), never a PATH lookup,
-/// with no network (`--network=none`), and sees only `owner`'s sandboxes.
+/// with no network (`--network=none`), and sees only `l-*` sandboxes.
 // shortcut: no disk quota on the rw `/work` bind (disk_used/stats unsupported, capacity not reduced):
 // do not wire this into production dispatch until disk quota exists.
 fn ext_direct_driver(
     cfg: &AgentCfg,
     rt: &crate::runtime_ext::RegisteredRuntime,
     rootfs_env: Option<&std::path::Path>,
-    owner: crate::front::Owner,
 ) -> Result<Arc<dyn crate::driver::SandboxDriver>, ctcommon::RtError> {
     let refuse = |m: &str| Err(ctcommon::RtError::Rejected(m.into()));
     if let Some(why) = ext_direct_refusal(rt).or_else(|| ext_policy_refusal(&cfg.recipe, rt)) {
@@ -2755,7 +2436,7 @@ fn ext_direct_driver(
     );
     rcfg.runsc_bin = rt.path.clone();
     Ok(Arc::new(
-        crate::runsc_direct::RunscDirectDriver::new(rcfg).scoped_to(Some(owner)),
+        crate::runsc_direct::RunscDirectDriver::new(rcfg),
     ))
 }
 
