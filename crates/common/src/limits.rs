@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -440,6 +441,69 @@ pub struct SandboxSpec {
     /// Secret names resolved from the node secret store and mounted read-only at `/run/secrets/<NAME>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    /// Host TCP ports published into the sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<PortMap>,
+}
+
+/// Most ports one sandbox may publish.
+pub const MAX_PORTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortMap {
+    pub host: u16,
+    pub container: u16,
+    #[serde(default = "loopback")]
+    pub bind: IpAddr,
+}
+
+fn loopback() -> IpAddr {
+    Ipv4Addr::LOCALHOST.into()
+}
+
+impl std::str::FromStr for PortMap {
+    type Err = String;
+
+    /// `HOST:SB` or `BIND:HOST:SB` (`[::1]:HOST:SB`). Syntax only; see `validate_ports`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("invalid port {s:?} (want HOST:SB or BIND:HOST:SB)");
+        let mut it = s.rsplitn(3, ':');
+        let container = it.next().and_then(|p| p.parse().ok()).ok_or_else(bad)?;
+        let host = it.next().and_then(|p| p.parse().ok()).ok_or_else(bad)?;
+        let bind = match it.next() {
+            None => loopback(),
+            Some(a) => a
+                .strip_prefix('[')
+                .and_then(|a| a.strip_suffix(']'))
+                .unwrap_or(a)
+                .parse()
+                .map_err(|_| bad())?,
+        };
+        Ok(Self { host, container, bind })
+    }
+}
+
+/// Daemon-side rules for the published ports of one sandbox.
+pub fn validate_ports(ports: &[PortMap], allow_public_bind: bool) -> Result<(), String> {
+    if ports.len() > MAX_PORTS {
+        return Err(format!("too many ports (max {MAX_PORTS})"));
+    }
+    for (i, p) in ports.iter().enumerate() {
+        if p.host < 1024 {
+            return Err(format!("host port {} must be >= 1024", p.host));
+        }
+        if p.container == 0 {
+            return Err("sandbox port must not be 0".into());
+        }
+        if ports[..i].iter().any(|q| q.host == p.host) {
+            return Err(format!("host port {} published twice", p.host));
+        }
+        if !allow_public_bind && !p.bind.is_loopback() {
+            return Err(format!("bind {} is not allowed (loopback only)", p.bind));
+        }
+    }
+    Ok(())
 }
 
 impl SandboxSpec {
@@ -620,6 +684,53 @@ mod tests {
         assert!(validate_labels(&BTreeMap::new()).is_ok());
     }
 
+    fn pm(host: u16, bind: &str) -> PortMap {
+        PortMap { host, container: 8080, bind: bind.parse().unwrap() }
+    }
+
+    #[test]
+    fn ports_roundtrip_and_default_empty() {
+        let mut v = serde_json::json!({"key":"k","image":"i","cpus":1.0,"cpu_weight":1,"memory_bytes":1,"swap_bytes":0,"pids":1,"nofile":1,"disk_bytes":1,"egress":"direct","labels":{}});
+        let old: SandboxSpec = serde_json::from_value(v.clone()).unwrap();
+        assert!(old.ports.is_empty());
+        assert!(serde_json::to_value(&old).unwrap().get("ports").is_none());
+        v["ports"] = serde_json::json!([{"host":18080,"container":8080,"bind":"127.0.0.1"}]);
+        let s: SandboxSpec = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(s.ports, vec![pm(18080, "127.0.0.1")]);
+        assert_eq!(serde_json::to_value(&s).unwrap()["ports"], v["ports"]);
+        let d: PortMap = serde_json::from_str(r#"{"host":2000,"container":80}"#).unwrap();
+        assert!(d.bind.is_loopback());
+    }
+
+    #[test]
+    fn ports_privileged_or_zero_rejected() {
+        assert!(validate_ports(&[pm(1024, "127.0.0.1")], false).is_ok());
+        assert!(validate_ports(&[pm(1023, "127.0.0.1")], false).is_err());
+        let zero = PortMap { container: 0, ..pm(2000, "127.0.0.1") };
+        assert!(validate_ports(&[zero], false).is_err());
+    }
+
+    #[test]
+    fn ports_duplicate_host_rejected() {
+        assert!(validate_ports(&[pm(2000, "127.0.0.1"), pm(2000, "::1")], false).is_err());
+    }
+
+    #[test]
+    fn ports_more_than_16_rejected() {
+        let v: Vec<PortMap> = (0..17).map(|i| pm(2000 + i, "127.0.0.1")).collect();
+        assert!(validate_ports(&v[..16], false).is_ok());
+        assert!(validate_ports(&v, false).is_err());
+    }
+
+    #[test]
+    fn ports_public_bind_needs_allow() {
+        for b in ["0.0.0.0", "::", "192.168.1.2"] {
+            assert!(validate_ports(&[pm(2000, b)], false).is_err(), "{b}");
+            assert!(validate_ports(&[pm(2000, b)], true).is_ok(), "{b}");
+        }
+        assert!(validate_ports(&[pm(2000, "::1")], false).is_ok());
+    }
+
     #[test]
     fn spec_has_no_oci_runtime() {
         let v = serde_json::json!({"key":"k","image":"i","cpus":1.0,"cpu_weight":1,"memory_bytes":1,"swap_bytes":0,"pids":1,"nofile":1,"disk_bytes":1,"egress":"direct","labels":{},"oci_runtime":"runsc"});
@@ -629,6 +740,7 @@ mod tests {
     #[test]
     fn spec_roundtrip_and_deny_unknown() {
         let s = SandboxSpec {
+            ports: vec![],
             key: "u1-a".into(),
             image: "alpine".into(),
             cpus: 0.5,

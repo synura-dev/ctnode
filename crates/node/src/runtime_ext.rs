@@ -435,6 +435,7 @@ impl crate::gvisor::level_probe::LevelCanary for RunscCanary {
         cfg.platform = self.platform.clone();
         let drv = crate::runsc_direct::RunscDirectDriver::new(cfg);
         let spec = ctcommon::limits::SandboxSpec {
+            ports: vec![],
             key: id.clone(),
             image: criteria::DEFAULT_IMAGE.into(),
             cpus: criteria::CANARY_CPUS,

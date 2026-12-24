@@ -2949,6 +2949,7 @@ mod tests {
 
     fn sample_spec() -> SandboxSpec {
         SandboxSpec {
+            ports: vec![],
             key: "l-sb-crun-1".into(),
             image: "alpine".into(),
             cpus: 1.5,

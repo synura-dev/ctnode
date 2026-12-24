@@ -248,6 +248,7 @@ mod tests {
     }
     fn spec() -> SandboxSpec {
         SandboxSpec {
+            ports: vec![],
             key: "u1-a".into(),
             image: "alpine".into(),
             cpus: 0.5,

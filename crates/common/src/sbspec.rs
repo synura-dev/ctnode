@@ -108,6 +108,9 @@ pub struct Profile {
     pub default_resources: Resources,
     pub max_resources: Resources,
     pub allow_ports: bool,
+    /// Allows publishing on a non-loopback address. No built-in profile sets it.
+    #[serde(default)]
+    pub allow_public_bind: bool,
     pub egress: Egress,
     /// Runtime preference, in order. The resolver (T2) picks the first runtime that
     /// satisfies `min_isolation` and the machine caps (`NodeCaps`, `RuntimeCaps`).
@@ -224,6 +227,22 @@ pub struct Effective {
     pub unsafe_labels: Vec<String>,
     pub memory_bytes: Option<u64>,
     pub disk_bytes: Option<u64>,
+}
+
+impl Effective {
+    /// Wire form of the locally published ports: same number on the host, loopback only.
+    /// `tunnel` is not a host port; the daemon still checks the result (`validate_ports`).
+    pub fn port_maps(&self) -> Vec<crate::PortMap> {
+        self.ports
+            .iter()
+            .filter(|p| p.publish == Publish::Local)
+            .map(|p| crate::PortMap {
+                host: p.container,
+                container: p.container,
+                bind: std::net::Ipv4Addr::LOCALHOST.into(),
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -853,6 +872,7 @@ mod tests {
             default_resources: res(1.0, "256MiB"),
             max_resources: res(4.0, "4GiB"),
             allow_ports: true,
+            allow_public_bind: false,
             egress: Egress::Allowlist,
             runtime_prefs: vec!["ct-kata".into(), "ct-runsc".into()],
             min_isolation: IsolationLevel::Gvisor,
@@ -973,6 +993,35 @@ mod tests {
             .0,
             Layer::Profile
         );
+    }
+
+    #[test]
+    fn ports_effective_local_only_become_loopback_maps() {
+        let port = |container, publish| Port { container, publish };
+        let e = Effective {
+            name: String::new(),
+            profile: ProfileName::Web,
+            image: None,
+            cmd: None,
+            dir: None,
+            env: Default::default(),
+            secrets: vec![],
+            ports: vec![
+                port(8080, Publish::Local),
+                port(9000, Publish::Tunnel),
+                port(9001, Publish::None),
+            ],
+            volumes: vec![],
+            resources: Default::default(),
+            egress: Egress::None,
+            runtime: "x".into(),
+            isolation: None,
+            unsafe_labels: vec![],
+            memory_bytes: None,
+            disk_bytes: None,
+        };
+        assert_eq!(e.port_maps(), vec!["8080:8080".parse().unwrap()]);
+        assert!(super::profiles::builtin().iter().all(|p| !p.allow_public_bind));
     }
 
     #[test]

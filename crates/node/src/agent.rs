@@ -65,9 +65,22 @@ impl AgentCfg {
 
 pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {
     Ok(match op {
-        RpcOp::Create { spec } => RpcOk::Id {
-            id: rt.create(&spec).await?,
-        },
+        RpcOp::Create { spec } => {
+            if !spec.ports.is_empty() {
+                // shortcut: the wire carries no profile and no built-in one sets
+                // `allow_public_bind`, so every non-loopback bind is refused here
+                ctcommon::validate_ports(&spec.ports, false).map_err(RtError::Rejected)?;
+                if !rt.supports("ports") {
+                    return Err(RtError::Rejected(format!(
+                        "ports not supported yet by driver {}",
+                        rt.driver_name()
+                    )));
+                }
+            }
+            RpcOk::Id {
+                id: rt.create(&spec).await?,
+            }
+        }
         RpcOp::Start { id } => unit(rt.start(&id).await)?,
         RpcOp::Stop { id, timeout_secs } => unit(rt.stop(&id, timeout_secs).await)?,
         RpcOp::Pause { id } => unit(rt.pause(&id).await)?,
@@ -616,6 +629,7 @@ mod tests {
 
     fn spec() -> SandboxSpec {
         SandboxSpec {
+            ports: vec![],
             key: "l-k".into(),
             image: "i".into(),
             cpus: 1.0,
@@ -981,6 +995,82 @@ mod tests {
             0,
             "an empty ruleset must never replace the kernel rules"
         );
+    }
+
+    /// A driver that does (`true`) or does not publish ports.
+    struct PortRt(bool);
+
+    #[async_trait::async_trait]
+    impl Runtime for PortRt {
+        fn supports(&self, f: &str) -> bool {
+            self.0 && f == "ports"
+        }
+        async fn create(&self, s: &ctcommon::SandboxSpec) -> Result<String, RtError> {
+            Ok(s.key.clone())
+        }
+        async fn start(&self, _: &str) -> Result<(), RtError> {
+            unimplemented!()
+        }
+        async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> {
+            unimplemented!()
+        }
+        async fn restart(&self, _: &str) -> Result<(), RtError> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: &str, _: bool) -> Result<(), RtError> {
+            unimplemented!()
+        }
+        async fn find(&self, _: &str) -> Result<Option<String>, RtError> {
+            unimplemented!()
+        }
+        async fn list(&self) -> Result<Vec<ctcommon::SandboxState>, RtError> {
+            unimplemented!()
+        }
+        async fn inspect(&self, _: &str) -> Result<ctcommon::SandboxInfo, RtError> {
+            unimplemented!()
+        }
+        async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> {
+            unimplemented!()
+        }
+        async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> {
+            unimplemented!()
+        }
+        async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> {
+            unimplemented!()
+        }
+        async fn exec(&self, _: &str, _: ctcommon::ExecReq) -> Result<ctcommon::ExecOut, RtError> {
+            unimplemented!()
+        }
+        async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> {
+            unimplemented!()
+        }
+        async fn capacity(&self) -> Result<ctcommon::NodeCapacity, RtError> {
+            unimplemented!()
+        }
+    }
+
+    async fn create_ports(supports: bool, ports: &[&str]) -> Result<RpcOk, RtError> {
+        let mut s = spec();
+        s.ports = ports.iter().map(|p| p.parse().unwrap()).collect();
+        dispatch(&PortRt(supports), RpcOp::Create { spec: s }).await
+    }
+
+    #[tokio::test]
+    async fn create_ports_refused_by_driver_without_support() {
+        assert!(create_ports(false, &[]).await.is_ok());
+        let e = create_ports(false, &["18080:8080"]).await.unwrap_err();
+        assert!(
+            matches!(&e, RtError::Rejected(m) if m == "ports not supported yet by driver PortRt"),
+            "{e:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_ports_checked_at_daemon() {
+        assert!(create_ports(true, &["18080:8080"]).await.is_ok());
+        for bad in [&["80:80"][..], &["2000:80", "2000:81"], &["0.0.0.0:2000:80"]] {
+            assert!(create_ports(true, bad).await.is_err(), "{bad:?}");
+        }
     }
 
 }

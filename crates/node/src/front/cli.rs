@@ -977,6 +977,7 @@ mod tests {
     }
     fn sp(key: &str, image: &str, mem_mib: u64) -> SandboxSpec {
         SandboxSpec {
+            ports: vec![],
             key: key.into(),
             image: image.into(),
             cpus: 1.0,
