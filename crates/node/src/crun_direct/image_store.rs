@@ -392,16 +392,6 @@ impl ImageStore {
         self
     }
 
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.request_timeout = timeout;
-        self
-    }
-
-    pub fn with_max_blob_bytes(mut self, max_bytes: u64) -> Self {
-        self.max_blob_bytes = max_bytes;
-        self
-    }
-
     pub fn layout(&self) -> &HomeLayout {
         &self.layout
     }

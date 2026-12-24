@@ -770,7 +770,7 @@ fn clamp_tail(s: String, max: usize) -> String {
 #[async_trait::async_trait]
 impl Runtime for LocalPodman {
     fn supports(&self, feature: &str) -> bool {
-        feature == "xfer1"
+        matches!(feature, "xfer1" | "egress_none")
     }
     async fn create(&self, s: &SandboxSpec) -> RtResult<String> {
         crate::net::valid_key(&s.key).map_err(RtError::Rejected)?;
@@ -1080,7 +1080,11 @@ impl Runtime for LocalPodman {
         }
         // flock held until this fn returns (podman start done): a concurrent GPU create/start sees this container's VRAM
         let _gpu_lock = self.gpu_admit_existing(&v, &self.effective_recipe(), true).await?;
-        let isolated = v.pointer("/Config/Labels/ct.egress").and_then(Value::as_str) == Some("none");
+        let isolated = v
+            .pointer("/Config/Labels/ct.egress")
+            .and_then(Value::as_str)
+            .and_then(EgressPolicy::parse)
+            == Some(EgressPolicy::None);
         if !isolated {
             self.gate_ready(&key).await?;
         }
@@ -1203,7 +1207,11 @@ impl Runtime for LocalPodman {
         }
         let running = v.pointer("/State/Running").and_then(Value::as_bool).unwrap_or(false);
         let _gpu_lock = self.gpu_admit_existing(&v, &self.effective_recipe(), !running).await?;
-        let isolated = v.pointer("/Config/Labels/ct.egress").and_then(Value::as_str) == Some("none");
+        let isolated = v
+            .pointer("/Config/Labels/ct.egress")
+            .and_then(Value::as_str)
+            .and_then(EgressPolicy::parse)
+            == Some(EgressPolicy::None);
         if !isolated {
             self.gate_ready(&key).await?;
         }

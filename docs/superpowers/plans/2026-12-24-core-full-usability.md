@@ -163,9 +163,9 @@ Phase 2: P1 snapshot/fork, P2 CRIU, P3 logs -f, P4 build Containerfile (ext)
 ## Task C2: `ctnode sb shell` phía client: raw tty, resize, thoát sạch [SEC]
 
 - **File**: `crates/node/src/oneshot.rs` (`SbCmd::Shell`), module mới `crates/node/src/front/tty.rs` (termios raw/restore, SIGWINCH -> `TIOCSWINSZ` trên master, chép stdin/stdout).
-- [ ] Test đỏ: guard termios khôi phục khi Drop, kể cả khi panic hoặc nhận SIGINT/SIGTERM; stdin không phải tty thì chạy chế độ pipe, không raw.
-- [ ] Mã thoát của `ctnode sb shell` = mã của shell trong sandbox.
-- [ ] Commit.
+- [x] Test đỏ: guard termios khôi phục khi Drop, kể cả khi panic hoặc nhận SIGINT/SIGTERM; stdin không phải tty thì chạy chế độ pipe, không raw.
+- [x] Mã thoát của `ctnode sb shell` = mã của shell trong sandbox.
+- [x] Commit.
 - **Done-when**: unit `tty::tests` xanh; IT host với `script -qc "ctnode sb shell <id>"`: gõ `stty size`, đổi cỡ thì thấy số mới, `exit 3` thì mã thoát 3, terminal được trả lại (`stty -a` giống trước).
 - **Ngân sách**: thời gian mở shell p50 <= exec p50 + 20 ms.
 

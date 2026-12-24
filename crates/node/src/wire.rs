@@ -242,11 +242,6 @@ pub fn probe_nft_apply_cmd_with(bin: &str, timeout: Duration) -> Option<Vec<Stri
     None
 }
 
-/// Probes the default `nft` binary with a short timeout (3s).
-pub fn probe_nft_apply_cmd() -> Option<Vec<String>> {
-    probe_nft_apply_cmd_with("nft", Duration::from_secs(3))
-}
-
 /// Resolves the egress applier command: explicit config wins without probing; otherwise auto-probes
 /// `bin` unless `disable_autoprobe` is set.
 pub fn resolve_egress_apply_cmd_with(
@@ -490,11 +485,9 @@ impl Egress {
                     .and_then(|x| x.as_str())
                     .map(str::to_string)
             };
-            let policy = match l("ct.egress").as_deref() {
-                Some("direct") => EgressPolicy::Direct,
-                Some("none") => EgressPolicy::None,
+            let policy = match l("ct.egress").as_deref().and_then(EgressPolicy::parse) {
                 // unknown or missing label = the stricter-than-direct proxy allowlist
-                Some(_) | None => EgressPolicy::ProxyAllowlist,
+                p => p.unwrap_or(EgressPolicy::ProxyAllowlist),
             };
             let allow: Vec<String> = l("ct.allow")
                 .map(|a| {

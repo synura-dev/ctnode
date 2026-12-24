@@ -524,10 +524,6 @@ impl PastaHandle {
         }
     }
 
-    pub fn holder_pid(&self) -> Option<u32> {
-        self.holder_pid
-    }
-
     /// Keep the attached `(user, net)` namespaces open for as long as this handle lives.
     pub fn pin_namespaces(&mut self, user_ns: File, net_ns: File) {
         self.pinned = Some((user_ns, net_ns));

@@ -230,8 +230,6 @@ pub struct UnixSocketAppRunner {
     child: Mutex<Option<Child>>,
 }
 
-pub type ExtensionHost = UnixSocketAppRunner;
-
 /// Valid Android-lite extension permissions.
 pub const VALID_PERMISSIONS: [&str; 8] = [
     "sandbox:read",

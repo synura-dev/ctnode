@@ -3,14 +3,11 @@
 use crate::ext_host::verify_bytes_signature;
 use ctcommon::isolation::{
     IsolationLevel, IsolationProbe, RuntimeCaps, RuntimeDecl, RuntimeKind,
-    RUNTIME_KIND_UNSUPPORTED,
 };
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// Error codes for doctor + audit.
-pub const E_KIND: &str = RUNTIME_KIND_UNSUPPORTED;
 pub const E_DECL: &str = "runtime_decl_invalid";
 pub const E_SIG: &str = "runtime_sig_invalid";
 pub const E_SHA: &str = "runtime_sha_mismatch";

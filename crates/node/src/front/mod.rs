@@ -4,6 +4,7 @@ pub mod cli;
 pub(crate) mod fdpass;
 #[cfg(feature = "front-mcp")]
 pub mod mcp;
+pub(crate) mod tty;
 
 use crate::core::NodeCore;
 use crate::events::{health, log, EventSink};

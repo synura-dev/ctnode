@@ -582,12 +582,6 @@ impl ExtensionManager {
         out
     }
 
-    pub async fn shutdown_all(&self) {
-        let mut runners = self.runners.lock().await;
-        for (_, r) in std::mem::take(&mut *runners) {
-            shutdown_slot(&r.runner).await;
-        }
-    }
 }
 
 /// Helper for tests or callers needing a registry from an explicit list of extensions.

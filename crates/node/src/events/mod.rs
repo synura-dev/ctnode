@@ -1,6 +1,4 @@
 //! Usage events: durable jsonl log. Core collects; exts read via admin `events_tail`. Never log argv/env/output/secrets.
-// shortcut: the contract lands before its callers (T1-T6 wire it); drop this allow once they are merged.
-#![allow(dead_code)]
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, RwLock};
@@ -120,6 +118,7 @@ pub fn clean_text(s: &str, max_chars: usize) -> String {
 
 pub trait EventSink: Send + Sync {
     fn emit(&self, ev: UsageEvent);
+    #[cfg_attr(not(test), allow(dead_code))] // drop counter, read by tests
     fn dropped(&self) -> u64 {
         0
     }

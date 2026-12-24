@@ -22,12 +22,6 @@ impl Topology {
         }
     }
 
-    pub fn feature_tag(self) -> &'static str {
-        match self {
-            Topology::Nested => "topology:nested",
-            Topology::Sibling => "topology:sibling",
-        }
-    }
 }
 
 impl std::fmt::Display for Topology {
@@ -302,13 +296,11 @@ mod tests {
     }
 
     #[test]
-    fn topology_parse_display_and_feature_tag() {
+    fn topology_parse_and_display() {
         assert_eq!(Topology::default(), Topology::Nested);
         assert_eq!("nested".parse::<Topology>().unwrap(), Topology::Nested);
         assert_eq!("SIBLING".parse::<Topology>().unwrap(), Topology::Sibling);
         assert!("bogus".parse::<Topology>().is_err());
-        assert_eq!(Topology::Nested.feature_tag(), "topology:nested");
-        assert_eq!(Topology::Sibling.feature_tag(), "topology:sibling");
         assert_eq!(Topology::Sibling.to_string(), "sibling");
     }
 }

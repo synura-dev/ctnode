@@ -1090,11 +1090,6 @@ fn read_meta(bundle: &Path) -> Value {
 
 /// Contents of `meta.json`: what recreate, inspect and the disk limits read back.
 fn bundle_meta(spec: &SandboxSpec) -> Value {
-    let egress = match spec.egress {
-        EgressPolicy::Direct => "direct",
-        EgressPolicy::ProxyAllowlist => "proxy_allowlist",
-        EgressPolicy::None => "none",
-    };
     let meta = json!({
         "key": spec.key,
         "image": spec.image,
@@ -1102,7 +1097,7 @@ fn bundle_meta(spec: &SandboxSpec) -> Value {
         "memory_bytes": spec.memory_bytes,
         "disk_bytes": spec.disk_bytes,
         "pids": spec.pids,
-        "egress": egress,
+        "egress": spec.egress.as_str(),
         "egress_allow": spec.egress_allow,
         "secrets": spec.secrets,
     });
@@ -1115,12 +1110,9 @@ fn meta_egress(meta: &Value) -> RtResult<EgressPolicy> {
     let Some(v) = meta.get("egress") else {
         return Ok(EgressPolicy::ProxyAllowlist);
     };
-    match v.as_str() {
-        Some("proxy_allowlist") => Ok(EgressPolicy::ProxyAllowlist),
-        Some("direct") => Ok(EgressPolicy::Direct),
-        Some("none") => Ok(EgressPolicy::None),
-        Some(_) | None => Err(RtError::Rejected(format!("crun-direct: unknown egress {v} in meta.json"))),
-    }
+    v.as_str()
+        .and_then(EgressPolicy::parse)
+        .ok_or_else(|| RtError::Rejected(format!("crun-direct: unknown egress {v} in meta.json")))
 }
 
 /// Rootfs layout whose mount is made inside the sandbox's user namespace.
@@ -1194,21 +1186,43 @@ fn exec_args(root: &Path, id: &str, req: &ExecReq) -> Vec<std::ffi::OsString> {
 /// Login shell of the sandbox user from `/etc/passwd`, else `/bin/sh`.
 const LOGIN_SHELL: &str = r#"u=$(id -u); while IFS=: read -r _ _ i _ _ _ s; do [ "$i" = "$u" ] && break; s=; done </etc/passwd; case $s in ''|*/nologin|*/false) s=/bin/sh;; esac; [ -x "$s" ] || s=/bin/sh; exec "$s" -l"#;
 
+/// [`CrunDirectDriver::exec_tty`] refuses a frozen sandbox with this: the caller unpauses through the op path.
+pub(crate) const SHELL_PAUSED: &str = "crun-direct: sandbox is paused";
+
 impl CrunDirectDriver {
-    /// `crun exec --tty` (same flags as [`exec_args`]): the PTY master and the crun process, whose
-    /// exit code is the shell's. A frozen sandbox is thawed first.
+    /// `crun exec --env` replaces the whole environment: the sandbox's own (PATH, proxy) with `over` on top, by key.
+    fn exec_env(&self, id: &str, over: &[(String, String)]) -> RtResult<Vec<(String, String)>> {
+        let config = std::fs::read(self.bundle_dir(id).join("config.json"));
+        let config: Value = config
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or_else(|| RtError::Other("crun-direct: exec: unreadable config.json".into()))?;
+        let mut env: Vec<(String, String)> = config["process"]["env"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str()?.split_once('='))
+            .filter(|(k, _)| !over.iter().any(|(o, _)| o == k))
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        env.extend_from_slice(over);
+        Ok(env)
+    }
+
+    /// `crun exec --tty` (same flags as [`exec_args`]): the PTY master, the crun process whose exit code
+    /// is the shell's, and the pid file of the shell.
     pub(crate) async fn exec_tty(
         &self,
         id: &str,
         argv: Vec<String>,
         term: &str,
         (rows, cols): (u16, u16),
-    ) -> RtResult<(std::os::fd::OwnedFd, tokio::process::Child)> {
+    ) -> RtResult<(std::os::fd::OwnedFd, tokio::process::Child, crate::front::fdpass::TmpFile)> {
         self.check(id)?;
         let state = self.state_json(id).await?.ok_or(RtError::NotFound)?;
         match state.get("status").and_then(Value::as_str) {
             Some("running") => {}
-            Some("paused") => self.thaw_sandbox(id).await?,
+            Some("paused") => return Err(RtError::Rejected(SHELL_PAUSED.into())),
             _ => return Err(RtError::Rejected("crun-direct: sandbox is not running".into())),
         }
         let term_ok = |b: u8| b.is_ascii_alphanumeric() || b"-_+.".contains(&b);
@@ -1217,21 +1231,7 @@ impl CrunDirectDriver {
         } else {
             "xterm"
         };
-        // `crun exec --env` replaces the whole environment: pass the sandbox's own (PATH, proxy) again
-        let config = std::fs::read(self.bundle_dir(id).join("config.json"));
-        let config: Value = config
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .ok_or_else(|| RtError::Other("crun-direct: shell: unreadable config.json".into()))?;
-        let mut env: Vec<(String, String)> = config["process"]["env"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str()?.split_once('='))
-            .filter(|(k, _)| *k != "TERM")
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect();
-        env.push(("TERM".into(), term.into()));
+        let env = self.exec_env(id, &[("TERM".into(), term.into())])?;
         let req = ExecReq {
             argv: if argv.is_empty() {
                 vec!["/bin/sh".into(), "-c".into(), LOGIN_SHELL.into()]
@@ -1246,16 +1246,19 @@ impl CrunDirectDriver {
         // [--root, <root>, exec] --tty --console-socket <sock> [--no-new-privs, .., id, argv..]
         let mut args = exec_args(&self.crun_root(), id, &req);
         let tail = args.split_off(3);
-        let mut cmd = Command::new(&self.cfg.crun_bin);
-        cmd.args(args).arg("--tty");
-        let fail = |e: std::io::Error| RtError::Other(format!("crun-direct: shell: {e}"));
         let dir = self.cfg.state_root.join("tty");
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = crate::front::fdpass::TmpFile(dir.join(format!("{id}.{seq}.pid")));
+        let mut cmd = Command::new(&self.cfg.crun_bin);
+        cmd.args(args).arg("--tty").arg("--pid-file").arg(&pid.0);
+        let fail = |e: std::io::Error| RtError::Other(format!("crun-direct: shell: {e}"));
         let (master, child) =
             crate::front::fdpass::spawn_with_console(cmd, &tail, &dir, self.cfg.cmd_timeout)
                 .await
                 .map_err(fail)?;
         crate::front::fdpass::set_size(&master, rows, cols).map_err(fail)?;
-        Ok((master, child))
+        Ok((master, child, pid))
     }
 }
 
@@ -2192,7 +2195,7 @@ impl CrunDirectDriver {
             .filter(|id| self.check(id).is_ok())
             .map(|id| {
                 let meta = read_meta(&self.bundle_dir(&id));
-                let proxy = meta.get("egress").and_then(Value::as_str) != Some("direct");
+                let proxy = !matches!(meta_egress(&meta), Ok(EgressPolicy::Direct));
                 let limit = (disk_ceiling(&meta, "disk_bytes"), proxy);
                 (id, limit)
             })
@@ -2262,7 +2265,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     fn supports(&self, feature: &str) -> bool {
-        feature == "xfer1"
+        matches!(feature, "xfer1" | "egress_none")
     }
 
     async fn pause(&self, id: &str) -> RtResult<()> {
@@ -2998,10 +3001,13 @@ impl Runtime for CrunDirectDriver {
             .map_err(|e| RtError::Other(format!("crun-direct: disk_used: {e}")))
     }
 
-    async fn exec(&self, id: &str, req: ExecReq) -> RtResult<ExecOut> {
+    async fn exec(&self, id: &str, mut req: ExecReq) -> RtResult<ExecOut> {
         self.check(id)?;
         if req.argv.is_empty() {
             return Err(RtError::Rejected("crun-direct: empty argv".into()));
+        }
+        if !req.env.is_empty() {
+            req.env = self.exec_env(id, &req.env)?;
         }
         let mut cmd = Command::new(&self.cfg.crun_bin);
         cmd.args(exec_args(&self.crun_root(), id, &req));
@@ -4125,6 +4131,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exec_env_is_merged_over_the_sandbox_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = CrunDirectCfg::new(tmp.path().join("state"), tmp.path().join("rootfs"));
+        cfg.crun_bin = tmp.path().join("crun-fake");
+        fake_bin(&cfg.crun_bin, r#"for a in "$@"; do echo "$a"; done"#);
+        let driver = CrunDirectDriver::new(cfg);
+        let bundle = driver.bundle_dir("l-a");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let config = r#"{"process":{"env":["PATH=/bin","HTTP_PROXY=http://p","A=old"]}}"#;
+        std::fs::write(bundle.join("config.json"), config).unwrap();
+        let env = vec![("A".into(), "new".into())];
+        let req = ExecReq { argv: vec!["true".into()], workdir: None, env, timeout_secs: 5, cap: 4096 };
+        let out = String::from_utf8(driver.exec("l-a", req).await.unwrap().stdout).unwrap();
+        for want in ["PATH=/bin\n", "HTTP_PROXY=http://p\n", "A=new\n"] {
+            assert!(out.contains(want), "{out}");
+        }
+        assert!(!out.contains("A=old"), "{out}");
+    }
+
+    #[tokio::test]
     async fn pasta_network_joins_a_multi_uid_userns_created_by_crun() {
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("bundle");
@@ -4743,7 +4769,7 @@ case "$3" in state) echo '{"status":"stopped"}';; esac"#,
 
         let cfg = CrunDirectCfg::new(state_root, tmp.path().join("rootfs"));
         let driver = CrunDirectDriver::new(cfg);
-        assert!(driver.supports("xfer1"));
+        assert!(driver.supports("xfer1") && driver.supports("egress_none"));
 
         driver.xfer_put_open("x1", 1024).await.unwrap();
         driver.xfer_put_chunk("x1", 0, b"hello ".to_vec()).await.unwrap();

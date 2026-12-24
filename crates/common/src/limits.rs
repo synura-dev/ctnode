@@ -163,6 +163,27 @@ pub enum EgressPolicy {
     None,
 }
 
+impl EgressPolicy {
+    /// Spelling in `meta.json` and node labels.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::ProxyAllowlist => "proxy_allowlist",
+            Self::None => "none",
+        }
+    }
+
+    /// Inverse of `as_str`; `proxy` is the allowlist spelling of the `ct.egress` label.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "direct" => Some(Self::Direct),
+            "proxy_allowlist" | "proxy" => Some(Self::ProxyAllowlist),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
 /// Kernel-side ceilings: pid_max is 4194304 on 64-bit Linux; 1048576 is the usual hard nofile ceiling.
 const MAX_PIDS: u32 = 4_194_304;
 const MAX_NOFILE: u32 = 1_048_576;

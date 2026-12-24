@@ -77,10 +77,21 @@ pub(crate) fn recv(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<Own
     Ok((n, fds.pop()))
 }
 
-/// The console socket file, removed on drop.
-struct SockFile(PathBuf);
+/// A file under the console dir (socket, pid file), removed on drop.
+pub(crate) struct TmpFile(pub(crate) PathBuf);
 
-impl Drop for SockFile {
+impl TmpFile {
+    /// SIGHUP to the process whose pid the file holds (the shell inside the sandbox, a session leader).
+    pub(crate) fn hangup(&self) {
+        let pid = std::fs::read_to_string(&self.0).ok();
+        if let Some(pid) = pid.and_then(|s| s.trim().parse::<i32>().ok()).filter(|p| *p > 1) {
+            // SAFETY: kill takes no pointers.
+            unsafe { libc::kill(pid, libc::SIGHUP) };
+        }
+    }
+}
+
+impl Drop for TmpFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
@@ -108,7 +119,7 @@ pub(crate) async fn spawn_with_console(
     let dirfd = std::fs::File::open(dir)?;
     let short = format!("/proc/self/fd/{}/{name}", dirfd.as_raw_fd());
     let listener = tokio::net::UnixListener::bind(short)?;
-    let _file = SockFile(path.clone());
+    let _file = TmpFile(path.clone());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let mut child = cmd
         .arg("--console-socket")
