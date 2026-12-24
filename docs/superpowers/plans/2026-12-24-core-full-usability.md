@@ -66,6 +66,19 @@ Phase 2: P1 snapshot/fork, P2 CRIU, P3 logs -f, P4 build Containerfile (ext)
 - [ ] h. `ioctl(FICLONE)` trên FS chứa state (`stat -f`): btrfs/xfs-reflink hay ext4 (không hỗ trợ).
 - **Done-when**: báo cáo 8 dòng a-h có/không, kèm lệnh. Main chỉnh A2/A3/B1/C1/C3/P1/P2 theo kết quả trước khi giao. Nếu (a) không thì C3 đổi sang "CLI tự làm console-socket như C1". Nếu (c) không thì B1 dùng `systemd-run --user --scope` cho pasta. Nếu (f) không thì A3 dùng phương án tiến trình forwarder trong netns (Q2) và báo chi phí RSS.
 
+**Kết quả S0 (2026-12-24, binary `ctnode-bench-t0-bin`, crun 1.21, pasta 20260120; daemon đã `kill -9` trước khi thử a-h)**
+
+- a PASS: `crun exec -t l-s0d sh` trên pty: tty có, `stty size` 24x80 -> 40x100, trap WINCH chạy, `exit 7` trả 7.
+- b PASS: `--console-socket` (có và không `--detach`) nhận 1 fd qua SCM_RIGHTS, I/O + TIOCSWINSZ + WINCH chạy; client là Python `recv_fds`, chưa thử bằng Rust.
+- c PASS: pasta `--foreground` hiện tại (daemon trong `systemd-run --scope`) sống sau `kill -9`, `wget` IPv4 ra ngoài vẫn được; chưa thử SIGTERM/systemd service (kill_on_drop, KillMode).
+- d PASS (một phần): attach vào `/proc/<init>/ns/net` không `--no-netns-quit` thì pasta tự thoát (rc 0) khi sandbox chết; pasta holder của driver (có cờ) vẫn sống sau 4 s. Driver gắn pasta qua pid holder bị xoá ngay nên bỏ cờ có thể làm pasta thoát sớm (suy luận, chưa thử).
+- e PASS: pasta thứ hai ở chế độ attach `-t 127.0.0.1/18080:8080` vào netns sandbox Allowlist: `curl` trả 200, `ss` chỉ thấy 127.0.0.1:18080.
+- f PASS: helper setns (user+net) vào netns sandbox Allowlist, `connect(127.0.0.1:8080)`, gửi fd qua SCM_RIGHTS, tiến trình ngoài nhận được HTTP 200. `unshare -Urn` bị AppArmor chặn trên host này (phải vào userns do crun tạo).
+- g FAIL: `+CRIU` và `/usr/sbin/criu` có, nhưng `crun checkpoint` rootless báo `checkpointing requires root`.
+- h FAIL: state ở ext4, `cp --reflink=always` báo `Operation not supported`.
+
+Ảnh hưởng: C3 dùng `crun exec -t` trực tiếp; A3 giữ phương án helper + fd; B1 không cần đổi sang scope riêng cho ca `kill -9`; P2 bỏ (rootless); P1 rơi về copy thường trên ext4.
+
 ## Task A1: Trường `ports` trên wire
 
 - **File**: `crates/common/src/limits.rs` (SandboxSpec), `crates/common/src/sbspec.rs` (chuyển `Effective.ports` sang wire), `crates/node/src/oneshot.rs` (`Create { publish: Vec<String> }`, cờ `-p HOST:SB`).
