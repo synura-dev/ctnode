@@ -158,6 +158,11 @@ pub trait Runtime: Send + Sync {
     fn supports(&self, _feature: &str) -> bool {
         false
     }
+    /// Short type name of the driver, for error messages.
+    fn driver_name(&self) -> &str {
+        let n = std::any::type_name::<Self>();
+        n.rsplit("::").next().unwrap_or(n)
+    }
     /// Pull-if-missing, network, volume, create, start; returns podman id; rolls back itself.
     async fn create(&self, spec: &SandboxSpec) -> RtResult<String>;
     async fn start(&self, id: &str) -> RtResult<()>;

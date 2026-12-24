@@ -1014,6 +1014,7 @@ mod tests {
     fn caps_are_enforced() {
         let s = sa();
         let mut sp = ctcommon::SandboxSpec {
+            ports: vec![],
             key: "l-a".into(),
             image: "i".into(),
             cpus: 1.0,

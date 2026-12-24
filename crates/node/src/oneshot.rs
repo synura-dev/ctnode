@@ -68,6 +68,9 @@ pub enum SbCmd {
         /// GPU device id (must be allowed by the node policy).
         #[arg(long, requires = "gpu")]
         gpu_device: Option<String>,
+        /// Publish a TCP port, HOST:SB or BIND:HOST:SB (loopback BIND only). HOST >= 1024, at most 16.
+        #[arg(short = 'p', long = "publish")]
+        publish: Vec<ctcommon::PortMap>,
         /// Optional runtime override for this sandbox (e.g. podman, crun, runsc-direct).
         #[arg(long = "sb-runtime")]
         runtime: Option<String>,
@@ -269,6 +272,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
             gpu_mem,
             gpu_device,
             runtime,
+            publish,
         } => {
             let Some(key) = local_key(name) else {
                 return Ok(fail(2, "invalid name"));
@@ -287,6 +291,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
             }
             // shortcut: same defaults as the mcp frontend's sandbox_create (0.5 cpu, 512 MiB, 2 GiB); no flags for them yet
             let spec = SandboxSpec {
+                ports: publish.clone(),
                 key,
                 image: image.clone(),
                 cpus: 0.5,
@@ -734,6 +739,7 @@ mod tests {
                 gpu_mem: None,
                 gpu_device: None,
                 runtime: None,
+                publish: vec![],
             },
             SbCmd::Start { name: "a".into() },
             SbCmd::Restart { name: "a".into() },
@@ -861,6 +867,34 @@ mod tests {
                 ..
             } => Ok(gpu_spec(gpu, gpu_mem, gpu_device)),
             _ => unreachable!(),
+        }
+    }
+
+    fn publish_of(a: &[&str]) -> Result<Vec<ctcommon::PortMap>, clap::Error> {
+        use clap::Parser;
+        let v: Vec<&str> = ["p", "create", "x"].iter().chain(a).copied().collect();
+        match P::try_parse_from(v)?.c {
+            SbCmd::Create { publish, .. } => Ok(publish),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn create_publish_flags() {
+        assert!(publish_of(&[]).unwrap().is_empty());
+        let v = publish_of(&["-p", "18080:8080", "--publish", "0.0.0.0:2000:80", "-p", "[::1]:2001:81"])
+            .unwrap();
+        let got: Vec<_> = v.iter().map(|m| (m.bind.to_string(), m.host, m.container)).collect();
+        assert_eq!(
+            got,
+            [
+                ("127.0.0.1".to_string(), 18080, 8080),
+                ("0.0.0.0".to_string(), 2000, 80),
+                ("::1".to_string(), 2001, 81)
+            ]
+        );
+        for bad in ["8080", "a:80", "2000:70000", "host:2000:80", "1:2:3:4"] {
+            assert!(publish_of(&["-p", bad]).is_err(), "{bad}");
         }
     }
 

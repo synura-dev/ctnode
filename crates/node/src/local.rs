@@ -1523,6 +1523,7 @@ const CANARY_STALE_SECS: u64 = 600;
 /// Network is `none` (the canary needs no egress; the tenant bridge/volume do not exist yet).
 pub fn canary_sandbox_spec(name: &str, image: &str, mem: u64, pids: u32) -> SandboxSpec {
     SandboxSpec {
+        ports: vec![],
         key: name.into(),
         image: image.into(),
         cpus: 1.0,
@@ -2146,6 +2147,7 @@ mod runtime_tests {
 
     fn spec_for(key: &str) -> SandboxSpec {
         SandboxSpec {
+            ports: vec![],
             key: key.into(),
             image: "img".into(),
             cpus: 1.0,
@@ -2524,6 +2526,7 @@ mod runtime_tests {
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
+            ports: vec![],
             key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
@@ -2590,6 +2593,7 @@ mod runtime_tests {
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
+            ports: vec![],
             key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
@@ -2681,6 +2685,7 @@ mod runtime_tests {
             }
         }
         let s = SandboxSpec {
+            ports: vec![],
             key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
@@ -2822,6 +2827,7 @@ mod runtime_tests {
             }
         });
         let s = SandboxSpec {
+            ports: vec![],
             key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
@@ -2882,6 +2888,7 @@ mod runtime_tests {
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
+            ports: vec![],
             key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
@@ -2945,6 +2952,7 @@ mod runtime_tests {
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
+            ports: vec![],
             key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,

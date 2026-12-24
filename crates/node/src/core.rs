@@ -1266,6 +1266,7 @@ mod tests {
     fn create() -> RpcOp {
         RpcOp::Create {
             spec: ctcommon::SandboxSpec {
+                ports: vec![],
                 key: "l-k".into(),
                 image: "i".into(),
                 cpus: 1.0,
@@ -2156,6 +2157,7 @@ HELPER_ON = "1"
         let mut r = core.cfg.recipe.clone();
         r.gvisor_ready = false;
         let s = ctcommon::SandboxSpec {
+            ports: vec![],
             key: "l-k".into(),
             image: "i".into(),
             cpus: 1.0,

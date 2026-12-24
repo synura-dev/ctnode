@@ -630,6 +630,7 @@ impl NodeTools {
         };
         // a disconnect after this point cannot split create and bookkeeping: run_local runs them in a detached task
         let spec = SandboxSpec {
+            ports: vec![],
             key,
             image,
             cpus,

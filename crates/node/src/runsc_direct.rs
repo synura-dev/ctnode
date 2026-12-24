@@ -849,6 +849,7 @@ pub(crate) mod tests {
 
     pub(crate) fn sample_spec(key: &str, image: &str) -> SandboxSpec {
         SandboxSpec {
+            ports: vec![],
             key: key.into(),
             image: image.into(),
             cpus: 0.5,

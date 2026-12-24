@@ -82,10 +82,10 @@ Phase 2: P1 snapshot/fork, P2 CRIU, P3 logs -f, P4 build Containerfile (ext)
 ## Task A1: Trường `ports` trên wire
 
 - **File**: `crates/common/src/limits.rs` (SandboxSpec), `crates/common/src/sbspec.rs` (chuyển `Effective.ports` sang wire), `crates/node/src/oneshot.rs` (`Create { publish: Vec<String> }`, cờ `-p HOST:SB`).
-- [ ] Test đỏ: `SandboxSpec` serde round-trip có `ports: [{host:18080, container:8080, bind:"127.0.0.1"}]`; spec cũ thiếu trường thì deserialize ra `[]` (`#[serde(default)]`).
-- [ ] Thêm `pub struct PortMap { host: u16, container: u16, bind: IpAddr }`, mặc định bind `127.0.0.1`. Kiểm ở phía server (daemon) tại create, không chỉ ở CLI: host >= 1024, không trùng trong spec, tối đa 16 cổng, bind khác loopback bị từ chối trừ khi profile cho phép (`allow_ports` + cờ mới `allow_public_bind`, mặc định false).
-- [ ] Cờ CLI `ctnode sb create -p 18080:8080`; `-p 0.0.0.0:...` bị từ chối nếu profile không cho.
-- [ ] Commit.
+- [x] Test đỏ: `SandboxSpec` serde round-trip có `ports: [{host:18080, container:8080, bind:"127.0.0.1"}]`; spec cũ thiếu trường thì deserialize ra `[]` (`#[serde(default)]`).
+- [x] Thêm `pub struct PortMap { host: u16, container: u16, bind: IpAddr }`, mặc định bind `127.0.0.1`. Kiểm ở phía server (daemon) tại create, không chỉ ở CLI: host >= 1024, không trùng trong spec, tối đa 16 cổng, bind khác loopback bị từ chối trừ khi profile cho phép (`allow_ports` + cờ mới `allow_public_bind`, mặc định false).
+- [x] Cờ CLI `ctnode sb create -p 18080:8080`; `-p 0.0.0.0:...` bị từ chối nếu profile không cho.
+- [x] Commit.
 - **Done-when**: `cargo test --offline -p ctcommon ports` và `-p ctnode oneshot::tests::create_publish` xanh, với >= 5 test mới (round-trip, default rỗng, <1024, trùng, bind public bị từ chối).
 
 ## Task A2: Publish cổng cho Direct qua pasta `-t` [SEC]
