@@ -83,6 +83,8 @@ pub fn setns_pre_exec(
 impl CrunDirectDriver {
     /// Remove a tree the daemon owns; what sub-UIDs own is removed inside the maintenance userns.
     pub(crate) async fn remove_tree(&self, path: &Path) -> io::Result<()> {
+        // overlayfs leaves it mode 000; empty, so `rmdir` needs no access to it
+        let _ = std::fs::remove_dir(path.join("ovl_work/work"));
         let owned = path.to_path_buf();
         let first = tokio::task::spawn_blocking(move || uidmap::remove_dir_all_rootless(&owned))
             .await

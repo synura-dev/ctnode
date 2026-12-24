@@ -27,6 +27,135 @@ static COMMIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const FUSE_MOUNT_TIMEOUT: Duration = Duration::from_secs(5);
 const FUSE_PID_FILE: &str = "fuse-overlayfs.pid";
 
+/// Longest option string the kernel takes (one page, NUL included).
+const MOUNT_DATA_MAX: usize = 4095;
+
+/// Everything [`apply_in_child`] needs, built before `spawn`: the child may not allocate.
+#[derive(Debug)]
+pub struct OverlayPlan {
+    merged: CString,
+    /// Common parent of the lowers: they are named relative to it, so many layers fit in a page.
+    lower_base: Option<CString>,
+    opts: CString,
+    ram: Option<RamPlan>,
+}
+
+#[derive(Debug)]
+struct RamPlan {
+    dir: CString,
+    upper: CString,
+    work: CString,
+    opts: CString,
+}
+
+impl OverlayPlan {
+    /// `lowerdirs` go top-most first. Makes the mount point and the upper directories.
+    pub fn new(bundle: &Path, lowerdirs: &[PathBuf], upper_mode: UpperMode) -> Result<Self> {
+        if !kernel_supports_userxattr_overlay() {
+            bail!("storage: overlayfs in a user namespace needs Linux >= 5.11");
+        }
+        if lowerdirs.is_empty() {
+            bail!("storage: lowerdirs must not be empty");
+        }
+        if let Some(dir) = lowerdirs.iter().find(|d| !d.is_dir()) {
+            bail!("storage: lowerdir does not exist or is not a directory: {}", dir.display());
+        }
+        let mkdir = |d: &Path| {
+            fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))
+        };
+        let merged = bundle.join("rootfs");
+        mkdir(&merged)?;
+        let (upper, work, ram) = match upper_mode {
+            UpperMode::Disk => {
+                let (upper, work) = (bundle.join("upper"), bundle.join("ovl_work"));
+                mkdir(&upper)?;
+                mkdir(&work)?;
+                (upper, work, None)
+            }
+            UpperMode::RamEphemeral { max_bytes } => {
+                let dir = bundle.join("ram");
+                mkdir(&dir)?;
+                let (upper, work) = (dir.join("upper"), dir.join("ovl_work"));
+                let ram = RamPlan {
+                    opts: CString::new(build_tmpfs_mount_options(max_bytes)?)?,
+                    dir: path_to_cstring(&dir)?,
+                    upper: path_to_cstring(&upper)?,
+                    work: path_to_cstring(&work)?,
+                };
+                (upper, work, Some(ram))
+            }
+        };
+        let base = lowerdirs[0]
+            .parent()
+            .filter(|b| !b.as_os_str().is_empty())
+            .filter(|b| lowerdirs.iter().all(|d| d.parent() == Some(*b) && d.file_name().is_some()));
+        let named: Vec<PathBuf> = lowerdirs
+            .iter()
+            .map(|d| match (base, d.file_name()) {
+                (Some(_), Some(name)) => PathBuf::from(name),
+                _ => d.clone(),
+            })
+            .collect();
+        let opts = build_overlay_mount_options(&named, &upper, &work, true)?;
+        if opts.len() > MOUNT_DATA_MAX {
+            bail!("storage: image has too many layers for one overlay mount ({})", lowerdirs.len());
+        }
+        Ok(Self {
+            merged: path_to_cstring(&merged)?,
+            lower_base: base.map(path_to_cstring).transpose()?,
+            opts: CString::new(opts)?,
+            ram,
+        })
+    }
+}
+
+/// Mount the sandbox rootfs in a mount namespace of its own. For `pre_exec`, after `setns` into
+/// the sandbox's user namespace: only syscalls, nothing is allocated, logged or locked. The mounts
+/// die with the container and the host never sees them.
+pub fn apply_in_child(plan: &OverlayPlan) -> io::Result<()> {
+    fn ok(rc: libc::c_int) -> io::Result<()> {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    // SAFETY: plain syscalls on NUL-terminated strings owned by `plan` or static.
+    unsafe {
+        ok(libc::unshare(libc::CLONE_NEWNS))?;
+        // private first: nothing mounted below may propagate to the host
+        ok(libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        ))?;
+        if let Some(ram) = &plan.ram {
+            ok(libc::mount(
+                c"tmpfs".as_ptr(),
+                ram.dir.as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                ram.opts.as_ptr().cast(),
+            ))?;
+            ok(libc::mkdir(ram.upper.as_ptr(), 0o755))?;
+            ok(libc::mkdir(ram.work.as_ptr(), 0o755))?;
+        }
+        if let Some(base) = &plan.lower_base {
+            ok(libc::chdir(base.as_ptr()))?;
+        }
+        ok(libc::mount(
+            c"overlay".as_ptr(),
+            plan.merged.as_ptr(),
+            c"overlay".as_ptr(),
+            libc::MS_NODEV,
+            plan.opts.as_ptr().cast(),
+        ))?;
+        ok(libc::chdir(c"/".as_ptr()))
+    }
+}
+
 /// Selected overlayfs mount backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayBackend {
@@ -1040,6 +1169,33 @@ mod tests {
         );
 
         assert!(build_overlay_mount_options(&[], &upper, &work, true).is_err());
+    }
+
+    #[test]
+    fn overlay_plan_names_lowers_relative_to_their_store_and_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let (top, low) = (base.join("layers/a:1"), base.join("layers/b,2"));
+        fs::create_dir_all(&top).unwrap();
+        fs::create_dir_all(&low).unwrap();
+        let bundle = base.join("bundle");
+        let plan = OverlayPlan::new(&bundle, &[top.clone(), low], UpperMode::Disk).unwrap();
+        let b = bundle.display();
+        assert_eq!(
+            plan.opts.to_str().unwrap(),
+            format!("lowerdir=a\\:1:b\\,2,upperdir={b}/upper,workdir={b}/ovl_work,userxattr")
+        );
+        assert_eq!(plan.lower_base, Some(path_to_cstring(&base.join("layers")).unwrap()));
+        assert!(bundle.join("rootfs").is_dir() && bundle.join("upper").is_dir());
+        assert!(plan.ram.is_none());
+
+        let other = base.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let ram = UpperMode::RamEphemeral { max_bytes: 4096 };
+        let plan = OverlayPlan::new(&bundle, &[top, other], ram).unwrap();
+        assert!(plan.lower_base.is_none());
+        assert_eq!(plan.ram.unwrap().opts.to_str().unwrap(), "size=4096,mode=0755");
+        assert!(OverlayPlan::new(&bundle, &[base.join("gone")], UpperMode::Disk).is_err());
     }
 
     #[test]

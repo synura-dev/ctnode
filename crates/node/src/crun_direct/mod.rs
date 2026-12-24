@@ -21,6 +21,7 @@ use ctcommon::runtime::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -204,8 +205,9 @@ fn write_config(bundle: &Path, cfg: &Value) -> RtResult<()> {
         .map_err(|e| RtError::Other(format!("write config.json: {e}")))
 }
 
-/// Point the bundle's network/user namespaces at `ns` (`(net, user)`), or make them fresh ones.
-fn rewrite_namespaces(bundle: &Path, ns: Option<&(PathBuf, PathBuf)>, rootless: bool) -> RtResult<()> {
+/// Point the bundle's network namespace at `netns`, or make it a fresh one. Rootless sandboxes
+/// join their user and network namespaces in `pre_exec`, so config.json names neither.
+fn rewrite_namespaces(bundle: &Path, netns: Option<&Path>, rootless: bool) -> RtResult<()> {
     let bad = || RtError::Other("crun-direct: read bundle config.json for recreate".into());
     let mut cfg: Value = std::fs::read(bundle.join("config.json"))
         .ok()
@@ -213,26 +215,20 @@ fn rewrite_namespaces(bundle: &Path, ns: Option<&(PathBuf, PathBuf)>, rootless: 
         .ok_or_else(bad)?;
     let linux = cfg.get_mut("linux").and_then(Value::as_object_mut).ok_or_else(bad)?;
     let entries = linux.get_mut("namespaces").and_then(Value::as_array_mut).ok_or_else(bad)?;
-    for entry in entries.iter_mut() {
-        let (kind, path) = match entry.get("type").and_then(Value::as_str) {
-            Some("network") => ("network", ns.map(|(net, _)| net)),
-            Some("user") if rootless => ("user", ns.map(|(_, user)| user)),
-            _ => continue,
-        };
-        *entry = match path {
-            Some(p) => json!({ "type": kind, "path": p.to_string_lossy() }),
-            None => json!({ "type": kind }),
-        };
+    entries.retain(|e| {
+        let kind = e.get("type").and_then(Value::as_str);
+        kind != Some("network") && !(rootless && kind == Some("user"))
+    });
+    match netns {
+        None => entries.push(json!({ "type": "network" })),
+        Some(p) if !rootless => {
+            entries.push(json!({ "type": "network", "path": p.to_string_lossy() }))
+        }
+        Some(_) => {}
     }
     if rootless {
-        if ns.is_some() {
-            linux.remove("uidMappings");
-            linux.remove("gidMappings");
-        } else if !linux.contains_key("uidMappings") || !linux.contains_key("gidMappings") {
-            let plan = uidmap::detect_id_map_plan();
-            linux.insert("uidMappings".into(), plan.oci_uid_mappings_json());
-            linux.insert("gidMappings".into(), plan.oci_gid_mappings_json());
-        }
+        linux.remove("uidMappings");
+        linux.remove("gidMappings");
     }
     write_config(bundle, &cfg)
 }
@@ -540,7 +536,8 @@ pub fn build_oci_spec(
     rootfs: &Path,
     workdir: &Path,
     rootless: bool,
-    id_map: Option<&uidmap::IdMapPlan>,
+    // shortcut: unused since the userns is joined before `crun`; kept to leave callers alone.
+    _id_map: Option<&uidmap::IdMapPlan>,
     net_spec: Option<&CrunDirectNetSpec>,
     staged_secrets: &[(String, PathBuf)],
 ) -> RtResult<Value> {
@@ -586,42 +583,25 @@ pub fn build_oci_spec(
         TMPFS_MAX_BYTES
     };
 
-    let net_ns_entry = match net_spec.and_then(|ns| ns.netns_path.as_ref()) {
-        Some(p) => json!({ "type": "network", "path": p.to_string_lossy() }),
-        None => json!({ "type": "network" }),
-    };
     let mut namespaces = vec![
         json!({ "type": "pid" }),
         json!({ "type": "ipc" }),
         json!({ "type": "uts" }),
         json!({ "type": "mount" }),
-        net_ns_entry,
         json!({ "type": "cgroup" }),
     ];
-    let mut linux = serde_json::Map::new();
-    if rootless {
-        if let Some(userns_path) = net_spec.and_then(|ns| ns.userns_path.as_ref()) {
-            namespaces.push(json!({ "type": "user", "path": userns_path.to_string_lossy() }));
-        } else {
-            namespaces.push(json!({ "type": "user" }));
-            let detected;
-            let plan = match id_map {
-                Some(p) => p,
-                None => {
-                    detected = uidmap::detect_id_map_plan();
-                    &detected
-                }
-            };
-            linux.insert("uidMappings".into(), plan.oci_uid_mappings_json());
-            linux.insert("gidMappings".into(), plan.oci_gid_mappings_json());
+    // Rootless: `crun create` already runs in the sandbox's user namespace (and in its network
+    // namespace when there is one to join, then none is listed here).
+    match net_spec.and_then(|ns| ns.netns_path.as_ref()) {
+        None => namespaces.push(json!({ "type": "network" })),
+        Some(p) if !rootless => {
+            namespaces.push(json!({ "type": "network", "path": p.to_string_lossy() }))
         }
+        Some(_) => {}
     }
+    let mut linux = serde_json::Map::new();
     // Without a user namespace a capability is a real host capability on every bind mount: grant none.
-    let caps: &[&str] = if namespaces.iter().any(|n| n["type"] == "user") {
-        &seccomp::DEFAULT_CAPS
-    } else {
-        &[]
-    };
+    let caps: &[&str] = if rootless { &seccomp::DEFAULT_CAPS } else { &[] };
     linux.insert("namespaces".into(), Value::Array(namespaces));
 
     let period: u64 = 100_000;
@@ -949,35 +929,22 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 }
 
 struct ActiveSandboxGuards {
-    rootfs: Option<storage::RootfsMount>,
+    /// Keeps the image layers locked against GC; the mount itself lives in the container.
+    rootfs: Option<storage::LayerUseLock>,
     net_guard: Option<net::NetGuard>,
 }
 
 async fn rollback_create(
     drv: &CrunDirectDriver,
-    rootfs_mount: storage::RootfsMount,
     net_guard: Option<net::NetGuard>,
     bundle: PathBuf,
 ) {
     if let Some(mut ng) = net_guard {
         ng.shutdown().await;
     }
-    let unmount_ok = tokio::task::spawn_blocking(move || match rootfs_mount.unmount() {
-        Ok(()) => true,
-        Err((mount, e)) => {
-            tracing::warn!("crun-direct: rollback unmount failed: {e}");
-            drop(mount);
-            false
-        }
-    })
-    .await
-    .unwrap_or(false);
     crate::secrets::clean_sandbox_dir(&bundle);
-    if unmount_ok {
-        let _ = drv.remove_tree(&bundle).await;
-    }
+    let _ = drv.remove_tree(&bundle).await;
 }
-
 
 fn resolve_archive_dest(work_dir: &Path, dir: &str) -> RtResult<PathBuf> {
     let trimmed = if dir == "/work" || dir == "/work/" {
@@ -1080,6 +1047,47 @@ fn bundle_meta(spec: &SandboxSpec) -> Value {
         "secrets": spec.secrets,
     });
     meta
+}
+
+/// Rootfs layout whose mount is made inside the sandbox's user namespace.
+const ROOTFS_LAYOUT: u64 = 2;
+
+/// What `restart` needs to mount the rootfs again; `layers` (top -> base) is empty for a local dir.
+fn add_rootfs_meta(meta: &mut Value, layers: &[String], upper: storage::UpperMode) {
+    meta["rootfs_layout"] = json!(ROOTFS_LAYOUT);
+    meta["layers"] = json!(layers);
+    match upper {
+        storage::UpperMode::Disk => meta["upper_mode"] = json!("disk"),
+        storage::UpperMode::RamEphemeral { max_bytes } => {
+            meta["upper_mode"] = json!("ram");
+            meta["ram_max_bytes"] = json!(max_bytes);
+        }
+    }
+}
+
+/// `(layers, upper mode)` of a layout 2 bundle.
+fn rootfs_meta(meta: &Value) -> RtResult<(Vec<String>, storage::UpperMode)> {
+    if meta.get("rootfs_layout").and_then(Value::as_u64) != Some(ROOTFS_LAYOUT) {
+        return Err(RtError::Rejected(
+            "crun-direct: sandbox created by older ctnode; restart unsupported until migrate".into(),
+        ));
+    }
+    let bad = || RtError::Other("crun-direct: bundle meta.json: bad rootfs fields".into());
+    let layers = meta
+        .get("layers")
+        .and_then(Value::as_array)
+        .ok_or_else(bad)?
+        .iter()
+        .map(|v| v.as_str().map(String::from).ok_or_else(bad))
+        .collect::<RtResult<Vec<_>>>()?;
+    let upper = match meta.get("upper_mode").and_then(Value::as_str) {
+        Some("disk") => storage::UpperMode::Disk,
+        Some("ram") => storage::UpperMode::RamEphemeral {
+            max_bytes: meta.get("ram_max_bytes").and_then(Value::as_u64).ok_or_else(bad)?,
+        },
+        _ => return Err(bad()),
+    };
+    Ok((layers, upper))
 }
 
 /// Arguments of `crun exec`. crun does not carry `noNewPrivileges` of config.json into an exec,
@@ -1341,7 +1349,58 @@ impl CrunDirectDriver {
         }
     }
 
-    async fn run_crun_create(&self, bundle: &Path, id: &str) -> RtResult<std::process::ExitStatus> {
+    /// Namespaces `crun create` runs in: those pinned for `pasta`, else a user namespace from a
+    /// short-lived holder (`crun` then makes the network namespace itself).
+    async fn sandbox_ns(
+        &self,
+        id: &str,
+        bundle: &Path,
+        net_guard: Option<&net::NetGuard>,
+    ) -> RtResult<userns::NsFds> {
+        if let Some((net, user)) = net_guard.and_then(net::NetGuard::ns_paths) {
+            let open = |p: PathBuf| {
+                std::fs::File::open(&p)
+                    .map(std::os::fd::OwnedFd::from)
+                    .map_err(|e| RtError::Other(format!("crun-direct: open {}: {e}", p.display())))
+            };
+            return Ok(userns::NsFds {
+                user: open(user)?,
+                net: Some(open(net)?),
+            });
+        }
+        let plan = uidmap::detect_id_map_plan();
+        let name = format!("{id}-netns");
+        userns::holder_fds(self, &bundle.join("netholder"), &name, &plan, false).await
+    }
+
+    /// Lower directories (top -> base) a restart mounts again.
+    fn restart_lowerdirs(&self, meta: &Value, layers: &[String]) -> RtResult<Vec<PathBuf>> {
+        if layers.is_empty() {
+            let image = meta.get("image").and_then(Value::as_str).unwrap_or_default();
+            return Ok(vec![resolve_rootfs_path(&self.cfg.rootfs_dir, image)?]);
+        }
+        let Some(ref layout) = self.cfg.layout else {
+            return Err(RtError::Other("crun-direct: no image store for this sandbox".into()));
+        };
+        let store = image_store::ImageStore::new(layout.clone());
+        layers
+            .iter()
+            .map(|hex| {
+                store
+                    .layer_dir(hex)
+                    .map_err(|e| RtError::Other(format!("crun-direct: layer dir {hex}: {e}")))
+            })
+            .collect()
+    }
+
+    /// `rootfs`: join these namespaces and mount the rootfs there before `crun` runs. A failure
+    /// fails the create; nothing is mounted on the host instead.
+    async fn run_crun_create(
+        &self,
+        bundle: &Path,
+        id: &str,
+        rootfs: Option<(userns::NsFds, storage::OverlayPlan)>,
+    ) -> RtResult<std::process::ExitStatus> {
         let root = self.crun_root();
         let _ = std::fs::create_dir_all(&root);
         let log_path = bundle.join("console.log");
@@ -1362,9 +1421,24 @@ impl CrunDirectDriver {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
             .stderr(Stdio::from(log_err));
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| RtError::Unavailable(format!("spawn crun create: {e}")))?;
+        // the descriptors stay open until `spawn` has returned
+        let _ns = rootfs.map(|(ns, overlay)| {
+            let mut enter = userns::setns_pre_exec(
+                ns.user.as_raw_fd(),
+                ns.net.as_ref().map(|fd| fd.as_raw_fd()),
+            );
+            // SAFETY: both steps only make syscalls; everything they read is built above.
+            unsafe {
+                cmd.pre_exec(move || {
+                    enter()?;
+                    storage::apply_in_child(&overlay)
+                })
+            };
+            ns
+        });
+        let mut child = cmd.spawn().map_err(|e| {
+            RtError::Unavailable(format!("spawn crun create (sandbox namespaces/rootfs): {e}"))
+        })?;
         match tokio::time::timeout(self.cfg.cmd_timeout, child.wait()).await {
             Ok(Ok(status)) => Ok(status),
             Ok(Err(e)) => Err(RtError::Other(format!("crun create wait: {e}"))),
@@ -1373,6 +1447,46 @@ impl CrunDirectDriver {
                 self.cfg.cmd_timeout.as_secs()
             ))),
         }
+    }
+
+    /// `crun start` on a freshly created container, then wait until `exec` can enter it.
+    async fn start_created(&self, id: &str) -> RtResult<()> {
+        let out = self.run_crun(&["start", id], self.cfg.cmd_timeout).await?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(RtError::Other(format!("crun start failed: {msg}")));
+        }
+        let deadline = tokio::time::Instant::now() + INIT_EXEC_WAIT;
+        let pid = loop {
+            let why = match tokio::time::timeout_at(deadline, self.state_json(id)).await {
+                Ok(Ok(Some(st))) => break st.get("pid").and_then(Value::as_u64).unwrap_or(0),
+                Ok(Ok(None)) => "crun state failed".to_string(),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "crun state timed out".to_string(),
+            };
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!("crun start {id}: init exec wait skipped: {why}");
+                break 0;
+            }
+            tokio::time::sleep(INIT_EXEC_POLL).await;
+        };
+        if pid > 0 {
+            // same ptrace access check `crun exec` hits when it opens the init's namespaces
+            let ns = format!("/proc/{pid}/ns/mnt");
+            wait_init_exec(
+                || std::fs::read_link(&ns).map(drop),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                INIT_EXEC_POLL,
+            )
+            .await
+            .map_err(|e| {
+                RtError::Other(format!(
+                    "crun start: init not exec-ready after {}s ({ns}: {e})",
+                    INIT_EXEC_WAIT.as_secs()
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     async fn state_json(&self, id: &str) -> RtResult<Option<Value>> {
@@ -1493,9 +1607,9 @@ impl CrunDirectDriver {
         }
     }
 
-    /// With a multi-uid plan the user namespace must come from `crun` (only it maps the sub-uid
-    /// range): a transient holder container creates it, `pasta` attaches, the descriptors are
-    /// pinned and the holder is deleted. Otherwise `pasta` creates a single-uid namespace itself.
+    /// Rootless: the user namespace must come from `crun` (only it maps the sub-uid range and may
+    /// mount in it): a transient holder container creates it, `pasta` attaches, the descriptors are
+    /// pinned and the holder is deleted. Without a plan (rootful) `pasta` creates them itself.
     async fn spawn_network(
         &self,
         id: &str,
@@ -1506,7 +1620,7 @@ impl CrunDirectDriver {
         id_map: Option<&uidmap::IdMapPlan>,
     ) -> RtResult<net::PastaHandle> {
         let ready = net::DEFAULT_PASTA_READY_TIMEOUT;
-        let Some(plan) = id_map.filter(|p| p.is_multi_uid()) else {
+        let Some(plan) = id_map else {
             return net::PastaHandle::spawn_holder(pasta_bin, holder_args, pid_file, ready).await;
         };
         let dir = bundle.join("netholder");
@@ -1840,6 +1954,7 @@ impl Runtime for CrunDirectDriver {
                 disk_reserve(total) >> 20
             )));
         }
+        let mut layers = Vec::new(); // top -> base, empty for a local rootfs dir
         let lowerdirs = match resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image) {
             Ok(dir) => vec![dir],
             Err(local_err) => {
@@ -1858,6 +1973,7 @@ impl Runtime for CrunDirectDriver {
                         RtError::Other(format!("crun-direct: layer dir {hex}: {e}"))
                     })?;
                     dirs.push(d);
+                    layers.push(hex.clone());
                 }
                 if dirs.is_empty() {
                     return Err(RtError::Rejected(format!(
@@ -1908,33 +2024,24 @@ impl Runtime for CrunDirectDriver {
             }
         };
 
-        let mount_cfg = storage::RootfsMountCfg {
-            bundle_dir: bundle.clone(),
-            lowerdirs,
-            upper_mode: self.cfg.upper_mode,
-            backend: None,
+        let upper_mode = self.cfg.upper_mode;
+        let planned = storage::OverlayPlan::new(&bundle, &lowerdirs, upper_mode).and_then(|plan| {
+            Ok((plan, storage::LayerUseLock::acquire_shared(&lowerdirs)?))
+        });
+        let (overlay, layer_lock) = match planned {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.remove_tree(&bundle).await;
+                return Err(RtError::Other(format!("crun-direct: mount rootfs: {e}")));
+            }
         };
-        let rootfs_mount =
-            match tokio::task::spawn_blocking(move || storage::mount_rootfs(&mount_cfg)).await {
-                Ok(Ok(m)) => m,
-                Ok(Err(e)) => {
-                    let _ = self.remove_tree(&bundle).await;
-                    return Err(RtError::Other(format!("crun-direct: mount rootfs: {e}")));
-                }
-                Err(e) => {
-                    let _ = self.remove_tree(&bundle).await;
-                    return Err(RtError::Other(format!(
-                        "crun-direct: mount rootfs task: {e}"
-                    )));
-                }
-            };
-        let rootfs = rootfs_mount.merged_dir().to_path_buf();
+        let rootfs = bundle.join("rootfs");
 
         let sandbox_ip = if egress_mode == net::CrunEgressMode::ProxyAllowlist {
             match self.loopback_pool.alloc() {
                 Ok(ip) => Some(ip),
                 Err(e) => {
-                    rollback_create(self, rootfs_mount, None, bundle).await;
+                    rollback_create(self, None, bundle).await;
                     return Err(e);
                 }
             }
@@ -1957,7 +2064,7 @@ impl Runtime for CrunDirectDriver {
         let etc_hosts_path = if egress_mode != net::CrunEgressMode::None {
             let etc_dir = bundle.join("etc");
             if let Err(e) = std::fs::create_dir_all(&etc_dir) {
-                rollback_create(self, rootfs_mount, net_guard, bundle).await;
+                rollback_create(self, net_guard, bundle).await;
                 return Err(RtError::Other(format!("create bundle etc dir: {e}")));
             }
             let hosts_path = etc_dir.join("hosts");
@@ -1970,7 +2077,7 @@ impl Runtime for CrunDirectDriver {
                 format!("127.0.0.1 localhost\n::1 localhost\n127.0.1.1 {hostname}\n")
             };
             if let Err(e) = std::fs::write(&hosts_path, hosts_content) {
-                rollback_create(self, rootfs_mount, net_guard, bundle).await;
+                rollback_create(self, net_guard, bundle).await;
                 return Err(RtError::Other(format!("write bundle etc/hosts: {e}")));
             }
             if egress_mode == net::CrunEgressMode::Direct {
@@ -1980,7 +2087,7 @@ impl Runtime for CrunDirectDriver {
                         continue;
                     }
                     if let Err(e) = std::fs::write(etc_dir.join(name), content) {
-                        rollback_create(self, rootfs_mount, net_guard, bundle).await;
+                        rollback_create(self, net_guard, bundle).await;
                         return Err(RtError::Other(format!("write bundle etc/resolv.conf: {e}")));
                     }
                 }
@@ -2024,7 +2131,7 @@ impl Runtime for CrunDirectDriver {
                     net_guard = attached;
                 }
                 Err(e) => {
-                    rollback_create(self, rootfs_mount, net_guard, bundle).await;
+                    rollback_create(self, net_guard, bundle).await;
                     return Err(e);
                 }
             }
@@ -2051,7 +2158,7 @@ impl Runtime for CrunDirectDriver {
                         let euid = unsafe { libc::geteuid() };
                         let egid = unsafe { libc::getegid() };
                         if let Err(e) = crate::secrets::shift_sandbox_dir(&bundle, euid, egid) {
-                            rollback_create(self, rootfs_mount, net_guard, bundle).await;
+                            rollback_create(self, net_guard, bundle).await;
                             return Err(RtError::Other(format!(
                                 "crun-direct: shift secrets dir: {e}"
                             )));
@@ -2060,7 +2167,7 @@ impl Runtime for CrunDirectDriver {
                     staged
                 }
                 Err(e) => {
-                    rollback_create(self, rootfs_mount, net_guard, bundle).await;
+                    rollback_create(self, net_guard, bundle).await;
                     return Err(RtError::Rejected(format!("crun-direct: stage secrets: {e:?}")));
                 }
             }
@@ -2079,22 +2186,32 @@ impl Runtime for CrunDirectDriver {
         ) {
             Ok(v) => v,
             Err(e) => {
-                rollback_create(self, rootfs_mount, net_guard, bundle).await;
+                rollback_create(self, net_guard, bundle).await;
                 return Err(e);
             }
         };
         if let Err(e) = write_config(&bundle, &oci) {
-            rollback_create(self, rootfs_mount, net_guard, bundle).await;
+            rollback_create(self, net_guard, bundle).await;
             return Err(e);
         }
 
-        let meta = bundle_meta(spec);
-        let _ = std::fs::write(
-            bundle.join("meta.json"),
-            serde_json::to_vec(&meta).unwrap_or_default(),
-        );
+        let mut meta = bundle_meta(spec);
+        add_rootfs_meta(&mut meta, &layers, upper_mode);
+        if let Err(e) = std::fs::write(bundle.join("meta.json"), meta.to_string()) {
+            rollback_create(self, net_guard, bundle).await;
+            return Err(RtError::Other(format!("write meta.json: {e}")));
+        }
 
-        let create_status = self.run_crun_create(&bundle, &id).await;
+        let ns = match self.sandbox_ns(&id, &bundle, net_guard.as_ref()).await {
+            Ok(ns) => ns,
+            Err(e) => {
+                rollback_create(self, net_guard, bundle).await;
+                return Err(e);
+            }
+        };
+        let create_status = self
+            .run_crun_create(&bundle, &id, Some((ns, overlay)))
+            .await;
         match create_status {
             Ok(st) if st.success() => {}
             Ok(_) => {
@@ -2104,30 +2221,30 @@ impl Runtime for CrunDirectDriver {
                 let msg = ops::tail_log_bytes(&bundle.join("console.log"), Some(20))
                     .map(|b| String::from_utf8_lossy(&b).trim().to_string())
                     .unwrap_or_default();
-                rollback_create(self, rootfs_mount, net_guard, bundle).await;
+                rollback_create(self, net_guard, bundle).await;
                 return Err(RtError::Other(format!("crun create failed: {msg}")));
             }
             Err(e) => {
                 let _ = self
                     .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                     .await;
-                rollback_create(self, rootfs_mount, net_guard, bundle).await;
+                rollback_create(self, net_guard, bundle).await;
                 return Err(e);
             }
         }
 
-        if let Err(e) = self.start(&id).await {
+        if let Err(e) = self.start_created(&id).await {
             let _ = self
                 .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                 .await;
-            rollback_create(self, rootfs_mount, net_guard, bundle).await;
+            rollback_create(self, net_guard, bundle).await;
             return Err(e);
         }
 
         self.active_guards.lock().unwrap().insert(
             id.clone(),
             ActiveSandboxGuards {
-                rootfs: Some(rootfs_mount),
+                rootfs: Some(layer_lock),
                 net_guard,
             },
         );
@@ -2136,42 +2253,16 @@ impl Runtime for CrunDirectDriver {
 
     async fn start(&self, id: &str) -> RtResult<()> {
         self.check(id)?;
-        let out = self.run_crun(&["start", id], self.cfg.cmd_timeout).await?;
-        if !out.status.success() {
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(RtError::Other(format!("crun start failed: {msg}")));
-        }
-        let deadline = tokio::time::Instant::now() + INIT_EXEC_WAIT;
-        let pid = loop {
-            let why = match tokio::time::timeout_at(deadline, self.state_json(id)).await {
-                Ok(Ok(Some(st))) => break st.get("pid").and_then(Value::as_u64).unwrap_or(0),
-                Ok(Ok(None)) => "crun state failed".to_string(),
-                Ok(Err(e)) => e.to_string(),
-                Err(_) => "crun state timed out".to_string(),
-            };
-            if tokio::time::Instant::now() >= deadline {
-                tracing::warn!("crun start {id}: init exec wait skipped: {why}");
-                break 0;
+        // `crun start` only works on a freshly created container: a stopped one (or one whose crun
+        // state is gone after a reboot) is created again, rootfs mount included.
+        if self.bundle_dir(id).is_dir() {
+            let state = self.state_json(id).await?;
+            let status = state.as_ref().map(|st| st.get("status").and_then(Value::as_str));
+            if matches!(status, None | Some(Some("stopped"))) {
+                return self.restart(id).await;
             }
-            tokio::time::sleep(INIT_EXEC_POLL).await;
-        };
-        if pid > 0 {
-            // same ptrace access check `crun exec` hits when it opens the init's namespaces
-            let ns = format!("/proc/{pid}/ns/mnt");
-            wait_init_exec(
-                || std::fs::read_link(&ns).map(drop),
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-                INIT_EXEC_POLL,
-            )
-            .await
-            .map_err(|e| {
-                RtError::Other(format!(
-                    "crun start: init not exec-ready after {}s ({ns}: {e})",
-                    INIT_EXEC_WAIT.as_secs()
-                ))
-            })?;
         }
-        Ok(())
+        self.start_created(id).await
     }
 
     async fn stop(&self, id: &str, timeout_secs: u64) -> RtResult<()> {
@@ -2224,15 +2315,20 @@ impl Runtime for CrunDirectDriver {
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
         }
+        let meta = read_meta(&bundle);
+        // checked before the stop: a sandbox that cannot come back is left running
+        let rootfs = if self.cfg.rootless {
+            let (layers, upper_mode) = rootfs_meta(&meta)?;
+            let lowerdirs = self.restart_lowerdirs(&meta, &layers)?;
+            Some((lowerdirs, upper_mode))
+        } else {
+            None
+        };
         self.stop(id, 5).await?;
         let _ = self
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
 
-        let meta: Value = std::fs::read(bundle.join("meta.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| json!({}));
         let egress_policy = match meta.get("egress").and_then(Value::as_str) {
             Some("direct") => EgressPolicy::Direct,
             _ => EgressPolicy::ProxyAllowlist,
@@ -2312,15 +2408,42 @@ impl Runtime for CrunDirectDriver {
                 }
             }
         }
-        let ns = net_guard.as_ref().and_then(net::NetGuard::ns_paths);
-        if let Err(e) = rewrite_namespaces(&bundle, ns.as_ref(), self.cfg.rootless) {
+        let netns = net_guard
+            .as_ref()
+            .and_then(net::NetGuard::ns_paths)
+            .map(|(net, _)| net);
+        if let Err(e) = rewrite_namespaces(&bundle, netns.as_deref(), self.cfg.rootless) {
             if let Some(mut ng) = net_guard {
                 ng.shutdown().await;
             }
             return Err(e);
         }
 
-        let create_status = self.run_crun_create(&bundle, id).await;
+        let mut layer_lock = None;
+        let prepared = match rootfs {
+            Some((lowerdirs, upper_mode)) => async {
+                let failed = |e| RtError::Other(format!("crun-direct: mount rootfs: {e}"));
+                let overlay = storage::OverlayPlan::new(&bundle, &lowerdirs, upper_mode)
+                    .map_err(failed)?;
+                layer_lock =
+                    Some(storage::LayerUseLock::acquire_shared(&lowerdirs).map_err(failed)?);
+                let ns = self.sandbox_ns(id, &bundle, net_guard.as_ref()).await?;
+                Ok::<_, RtError>(Some((ns, overlay)))
+            }
+            .await,
+            None => Ok(None),
+        };
+        let prepared = match prepared {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(mut ng) = net_guard {
+                    ng.shutdown().await;
+                }
+                return Err(e);
+            }
+        };
+
+        let create_status = self.run_crun_create(&bundle, id, prepared).await;
         match create_status {
             Ok(st) if st.success() => {}
             Ok(_) => {
@@ -2340,7 +2463,7 @@ impl Runtime for CrunDirectDriver {
             }
         }
 
-        if let Err(e) = self.start(id).await {
+        if let Err(e) = self.start_created(id).await {
             let _ = self
                 .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
                 .await;
@@ -2350,20 +2473,13 @@ impl Runtime for CrunDirectDriver {
             return Err(e);
         }
 
-        if let Some(ng) = net_guard {
-            let mut guards = self.active_guards.lock().unwrap();
-            if let Some(active) = guards.get_mut(id) {
-                active.net_guard = Some(ng);
-            } else {
-                guards.insert(
-                    id.to_string(),
-                    ActiveSandboxGuards {
-                        rootfs: None,
-                        net_guard: Some(ng),
-                    },
-                );
-            }
-        }
+        self.active_guards.lock().unwrap().insert(
+            id.to_string(),
+            ActiveSandboxGuards {
+                rootfs: layer_lock,
+                net_guard,
+            },
+        );
         Ok(())
     }
 
@@ -2378,52 +2494,22 @@ impl Runtime for CrunDirectDriver {
         // Always zero and remove staged secrets before unmount so unmount failures cannot leave secrets behind.
         crate::secrets::clean_sandbox_dir(&bundle);
         let guard = self.active_guards.lock().unwrap().remove(id);
-        if let Some(ActiveSandboxGuards {
-            rootfs,
-            net_guard,
-        }) = guard
-        {
-            if let Some(mut ng) = net_guard {
-                ng.shutdown().await;
-            } else if let Some(ref table) = self.cfg.egress_table {
-                table.forget(id);
-            }
-            if let Some(rootfs) = rootfs {
-                match tokio::task::spawn_blocking(move || rootfs.unmount()).await {
-                    Ok(Ok(())) => {
-                    }
-                    Ok(Err((mount, e))) => {
-                        self.active_guards.lock().unwrap().insert(
-                            id.to_string(),
-                            ActiveSandboxGuards {
-                                rootfs: Some(mount),
-                                net_guard: None,
-                            },
-                        );
-                        return Err(RtError::Other(format!(
-                            "crun-direct: unmount rootfs for {id}: {e}"
-                        )));
-                    }
-                    Err(e) => {
-                        return Err(RtError::Other(format!(
-                            "crun-direct: unmount rootfs task for {id}: {e}"
-                        )));
-                    }
-                }
-            } else {
-            }
-        } else {
-            if let Some(ref table) = self.cfg.egress_table {
-                table.forget(id);
-            }
-            let bundle_for_unmount = bundle.clone();
-            tokio::task::spawn_blocking(move || storage::unmount_and_cleanup(&bundle_for_unmount))
-                .await
-                .map_err(|e| RtError::Other(format!("crun-direct: unmount task for {id}: {e}")))?
-                .map_err(|e| {
-                    RtError::Other(format!("crun-direct: unmount rootfs for {id}: {e}"))
-                })?;
+        // the layer lock is released with `_rootfs`, after the bundle is gone
+        let (_rootfs, net_guard) = match guard {
+            Some(g) => (g.rootfs, g.net_guard),
+            None => (None, None),
+        };
+        if let Some(mut ng) = net_guard {
+            ng.shutdown().await;
+        } else if let Some(ref table) = self.cfg.egress_table {
+            table.forget(id);
         }
+        // only bundles of an older ctnode have mounts on the host
+        let bundle_for_unmount = bundle.clone();
+        tokio::task::spawn_blocking(move || storage::unmount_and_cleanup(&bundle_for_unmount))
+            .await
+            .map_err(|e| RtError::Other(format!("crun-direct: unmount task for {id}: {e}")))?
+            .map_err(|e| RtError::Other(format!("crun-direct: unmount rootfs for {id}: {e}")))?;
         if bundle.exists() {
             crate::secrets::clean_sandbox_dir(&bundle);
             if purge_work {
@@ -2885,18 +2971,22 @@ mod tests {
             .iter()
             .filter_map(|v| v["type"].as_str())
             .collect();
-        for required in ["pid", "ipc", "uts", "mount", "network", "cgroup", "user"] {
+        for required in ["pid", "ipc", "uts", "mount", "network", "cgroup"] {
             assert!(ns.contains(&required), "missing namespace {required}");
         }
-        let uid_maps = oci["linux"]["uidMappings"].as_array().unwrap();
-        assert_eq!(uid_maps.len(), 2);
+        // joined before `crun` runs: the config must not ask for another user namespace
+        assert!(!ns.contains(&"user"));
+        assert!(oci["linux"].get("uidMappings").is_none());
+        assert!(oci["linux"].get("gidMappings").is_none());
+        let uid_maps = plan.oci_uid_mappings_json();
+        assert_eq!(uid_maps.as_array().unwrap().len(), 2);
         assert_eq!(uid_maps[0]["containerID"], 0);
         assert_eq!(uid_maps[0]["hostID"], 1000);
         assert_eq!(uid_maps[0]["size"], 1);
         assert_eq!(uid_maps[1]["containerID"], 1);
         assert_eq!(uid_maps[1]["hostID"], 100000);
         assert_eq!(uid_maps[1]["size"], 65536);
-        assert_eq!(oci["linux"]["gidMappings"].as_array().unwrap().len(), 2);
+        assert_eq!(plan.oci_gid_mappings_json().as_array().unwrap().len(), 2);
 
         let mounts = oci["mounts"].as_array().unwrap();
         let proc_m = mounts.iter().find(|m| m["destination"] == "/proc").unwrap();
@@ -3498,6 +3588,47 @@ mod tests {
     }
 
     #[test]
+    fn joined_netns_is_not_listed_and_restart_drops_user_and_network() {
+        let joined = CrunDirectNetSpec {
+            egress_mode: net::CrunEgressMode::Direct,
+            proxy_port: 3128,
+            pkg_cache: None,
+            etc_hosts_path: None,
+            netns_path: Some("/proc/1/fd/9".into()),
+            userns_path: None,
+        };
+        let kinds = |v: &Value| -> Vec<String> {
+            let ns = v["linux"]["namespaces"].as_array().unwrap();
+            ns.iter().map(|n| n["type"].as_str().unwrap().to_string()).collect()
+        };
+        let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), true, None, Some(&joined), &[]).unwrap();
+        assert!(!kinds(&oci).iter().any(|k| k == "network" || k == "user"), "{:?}", kinds(&oci));
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_config(tmp.path(), &json!({"linux": {"uidMappings": [], "gidMappings": [], "namespaces": [
+            {"type": "pid"}, {"type": "user", "path": "/x"}, {"type": "network", "path": "/y"}]}}))
+        .unwrap();
+        let read = || -> Value {
+            serde_json::from_slice(&std::fs::read(tmp.path().join("config.json")).unwrap()).unwrap()
+        };
+        rewrite_namespaces(tmp.path(), None, true).unwrap();
+        assert_eq!(kinds(&read()), ["pid", "network"]);
+        assert!(read()["linux"].get("uidMappings").is_none());
+        rewrite_namespaces(tmp.path(), Some(Path::new("/proc/1/fd/9")), true).unwrap();
+        assert_eq!(kinds(&read()), ["pid"]);
+    }
+
+    #[test]
+    fn meta_keeps_layers_top_first_and_older_bundles_are_refused() {
+        let mut meta = bundle_meta(&sample_spec());
+        assert!(rootfs_meta(&meta).unwrap_err().to_string().contains("older ctnode"));
+        let layers = vec!["top".to_string(), "base".to_string()];
+        let ram = storage::UpperMode::RamEphemeral { max_bytes: 7 };
+        add_rootfs_meta(&mut meta, &layers, ram);
+        assert_eq!(rootfs_meta(&meta).unwrap(), (layers, ram));
+    }
+
+    #[test]
     fn caps_need_a_user_namespace() {
         let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), false, None, None, &[]).unwrap();
         let ns = oci["linux"]["namespaces"].as_array().unwrap();
@@ -3813,6 +3944,30 @@ wait"#,
         assert!(!log.contains("create"), "{log}");
         let pasta = std::fs::read_to_string(tmp.path().join("pasta-fake.pid")).unwrap();
         assert!(!Path::new("/proc").join(pasta.trim()).exists(), "pasta left running");
+    }
+
+    #[tokio::test]
+    async fn start_of_a_stopped_sandbox_recreates_it_instead_of_crun_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        bundle_with_meta(&state, "l-a", r#"{"owner":"local","egress":"direct"}"#);
+        let mut cfg = CrunDirectCfg::new(state, tmp.path().join("rootfs"));
+        cfg.rootless = true;
+        cfg.crun_bin = tmp.path().join("crun-fake");
+        fake_bin(
+            &cfg.crun_bin,
+            r#"echo "$@" >> "$0.log"
+case "$3" in state) echo '{"status":"stopped"}';; esac"#,
+        );
+        // the recreate path reads meta.layers; a bundle without them says so instead of `crun start`
+        let err = CrunDirectDriver::new(cfg)
+            .start("l-a")
+            .await
+            .expect_err("legacy bundle")
+            .to_string();
+        assert!(err.contains("older ctnode"), "{err}");
+        let log = std::fs::read_to_string(tmp.path().join("crun-fake.log")).unwrap();
+        assert!(!log.contains("start l-a"), "{log}");
     }
 
     #[tokio::test]
