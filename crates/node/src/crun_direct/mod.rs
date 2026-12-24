@@ -2349,7 +2349,11 @@ impl Runtime for CrunDirectDriver {
         if !crate::standalone::is_local_key(&spec.key) {
             return Err(RtError::Rejected("sandbox key must start with l-".into()));
         }
-        if !spec.ports.is_empty() && spec.egress != EgressPolicy::Direct {
+        ctcommon::validate_ports(&spec.ports).map_err(RtError::Rejected)?;
+        let (pasta, wide) = (self.cfg.pasta_bin.as_deref(), self.cfg.egress_override);
+        if !spec.ports.is_empty()
+            && net::resolve_egress_mode(spec.egress, pasta, wide)? != net::CrunEgressMode::Direct
+        {
             return Err(RtError::Rejected(
                 "crun-direct: ports need direct egress (allowlist/none not supported yet)".into(),
             ));
@@ -2678,6 +2682,7 @@ impl Runtime for CrunDirectDriver {
         let meta = read_meta(&bundle);
         // checked before the stop: a sandbox that cannot come back is left running
         let egress_policy = meta_egress(&meta)?;
+        let ports = meta_ports(&meta)?;
         // no layout field = layout 1, mounted on the host by an older ctnode
         let legacy = self.cfg.rootless && meta.get("rootfs_layout").is_none();
         let mut legacy_layers = Vec::new();
@@ -2706,7 +2711,6 @@ impl Runtime for CrunDirectDriver {
         }
 
         let egress_allow = meta_strings(&meta, "egress_allow");
-        let ports = meta_ports(&meta)?;
         let egress_mode = net::resolve_egress_mode(
             egress_policy,
             self.cfg.pasta_bin.as_deref(),
@@ -4890,5 +4894,30 @@ case "$3" in state) echo '{"status":"stopped"}';; esac"#,
             .to_string();
         assert!(err.contains(&format!("host port {port} unavailable")), "{err}");
         assert!(!tmp.path().join("pasta-fake.log").exists(), "pasta ran");
+    }
+
+    #[tokio::test]
+    async fn restart_with_bad_ports_leaves_the_sandbox_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drv = egress_meta_driver(tmp.path(), r#""direct","ports":7"#);
+        let err = drv.restart("l-a").await.unwrap_err().to_string();
+        assert!(err.contains("bad ports"), "{err}");
+        assert!(!tmp.path().join("crun-fake.log").exists(), "crun ran");
+    }
+
+    #[tokio::test]
+    async fn create_checks_ports_against_the_real_egress_mode_and_their_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut drv = egress_meta_driver(tmp.path(), r#""direct""#);
+        let mut spec = sample_spec();
+        spec.egress = EgressPolicy::Direct;
+        spec.ports = vec!["18080:80".parse().unwrap()];
+        spec.ports[0].host = 80;
+        let err = drv.create(&spec).await.unwrap_err().to_string();
+        assert!(err.contains("must be >= 1024"), "{err}");
+        spec.ports[0].host = 18080;
+        drv.cfg.egress_override = Some(net::CrunEgressMode::None);
+        let err = drv.create(&spec).await.unwrap_err().to_string();
+        assert!(err.contains("ports need direct egress"), "{err}");
     }
 }
