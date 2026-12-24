@@ -786,6 +786,9 @@ impl Standalone {
                     }
                     // 1) the ceilings the node recorded in labels at create, 2) podman's real memory/cpu, 3) the ceiling
                     let (lc, lm, ld, lp) = Self::granted(&i.limits["cap"]);
+                    // crun-direct has no labels: its meta.json records the same values flat
+                    let flat = |k: &str| i.limits[k].as_u64().filter(|x| *x > 0 && i.limits["cap"].is_null());
+                    let (ld, lp) = (ld.or_else(|| flat("disk_bytes")), lp.or_else(|| flat("pids")));
                     // label absent = old sandbox; present but not a positive integer = forged/broken
                     let mut why = |k: &str, v: Option<u64>| match (v, i.limits["cap"][k].is_null())
                     {
@@ -801,7 +804,7 @@ impl Standalone {
                     if let Some(x) = lp {
                         p = x;
                     }
-                    // crun-direct has no labels: its meta.json records `memory_bytes` and `cpus`
+                    // crun-direct has no labels (see `flat`)
                     let memory = || i.limits["memory"].as_u64().or(i.limits["memory_bytes"].as_u64());
                     match lm.or_else(|| memory().filter(|x| *x > 0)) {
                         Some(x) => m = x,

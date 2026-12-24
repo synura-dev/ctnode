@@ -25,7 +25,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1104,20 +1104,40 @@ fn bundle_meta(spec: &SandboxSpec) -> Value {
     meta
 }
 
-/// What admission charges after a daemon restart. Raise only: a restarted sandbox gets the limits
-/// of its `config.json` again, which `crun update` does not rewrite.
-fn raise_meta_limits(bundle: &Path, patch: &ResourceUpdate) -> RtResult<()> {
-    let mut meta = read_meta(bundle);
-    if let Some(c) = patch.cpus.filter(|c| meta["cpus"].as_f64().is_some_and(|old| *c > old)) {
-        meta["cpus"] = json!(c);
-    }
-    if let Some(m) = patch.memory_bytes.filter(|m| meta["memory_bytes"].as_u64().is_some_and(|old| *m > old)) {
-        meta["memory_bytes"] = json!(m);
-    }
-    let tmp = bundle.join("meta.json.tmp");
+/// `meta.json` for a read-modify-write: what cannot be read is an error, never replaced by `{}`.
+fn meta_to_rewrite(bundle: &Path) -> RtResult<Value> {
+    let bad = |e: String| RtError::Other(format!("read meta.json: {e}"));
+    let bytes = std::fs::read(bundle.join("meta.json")).map_err(|e| bad(e.to_string()))?;
+    let meta: Value = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+    meta.is_object().then_some(meta).ok_or_else(|| bad("not an object".into()))
+}
+
+/// Atomic replace of `meta.json`, through a temporary name of its own.
+fn write_meta(bundle: &Path, meta: &Value) -> RtResult<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = bundle.join(format!("meta.json.{}.{n}.tmp", std::process::id()));
     std::fs::write(&tmp, meta.to_string())
         .and_then(|()| std::fs::rename(&tmp, bundle.join("meta.json")))
         .map_err(|e| RtError::Other(format!("write meta.json: {e}")))
+}
+
+/// What admission charges after a daemon restart. Raise only: a restarted sandbox gets the limits
+/// of its `config.json` again, which `crun update` does not rewrite.
+fn raise_meta_limits(bundle: &Path, patch: &ResourceUpdate) -> RtResult<()> {
+    let mut meta = meta_to_rewrite(bundle)?;
+    let cpus = patch.cpus.filter(|c| meta["cpus"].as_f64().is_some_and(|old| *c > old));
+    let memory = patch.memory_bytes.filter(|m| meta["memory_bytes"].as_u64().is_some_and(|old| *m > old));
+    if cpus.is_none() && memory.is_none() {
+        return Ok(());
+    }
+    if let Some(c) = cpus {
+        meta["cpus"] = json!(c);
+    }
+    if let Some(m) = memory {
+        meta["memory_bytes"] = json!(m);
+    }
+    write_meta(bundle, &meta)
 }
 
 /// Published ports recorded in `meta.json`, held to the same rules as at create.
@@ -1714,10 +1734,7 @@ impl CrunDirectDriver {
                 .map_err(|e| RtError::Other(format!("remove old ovl_work: {e}")))?;
         }
         add_rootfs_meta(&mut meta, layers, storage::UpperMode::Disk);
-        let tmp = bundle.join("meta.json.tmp");
-        std::fs::write(&tmp, meta.to_string())
-            .and_then(|()| std::fs::rename(&tmp, bundle.join("meta.json")))
-            .map_err(|e| RtError::Other(format!("write meta.json: {e}")))
+        write_meta(bundle, &meta)
     }
 
     /// Lower directories (top -> base) a restart mounts again.
@@ -2320,6 +2337,7 @@ impl Runtime for CrunDirectDriver {
 
     async fn update(&self, id: &str, patch: ResourceUpdate) -> RtResult<()> {
         self.check(id)?;
+        let _lifecycle = self.lock_id(id).await; // one read-modify-write of meta.json at a time
         if !self.bundle_dir(id).is_dir() {
             return Err(RtError::NotFound);
         }
@@ -2602,9 +2620,9 @@ impl Runtime for CrunDirectDriver {
         let mut meta = bundle_meta(spec);
         add_rootfs_meta(&mut meta, &layers, upper_mode);
         record_ns_ids(&mut meta, net_guard.as_ref());
-        if let Err(e) = std::fs::write(bundle.join("meta.json"), meta.to_string()) {
+        if let Err(e) = write_meta(&bundle, &meta) {
             rollback_create(self, net_guard, bundle).await;
-            return Err(RtError::Other(format!("write meta.json: {e}")));
+            return Err(e);
         }
 
         let ns = match self.sandbox_ns(&id, &bundle, net_guard.as_ref()).await {
@@ -2748,11 +2766,10 @@ impl Runtime for CrunDirectDriver {
                 .as_ref()
                 .and_then(net::NetGuard::ns_paths)
                 .map(|(net, _)| net);
-            let mut now = read_meta(&bundle); // the migration may have rewritten it
+            let mut now = meta_to_rewrite(&bundle)?; // the migration may have rewritten it
             record_ns_ids(&mut now, net_guard.as_ref());
             rewrite_namespaces(&bundle, netns.as_deref(), self.cfg.rootless)?;
-            std::fs::write(bundle.join("meta.json"), now.to_string())
-                .map_err(|e| RtError::Other(format!("write meta.json: {e}")))?;
+            write_meta(&bundle, &now)?;
 
             // only rootful has none; `crun` without the overlay would start on an empty rootfs
             let Some((lowerdirs, upper_mode)) = rootfs else {
@@ -2828,6 +2845,7 @@ impl Runtime for CrunDirectDriver {
             table.forget(id);
         }
         net::kill_recorded(&bundle, self.cfg.pasta_bin.as_deref()).await;
+        net::remove_own_pasta_cgroup(); // refused while another sandbox's pasta is in it
         // only bundles of an older ctnode have mounts on the host
         let bundle_for_unmount = bundle.clone();
         tokio::task::spawn_blocking(move || storage::unmount_and_cleanup(&bundle_for_unmount))
@@ -2909,10 +2927,7 @@ impl Runtime for CrunDirectDriver {
                 .to_string(),
             None => "stopped".to_string(),
         };
-        let meta: Value = std::fs::read(bundle.join("meta.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| json!({}));
+        let meta = read_meta(&bundle);
         let image = meta
             .get("image")
             .and_then(Value::as_str)
@@ -3829,6 +3844,44 @@ mod tests {
         assert_eq!((meta["cpus"].as_f64(), meta["memory_bytes"].as_u64()), (Some(1.0), Some(200)));
         raise_meta_limits(tmp.path(), &patch(Some(2.0), None)).unwrap();
         assert_eq!(read_meta(tmp.path())["cpus"].as_f64(), Some(2.0));
+    }
+
+    /// A `meta.json` that cannot be read is never replaced; nothing to raise writes nothing.
+    #[test]
+    fn update_never_overwrites_a_meta_it_cannot_read_or_need_not_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("meta.json");
+        let patch = ResourceUpdate { cpus: Some(2.0), ..Default::default() };
+        for bad in ["{\"image\":", "[1]"] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(raise_meta_limits(tmp.path(), &patch).is_err(), "{bad}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+        }
+        let same = r#"{"image": "alpine", "cpus": 4.0}"#;
+        std::fs::write(&file, same).unwrap();
+        raise_meta_limits(tmp.path(), &patch).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), same);
+    }
+
+    /// Two `update`s must not interleave their read and write of `meta.json`.
+    #[tokio::test]
+    async fn update_holds_the_sandbox_lock_while_it_records_limits() {
+        let (tmp, d) = owner_fixture();
+        let file = tmp.path().join("crun/bundles/l-a/meta.json");
+        std::fs::write(&file, r#"{"cpus":1.0}"#).unwrap();
+        let held = d.lock_id("l-a").await;
+        let task = {
+            let d = d.clone();
+            tokio::spawn(async move {
+                let patch = ResourceUpdate { cpus: Some(2.0), ..Default::default() };
+                let _ = d.update("l-a", patch).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"cpus":1.0}"#);
+        drop(held);
+        task.await.unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("2.0"));
     }
 
     /// Preservation (standalone cut T5): `l-` sandboxes already on disk stay listed and usable, and local crun

@@ -1705,6 +1705,17 @@ mod tests {
         assert!(rejected(&mk(&be, "a").await));
     }
 
+    #[tokio::test]
+    async fn a_sandbox_without_labels_is_charged_the_disk_and_pids_of_its_meta() {
+        // crun-direct: inspect returns meta.json flat; 256 + 256 MiB fits, the 1 TiB ceiling would not
+        let be = seeded(Value::Null);
+        be.0 .4.lock().unwrap().insert(
+            "id-l-old".into(),
+            json!({"cpus": 0.5, "memory_bytes": 64 * MIB, "disk_bytes": 256 * MIB, "pids": 128}),
+        );
+        assert!(mk(&be, "a").await.is_ok());
+    }
+
     fn pids_be(total: u64, cap: Value) -> Arc<LimBe> {
         let st = Arc::new(Store::default());
         *st.1.lock().unwrap() = Some(NodeCapacity {

@@ -33,6 +33,8 @@ pub(crate) trait Boot: Send + Sync {
     fn xfer(&self);
     /// Any managed sandbox running now (they need the proxy/nft up at once).
     async fn has_running(&self) -> Result<bool>;
+    /// Controlled stop: take back the accept of the ports this daemon is about to release.
+    async fn close_ports(&self) {}
 }
 
 pub(crate) type EventCell = Arc<std::sync::OnceLock<Arc<dyn EventSink>>>;
@@ -602,6 +604,11 @@ impl NodeCore {
             })
             .await
     }
+    pub(crate) async fn close_ports(&self) {
+        if self.net.get().is_some() {
+            self.boot.close_ports().await;
+        }
+    }
     /// gVisor probe + retry, once.
     pub(crate) async fn gvisor(&self) {
         self.gv.get_or_init(|| self.boot.gvisor()).await;
@@ -904,6 +911,7 @@ impl Boot for RealBoot {
                 }
             }
             // fail closed, but never apply an empty ruleset over running sandboxes: state from labels first, one apply
+            self.egress.set_proxy_open(false).await; // no accept until this process holds the port
             let found = bring_up(&self.egress, &self.lp).await?;
             self.confirm_direct_egress().await;
             for f in &found {
@@ -916,12 +924,8 @@ impl Boot for RealBoot {
                 self.recipe.proxy_port,
             )));
             pc.host_public = self.host_public.clone();
-            if let Err(e) = serve_proxy(pc, self.egress.table.clone()).await {
-                if !found.is_empty() {
-                    tracing::warn!("sandboxes exist and nft table inet ctnode still accepts them on host port {}, held by another process: stop the Allowlist sandboxes or free the port", self.recipe.proxy_port);
-                }
-                return Err(e);
-            }
+            serve_proxy(pc, self.egress.table.clone()).await?;
+            self.egress.set_proxy_open(true).await;
             let pk = start_pkgcache(
                 &self.recipe,
                 self.egress.table.clone(),
@@ -929,13 +933,13 @@ impl Boot for RealBoot {
             )
             .await
             .map(Arc::new);
-            if let Some(h) = pk.clone() {
+            if let Some(h) = &pk {
                 self.egress.set_pkgcache_port(Some(h.addr.port())).await;
-                if let Err(e) = self.egress.resync().await {
-                    tracing::error!("egress apply for pkgcache: {e:#}");
-                }
-                spawn_evict(h);
             }
+            if let Err(e) = self.egress.resync().await {
+                tracing::error!("egress apply for the bound ports: {e:#}");
+            }
+            pk.iter().cloned().for_each(spawn_evict);
             if let Some(crun) = &self.crun_mon {
                 crun.rebind_allowlist().await;
             }
@@ -954,6 +958,18 @@ impl Boot for RealBoot {
                 }
             });
             Ok(NetState { pk })
+        }
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    async fn close_ports(&self) {
+        if self.driver != crate::driver::DriverKind::Podman {
+            return; // only the podman driver opens ports in nft
+        }
+        self.egress.set_proxy_open(false).await;
+        self.egress.set_pkgcache_port(None).await;
+        if let Err(e) = self.egress.resync().await {
+            tracing::error!("egress rules not closed on exit: {e:#}");
         }
     }
 
@@ -2453,6 +2469,48 @@ HELPER_ON = "1"
         let boot = RealBoot::new(&podman_cfg(d.path(), 0, 0));
         let pk = boot.net().await.unwrap().pk.expect("cache up");
         assert_eq!(boot.egress.pkgcache_port().await, Some(pk.addr.port()));
+    }
+
+    /// Records each ruleset with whether the proxy port had a listener when it was applied.
+    #[cfg(feature = "runtime-podman")]
+    struct Order(u16, std::sync::Mutex<Vec<(String, bool)>>);
+    #[cfg(feature = "runtime-podman")]
+    #[async_trait::async_trait]
+    impl Applier for Order {
+        async fn apply(&self, text: &str) -> Result<()> {
+            let bound = std::net::TcpStream::connect(("127.0.0.1", self.0)).is_ok();
+            self.1.lock().unwrap().push((text.to_string(), bound));
+            Ok(())
+        }
+    }
+
+    /// The accept of the proxy port exists only while this daemon holds the port.
+    #[cfg(feature = "runtime-podman")]
+    #[tokio::test]
+    async fn real_boot_net_podman_accepts_the_proxy_port_only_while_it_holds_it() {
+        for taken in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let holder = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+            let port = holder.local_addr().unwrap().port();
+            let holder = taken.then_some(holder);
+            let boot = RealBoot::new(&podman_cfg(d.path(), port, 0));
+            let rec = Arc::new(Order(port, Default::default()));
+            boot.egress.set_applier(Some(rec.clone())).await;
+            let sandbox = serde_json::json!({"Config": {"Labels": {"ct.subnet": "10.89.1.0/24", "ct.bridge": "br0"}}});
+            boot.egress.rebuild_from(vec![("k1".into(), sandbox)]).await.unwrap();
+            rec.1.lock().unwrap().clear();
+            assert_eq!(boot.net().await.is_ok(), !taken);
+            let accept = format!("tcp dport {port} accept");
+            let applied = rec.1.lock().unwrap().clone();
+            assert!(!applied.is_empty() && !applied[0].0.contains(&accept), "{applied:?}");
+            for (text, bound) in &applied {
+                assert!(!text.contains(&accept) || (*bound && !taken), "{text}");
+            }
+            assert_eq!(applied.last().unwrap().0.contains(&accept), !taken);
+            boot.close_ports().await;
+            assert!(!rec.1.lock().unwrap().last().unwrap().0.contains(&accept));
+            drop(holder);
+        }
     }
 
     #[tokio::test]
