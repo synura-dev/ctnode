@@ -314,6 +314,50 @@ struct BearerTokenResp {
     access_token: Option<String>,
 }
 
+/// Layers keep setuid bits, so only the store's own mode and owner keep other host users out.
+/// `Err` says what is wrong; with `repair`, loose modes are tightened instead. A symlink or a
+/// foreign owner is never repaired. A store that does not exist yet is fine.
+fn check_layer_store(layout: &HomeLayout, uid: u32, repair: bool) -> Result<()> {
+    // parent first: whoever may write it can swap the store. (directory, bits it must not have)
+    let dirs = [(layout.images_dir(), 0o022), (layout.image_layers_v2_dir(), 0o077)];
+    for (dir, banned) in dirs {
+        let md = match fs::symlink_metadata(&dir) {
+            Ok(md) => md,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("layer store {}", dir.display())),
+        };
+        if !md.is_dir() {
+            bail!("layer store: {} is not a directory", dir.display());
+        }
+        if md.uid() != uid {
+            bail!("layer store: {} is owned by uid {}, not {uid}", dir.display(), md.uid());
+        }
+        let mode = md.mode() & 0o777;
+        if mode & banned == 0 {
+            continue;
+        }
+        if !repair {
+            bail!("layer store: {} has mode {mode:o}, other users can reach setuid files", dir.display());
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode & !banned))
+            .with_context(|| format!("layer store: chmod {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Repair the layer store's modes, or fail closed.
+pub fn secure_layer_store(layout: &HomeLayout) -> Result<()> {
+    // SAFETY: `geteuid` cannot fail.
+    check_layer_store(layout, unsafe { libc::geteuid() }, true)
+}
+
+/// Line for `ctnode doctor`; reports only.
+pub fn layer_store_warning(layout: &HomeLayout) -> Option<String> {
+    // SAFETY: `geteuid` cannot fail.
+    let found = check_layer_store(layout, unsafe { libc::geteuid() }, false);
+    found.err().map(|e| format!("warning: {e:#}"))
+}
+
 /// Content-addressed OCI image store backed by `HomeLayout`.
 #[derive(Debug, Clone)]
 pub struct ImageStore {
@@ -581,6 +625,7 @@ impl ImageStore {
         media_type: &str,
     ) -> Result<PathBuf> {
         let dest_dir = self.layer_dir(hex_digest)?;
+        secure_layer_store(&self.layout)?;
         if dest_dir.is_dir() {
             return Ok(dest_dir);
         }
@@ -2174,5 +2219,50 @@ mod tests {
             .to_string();
         assert!(err.contains("uid 200000") && err.contains("/etc/subuid"), "{err}");
         assert!(!tmp.path().join("f200000").exists());
+    }
+
+    #[test]
+    fn layer_store_loose_modes_are_reported_then_repaired() {
+        let (_tmp, layout) = temp_layout();
+        assert!(layer_store_warning(&layout).is_none(), "missing store is fine");
+        secure_layer_store(&layout).unwrap();
+        let (images, v2) = (layout.images_dir(), layout.image_layers_v2_dir());
+        fs::create_dir_all(&v2).unwrap();
+        let chmod = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        chmod(&images, 0o777);
+        chmod(&v2, 0o755);
+        let w = layer_store_warning(&layout).expect("warning");
+        assert!(w.contains("mode"), "{w}");
+        assert_eq!((mode(&images), mode(&v2)), (0o777, 0o755), "doctor changes nothing");
+        secure_layer_store(&layout).unwrap();
+        assert_eq!((mode(&images), mode(&v2)), (0o755, 0o700));
+        assert!(layer_store_warning(&layout).is_none());
+    }
+
+    #[test]
+    fn layer_store_symlink_or_foreign_owner_is_refused() {
+        let (tmp, layout) = temp_layout();
+        let v2 = layout.image_layers_v2_dir();
+        fs::create_dir_all(&v2).unwrap();
+        let me = fs::metadata(&v2).unwrap().uid();
+        let err = check_layer_store(&layout, me + 1, true).unwrap_err().to_string();
+        assert!(err.contains("owned by"), "{err}");
+        fs::remove_dir(&v2).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), &v2).unwrap();
+        let err = secure_layer_store(&layout).unwrap_err().to_string();
+        assert!(err.contains("not a directory"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unpacked_layer_is_reused_only_from_a_private_store() {
+        let (_tmp, layout) = temp_layout();
+        let store = ImageStore::new(layout.clone());
+        let hex = "a".repeat(64);
+        fs::create_dir_all(store.layer_dir(&hex).unwrap()).unwrap();
+        let v2 = layout.image_layers_v2_dir();
+        fs::set_permissions(&v2, fs::Permissions::from_mode(0o755)).unwrap();
+        store.unpack_layer(Path::new("/nonexistent"), &hex, "").await.unwrap();
+        assert_eq!(fs::metadata(&v2).unwrap().permissions().mode() & 0o777, 0o700);
     }
 }

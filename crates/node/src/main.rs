@@ -629,6 +629,11 @@ async fn amain() -> Result<()> {
             )) {
                 eprintln!("{w}");
             }
+            if let Some(w) = ctnode::crun_direct::image_store::layer_store_warning(
+                &ctnode::layout::HomeLayout::from_env(),
+            ) {
+                eprintln!("{w}");
+            }
             // exit 2 = the doctor itself could not run (unreadable/invalid recipe); 1 = not ready
             let mut recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
                 Ok(s) => {
