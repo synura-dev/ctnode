@@ -80,6 +80,17 @@ impl RuntimeRegistry {
     pub fn rejected(&self) -> &[(String, String)] {
         &self.rejected
     }
+    /// Stable offers no extension runtime: each one ends in runsc-direct or podman, whatever its name.
+    pub(crate) fn offered_on(mut self, channel: &str) -> Self {
+        if channel == "stable" {
+            for r in self.runtimes.drain(..) {
+                tracing::warn!("extension runtime {} not in the stable channel", r.name);
+                self.rejected.push((r.name, "not_in_stable_channel".into()));
+                self.rejected_src.push(String::new());
+            }
+        }
+        self
+    }
     /// Highest verified level (runtime name, level), if any.
     pub fn best(&self) -> Option<(String, IsolationLevel)> {
         self.runtimes
