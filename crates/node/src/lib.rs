@@ -40,7 +40,6 @@ pub mod socket_driver;
 pub mod spec;
 pub(crate) mod standalone;
 pub use standalone::{compute_auto_limits, doctor_pids_warning, legacy_state_lines, AutoLimits};
-pub mod state_store;
 pub mod telemetry;
 pub mod updater;
 pub mod wire;

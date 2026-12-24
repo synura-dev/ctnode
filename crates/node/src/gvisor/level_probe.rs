@@ -5,7 +5,6 @@ use super::probe::{criteria, parse_leaks};
 use ctcommon::isolation::{IsolationLevel, IsolationProbe, ProbeVerdict, RuntimeDecl};
 use std::path::Path;
 
-pub const C_UNSUPPORTED: &str = "probe_unsupported_level";
 pub const C_RUN: &str = "probe_run_failed";
 pub const C_GVISOR: &str = "probe_gvisor_evidence";
 pub const C_USERNS: &str = "probe_userns_evidence";

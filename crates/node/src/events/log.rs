@@ -115,7 +115,8 @@ impl LogSink {
 }
 
 /// `<dir>` = `<state_dir>/events` (0700), file `events.jsonl` (0600). Needs a tokio runtime (spawns the writer).
-/// CTNODE_EVENTS=off => NoopSink.
+/// CTNODE_EVENTS=off => NoopSink. The daemon uses `open_sink_with_shutdown`.
+#[cfg(test)]
 pub fn open_sink(dir: &Path, cfg: LogCfg) -> io::Result<Arc<dyn EventSink>> {
     open_with(dir, cfg, std::env::var("CTNODE_EVENTS").ok().as_deref())
 }
@@ -147,6 +148,7 @@ impl LogHandle {
     }
 }
 
+#[cfg(test)]
 fn open_with(dir: &Path, cfg: LogCfg, switch: Option<&str>) -> io::Result<Arc<dyn EventSink>> {
     open_parts(dir, cfg, switch).map(|(sink, _)| sink)
 }
