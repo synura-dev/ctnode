@@ -3284,6 +3284,48 @@ mod tests {
         (tmp, CrunDirectDriver::new(cfg))
     }
 
+    /// The handle the local frontends get, on a node whose policy does not allow crun for server sandboxes.
+    fn local_handle() -> (tempfile::TempDir, CrunDirectDriver) {
+        let (tmp, all) = owner_fixture();
+        let mut cfg = CrunDirectCfg::clone(&all.cfg);
+        cfg.refuse_server = true;
+        let local = CrunDirectDriver::new(cfg).scoped_to(Some(Owner::Local));
+        (tmp, local)
+    }
+
+    /// Preservation (standalone cut T5): `l-` sandboxes already on disk stay listed and usable, and local crun
+    /// needs no more (and no less) opt-in than before.
+    #[tokio::test]
+    async fn keep_local_sandbox_on_disk_listed_and_runnable() {
+        let (tmp, d) = local_handle();
+        let b = tmp.path().join("crun/bundles/l-x");
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        std::fs::write(b.join("meta.json"), r#"{"owner":"local","image":"alpine"}"#).unwrap();
+        let listed: Vec<_> = d.list().await.unwrap().into_iter().map(|s| s.key).collect();
+        assert!(listed.iter().any(|k| k == "l-x"), "{listed:?}");
+        assert_eq!(d.find("l-x").await.unwrap().as_deref(), Some("l-x"));
+        assert!(d.inspect("l-x").await.is_ok());
+        let mut spec = sample_spec();
+        spec.key = "l-new".into();
+        for r in [d.start("l-x").await, d.create(&spec).await.map(drop)] {
+            let e = format!("{:?}", r.unwrap_err()); // crun is /bin/false
+            assert!(!e.contains("isolation_below_floor") && !e.contains("NotFound"), "{e}");
+        }
+    }
+
+    /// Preservation (standalone cut T5): a non-`l-` bundle is hidden and `remove` leaves it on disk.
+    #[tokio::test]
+    async fn keep_foreign_bundle_hidden_and_untouched() {
+        let (tmp, d) = local_handle();
+        let listed: Vec<_> = d.list().await.unwrap().into_iter().map(|s| s.key).collect();
+        assert!(!listed.iter().any(|k| k == "u1-old"), "{listed:?}");
+        assert_eq!(d.find("u1-old").await.unwrap(), None);
+        assert!(matches!(d.remove("u1-old", true).await, Err(RtError::NotFound)));
+        for f in ["meta.json", "console.log", "work"] {
+            assert!(tmp.path().join("crun/bundles/u1-old").join(f).exists(), "{f}");
+        }
+    }
+
     #[tokio::test]
     async fn bad_meta_owner_is_not_found_for_every_handle() {
         let (tmp, all) = owner_fixture();
