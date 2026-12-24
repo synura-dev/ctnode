@@ -1100,6 +1100,12 @@ fn rootfs_meta(meta: &Value) -> RtResult<(Vec<String>, storage::UpperMode)> {
     Ok((layers, upper))
 }
 
+fn migrate_failed(e: RtError) -> RtError {
+    RtError::Other(format!(
+        "crun-direct: sandbox created by older ctnode: rootfs migrate failed: {e}; recreate it"
+    ))
+}
+
 /// Arguments of `crun exec`. crun does not carry `noNewPrivileges` of config.json into an exec,
 /// so the flag is mandatory; capabilities and seccomp are inherited.
 fn exec_args(root: &Path, id: &str, req: &ExecReq) -> Vec<std::ffi::OsString> {
@@ -1158,28 +1164,23 @@ async fn crun_output(
 /// How to `du` sandbox `id`, from crun's own state (never from anything the sandbox reports). A
 /// running one is entered through the user namespace of its init, which reads what its sub-uids own
 /// (a userns ctnode unshares itself is blocked by AppArmor on some hosts). Unknown state is an Err.
-async fn du_access(cfg: Arc<CrunDirectCfg>, id: String) -> Result<monitor::DuAccess, String> {
-    let out = crun_output(&cfg, &["state", &id], cfg.cmd_timeout)
+async fn du_access(drv: Arc<CrunDirectDriver>, id: String) -> Result<monitor::DuAccess, String> {
+    let cfg = &drv.cfg;
+    let out = crun_output(cfg, &["state", &id], cfg.cmd_timeout)
         .await
         .map_err(|e| e.to_string())?;
-    let stopped = || monitor::DuAccess::Stopped {
-        ceiling: disk_ceiling(
-            &read_meta(&cfg.state_root.join("bundles").join(&id)),
-            "disk_bytes",
-        ),
-    };
     if !out.status.success() {
         // no container at all = stopped; a container crun cannot describe = unknown
         let status = cfg.state_root.join("root").join(&id).join("status");
         return match status.try_exists() {
-            Ok(false) => Ok(stopped()),
+            Ok(false) => du_stopped(&drv, &id).await,
             _ => Err(format!("crun state {id}: {}", out.status)),
         };
     }
     let v: Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("crun state {id}: {e}"))?;
     if v.get("status").and_then(Value::as_str) == Some("stopped") {
-        return Ok(stopped());
+        return du_stopped(&drv, &id).await;
     }
     let pid = v
         .get("pid")
@@ -1193,6 +1194,31 @@ async fn du_access(cfg: Arc<CrunDirectCfg>, id: String) -> Result<monitor::DuAcc
     Ok(monitor::DuAccess::Run(pre))
 }
 
+/// A stopped sandbox has no init to enter: its sub-uid files are read from the maintenance userns.
+/// A root daemon reads them as it is.
+async fn du_stopped(drv: &CrunDirectDriver, id: &str) -> Result<monitor::DuAccess, String> {
+    if !drv.cfg.rootless {
+        return Ok(monitor::DuAccess::Run(vec![]));
+    }
+    let userns = drv
+        .maint
+        .get(drv)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|ns| ns.user.try_clone().map_err(|e| e.to_string()));
+    match userns {
+        Ok(fd) => Ok(monitor::DuAccess::InUserns(Arc::new(fd))),
+        // never a `du` from the host, which would under-count: the last value, else the ceiling
+        Err(e) => {
+            tracing::warn!("crun-direct: cannot measure stopped {id}: {e}");
+            let meta = read_meta(&drv.bundle_dir(id));
+            Ok(monitor::DuAccess::Stopped {
+                ceiling: disk_ceiling(&meta, "disk_bytes"),
+            })
+        }
+    }
+}
+
 /// The sandbox's own cgroup, from the status file `crun create` writes under `crun_root` and keeps
 /// until `crun delete` (independent of the init pid).
 fn status_cgroup_dir(crun_root: &Path, id: &str) -> Option<PathBuf> {
@@ -1202,9 +1228,11 @@ fn status_cgroup_dir(crun_root: &Path, id: &str) -> Option<PathBuf> {
 }
 
 /// Meter over everything a sandbox writes in its bundle. Paths are built here from the validated key.
-fn disk_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
+fn disk_meter(drv: &CrunDirectDriver) -> Arc<WorkMeter> {
+    let cfg = &drv.cfg;
     let cfg_interval = cfg.monitor_interval;
-    let cfg = Arc::new(cfg.clone());
+    // shares the maintenance userns; its own meter is the unused placeholder
+    let drv = Arc::new(drv.clone());
     let bundles = cfg.state_root.join("bundles");
     let crun_root = cfg.state_root.join("root");
     let dirs = monitor::MeterPaths::Dirs(Arc::new(move |key: &str| {
@@ -1213,7 +1241,7 @@ fn disk_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
             .map(|d| bundle.join(d))
             .to_vec()
     }));
-    let access: monitor::AccessFn = Arc::new(move |id| Box::pin(du_access(cfg.clone(), id)));
+    let access: monitor::AccessFn = Arc::new(move |id| Box::pin(du_access(drv.clone(), id)));
     let interval = cfg_interval;
     // an idle sandbox (cgroup CPU time unchanged) is not walked again for up to 6 passes
     let idle: monitor::IdleFn = Arc::new(move |key| {
@@ -1247,8 +1275,8 @@ impl CrunDirectDriver {
         // shortcut: the pre-`xfer-local` dir is removed only when empty; leftovers stay for the owner.
         let _ = std::fs::remove_dir(cfg.state_root.join("xfer"));
         let xfer = Arc::new(ops::XferStore::new(cfg.state_root.join("xfer-local")));
-        Self {
-            disk_meter: disk_meter(&cfg),
+        let mut driver = Self {
+            disk_meter: Arc::new(WorkMeter::new(PathBuf::new(), Duration::from_secs(6))),
             cfg,
             loopback_pool: Arc::new(net::LoopbackPool::new()),
             active_guards: Default::default(),
@@ -1256,7 +1284,9 @@ impl CrunDirectDriver {
             maint: Arc::default(),
             seccomp_ok: Arc::default(),
             guards: None,
-        }
+        };
+        driver.disk_meter = disk_meter(&driver);
+        driver
     }
 
     pub(crate) fn with_guards(mut self, g: crate::guards::NodeGuards) -> Self {
@@ -1381,6 +1411,83 @@ impl CrunDirectDriver {
         let plan = uidmap::detect_id_map_plan();
         let name = format!("{id}-netns");
         userns::holder_fds(self, &bundle.join("netholder"), &name, &plan, false).await
+    }
+
+    /// `(layers, lower directories)` of `image`, both top -> base; `layers` is empty for a local
+    /// rootfs dir. Unpacks or pulls what is missing.
+    async fn resolve_lowerdirs(&self, image: &str) -> RtResult<(Vec<String>, Vec<PathBuf>)> {
+        let local_err = match resolve_rootfs_path(&self.cfg.rootfs_dir, image) {
+            Ok(dir) => return Ok((Vec::new(), vec![dir])),
+            Err(e) => e,
+        };
+        let Some(ref layout) = self.cfg.layout else {
+            return Err(local_err);
+        };
+        let store = image_store::ImageStore::new(layout.clone());
+        let meta = match store.get_cached(image) {
+            Ok(Some(cached)) => cached,
+            Ok(None) | Err(_) => self.fetch_image(store.clone(), image).await?,
+        };
+        let (mut layers, mut dirs) = (Vec::new(), Vec::new());
+        // ImageMeta.layers is base -> top; overlayfs lowerdir is top -> base.
+        for hex in meta.layers.iter().rev() {
+            let d = store
+                .layer_dir(hex)
+                .map_err(|e| RtError::Other(format!("crun-direct: layer dir {hex}: {e}")))?;
+            dirs.push(d);
+            layers.push(hex.clone());
+        }
+        if dirs.is_empty() {
+            return Err(RtError::Rejected(format!(
+                "crun-direct: image {image:?} has no layers"
+            )));
+        }
+        Ok((layers, dirs))
+    }
+
+    /// Layers of a bundle made by an older ctnode. Changes nothing in the bundle.
+    async fn legacy_layers(
+        &self,
+        bundle: &Path,
+        meta: &Value,
+    ) -> RtResult<(Vec<String>, Vec<PathBuf>)> {
+        if bundle.join("ram/upper").exists() {
+            return Err(RtError::Other("its files are in a RAM upper".into()));
+        }
+        let image = meta.get("image").and_then(Value::as_str).unwrap_or_default();
+        if image.is_empty() {
+            return Err(RtError::Other("meta.json names no image".into()));
+        }
+        // shortcut: layout 1 kept no layer digests; a tag pulled again since gives newer layers.
+        self.resolve_lowerdirs(image).await
+    }
+
+    /// Layout 1 -> 2 for a sandbox that is no longer running. `meta.json` is rewritten last, so a
+    /// failure leaves a layout 1 bundle that the next restart tries again.
+    async fn migrate_bundle(
+        &self,
+        bundle: &Path,
+        mut meta: Value,
+        layers: &[String],
+    ) -> RtResult<()> {
+        let old = bundle.to_path_buf();
+        tokio::task::spawn_blocking(move || storage::unmount_and_cleanup(&old))
+            .await
+            .map_err(|e| RtError::Other(format!("unmount task: {e}")))?
+            .map_err(|e| RtError::Other(format!("unmount old rootfs: {e}")))?;
+        self.migrate_whiteouts(bundle).await?;
+        // scratch of fuse-overlayfs: the kernel mount starts with an empty one
+        let work = bundle.join("ovl_work");
+        if work.exists() {
+            self.remove_tree(&work)
+                .await
+                .map_err(|e| RtError::Other(format!("remove old ovl_work: {e}")))?;
+        }
+        add_rootfs_meta(&mut meta, layers, storage::UpperMode::Disk);
+        let tmp = bundle.join("meta.json.tmp");
+        std::fs::write(&tmp, meta.to_string())
+            .and_then(|()| std::fs::rename(&tmp, bundle.join("meta.json")))
+            .map_err(|e| RtError::Other(format!("write meta.json: {e}")))
     }
 
     /// Lower directories (top -> base) a restart mounts again.
@@ -1964,36 +2071,7 @@ impl Runtime for CrunDirectDriver {
                 disk_reserve(total) >> 20
             )));
         }
-        let mut layers = Vec::new(); // top -> base, empty for a local rootfs dir
-        let lowerdirs = match resolve_rootfs_path(&self.cfg.rootfs_dir, &spec.image) {
-            Ok(dir) => vec![dir],
-            Err(local_err) => {
-                let Some(ref layout) = self.cfg.layout else {
-                    return Err(local_err);
-                };
-                let store = image_store::ImageStore::new(layout.clone());
-                let meta = match store.get_cached(&spec.image) {
-                    Ok(Some(cached)) => cached,
-                    Ok(None) | Err(_) => self.fetch_image(store.clone(), &spec.image).await?,
-                };
-                let mut dirs = Vec::with_capacity(meta.layers.len());
-                // ImageMeta.layers is base -> top; overlayfs lowerdir is top -> base.
-                for hex in meta.layers.iter().rev() {
-                    let d = store.layer_dir(hex).map_err(|e| {
-                        RtError::Other(format!("crun-direct: layer dir {hex}: {e}"))
-                    })?;
-                    dirs.push(d);
-                    layers.push(hex.clone());
-                }
-                if dirs.is_empty() {
-                    return Err(RtError::Rejected(format!(
-                        "crun-direct: image {:?} has no layers",
-                        spec.image
-                    )));
-                }
-                dirs
-            }
-        };
+        let (layers, lowerdirs) = self.resolve_lowerdirs(&spec.image).await?;
 
         let id = spec.key.clone();
         let bundles_parent = self.cfg.state_root.join("bundles");
@@ -2321,6 +2399,8 @@ impl Runtime for CrunDirectDriver {
         } else if let Some(ref table) = self.cfg.egress_table {
             table.forget(id);
         }
+        // what it wrote last is counted by the next read
+        self.disk_meter.expire(id);
         Ok(())
     }
 
@@ -2332,7 +2412,17 @@ impl Runtime for CrunDirectDriver {
         }
         let meta = read_meta(&bundle);
         // checked before the stop: a sandbox that cannot come back is left running
-        let rootfs = if self.cfg.rootless {
+        // no layout field = layout 1, mounted on the host by an older ctnode
+        let legacy = self.cfg.rootless && meta.get("rootfs_layout").is_none();
+        let mut legacy_layers = Vec::new();
+        let rootfs = if legacy {
+            let (layers, lowerdirs) = self
+                .legacy_layers(&bundle, &meta)
+                .await
+                .map_err(migrate_failed)?;
+            legacy_layers = layers;
+            Some((lowerdirs, storage::UpperMode::Disk))
+        } else if self.cfg.rootless {
             let (layers, upper_mode) = rootfs_meta(&meta)?;
             let lowerdirs = self.restart_lowerdirs(&meta, &layers)?;
             Some((lowerdirs, upper_mode))
@@ -2343,6 +2433,11 @@ impl Runtime for CrunDirectDriver {
         let _ = self
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
+        if legacy {
+            self.migrate_bundle(&bundle, meta.clone(), &legacy_layers)
+                .await
+                .map_err(migrate_failed)?;
+        }
 
         let egress_policy = match meta.get("egress").and_then(Value::as_str) {
             Some("direct") => EgressPolicy::Direct,
@@ -2495,6 +2590,7 @@ impl Runtime for CrunDirectDriver {
                 net_guard,
             },
         );
+        self.disk_meter.expire(id);
         Ok(())
     }
 
@@ -4014,6 +4110,53 @@ case "$3" in state) echo '{"status":"stopped"}';; esac"#,
         assert!(log.contains("delete --force l-a-netns"), "{log}");
         assert!(!state.join("bundles/l-a/netholder").exists());
         assert!(state.join("bundles/l-a/work").exists());
+    }
+
+    /// Host only (real crun + subuid): `CTNODE_IT_BIN=<ctnode> CTNODE_IT_DIR=<new dir>
+    /// CTNODE_IT_HOME=<CTNODE_HOME copy with the blobs of `CTNODE_IT_IMAGE`>`.
+    #[tokio::test]
+    #[ignore = "needs real crun, subuid ranges, a built ctnode and local image blobs"]
+    async fn real_disk_used_of_a_stopped_sandbox_counts_sub_uid_files() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} unset"));
+        let base = PathBuf::from(env("CTNODE_IT_DIR"));
+        let layout = crate::layout::HomeLayout::new(
+            PathBuf::from(env("CTNODE_IT_HOME")),
+            base.join("cache"),
+            base.join("run"),
+        );
+        let mut cfg = CrunDirectCfg::new(base.join("state"), base.join("rootfs"));
+        cfg.helper_bin = env("CTNODE_IT_BIN").into();
+        cfg.layout = Some(layout);
+        std::fs::create_dir_all(&cfg.state_root).unwrap();
+        let driver = CrunDirectDriver::new(cfg.clone());
+        let spec: SandboxSpec = serde_json::from_value(json!({
+            "key": "l-r5du", "image": env("CTNODE_IT_IMAGE"), "cpus": 1.0, "cpu_weight": 100,
+            "memory_bytes": 512u64 << 20, "swap_bytes": 0, "pids": 256, "nofile": 1024,
+            "disk_bytes": 1u64 << 30, "egress": "direct", "egress_allow": [], "labels": {},
+        }))
+        .unwrap();
+        let id = driver.create(&spec).await.expect("create");
+        let script = "mkdir -p /var/lib/pg && dd if=/dev/zero of=/var/lib/pg/big bs=1M count=300 \
+                      && chown -R 999:999 /var/lib/pg && chmod 700 /var/lib/pg";
+        let req: ExecReq = serde_json::from_value(json!({
+            "argv": ["sh", "-c", script], "workdir": null, "env": [], "timeout_secs": 60, "cap": 4096,
+        }))
+        .unwrap();
+        let wrote = driver.exec(&id, req).await;
+        driver.stop(&id, 2).await.expect("stop");
+        let used = driver.disk_used(&id).await;
+        // a restarted daemon has no cached value either
+        let fresh = CrunDirectDriver::new(cfg.clone()).disk_used(&id).await;
+        let from_host = std::fs::read_dir(cfg.state_root.join("bundles/l-r5du/upper/var/lib/pg"))
+            .map(drop)
+            .map_err(|e| e.kind());
+        driver.remove(&id, true).await.expect("remove");
+        println!("exec={wrote:?}\nused={used:?} fresh={fresh:?} from_host={from_host:?}");
+        assert_eq!(from_host, Err(std::io::ErrorKind::PermissionDenied));
+        for n in [used, fresh] {
+            let n = n.unwrap().unwrap();
+            assert!((300u64 << 20..400 << 20).contains(&n), "{n}");
+        }
     }
 
     fn bundle_with_meta(state_root: &Path, id: &str, meta: &str) -> PathBuf {
