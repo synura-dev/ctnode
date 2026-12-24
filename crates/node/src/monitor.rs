@@ -185,11 +185,11 @@ pub type AccessFn = Arc<
 ///
 /// A key whose reading has not moved since its last good measurement keeps that value (no `du`): a
 /// sandbox cannot write without running. `write` and `mmap` page faults are charged to its cgroup,
-/// `fuse-overlayfs` (outside it) only serves calls the sandbox made, and delayed allocation is already
+/// overlayfs runs in the kernel on behalf of the calling process, and delayed allocation is already
 /// in `st_blocks`. The reading is taken before `du`, so writes during `du` are seen by the next pass.
 /// Writes the daemon makes itself cost the sandbox nothing: they must call `bump`.
 ///
-/// What can slip past: bytes that reach the measured dirs later than the CPU that caused them (FUSE
+/// What can slip past: bytes that reach the measured dirs later than the CPU that caused them (page
 /// writeback, async I/O completing in kernel threads), a process migrated out of the cgroup, or a
 /// write too small to move the microsecond counter. All of it is bounded by `max_age` of `with_idle`:
 /// a value that old is measured again whatever the reading says.

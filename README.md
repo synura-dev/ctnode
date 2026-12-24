@@ -13,6 +13,7 @@ ctnode is a standalone node that serves the machine's owner: you drive it locall
 ## Why ctnode?
 
 - **Fail-closed isolation:** Runs untrusted agent workloads in gVisor (`runsc`) sandboxes under rootless Podman. The default `crun-direct` driver runs your sandboxes with crun (no gVisor); the `podman` and `runsc-direct` drivers run sandboxes under gVisor and refuse to create them when it is not ready.
+- **`crun-direct` rootfs:** kernel overlayfs inside the sandbox's user namespace (Linux >= 5.11; older kernels are refused). `CTNODE_CRUN_UPPER_MODE=ram` keeps rootfs writes in a size-capped tmpfs that is **lost when the sandbox stops** (Linux >= 6.6).
 - **Zero-port MCP integration:** `ctnode mcp stdio` forwards MCP tool calls over a local Unix socket (`podman exec -i ctnode ctnode mcp stdio`) — no open TCP ports, no tokens required on the host.
 - **Network & resource guardrails:** Built-in nftables egress allowlist, package cache, and per-sandbox CPU/RAM/PID/disk limits (default: 512 MiB RAM, 0.5 CPU, 512 pids, no swap, 2 GiB soft disk).
 - **Signed native extensions (`ext v1`):** Extend the node with isolated, minisign-verified processes over Unix domain sockets without bloating the core binary.

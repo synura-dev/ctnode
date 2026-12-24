@@ -167,6 +167,7 @@
           ]
         },
         "disk": {
+          "description": "Disk cap. With the crun-direct RAM upper (`CTNODE_CRUN_UPPER_MODE=ram`) rootfs writes go to a\ntmpfs of at most this and half of `memory`, lost when the sandbox stops.",
           "type": [
             "string",
             "null"
