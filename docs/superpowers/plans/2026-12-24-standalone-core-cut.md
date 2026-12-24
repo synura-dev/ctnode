@@ -117,9 +117,9 @@ T7a (docs) song song được từ sau T1       ┤
 
 ## Task 7a: Docs/README/deploy (song song từ sau T1; không đụng `crates/`)
 - **File**: `README.md`, `deploy/v2/node-entrypoint.sh` (entrypoint node hosted: xoá file nếu chỉ phục vụ `join/run`, grep tham chiếu trong `deploy/`, `scripts/`), `docs/` ngoài `docs/superpowers/` (grep `join|--mode link|creds.json|front-link|ctnode run`), `scripts/*` nhắc `front-link`.
-- [ ] Không sửa spec/plan cũ trong `docs/superpowers/` (lịch sử). Thêm 1 đoạn README: "ctnode chạy độc lập cho chủ máy; điều khiển từ server = ext riêng (chưa có)".
+- [x] Không sửa spec/plan cũ trong `docs/superpowers/` (lịch sử). Thêm 1 đoạn README: "ctnode chạy độc lập cho chủ máy; điều khiển từ server = ext riêng (chưa có)".
 - **Done-when**: `grep -rn "ctnode join\|--mode link\|front-link\|creds.json" README.md docs deploy scripts --exclude-dir=superpowers` rỗng (trừ dòng cảnh báo legacy nếu có).
-- [ ] Commit `docs: ctnode is standalone; drop join/link docs`.
+- [x] Commit `docs: ctnode is standalone; drop join/link docs`.
 
 ## Task 7b: Quét sót + dead code
 - **Phụ thuộc**: T6a, T6b merge.
