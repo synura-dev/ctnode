@@ -6,6 +6,7 @@ pub mod ops;
 pub mod seccomp;
 pub mod storage;
 pub mod uidmap;
+pub mod userns;
 
 use crate::driver::{DriverKind, SandboxDriver};
 use crate::hostmem;
@@ -57,6 +58,8 @@ pub struct CrunDirectCfg {
     pub secrets_dir: Option<PathBuf>,
     /// `nsenter` used to read, inside a running sandbox's user namespace, what `du` is denied.
     pub nsenter_bin: PathBuf,
+    /// Binary run as `__userns <op>` inside the maintenance user namespace (this executable).
+    pub helper_bin: PathBuf,
     /// This process's own namespace links; a netns holder must never resolve to one of them.
     pub own_ns_dir: PathBuf,
     /// `(total, available)` bytes of the filesystem holding a path; None = unreadable (create is refused).
@@ -132,6 +135,8 @@ impl CrunDirectCfg {
             pasta_bin: detect_pasta_bin(),
             nsenter_bin: PathBuf::from("nsenter"),
             own_ns_dir: PathBuf::from("/proc/self/ns"),
+            // resolved by the forked child at exec time, so it survives a replaced binary
+            helper_bin: PathBuf::from("/proc/self/exe"),
             state_root,
             rootfs_dir,
             rootless,
@@ -949,6 +954,7 @@ struct ActiveSandboxGuards {
 }
 
 async fn rollback_create(
+    drv: &CrunDirectDriver,
     rootfs_mount: storage::RootfsMount,
     net_guard: Option<net::NetGuard>,
     bundle: PathBuf,
@@ -968,8 +974,7 @@ async fn rollback_create(
     .unwrap_or(false);
     crate::secrets::clean_sandbox_dir(&bundle);
     if unmount_ok {
-        let _ =
-            tokio::task::spawn_blocking(move || uidmap::remove_dir_all_rootless(&bundle)).await;
+        let _ = drv.remove_tree(&bundle).await;
     }
 }
 
@@ -1134,7 +1139,7 @@ async fn crun_output(
 
 /// How to `du` sandbox `id`, from crun's own state (never from anything the sandbox reports). A
 /// running one is entered through the user namespace of its init, which reads what its sub-uids own
-/// (`unshare --map-auto` is blocked by AppArmor on some hosts). Unknown state is an Err.
+/// (a userns ctnode unshares itself is blocked by AppArmor on some hosts). Unknown state is an Err.
 async fn du_access(cfg: Arc<CrunDirectCfg>, id: String) -> Result<monitor::DuAccess, String> {
     let out = crun_output(&cfg, &["state", &id], cfg.cmd_timeout)
         .await
@@ -1211,6 +1216,8 @@ pub struct CrunDirectDriver {
     loopback_pool: Arc<net::LoopbackPool>,
     active_guards: Arc<Mutex<HashMap<String, ActiveSandboxGuards>>>,
     xfer: Arc<ops::XferStore>,
+    /// Shared maintenance user namespace, made on first use.
+    maint: Arc<userns::MaintUserns>,
     /// Set once `crun --version` has reported seccomp support.
     seccomp_ok: Arc<AtomicBool>,
     /// Node safety state (local-sandbox accounting); None = nothing local is accounted.
@@ -1228,6 +1235,7 @@ impl CrunDirectDriver {
             loopback_pool: Arc::new(net::LoopbackPool::new()),
             active_guards: Default::default(),
             xfer,
+            maint: Arc::default(),
             seccomp_ok: Arc::default(),
             guards: None,
         }
@@ -1484,29 +1492,11 @@ impl CrunDirectDriver {
         let root = self.cfg.state_root.join("netns-root");
         let name = format!("{id}-netns");
         let attached = async {
-            let pid = self.start_ns_holder(&dir, &root, &name, plan).await?;
+            let (pid, user_ns, net_ns) = self.open_holder(&dir, &root, &name, plan, true).await?;
+            let net_ns = net_ns
+                .ok_or_else(|| RtError::Other("crun-direct: netns holder: no net fd".into()))?;
             let user_path = PathBuf::from(format!("/proc/{pid}/ns/user"));
             let net_path = PathBuf::from(format!("/proc/{pid}/ns/net"));
-            wait_init_exec(
-                || std::fs::File::open(&user_path).map(drop),
-                INIT_EXEC_WAIT,
-                INIT_EXEC_POLL,
-            )
-            .await
-            .map_err(|e| RtError::Other(format!("crun-direct: netns holder not ready: {e}")))?;
-            let open = |p: &Path| {
-                std::fs::File::open(p)
-                    .map_err(|e| RtError::Other(format!("crun-direct: open {}: {e}", p.display())))
-            };
-            let (user_ns, net_ns) = (open(&user_path)?, open(&net_path)?);
-            // a holder that died early can leave its pid to an unrelated process
-            for (ns, name) in [(&user_ns, "user"), (&net_ns, "net")] {
-                if is_same_file(ns, &self.cfg.own_ns_dir.join(name)).unwrap_or(true) {
-                    return Err(RtError::Other(format!(
-                        "crun-direct: netns holder did not get its own {name} namespace"
-                    )));
-                }
-            }
             let args = net::build_pasta_args_attach(holder_args, &user_path, &net_path)?;
             let mut pasta = net::PastaHandle::spawn(pasta_bin, &args, pid_file, ready).await?;
             pasta.pin_namespaces(user_ns, net_ns);
@@ -1516,6 +1506,42 @@ impl CrunDirectDriver {
         self.delete_ns_holder(&root, &name).await;
         let _ = std::fs::remove_dir_all(&dir);
         attached
+    }
+
+    /// Start a holder and open its user (and, with `with_net`, network) namespace; checks that
+    /// neither is the daemon's own. The caller deletes the holder.
+    async fn open_holder(
+        &self,
+        dir: &Path,
+        root: &Path,
+        name: &str,
+        plan: &uidmap::IdMapPlan,
+        with_net: bool,
+    ) -> RtResult<(u64, std::fs::File, Option<std::fs::File>)> {
+        let pid = self.start_ns_holder(dir, root, name, plan).await?;
+        let user_path = PathBuf::from(format!("/proc/{pid}/ns/user"));
+        wait_init_exec(
+            || std::fs::File::open(&user_path).map(drop),
+            INIT_EXEC_WAIT,
+            INIT_EXEC_POLL,
+        )
+        .await
+        .map_err(|e| RtError::Other(format!("crun-direct: netns holder not ready: {e}")))?;
+        // a holder that died early can leave its pid to an unrelated process
+        let open = |kind: &str| {
+            let path = format!("/proc/{pid}/ns/{kind}");
+            let ns = std::fs::File::open(&path)
+                .map_err(|e| RtError::Other(format!("crun-direct: open {path}: {e}")))?;
+            if is_same_file(&ns, &self.cfg.own_ns_dir.join(kind)).unwrap_or(true) {
+                return Err(RtError::Other(format!(
+                    "crun-direct: netns holder did not get its own {kind} namespace"
+                )));
+            }
+            Ok(ns)
+        };
+        let user_ns = open("user")?;
+        let net_ns = if with_net { Some(open("net")?) } else { None };
+        Ok((pid, user_ns, net_ns))
     }
 
     /// `crun create` + `start` a `sleep` container owning fresh user+network namespaces; its pid.
@@ -1846,7 +1872,7 @@ impl Runtime for CrunDirectDriver {
         }
         let workdir = bundle.join("work");
         if let Err(e) = std::fs::create_dir(&workdir) {
-            let _ = uidmap::remove_dir_all_rootless(&bundle);
+            let _ = self.remove_tree(&bundle).await;
             return Err(RtError::Other(format!("create bundle workdir: {e}")));
         }
 
@@ -1857,7 +1883,7 @@ impl Runtime for CrunDirectDriver {
         ) {
             Ok(m) => m,
             Err(e) => {
-                let _ = uidmap::remove_dir_all_rootless(&bundle);
+                let _ = self.remove_tree(&bundle).await;
                 return Err(e);
             }
         };
@@ -1872,11 +1898,11 @@ impl Runtime for CrunDirectDriver {
             match tokio::task::spawn_blocking(move || storage::mount_rootfs(&mount_cfg)).await {
                 Ok(Ok(m)) => m,
                 Ok(Err(e)) => {
-                    let _ = uidmap::remove_dir_all_rootless(&bundle);
+                    let _ = self.remove_tree(&bundle).await;
                     return Err(RtError::Other(format!("crun-direct: mount rootfs: {e}")));
                 }
                 Err(e) => {
-                    let _ = uidmap::remove_dir_all_rootless(&bundle);
+                    let _ = self.remove_tree(&bundle).await;
                     return Err(RtError::Other(format!(
                         "crun-direct: mount rootfs task: {e}"
                     )));
@@ -1888,7 +1914,7 @@ impl Runtime for CrunDirectDriver {
             match self.loopback_pool.alloc() {
                 Ok(ip) => Some(ip),
                 Err(e) => {
-                    rollback_create(rootfs_mount, None, bundle).await;
+                    rollback_create(self, rootfs_mount, None, bundle).await;
                     return Err(e);
                 }
             }
@@ -1911,7 +1937,7 @@ impl Runtime for CrunDirectDriver {
         let etc_hosts_path = if egress_mode != net::CrunEgressMode::None {
             let etc_dir = bundle.join("etc");
             if let Err(e) = std::fs::create_dir_all(&etc_dir) {
-                rollback_create(rootfs_mount, net_guard, bundle).await;
+                rollback_create(self, rootfs_mount, net_guard, bundle).await;
                 return Err(RtError::Other(format!("create bundle etc dir: {e}")));
             }
             let hosts_path = etc_dir.join("hosts");
@@ -1924,7 +1950,7 @@ impl Runtime for CrunDirectDriver {
                 format!("127.0.0.1 localhost\n::1 localhost\n127.0.1.1 {hostname}\n")
             };
             if let Err(e) = std::fs::write(&hosts_path, hosts_content) {
-                rollback_create(rootfs_mount, net_guard, bundle).await;
+                rollback_create(self, rootfs_mount, net_guard, bundle).await;
                 return Err(RtError::Other(format!("write bundle etc/hosts: {e}")));
             }
             if egress_mode == net::CrunEgressMode::Direct {
@@ -1934,7 +1960,7 @@ impl Runtime for CrunDirectDriver {
                         continue;
                     }
                     if let Err(e) = std::fs::write(etc_dir.join(name), content) {
-                        rollback_create(rootfs_mount, net_guard, bundle).await;
+                        rollback_create(self, rootfs_mount, net_guard, bundle).await;
                         return Err(RtError::Other(format!("write bundle etc/resolv.conf: {e}")));
                     }
                 }
@@ -1978,7 +2004,7 @@ impl Runtime for CrunDirectDriver {
                     net_guard = attached;
                 }
                 Err(e) => {
-                    rollback_create(rootfs_mount, net_guard, bundle).await;
+                    rollback_create(self, rootfs_mount, net_guard, bundle).await;
                     return Err(e);
                 }
             }
@@ -2005,7 +2031,7 @@ impl Runtime for CrunDirectDriver {
                         let euid = unsafe { libc::geteuid() };
                         let egid = unsafe { libc::getegid() };
                         if let Err(e) = crate::secrets::shift_sandbox_dir(&bundle, euid, egid) {
-                            rollback_create(rootfs_mount, net_guard, bundle).await;
+                            rollback_create(self, rootfs_mount, net_guard, bundle).await;
                             return Err(RtError::Other(format!(
                                 "crun-direct: shift secrets dir: {e}"
                             )));
@@ -2014,7 +2040,7 @@ impl Runtime for CrunDirectDriver {
                     staged
                 }
                 Err(e) => {
-                    rollback_create(rootfs_mount, net_guard, bundle).await;
+                    rollback_create(self, rootfs_mount, net_guard, bundle).await;
                     return Err(RtError::Rejected(format!("crun-direct: stage secrets: {e:?}")));
                 }
             }
@@ -2033,12 +2059,12 @@ impl Runtime for CrunDirectDriver {
         ) {
             Ok(v) => v,
             Err(e) => {
-                rollback_create(rootfs_mount, net_guard, bundle).await;
+                rollback_create(self, rootfs_mount, net_guard, bundle).await;
                 return Err(e);
             }
         };
         if let Err(e) = write_config(&bundle, &oci) {
-            rollback_create(rootfs_mount, net_guard, bundle).await;
+            rollback_create(self, rootfs_mount, net_guard, bundle).await;
             return Err(e);
         }
 
@@ -2058,14 +2084,14 @@ impl Runtime for CrunDirectDriver {
                 let msg = ops::tail_log_bytes(&bundle.join("console.log"), Some(20))
                     .map(|b| String::from_utf8_lossy(&b).trim().to_string())
                     .unwrap_or_default();
-                rollback_create(rootfs_mount, net_guard, bundle).await;
+                rollback_create(self, rootfs_mount, net_guard, bundle).await;
                 return Err(RtError::Other(format!("crun create failed: {msg}")));
             }
             Err(e) => {
                 let _ = self
                     .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                     .await;
-                rollback_create(rootfs_mount, net_guard, bundle).await;
+                rollback_create(self, rootfs_mount, net_guard, bundle).await;
                 return Err(e);
             }
         }
@@ -2074,7 +2100,7 @@ impl Runtime for CrunDirectDriver {
             let _ = self
                 .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                 .await;
-            rollback_create(rootfs_mount, net_guard, bundle).await;
+            rollback_create(self, rootfs_mount, net_guard, bundle).await;
             return Err(e);
         }
 
@@ -2381,10 +2407,8 @@ impl Runtime for CrunDirectDriver {
         if bundle.exists() {
             crate::secrets::clean_sandbox_dir(&bundle);
             if purge_work {
-                let bundle_rm = bundle.clone();
-                tokio::task::spawn_blocking(move || uidmap::remove_dir_all_rootless(&bundle_rm))
+                self.remove_tree(&bundle)
                     .await
-                    .map_err(|e| RtError::Other(format!("remove bundle task: {e}")))?
                     .map_err(|e| RtError::Other(format!("remove bundle: {e}")))?;
             } else {
                 for file in ["config.json", "meta.json", "console.log", "console.log.1"] {

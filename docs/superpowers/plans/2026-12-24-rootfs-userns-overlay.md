@@ -57,32 +57,36 @@ sau R3: perf T3a' -> T3b' -> T4' -> T5 (xem "Thay đổi với plan perf")
 - `crun_direct/mod.rs` bị R1, R3, R4, R5 chạm -> tuần tự.
 
 ## Task R0: Chuẩn bị (main)
-- [ ] Commit plan này + sửa đổi plan perf (`bash scripts/ops/commit-paths.sh "docs(plan): rootfs userns overlay" <2 file>` trong repo ctnode hoặc `git -C <repo> commit` các file docs) — builder worktree chỉ thấy cái đã commit.
-- [ ] Xác nhận perf T2 đã merge: `git -C <repo> log --oneline -5` ghi vào báo cáo.
+- [x] Commit plan này + sửa đổi plan perf (`bash scripts/ops/commit-paths.sh "docs(plan): rootfs userns overlay" <2 file>` trong repo ctnode hoặc `git -C <repo> commit` các file docs) — builder worktree chỉ thấy cái đã commit.
+- [x] Xác nhận perf T2 đã merge: `git -C <repo> log --oneline -5` ghi vào báo cáo.
 
 ## Spike R-S: Kiểm phần chưa thử (chỉ báo cáo, không merge code)
 - **File**: chỉ scratchpad của builder, sửa từ `b.py`/`c.py` (copy, không sửa bản gốc). <= 20 phút. Chạy trên host thật (không devbox).
-- [ ] a. Upper + lower trên ext4 (thư mục trên `/` hoặc nơi `CTNODE_HOME` thật nằm; ghi `stat -f -c %T`), B chạy được; `df -T` của state_root thật.
-- [ ] b. B + config có caps 11 + seccomp của T2 (lấy từ nhánh/merge T2) + bind `/work` rw + secrets ro + pasta Direct và Allowlist thật: `adduser -D u1; chown u1 /home/u1; su u1 -c 'touch /home/u1/x'`; `/work` ghi được; secret ro không ghi được; `wget` ra ngoài (Direct) / qua proxy (Allowlist).
-- [ ] c. `crun pause`/`resume`, `crun update --memory` từ host trên container B.
-- [ ] d. Daemon giả lập dưới `systemd-run --user` dạng **service** (không `--scope`) -> B vẫn chạy (cgroup delegation).
-- [ ] e. Tạo whiteout: `mknod c 0 0` bằng user host (ngoài userns) có được không; trong `MaintUserns` có được không. `setfattr -n user.overlay.opaque -v y` trên thư mục thuộc sub-uid trong userns.
-- [ ] f. Bundle cũ trong bản copy `thin-t10/home`: upper chứa whiteout dạng nào (`find upper -name '.wh.*'`, `find upper -type c`, `getfattr -d -m - <dir>`); chủ sở hữu file upper; blob layer còn trong `blobs/` sau unpack không.
-- [ ] g. Holder: chỉ `crun create` (không `start`) có mở được `/proc/<pid>/ns/user` từ daemon không (nếu được: bớt ~1 lệnh crun mỗi create).
-- [ ] h. Đo create p50 n=12: hiện tại (host mount + fuse) vs B, Direct/Allowlist/None; RSS: tổng tiến trình thuộc sandbox.
+- [x] a. Upper + lower trên ext4 (thư mục trên `/` hoặc nơi `CTNODE_HOME` thật nằm; ghi `stat -f -c %T`), B chạy được; `df -T` của state_root thật.
+- [x] b. B + config có caps 11 + seccomp của T2 (lấy từ nhánh/merge T2) + bind `/work` rw + secrets ro + pasta Direct và Allowlist thật: `adduser -D u1; chown u1 /home/u1; su u1 -c 'touch /home/u1/x'`; `/work` ghi được; secret ro không ghi được; `wget` ra ngoài (Direct) / qua proxy (Allowlist).
+- [x] c. `crun pause`/`resume`, `crun update --memory` từ host trên container B.
+- [x] d. Daemon giả lập dưới `systemd-run --user` dạng **service** (không `--scope`) -> B vẫn chạy (cgroup delegation).
+- [x] e. Tạo whiteout: `mknod c 0 0` bằng user host (ngoài userns) có được không; trong `MaintUserns` có được không. `setfattr -n user.overlay.opaque -v y` trên thư mục thuộc sub-uid trong userns.
+- [x] f. Bundle cũ trong bản copy `thin-t10/home`: upper chứa whiteout dạng nào (`find upper -name '.wh.*'`, `find upper -type c`, `getfattr -d -m - <dir>`); chủ sở hữu file upper; blob layer còn trong `blobs/` sau unpack không.
+- [x] g. Holder: chỉ `crun create` (không `start`) có mở được `/proc/<pid>/ns/user` từ daemon không (nếu được: bớt ~1 lệnh crun mỗi create).
+- [x] h. Đo create p50 n=12: hiện tại (host mount + fuse) vs B, Direct/Allowlist/None; RSS: tổng tiến trình thuộc sandbox.
 - **Done-when**: báo cáo 8 dòng a-h có/không + số. Quyết định: a/b/d = không -> DỪNG plan, báo main; e host = có -> R2 giải nén whiteout không cần userns cho ca single-uid; f quyết định nội dung `wh-migrate` (R5); g = có -> R3 dùng holder không start.
+
+**Kết quả R-S** (script `/tmp/claude-1000/s/310411449116/scratchpad/rootfs-rs/`): a ext4 PASS (`~/.cache` trên `/dev/nvme0n1p2`); b T2+pasta PASS (Direct/Allowlist/None: su, `/work`, secret ro, Seccomp 2, NNP 1, mount bị chặn, `unshare -U` chạy, host 0 mount); c pause/update PASS; d `systemd-run --user` service PASS.
+e whiteout chardev 0/0 + `user.overlay.opaque` tạo được cả ngoài/trong userns. f bundle fuse cũ: whiteout file = chr 0,0; opaque = xattr `user.fuseoverlayfs.opaque=y` + `.wh..wh..opq` + chr `.wh..opq` -> R5 migrate: đặt `user.overlay.opaque=y`, xoá 2 file đó (trong userns).
+g holder PHẢI create+start (chưa start thì `/proc/<pid>/ns/user` Permission denied). h create p50 Direct 139->135, Allow 128->122, None 49->94 ms; RSS Direct 22,5->20,8 MB, None 3,8->2,2 MB.
 
 ## Task R1: Userns dùng chung + helper `__userns` (nền)
 - **Phụ thuộc**: R-S, perf T2 merged. Review bảo mật Opus.
 - **File**: mới `crates/node/src/crun_direct/userns.rs`; `crates/node/src/main.rs` (nhánh `__userns` đầu `main`, trước tokio); `crates/node/src/crun_direct/mod.rs` (`start_ns_holder` tách thành hàm trả fd ghim dùng chung; `mod userns;`; thay mọi `uidmap::remove_dir_all_rootless`); `crates/node/src/crun_direct/uidmap.rs` (bỏ nhánh `unshare --map-auto` + `podman unshare`); test.
-- [ ] `userns.rs`: `struct NsFds { user: OwnedFd, net: Option<OwnedFd> }`; `async fn holder_fds(drv, plan, with_net: bool) -> RtResult<NsFds>` (tạo holder, mở fd, kiểm khác ns của daemon như `spawn_network` `:1407-1413`, xoá holder); `MaintUserns` (lười, `tokio::sync::OnceCell`, lỗi không cache).
-- [ ] `fn setns_pre_exec(user: RawFd, net: Option<RawFd>) -> impl FnMut() -> io::Result<()>` (chỉ libc `setns`; user trước, net sau). Test thuần không cần.
-- [ ] `ctnode __userns rm --root <state_root> <path>`: kiểm `path` canonical nằm trong `<state_root>/bundles/l-*` hoặc thư mục `.tmp-*` của layer store; từ chối symlink ở gốc; `remove_dir_all` (không theo symlink). Exit code 0/1/2, stderr 1 dòng, không in nội dung file.
-- [ ] Daemon: `fn remove_tree(path)`: `std::fs::remove_dir_all` trước; EACCES/EPERM -> spawn `__userns rm` trong `MaintUserns` (timeout 60 s).
-- [ ] Holder vẫn caps rỗng, `noNewPrivileges`, không mount gì ngoài `/usr,/bin,/lib,/lib64` ro (như nay).
-- [ ] TDD: test thuần kiểm path (`/etc`, `../`, symlink, bundle không `l-` -> từ chối; đỏ khi chưa có hàm); test unit `__userns` argv parse; IT host: tạo bundle có thư mục 0700 thuộc sub-uid (qua `MaintUserns` `mkdir`+`chown`) -> `remove_tree` xoá sạch, `std` một mình thì lỗi.
+- [x] `userns.rs`: `struct NsFds { user: OwnedFd, net: Option<OwnedFd> }`; `async fn holder_fds(drv, plan, with_net: bool) -> RtResult<NsFds>` (tạo holder, mở fd, kiểm khác ns của daemon như `spawn_network` `:1407-1413`, xoá holder); `MaintUserns` (lười, `tokio::sync::OnceCell`, lỗi không cache).
+- [x] `fn setns_pre_exec(user: RawFd, net: Option<RawFd>) -> impl FnMut() -> io::Result<()>` (chỉ libc `setns`; user trước, net sau). Test thuần không cần.
+- [x] `ctnode __userns rm --root <state_root> <path>`: kiểm `path` canonical nằm trong `<state_root>/bundles/l-*` hoặc thư mục `.tmp-*` của layer store; từ chối symlink ở gốc; `remove_dir_all` (không theo symlink). Exit code 0/1/2, stderr 1 dòng, không in nội dung file.
+- [x] Daemon: `fn remove_tree(path)`: `std::fs::remove_dir_all` trước; EACCES/EPERM -> spawn `__userns rm` trong `MaintUserns` (timeout 60 s).
+- [x] Holder vẫn caps rỗng, `noNewPrivileges`, không mount gì ngoài `/usr,/bin,/lib,/lib64` ro (như nay).
+- [x] TDD: test thuần kiểm path (`/etc`, `../`, symlink, bundle không `l-` -> từ chối; đỏ khi chưa có hàm); test unit `__userns` argv parse; IT host: tạo bundle có thư mục 0700 thuộc sub-uid (qua `MaintUserns` `mkdir`+`chown`) -> `remove_tree` xoá sạch, `std` một mình thì lỗi.
 - **Done-when**: `cargo test --offline -p ctnode crun_direct::userns` + `crun_direct::uidmap` + `crun_direct::` pass; 2 build xanh; IT dòng "rm subuid dir ok"; `grep -rn "map-auto\|podman.*unshare" crates/node/src/crun_direct` rỗng.
-- [ ] Commit `feat(crun): shared maintenance userns and __userns helper`.
+- [x] Commit `feat(crun): shared maintenance userns and __userns helper`.
 
 ## Task R2: Layer v2 giữ uid + whiteout chuẩn overlay
 - **Phụ thuộc**: R1. Review thường (+ phần tar: kiểm traversal giữ nguyên).
