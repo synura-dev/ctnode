@@ -1308,44 +1308,6 @@ fn spec_goproxy_env() {
 }
 
 #[test]
-fn spec_data_volume_separation_and_validation() {
-    let r = ready();
-    // data: None -> only /work mounted, no /data
-    let s0 = sp(EgressPolicy::Direct);
-    assert!(check_create(&s0, &r).is_ok());
-    let spec0 = create_spec(&s0, &r, "n", "ctv-work-1");
-    assert_eq!(
-        spec0["volumes"],
-        json!([{"Name": "ctv-work-1", "Dest": "/work", "Options": ["rw"]}])
-    );
-
-    // data: Some(valid) -> mounts both /work (ephemeral) and /data (persistent ctdata-<vol_id>)
-    let vid = "0123456789abcdef0123456789abcdef";
-    let mut s1 = sp(EgressPolicy::Direct);
-    s1.data = Some(ctcommon::storage::DataMount {
-        vol_id: vid.into(),
-        quota_bytes: 1 << 30,
-    });
-    assert!(check_create(&s1, &r).is_ok());
-    let spec1 = create_spec(&s1, &r, "n", "ctv-work-1");
-    assert_eq!(
-        spec1["volumes"],
-        json!([
-            {"Name": "ctv-work-1", "Dest": "/work", "Options": ["rw"]},
-            {"Name": format!("ctdata-{vid}"), "Dest": "/data", "Options": ["rw"]},
-        ])
-    );
-
-    // invalid vol_id -> rejected fail-closed by check_create
-    let mut bad = sp(EgressPolicy::Direct);
-    bad.data = Some(ctcommon::storage::DataMount {
-        vol_id: "../bad".into(),
-        quota_bytes: 1 << 30,
-    });
-    assert!(check_create(&bad, &r).unwrap_err().contains("vol_id"));
-}
-
-#[test]
 fn translate_bind_path_nested_vs_sibling() {
     let mut r = NodeRecipe {
         state_dir: Some(std::path::PathBuf::from("/var/lib/containers/ctnode")),

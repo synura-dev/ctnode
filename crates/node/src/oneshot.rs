@@ -299,7 +299,6 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 egress: EgressPolicy::ProxyAllowlist,
                 egress_allow: vec![],
                 labels,
-                data: None,
                 cpuset_cpus: None,
                 io_weight: None,
                 nice: None,

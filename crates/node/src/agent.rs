@@ -145,25 +145,6 @@ pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {
             data: rt.xfer_get_read(&xfer, offset, len).await?,
         },
         RpcOp::XferClose { xfer } => unit(rt.xfer_close(&xfer).await)?,
-        RpcOp::DataSnapshot {
-            id,
-            vol,
-            url,
-            max,
-            pause,
-        } => {
-            let (bytes, sha256) = rt.data_snapshot(&id, &vol, &url, max, pause).await?;
-            RpcOk::SnapDone { bytes, sha256 }
-        }
-        RpcOp::DataRestore {
-            vol,
-            url,
-            unpacked_max,
-        } => {
-            let (bytes, sha256) = rt.data_restore(&vol, &url, unpacked_max).await?;
-            RpcOk::SnapDone { bytes, sha256 }
-        }
-        RpcOp::DataPurge { vol } => unit(rt.data_purge(&vol).await)?,
     })
 }
 fn unit(r: Result<(), RtError>) -> Result<RpcOk, RtError> {
@@ -649,7 +630,6 @@ mod tests {
             egress: EgressPolicy::ProxyAllowlist,
             egress_allow: vec![],
             labels: Default::default(),
-            data: None,
             cpuset_cpus: None,
             io_weight: None,
             nice: None,

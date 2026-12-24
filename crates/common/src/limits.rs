@@ -422,9 +422,6 @@ pub struct SandboxSpec {
     /// Extra labels. The node rejects keys starting `ct.` except `ct.test.run` (see `validate_labels`).
     /// The OCI runtime is node-only (NodeRecipe); the server never chooses it.
     pub labels: BTreeMap<String, String>,
-    /// Persistent `/data` volume (node with "data1" only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<crate::storage::DataMount>,
     /// Optional cgroup cpuset.cpus (e.g. "0-1,4").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpuset_cpus: Option<String>,
@@ -644,7 +641,6 @@ mod tests {
             egress: EgressPolicy::Direct,
             egress_allow: vec!["example.com".into()],
             labels: [("ct.test.run".to_string(), "x".to_string())].into(),
-            data: None,
             cpuset_cpus: Some("0-1".into()),
             io_weight: Some(500),
             nice: Some(5),
@@ -657,6 +653,15 @@ mod tests {
         let mut v = serde_json::to_value(&s).unwrap();
         v["bogus"] = 1.into();
         assert!(serde_json::from_value::<SandboxSpec>(v).is_err());
+    }
+
+    #[test]
+    fn spec_with_data_mount_is_rejected() {
+        let e = serde_json::from_value::<SandboxSpec>(serde_json::json!({"key": "l-a", "image": "i", "cpus": 0.5, "cpu_weight": 1,
+            "memory_bytes": 1, "swap_bytes": 0, "pids": 1, "nofile": 1, "disk_bytes": 1, "egress": "direct", "labels": {},
+            "data": {"vol_id": "0123456789abcdef0123456789abcdef", "quota_bytes": 1}}))
+        .unwrap_err();
+        assert!(e.to_string().contains("unknown field `data`"), "{e}");
     }
 
     #[test]

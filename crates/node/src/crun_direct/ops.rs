@@ -2,14 +2,10 @@
 //! - cgroup v2 stats reader (`/proc/<pid>/cgroup` + `/sys/fs/cgroup/...`)
 //! - safe directory disk usage calculator (no symlink traversal)
 //! - `console.log` tail reader
-//! - `/data` volume snapshot & restore (tar + gzip, with zstd decode fallback)
 //! - safe tar extraction (`archive_put_tar`) with path traversal & symlink escape guards
 //! - `XferStore` for `xfer_put_*` / `xfer_get_*` / `xfer_close` directly on `bundle/work/`
 
 use ctcommon::runtime::{RtError, RtResult};
-use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
-use flate2::Compression;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -20,8 +16,6 @@ use std::sync::Mutex;
 
 /// Default maximum unpacked bytes for `archive_put_tar` (256 MiB).
 pub const DEFAULT_ARCHIVE_MAX_BYTES: u64 = 256 * 1024 * 1024;
-/// Default maximum bytes for snapshot/restore when caller passes 0 (512 MiB).
-pub const DEFAULT_SNAPSHOT_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum bytes read from the tail of `console.log` (4 MiB).
 const MAX_LOG_READ_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum concurrent `XferStore` sessions.
@@ -494,137 +488,6 @@ pub fn archive_put_tar_capped(dest_dir: &Path, tar_bytes: &[u8], max_bytes: u64)
     unpack_tar_safe(tar_bytes, dest_dir, max_bytes)
 }
 
-struct CappedWriter {
-    inner: Vec<u8>,
-    max: u64,
-    exceeded: bool,
-}
-
-impl Write for CappedWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.inner.len() as u64 + buf.len() as u64 > self.max {
-            self.exceeded = true;
-            return Err(io::Error::other("snapshot exceeds max size"));
-        }
-        self.inner.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Snapshot a `/data` volume directory into a compressed tar archive (gzip via `flate2`,
-/// since `ruzstd` is decoder-only). Enforces `max_bytes` (or `DEFAULT_SNAPSHOT_MAX_BYTES` if 0)
-/// incrementally while compressing.
-pub fn data_snapshot_tar_zstd(data_dir: &Path, max_bytes: u64) -> RtResult<Vec<u8>> {
-    if !data_dir.is_dir() {
-        return Err(RtError::NotFound);
-    }
-    let effective_max = if max_bytes == 0 {
-        DEFAULT_SNAPSHOT_MAX_BYTES
-    } else {
-        max_bytes
-    };
-    let writer = CappedWriter {
-        inner: Vec::new(),
-        max: effective_max,
-        exceeded: false,
-    };
-    let encoder = GzEncoder::new(writer, Compression::fast());
-    let mut builder = tar::Builder::new(encoder);
-    builder.follow_symlinks(false);
-    if let Err(e) = builder.append_dir_all(".", data_dir) {
-        if e.to_string().contains("snapshot exceeds max size") {
-            return Err(RtError::Rejected(format!(
-                "snapshot exceeds max size ({effective_max})"
-            )));
-        }
-        return Err(RtError::Other(format!("snapshot tar pack: {e}")));
-    }
-    let encoder = builder.into_inner().map_err(|e| {
-        if e.to_string().contains("snapshot exceeds max size") {
-            RtError::Rejected(format!("snapshot exceeds max size ({effective_max})"))
-        } else {
-            RtError::Other(format!("snapshot tar finish: {e}"))
-        }
-    })?;
-    let capped = encoder.finish().map_err(|e| {
-        if e.to_string().contains("snapshot exceeds max size") {
-            RtError::Rejected(format!("snapshot exceeds max size ({effective_max})"))
-        } else {
-            RtError::Other(format!("snapshot gzip finish: {e}"))
-        }
-    })?;
-    if capped.exceeded || capped.inner.len() as u64 > effective_max {
-        return Err(RtError::Rejected(format!(
-            "snapshot exceeds max size ({} > {effective_max})",
-            capped.inner.len()
-        )));
-    }
-    Ok(capped.inner)
-}
-
-/// Restore a `/data` volume directory from a compressed tar archive (supports gzip and zstd).
-/// Unpacks into a sibling temp directory and swaps atomically so `data_dir` is never corrupted
-/// on mid-stream error. Blocks path traversal and symlink escapes, and enforces `unpacked_max`
-/// (defaulting to `DEFAULT_SNAPSHOT_MAX_BYTES` if 0).
-pub fn data_restore_tar_zstd(
-    data_dir: &Path,
-    archive_bytes: &[u8],
-    unpacked_max: u64,
-) -> RtResult<u64> {
-    let effective_max = if unpacked_max == 0 {
-        DEFAULT_SNAPSHOT_MAX_BYTES
-    } else {
-        unpacked_max
-    };
-    let Some(parent) = data_dir.parent() else {
-        return Err(RtError::Rejected("data_dir has no parent".into()));
-    };
-    fs::create_dir_all(parent)
-        .map_err(|e| RtError::Other(format!("create data parent {}: {e}", parent.display())))?;
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = parent.join(format!(".restore.{}.{seq}.tmp", std::process::id()));
-    let backup_dir = parent.join(format!(".restore.{}.{seq}.bak", std::process::id()));
-
-    let unpack_res = if archive_bytes.len() >= 4 && archive_bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        let dec = ruzstd::decoding::StreamingDecoder::new(archive_bytes)
-            .map_err(|e| RtError::Rejected(format!("invalid zstd stream: {e}")))?;
-        unpack_tar_safe(dec, &tmp_dir, effective_max)
-    } else {
-        let dec = GzDecoder::new(archive_bytes);
-        unpack_tar_safe(dec, &tmp_dir, effective_max)
-    };
-
-    let unpacked = match unpack_res {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(e);
-        }
-    };
-
-    let had_existing = fs::symlink_metadata(data_dir).is_ok();
-    if had_existing {
-        if let Err(e) = fs::rename(data_dir, &backup_dir) {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(RtError::Other(format!("move old data_dir aside: {e}")));
-        }
-    }
-    if let Err(e) = fs::rename(&tmp_dir, data_dir) {
-        if had_existing {
-            let _ = fs::rename(&backup_dir, data_dir);
-        }
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(RtError::Other(format!("swap restored data_dir: {e}")));
-    }
-    if had_existing {
-        let _ = fs::remove_dir_all(&backup_dir);
-    }
-    Ok(unpacked)
-}
-
 // ---------------------------------------------------------------------------
 // 5. XferStore (direct file/archive transfer on bundle/work/)
 // ---------------------------------------------------------------------------
@@ -1080,31 +943,6 @@ mod tests {
             b.append_data(&mut h, name, *data).unwrap();
         }
         b.into_inner().unwrap()
-    }
-
-    #[test]
-    fn data_snapshot_and_restore_roundtrip_and_security() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src_data");
-        let dst = tmp.path().join("dst_data");
-        fs::create_dir_all(src.join("nested")).unwrap();
-        fs::write(src.join("hello.txt"), b"hello world").unwrap();
-        fs::write(src.join("nested/num.txt"), b"12345").unwrap();
-
-        let snap = data_snapshot_tar_zstd(&src, 1024 * 1024).unwrap();
-        assert!(!snap.is_empty());
-
-        // Max bytes enforcement on snapshot
-        assert!(data_snapshot_tar_zstd(&src, 4).is_err());
-
-        let unpacked = data_restore_tar_zstd(&dst, &snap, 1024 * 1024).unwrap();
-        assert_eq!(unpacked, 16);
-        assert_eq!(fs::read(dst.join("hello.txt")).unwrap(), b"hello world");
-        assert_eq!(fs::read(dst.join("nested/num.txt")).unwrap(), b"12345");
-
-        // Unpacked max enforcement on restore
-        let dst2 = tmp.path().join("dst_data2");
-        assert!(data_restore_tar_zstd(&dst2, &snap, 5).is_err());
     }
 
     #[test]

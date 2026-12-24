@@ -303,21 +303,6 @@ pub enum RpcOp {
     XferClose {
         xfer: String,
     },
-    DataSnapshot {
-        id: String,
-        vol: String,
-        url: String,
-        max: u64,
-        pause: bool,
-    },
-    DataRestore {
-        vol: String,
-        url: String,
-        unpacked_max: u64,
-    },
-    DataPurge {
-        vol: String,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -359,10 +344,6 @@ pub enum RpcOk {
     },
     XferSize {
         bytes: u64,
-    },
-    SnapDone {
-        bytes: u64,
-        sha256: String,
     },
 }
 
@@ -477,7 +458,6 @@ mod tests {
             egress: EgressPolicy::ProxyAllowlist,
             egress_allow: vec![],
             labels: Default::default(),
-            data: None,
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
@@ -1000,74 +980,6 @@ mod xfer_tests {
             rt(ok);
         }
         assert!(decode::<RpcOp>(r#"{"op":"xfer_close","xfer":"a","x":1}"#).is_err());
-    }
-
-    #[test]
-    fn data_ops_and_spec_roundtrip() {
-        for op in [
-            RpcOp::DataSnapshot {
-                id: "i".into(),
-                vol: "v".into(),
-                url: "http://x/y".into(),
-                max: 9,
-                pause: true,
-            },
-            RpcOp::DataRestore {
-                vol: "v".into(),
-                url: "http://x/y".into(),
-                unpacked_max: 8,
-            },
-            RpcOp::DataPurge { vol: "v".into() },
-        ] {
-            rt(ServerMsg::Req {
-                id: 1,
-                op: op.clone(),
-            });
-            rt(op);
-        }
-        let ok = RpcOk::SnapDone {
-            bytes: 1,
-            sha256: "ab".into(),
-        };
-        rt(NodeMsg::Resp {
-            id: 1,
-            result: Ok(ok.clone()),
-        });
-        rt(ok);
-        // spec with and without data; old JSON (no `data`) still parses despite deny_unknown_fields
-        let mut s = SandboxSpec {
-            key: "u1-a".into(),
-            image: "alpine".into(),
-            cpus: 0.5,
-            cpu_weight: 50,
-            memory_bytes: 1,
-            swap_bytes: 2,
-            pids: 3,
-            nofile: 4,
-            disk_bytes: 5,
-            egress: crate::EgressPolicy::ProxyAllowlist,
-            egress_allow: vec![],
-            labels: Default::default(),
-            data: None,
-            cpuset_cpus: None,
-            io_weight: None,
-            nice: None,
-            gui: None,
-            gpu: None,
-            secrets: vec![],
-        };
-        let old = serde_json::to_string(&s).unwrap();
-        assert!(!old.contains("\"data\""));
-        assert_eq!(
-            serde_json::from_str::<SandboxSpec>(&old).unwrap().data,
-            None
-        );
-        s.data = Some(crate::storage::DataMount {
-            vol_id: "a".repeat(32),
-            quota_bytes: 7,
-        });
-        let j = serde_json::to_string(&s).unwrap();
-        assert_eq!(serde_json::from_str::<SandboxSpec>(&j).unwrap(), s);
     }
 
     #[test]

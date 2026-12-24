@@ -799,14 +799,13 @@ impl NodeCore {
 /// Failed measurements in a row after which a running crun-direct sandbox is stopped.
 const CRUN_MEASURE_FAILS_STOP: u32 = 2;
 
-/// Over-limit counters carried between crun-direct disk passes: by sandbox key and by `vol_id`.
+/// Over-limit counters carried between crun-direct disk passes, by sandbox key.
 #[derive(Default)]
 struct CrunFails {
     sandbox: std::collections::HashMap<String, u32>,
-    volume: std::collections::HashMap<String, u32>,
 }
 
-/// One soft disk cap pass of crun-direct: bundle dirs against `disk_bytes`, then `/data` against its quota.
+/// One soft disk cap pass of crun-direct: bundle dirs against `disk_bytes`.
 /// `crun` must be unscoped, or local sandboxes would escape the cap.
 async fn crun_disk_pass(
     crun: &crate::crun_direct::CrunDirectDriver,
@@ -824,23 +823,8 @@ async fn crun_disk_pass(
         ..cfg.clone()
     };
     // each sandbox has its own `du` timeout, so a slow one holds one of the 4 slots and no more
-    let sandboxes =
-        monitor::refresh_and_tick(crun, &crun.disk_meter, &all, 4, &mut fails.sandbox, cfg);
-    let vols: Vec<_> = all
-        .keys()
-        .filter_map(|id| {
-            let (vol, quota) = crun.volume_of(id)?;
-            Some((id.clone(), id.clone(), vol, quota)) // crun-direct: key == id
-        })
-        .collect();
-    let meter = &crun.volume_meter;
-    // side by side: a slow sandbox `du` must not hold back a volume stop.
-    // shortcut: one over both caps at once can be reported twice; and `volume_pass` still waits for the
-    // slowest volume, as does the next pass for the slowest measurement.
-    let volumes =
-        crate::crun_direct::volumes::volume_pass(crun, &vols, meter, &mut fails.volume, cfg);
-    let (mut ev, vol_ev) = tokio::join!(sandboxes, volumes);
-    ev.extend(vol_ev);
+    let ev =
+        monitor::refresh_and_tick(crun, &crun.disk_meter, &all, 4, &mut fails.sandbox, cfg).await;
     tracing::debug!(
         "crun disk pass: n={} took={}ms",
         all.len(),
@@ -1435,7 +1419,6 @@ mod tests {
                 egress: ctcommon::EgressPolicy::ProxyAllowlist,
                 egress_allow: vec![],
                 labels: Default::default(),
-                data: None,
                 cpuset_cpus: None,
                 io_weight: None,
                 nice: None,
@@ -1875,27 +1858,19 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
     #[tokio::test]
     async fn crun_monitor_stops_over_cap() {
         use crate::events::{EventKind, VecSink};
-        const VOL: &str = "0123456789abcdef0123456789abcdef";
         let d = tempfile::tempdir().unwrap();
-        let vol_meta = format!(r#"{{"owner":"server","vol_id":"{VOL}","quota_bytes":1000}}"#);
         let ccfg = disk_fixture(
             d.path(),
             &[
                 ("u1-a", r#"{"owner":"server","disk_bytes":4096}"#),
                 ("l-a", r#"{"owner":"local","disk_bytes":4096}"#),
                 ("u1-ok", r#"{"owner":"server"}"#),
-                ("u1-v", &vol_meta),
             ],
         );
         for id in ["u1-a", "l-a", "u1-ok"] {
             let f = ccfg.state_root.join("bundles").join(id).join("upper/f");
             std::fs::write(f, vec![7u8; 100_000]).unwrap();
         }
-        let volumes = ccfg.layout.as_ref().unwrap().volumes_dir();
-        let data = crate::crun_direct::volumes::ensure_volume(&volumes, VOL, "n", 1000)
-            .unwrap()
-            .data_dir;
-        std::fs::write(data.join("f"), vec![7u8; 100_000]).unwrap();
         let drv: Arc<dyn crate::driver::SandboxDriver> = Arc::new(
             crate::crun_direct::CrunDirectDriver::new(ccfg)
                 .scoped_to(Some(crate::front::Owner::Server)),
@@ -1909,12 +1884,12 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
 
         boot.monitor();
         let stopped = || {
-            ["u1-a", "l-a", "u1-v"]
+            ["u1-a", "l-a"]
                 .iter()
                 .all(|id| d.path().join(format!("{id}.dead")).exists())
         };
         for _ in 0..200 {
-            if stopped() && sink.0.lock().unwrap().len() >= 6 {
+            if stopped() && sink.0.lock().unwrap().len() >= 4 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1930,7 +1905,7 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
             .filter_map(|e| e.sb.clone())
             .collect();
         over.sort();
-        assert_eq!(over, ["l-a", "u1-a", "u1-v"]);
+        assert_eq!(over, ["l-a", "u1-a"]);
         assert!(!boot.guards.quota_state().is_ready(), "a soft cap never advertises disk-hard");
     }
 
@@ -2496,7 +2471,6 @@ HELPER_ON = "1"
             egress: ctcommon::EgressPolicy::ProxyAllowlist,
             egress_allow: vec![],
             labels: Default::default(),
-            data: None,
             cpuset_cpus: None,
             io_weight: None,
             nice: None,

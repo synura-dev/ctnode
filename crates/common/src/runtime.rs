@@ -224,27 +224,6 @@ pub trait Runtime: Send + Sync {
     async fn xfer_close(&self, _xfer: &str) -> RtResult<()> {
         Err(RtError::Rejected("xfer_unsupported".into()))
     }
-    async fn data_snapshot(
-        &self,
-        _id: &str,
-        _vol: &str,
-        _url: &str,
-        _max: u64,
-        _pause: bool,
-    ) -> RtResult<(u64, String)> {
-        Err(RtError::Rejected("data_unsupported".into()))
-    }
-    async fn data_restore(
-        &self,
-        _vol: &str,
-        _url: &str,
-        _unpacked_max: u64,
-    ) -> RtResult<(u64, String)> {
-        Err(RtError::Rejected("data_unsupported".into()))
-    }
-    async fn data_purge(&self, _vol: &str) -> RtResult<()> {
-        Err(RtError::Rejected("data_unsupported".into()))
-    }
 }
 
 #[cfg(test)]

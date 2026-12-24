@@ -90,11 +90,6 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
     if r.userns.is_empty() && !r.allow_shared_userns_for_tests {
         return Err("node userns not configured".into());
     }
-    if let Some(ref dm) = s.data {
-        if !ctcommon::storage::vol_id_ok(&dm.vol_id) {
-            return Err("invalid data vol_id".into());
-        }
-    }
     check_cgroups(s, r)
 }
 

@@ -81,11 +81,11 @@ T7a (docs) song song được từ sau T1       ┤
 ## Task 4: Gỡ volume `/data` và RPC Data* (D4)
 - **Phụ thuộc**: T3.
 - **File**: xoá `crates/node/src/crun_direct/volumes.rs`; `crates/node/src/crun_direct/mod.rs` (volume trong create ~:1997-2027, :2151, `data_layout` :1408-1420, `volume_of`, `volume_meter`, `data_*` impl ~:1942-2170, meta `vol_id/quota_bytes`, test :3700-3760), `crates/node/src/core.rs` (`crun_disk_pass` :928-942 phần volume, `CrunFails.volume`), `crates/node/src/agent.rs` (`dispatch` arm `DataSnapshot/DataRestore/DataPurge` :145-163), `crates/node/src/runsc_direct.rs` (~:300), `crates/node/src/spec/validate.rs` (:93-97), `crates/node/src/spec/tests.rs`, `crates/node/src/local.rs` / `podman/*` nếu có `data_*` (grep).
-- [ ] Giữ nguyên: `disk_meter`, `disk_limits`, `rotate_logs`, `disk_reserve_ok`, `DEFAULT_DISK_BYTES`, dòng doctor disk cap (bỏ vế `/data by volume quota`).
-- [ ] Không đụng `crates/common` (T6a xoá `RpcOp::Data*`, `Runtime::data_*`, `SandboxSpec.data`, `storage.rs`); ở Task này impl driver chỉ cần không override -> dùng mặc định của trait (trả `unsupported`).
-- [ ] TDD giữ: test `crun_monitor_stops_over_cap*` (core.rs:2114) vẫn xanh sau khi bỏ volume; xoá test volume_pass.
+- [x] Giữ nguyên: `disk_meter`, `disk_limits`, `rotate_logs`, `disk_reserve_ok`, `DEFAULT_DISK_BYTES`, dòng doctor disk cap (bỏ vế `/data by volume quota`).
+- [x] Không đụng `crates/common` (T6a xoá `RpcOp::Data*`, `Runtime::data_*`, `SandboxSpec.data`, `storage.rs`); ở Task này impl driver chỉ cần không override -> dùng mặc định của trait (trả `unsupported`).
+- [x] TDD giữ: test `crun_monitor_stops_over_cap*` (core.rs:2114) vẫn xanh sau khi bỏ volume; xoá test volume_pass.
 - **Done-when**: 2 build + `--no-run` xanh; `cargo test --offline -p ctnode crun_direct::` và `core::` pass; `grep -rn "volumes::\|volume_pass\|vol_id\|data_layout" crates/node` rỗng.
-- [ ] Commit `refactor(node)!: drop server /data volumes and snapshot/restore`.
+- [x] Commit `refactor(node)!: drop server /data volumes and snapshot/restore`.
 
 ## Task 5: Gỡ `Owner`, scope, sàn gVisor của server (D2, D3, D7)
 - **Phụ thuộc**: T4.

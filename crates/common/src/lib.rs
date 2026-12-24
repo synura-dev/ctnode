@@ -6,7 +6,6 @@ pub mod proto;
 pub mod roles;
 pub mod runtime;
 pub mod sbspec;
-pub mod storage;
 
 pub use app_runner::{AppError, AppLimits, AppRequest, AppResponse, AppRunner};
 pub use limits::{

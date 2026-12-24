@@ -68,16 +68,7 @@ pub fn create_spec_with(
     vol: &str,
     sel: &SelectedRuntime,
 ) -> Value {
-    let mut volumes = vec![json!({"Name": vol, "Dest": "/work", "Options": ["rw"]})];
-    if let Some(ref dm) = s.data {
-        assert!(
-            ctcommon::storage::vol_id_ok(&dm.vol_id),
-            "invalid data vol_id: must pass check_create first"
-        );
-        volumes.push(
-            json!({"Name": format!("ctdata-{}", dm.vol_id), "Dest": "/data", "Options": ["rw"]}),
-        );
-    }
+    let volumes = vec![json!({"Name": vol, "Dest": "/work", "Options": ["rw"]})];
     let mut out = json!({
         "name": s.key,
         "image": s.image,

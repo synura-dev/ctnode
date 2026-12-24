@@ -168,11 +168,6 @@ pub fn build_oci_spec(spec: &SandboxSpec, rootfs: &Path, workdir: &Path) -> RtRe
     if let Some(n) = spec.nice {
         ctcommon::validate_nice(n).map_err(RtError::Rejected)?;
     }
-    if spec.data.is_some() {
-        return Err(RtError::Rejected(
-            "runsc-direct: persistent /data mount is not supported yet".into(),
-        ));
-    }
 
     let mut rlimits = Vec::new();
     if spec.nofile > 0 {
@@ -860,32 +855,6 @@ impl Runtime for RunscDirectDriver {
             "runsc-direct: unsupported xfer_close".into(),
         ))
     }
-    async fn data_snapshot(
-        &self,
-        _id: &str,
-        _vol: &str,
-        _url: &str,
-        _max: u64,
-        _pause: bool,
-    ) -> RtResult<(u64, String)> {
-        Err(RtError::Rejected(
-            "runsc-direct: unsupported data_snapshot".into(),
-        ))
-    }
-    async fn data_restore(
-        &self,
-        _vol: &str,
-        _url: &str,
-        _unpacked_max: u64,
-    ) -> RtResult<(u64, String)> {
-        // restore blocked for any owner: userspace RNG state repeats across restores of one image (spike results 2026-12-08)
-        Err(RtError::Rejected("restore-disabled: rng".into()))
-    }
-    async fn data_purge(&self, _vol: &str) -> RtResult<()> {
-        Err(RtError::Rejected(
-            "runsc-direct: unsupported data_purge".into(),
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -910,7 +879,6 @@ pub(crate) mod tests {
             egress: EgressPolicy::ProxyAllowlist,
             egress_allow: vec![],
             labels: BTreeMap::new(),
-            data: None,
             cpuset_cpus: None,
             io_weight: None,
             nice: None,
@@ -938,17 +906,6 @@ pub(crate) mod tests {
         for pids in [128, 512] {
             assert_eq!(build(pids).unwrap()["linux"]["resources"]["pids"]["limit"], pids);
         }
-    }
-
-    #[tokio::test]
-    async fn restore_rejected_rng() {
-        let d = RunscDirectDriver::new(RunscDirectCfg::new(
-            "/nonexistent/s".into(),
-            "/nonexistent/r".into(),
-        ));
-        assert!(
-            matches!(d.data_restore("v", "http://x/y", 8).await, Err(RtError::Rejected(m)) if m == "restore-disabled: rng")
-        );
     }
 
     #[test]
@@ -1031,17 +988,6 @@ pub(crate) mod tests {
                 "bad cpu: {bad_cpu}"
             );
         }
-
-        // Fail-closed: persistent /data mount rejected until runsc-direct supports it
-        let mut with_data = sample_spec("sb-1", "alpine");
-        with_data.data = Some(ctcommon::storage::DataMount {
-            vol_id: "0123456789abcdef0123456789abcdef".into(),
-            quota_bytes: 1 << 30,
-        });
-        assert!(matches!(
-            build_oci_spec(&with_data, Path::new("/r"), Path::new("/w")),
-            Err(RtError::Rejected(msg)) if msg.contains("/data")
-        ));
     }
 
     pub(crate) fn write_fake_runsc(dir: &Path) -> PathBuf {
