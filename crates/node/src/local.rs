@@ -845,52 +845,56 @@ impl Runtime for LocalPodman {
         let mut bridge_label: Option<String> = None;
         let mut gateway_label: Option<IpAddr> = None;
         let r: RtResult<String> = async {
-            let nspec = network_spec(&s.key, s.egress, &s.labels, &recipe);
-            // An internal network with an auto-allocated subnet gets NO gateway through the API (the bridge has
-            // no IP and the first container takes .1), so the sandbox could not reach the proxy. Recreate the
-            // still-empty network with the subnet it picked plus an explicit gateway (first host). A parallel
-            // create may grab the freed subnet: then start over with a fresh auto subnet (bounded).
-            let mut attempt = 0;
-            let n = loop {
-                let n = p.network_create(&nspec).await.map_err(map_err)?;
-                net_made = true;
-                let sn = n.pointer("/subnets/0/subnet").and_then(Value::as_str).and_then(crate::wire::parse_subnet);
-                let need = s.egress == EgressPolicy::ProxyAllowlist && n.pointer("/subnets/0/gateway").is_none();
-                let (Some((std::net::IpAddr::V4(ip), len)), true) = (sn, need) else { break n };
-                let gw = std::net::Ipv4Addr::from(u32::from(ip) + 1);
-                p.network_remove(&net).await.map_err(map_err)?;
-                net_made = false;
-                let mut pinned = nspec.clone();
-                pinned["subnets"] = json!([{"subnet": format!("{ip}/{len}"), "gateway": gw.to_string()}]);
-                match p.network_create(&pinned).await {
-                    Ok(x) => {
-                        net_made = true;
-                        break x;
+            let isolated = s.egress == EgressPolicy::None;
+            let mut subnet = None;
+            if !isolated {
+                let nspec = network_spec(&s.key, s.egress, &s.labels, &recipe);
+                // An internal network with an auto-allocated subnet gets NO gateway through the API (the bridge has
+                // no IP and the first container takes .1), so the sandbox could not reach the proxy. Recreate the
+                // still-empty network with the subnet it picked plus an explicit gateway (first host). A parallel
+                // create may grab the freed subnet: then start over with a fresh auto subnet (bounded).
+                let mut attempt = 0;
+                let n = loop {
+                    let n = p.network_create(&nspec).await.map_err(map_err)?;
+                    net_made = true;
+                    let sn = n.pointer("/subnets/0/subnet").and_then(Value::as_str).and_then(crate::wire::parse_subnet);
+                    let need = s.egress == EgressPolicy::ProxyAllowlist && n.pointer("/subnets/0/gateway").is_none();
+                    let (Some((std::net::IpAddr::V4(ip), len)), true) = (sn, need) else { break n };
+                    let gw = std::net::Ipv4Addr::from(u32::from(ip) + 1);
+                    p.network_remove(&net).await.map_err(map_err)?;
+                    net_made = false;
+                    let mut pinned = nspec.clone();
+                    pinned["subnets"] = json!([{"subnet": format!("{ip}/{len}"), "gateway": gw.to_string()}]);
+                    match p.network_create(&pinned).await {
+                        Ok(x) => {
+                            net_made = true;
+                            break x;
+                        }
+                        Err(e) if attempt >= 4 => return Err(map_err(e)),
+                        Err(e) => {
+                            tracing::warn!("pinned network create for {} (try {attempt}): {e:#}", s.key);
+                            attempt += 1;
+                        }
                     }
-                    Err(e) if attempt >= 4 => return Err(map_err(e)),
-                    Err(e) => {
-                        tracing::warn!("pinned network create for {} (try {attempt}): {e:#}", s.key);
-                        attempt += 1;
-                    }
-                }
-            };
-            // the sandbox reaches the egress proxy at its network gateway (P0 R4)
-            let gw_str = n.pointer("/subnets/0/gateway").and_then(Value::as_str);
-            recipe.proxy_host = gw_str.map(str::to_string);
-            gateway_label = gw_str.and_then(|g| g.parse().ok());
-            // host filter first: subnet comes from the managed network, the container does not exist yet
-            let subnet = n.pointer("/subnets/0/subnet").and_then(Value::as_str).and_then(crate::wire::parse_subnet);
-            if let Some(g) = &self.gate {
-                let sn = subnet.ok_or_else(|| RtError::Unavailable("network has no subnet".into()))?;
-                gate_added = true;
-                let str_at = |p: &str| n.pointer(p).and_then(Value::as_str).map(str::to_string);
-                let net_ref = crate::local::NetRef {
-                    subnet: sn,
-                    bridge: str_at("/network_interface"),
-                    gateway: str_at("/subnets/0/gateway").and_then(|g| g.parse().ok()),
                 };
-                bridge_label = net_ref.bridge.clone();
-                g.add(&s.key, net_ref, s.egress, &s.egress_allow).await.map_err(|e| gate_err(&s.key, e))?;
+                // the sandbox reaches the egress proxy at its network gateway (P0 R4)
+                let gw_str = n.pointer("/subnets/0/gateway").and_then(Value::as_str);
+                recipe.proxy_host = gw_str.map(str::to_string);
+                gateway_label = gw_str.and_then(|g| g.parse().ok());
+                // host filter first: subnet comes from the managed network, the container does not exist yet
+                subnet = n.pointer("/subnets/0/subnet").and_then(Value::as_str).and_then(crate::wire::parse_subnet);
+                if let Some(g) = &self.gate {
+                    let sn = subnet.ok_or_else(|| RtError::Unavailable("network has no subnet".into()))?;
+                    gate_added = true;
+                    let str_at = |p: &str| n.pointer(p).and_then(Value::as_str).map(str::to_string);
+                    let net_ref = crate::local::NetRef {
+                        subnet: sn,
+                        bridge: str_at("/network_interface"),
+                        gateway: str_at("/subnets/0/gateway").and_then(|g| g.parse().ok()),
+                    };
+                    bridge_label = net_ref.bridge.clone();
+                    g.add(&s.key, net_ref, s.egress, &s.egress_allow).await.map_err(|e| gate_err(&s.key, e))?;
+                }
             }
             let mut cs = create_spec_with(s, &recipe, &net, &vol, &sel);
             crate::gpu::spec::apply_gpu(&mut cs, s, &recipe, jit_vol.as_deref());
@@ -938,7 +942,11 @@ impl Runtime for LocalPodman {
                 cs["labels"]["ct.secrets"] = json!(secret_names.join(","));
             }
             // reserved labels set by the node itself (user labels may not use ct.*): survive agent restarts
-            cs["labels"]["ct.egress"] = json!(if s.egress == EgressPolicy::Direct { "direct" } else { "proxy" });
+            cs["labels"]["ct.egress"] = json!(match s.egress {
+                EgressPolicy::Direct => "direct",
+                EgressPolicy::ProxyAllowlist => "proxy",
+                EgressPolicy::None => "none",
+            });
             cs["labels"]["ct.disk"] = json!(s.disk_bytes.to_string());
             // granted ceilings, read back by the standalone counter after a restart (user labels cannot use ct.*)
             cs["labels"]["ct.cap.cpus"] = json!(((s.cpus * 1000.0).round() as u64).to_string());
@@ -981,7 +989,7 @@ impl Runtime for LocalPodman {
                 }
             }
             self.apply_disk_quota(&s.key, &made, s.disk_bytes).await?;
-            if let Some(g) = &self.gate {
+            if let Some(g) = self.gate.as_ref().filter(|_| !isolated) {
                 if recipe.gateway_guard {
                     // create network/bridge first without running tenant code; verify the guard acts on this netns
                     p.init(&id).await.map_err(map_err)?;
@@ -994,7 +1002,9 @@ impl Runtime for LocalPodman {
             } else {
                 p.start(&id).await.map_err(map_err)?;
             }
-            self.gate_bind(&s.key, &id).await;
+            if !isolated {
+                self.gate_bind(&s.key, &id).await;
+            }
             Ok(id)
         }
         .await;
@@ -1070,7 +1080,10 @@ impl Runtime for LocalPodman {
         }
         // flock held until this fn returns (podman start done): a concurrent GPU create/start sees this container's VRAM
         let _gpu_lock = self.gpu_admit_existing(&v, &self.effective_recipe(), true).await?;
-        self.gate_ready(&key).await?;
+        let isolated = v.pointer("/Config/Labels/ct.egress").and_then(Value::as_str) == Some("none");
+        if !isolated {
+            self.gate_ready(&key).await?;
+        }
         if let Some(raw) = v
             .pointer("/Config/Labels/ct.secrets")
             .and_then(Value::as_str)
@@ -1092,14 +1105,16 @@ impl Runtime for LocalPodman {
                 }
             }
         }
-        if let Some(g) = &self.gate {
+        if let Some(g) = self.gate.as_ref().filter(|_| !isolated) {
             if self.effective_recipe().gateway_guard {
                 self.podman.init(&id).await.map_err(map_err)?;
                 g.verify(&key).await.map_err(|e| gate_err(&key, e))?;
             }
         }
         self.podman.start(&id).await.map_err(map_err)?;
-        self.gate_bind(&key, &id).await;
+        if !isolated {
+            self.gate_bind(&key, &id).await;
+        }
         Ok(())
     }
 
@@ -1188,7 +1203,10 @@ impl Runtime for LocalPodman {
         }
         let running = v.pointer("/State/Running").and_then(Value::as_bool).unwrap_or(false);
         let _gpu_lock = self.gpu_admit_existing(&v, &self.effective_recipe(), !running).await?;
-        self.gate_ready(&key).await?;
+        let isolated = v.pointer("/Config/Labels/ct.egress").and_then(Value::as_str) == Some("none");
+        if !isolated {
+            self.gate_ready(&key).await?;
+        }
         if let Some(raw) = v
             .pointer("/Config/Labels/ct.secrets")
             .and_then(Value::as_str)
@@ -1211,7 +1229,9 @@ impl Runtime for LocalPodman {
             }
         }
         self.podman.restart(&id).await.map_err(map_err)?;
-        self.gate_bind(&key, &id).await;
+        if !isolated {
+            self.gate_bind(&key, &id).await;
+        }
         Ok(())
     }
 
@@ -2238,6 +2258,28 @@ mod runtime_tests {
                 .unwrap_or_default();
             assert!(body.contains("\"ct.egress\":\"proxy\"") && !body.contains("ct.owner"), "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn create_with_egress_none_makes_no_network() {
+        let (_d, sock, log) = fake_podman(move |m, p, _| match (m, p) {
+            ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
+            ("POST", "/containers/create") => (200, json!({"Id": "cid"}).to_string()),
+            ("GET", p) if p.starts_with("/containers/json") => (200, "[]".into()),
+            ("GET", p) if p.ends_with("/json") => (200, inspect_body("crun")),
+            _ => (200, "{}".into()),
+        });
+        let mut s = spec_for("l-n");
+        s.egress = EgressPolicy::None;
+        let mut r = recipe();
+        r.userns = "auto".into();
+        let _ = LocalPodman::new(sock, r).create(&s).await;
+        assert!(!has(&log, "/networks/create"), "{:?}", log.lock().unwrap());
+        let lines = log.lock().unwrap();
+        let body = lines.iter().find(|l| l.starts_with("BODY ")).cloned().unwrap_or_default();
+        assert!(body.contains("\"ct.egress\":\"none\""), "{body}");
+        assert!(body.contains("\"nsmode\":\"none\"") && !body.contains("\"networks\""), "{body}");
+        assert!(!body.contains("PROXY"), "{body}");
     }
 
     fn has(log: &Log, s: &str) -> bool {

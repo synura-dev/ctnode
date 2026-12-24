@@ -29,6 +29,7 @@ pub fn etc_files(
     let resolv = match egress {
         EgressPolicy::ProxyAllowlist => "nameserver 127.0.0.1\n".into(),
         EgressPolicy::Direct => "nameserver 1.1.1.1\nnameserver 9.9.9.9\n".into(),
+        EgressPolicy::None => String::new(),
     };
     [
         (

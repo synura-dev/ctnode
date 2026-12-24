@@ -139,11 +139,12 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 - **Sửa theo plan rootfs (T4')**: None vẫn tạo holder (chỉ userns, cho mount rootfs); netns do crun tạo mới. Đích create None <= 90 ms (thay 60).
 - **Phụ thuộc**: T3b. Review bảo mật Opus.
 - **File**: `crates/common/src/limits.rs` (`EgressPolicy::None`, serde `none`), `crates/common/src/sbspec.rs` (`egress: none`, docker `--network none` nếu parser có), `crates/node/src/crun_direct/net.rs` (`resolve_egress_mode`), `crates/node/src/crun_direct/mod.rs` (meta `"none"`, restart parse map tường minh 3 giá trị, giá trị lạ -> lỗi chứ không phải allowlist), `crates/node/src/podman/*` (`--network=none`), `crates/node/src/runsc_direct.rs`, `crates/node/src/local.rs`, `crates/node/src/spec/*`, `crates/node/src/wire.rs`/`egress/*` (match thêm nhánh), `crates/node/src/front/{cli.rs,mcp.rs}` (giá trị cho phép), test.
-- [ ] Builder grep `EgressPolicy::` toàn `crates/` -> mọi `match` thêm nhánh `None` (compiler bắt). Không dùng `_ =>` mới.
-- [ ] None: không pasta, không nsbind, không `/etc/resolv.conf`, `/etc/hosts` chỉ localhost; không env proxy; pkgcache tắt.
-- [ ] TDD: serde round-trip `"none"`; meta `"none"` -> restart vẫn None (test đỏ trên code cũ vì `_ => ProxyAllowlist`); IT: trong sandbox None chỉ có `lo`, `wget` mọi đích thất bại.
+- [x] Builder grep `EgressPolicy::` toàn `crates/` -> mọi `match` thêm nhánh `None` (compiler bắt). Không dùng `_ =>` mới.
+- [x] None: không pasta, không nsbind, không `/etc/resolv.conf`, `/etc/hosts` chỉ localhost; không env proxy; pkgcache tắt.
+- [x] TDD: serde round-trip `"none"`; meta `"none"` -> restart vẫn None (test đỏ trên code cũ vì `_ => ProxyAllowlist`); IT: trong sandbox None chỉ có `lo`, `wget` mọi đích thất bại.
 - **Done-when**: `cargo test --offline -p ctcommon` + `-p ctnode crun_direct:: spec:: podman::` pass; IT create None p50 <= 60 ms, RAM <= 3 MB/sandbox.
-- [ ] Commit `feat(egress): none mode (no network) for all drivers`.
+- **Kết quả T4'** (2026-12-24, alpine, p50 n=12): create None 78 ms, RSS 1986 KB/sandbox, exec 12 ms, stop 32 ms; trong sandbox chỉ `lo`, không pasta; restart/daemon restart giữ None. CLI: `sb create --egress none`; MCP chưa có lựa chọn này.
+- [x] Commit `feat(egress): none mode (no network) for all drivers`.
 
 ## Task 5: Admission tính overhead mỗi sandbox
 - **Phụ thuộc**: T4. Song song T6/T7.

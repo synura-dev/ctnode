@@ -21,6 +21,15 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+/// `direct` needs node policy and has no flag here.
+fn parse_egress(v: &str) -> Result<EgressPolicy, String> {
+    match v {
+        "none" => Ok(EgressPolicy::None),
+        "allowlist" => Ok(EgressPolicy::ProxyAllowlist),
+        _ => Err("expected `none` or `allowlist`".into()),
+    }
+}
+
 #[derive(clap::Subcommand, Clone, Debug, PartialEq)]
 pub enum SbCmd {
     /// List local sandboxes.
@@ -85,6 +94,9 @@ pub enum SbCmd {
         /// Publish a TCP port, HOST:SB or BIND:HOST:SB (loopback BIND only). HOST >= 1024, at most 16.
         #[arg(short = 'p', long = "publish")]
         publish: Vec<ctcommon::PortMap>,
+        /// Network: `allowlist` (default) or `none` (only `lo`).
+        #[arg(long, value_parser = parse_egress)]
+        egress: Option<EgressPolicy>,
         /// Optional runtime override for this sandbox (e.g. podman, crun, runsc-direct).
         #[arg(long = "sb-runtime")]
         runtime: Option<String>,
@@ -447,6 +459,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
             gpu_device,
             runtime,
             publish,
+            egress,
         } => {
             let Some(key) = local_key(name) else {
                 return Ok(fail(2, "invalid name"));
@@ -475,7 +488,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 pids: 512,
                 nofile: 4096,
                 disk_bytes: 2 << 30,
-                egress: EgressPolicy::ProxyAllowlist,
+                egress: egress.unwrap_or(EgressPolicy::ProxyAllowlist),
                 egress_allow: vec![],
                 labels,
                 cpuset_cpus: None,
@@ -1055,6 +1068,7 @@ mod tests {
                 gpu_device: None,
                 runtime: None,
                 publish: vec![],
+                egress: None,
             },
             SbCmd::Start { name: "a".into() },
             SbCmd::Restart { name: "a".into() },
@@ -1192,6 +1206,21 @@ mod tests {
             SbCmd::Create { publish, .. } => Ok(publish),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn create_egress_flag() {
+        use clap::Parser;
+        let of = |a: &[&str]| {
+            let v: Vec<&str> = ["p", "create", "x"].iter().chain(a).copied().collect();
+            P::try_parse_from(v).map(|p| match p.c {
+                SbCmd::Create { egress, .. } => egress,
+                _ => unreachable!(),
+            })
+        };
+        assert_eq!(of(&[]).unwrap(), None);
+        assert_eq!(of(&["--egress", "none"]).unwrap(), Some(ctcommon::EgressPolicy::None));
+        assert!(of(&["--egress", "direct"]).is_err() && of(&["--egress", "off"]).is_err());
     }
 
     #[test]

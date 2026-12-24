@@ -159,6 +159,8 @@ impl TryFrom<PlanLimitsIn> for PlanLimits {
 pub enum EgressPolicy {
     ProxyAllowlist,
     Direct,
+    /// No network at all: an own netns with only `lo`.
+    None,
 }
 
 /// Kernel-side ceilings: pid_max is 4194304 on 64-bit Linux; 1048576 is the usual hard nofile ceiling.
@@ -526,6 +528,13 @@ impl SandboxSpec {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn egress_none_round_trips_and_unknown_is_refused() {
+        let e: super::EgressPolicy = serde_json::from_str("\"none\"").expect("none is a policy");
+        assert_eq!(serde_json::to_string(&e).unwrap(), "\"none\"");
+        assert!(serde_json::from_str::<super::EgressPolicy>("\"open\"").is_err());
+    }
+
     use super::*;
 
     /// Test-only larger plan (the old pro tier as a pool) for bounds checks.
