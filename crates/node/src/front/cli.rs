@@ -1962,4 +1962,57 @@ mod tests {
         assert_eq!(ev[0].ok, Some(false));
     }
 
+
+    /// 1 GiB host = 512 MiB usable; each sandbox also costs its network overhead.
+    #[tokio::test]
+    async fn admission_counts_network_overhead_per_sandbox() {
+        let d = tempfile::tempdir().unwrap();
+        let m = crate::standalone::Machine {
+            mem: 1 << 30,
+            cpus: 8.0,
+            disk: 100 << 30,
+            pids: 32768,
+        };
+        let (cfg, _) = crate::standalone::StandaloneCfg::load_with(d.path(), &m).unwrap();
+        let st = Arc::new(Store::default());
+        *st.1.lock().unwrap() = Some(NodeCapacity {
+            cpus: 8.0,
+            memory_bytes: 1 << 40,
+            disk_bytes: 1 << 40,
+            ram_used_pct: None,
+        });
+        // how many of 6 new 128 MiB sandboxes fit next to `old` (inspect limits of an existing one)
+        let admitted = |egress: &'static str, old: Option<Value>| {
+            let (sa, st) = (Standalone::new(cfg.clone()), st.clone());
+            async move {
+                st.0.lock().unwrap().clear();
+                if let Some(l) = old {
+                    st.0.lock().unwrap().push("l-old".into());
+                    st.4.lock().unwrap().insert("id-l-old".into(), l);
+                }
+                let rt = FakeRt(st);
+                let (mut held, mut last) = (Vec::new(), String::new());
+                for i in 0..6 {
+                    let mut v = spec(&format!("l-{i}"));
+                    v["cpus"] = json!(0.1);
+                    v["memory_bytes"] = json!(128 << 20);
+                    v["egress"] = json!(egress);
+                    match sa.reserve(&rt, &serde_json::from_value(v).unwrap()).await {
+                        Ok(r) => held.push(r),
+                        Err(e) => last = e.to_string(),
+                    }
+                }
+                (held.len(), last)
+            }
+        };
+        let (n, why) = admitted("direct", None).await;
+        assert_eq!(n, 3, "{why}");
+        assert!(why.contains("96 MiB"), "overhead is reported: {why}");
+        assert_eq!(admitted("none", None).await.0, 3);
+        // existing 102 MiB sandbox: recorded "none" costs 105, unknown egress the largest overhead (126)
+        let cap = json!({"cpus": "100", "mem": "106954752", "disk": "134217728", "pids": "16"});
+        let known = json!({"cap": cap, "egress": "none"});
+        assert_eq!(admitted("none", Some(known)).await.0, 3);
+        assert_eq!(admitted("none", Some(json!({"cap": cap}))).await.0, 2);
+    }
 }
