@@ -14,7 +14,8 @@ use std::time::Duration;
 use tokio::process::Command;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(60);
-const BIND_TIMEOUT: Duration = Duration::from_secs(2);
+/// A loaded small machine needs seconds just to start the helper.
+const BIND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Proxy and pkgcache: never more.
 const MAX_BIND_PORTS: usize = 2;
 /// The daemon's layer store, given to the helper: its own environment may point elsewhere.
@@ -123,6 +124,10 @@ impl CrunDirectDriver {
         ns: &NsFds,
         ports: &[u16],
     ) -> io::Result<Vec<std::net::TcpListener>> {
+        #[cfg(test)]
+        if let Some(fake) = &self.test_bind {
+            return fake(ports);
+        }
         // without a net fd the helper would listen on the host
         let net = ns.net.as_ref().ok_or_else(|| io::Error::other("no network namespace"))?;
         let (ours, theirs) = UnixStream::pair()?;

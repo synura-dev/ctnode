@@ -97,6 +97,11 @@ impl LoopbackPool {
         a == 127 && b == 10 && (1..=254).contains(&d)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_used(&self, ip: Ipv4Addr) -> bool {
+        self.state.lock().unwrap().used.contains(&ip)
+    }
+
     /// Allocate the next available unique IPv4 address.
     pub fn alloc(&self) -> RtResult<Ipv4Addr> {
         let mut g = self.state.lock().unwrap();
@@ -601,6 +606,11 @@ impl SandboxNetGuard {
 
     pub fn pin_namespaces(&mut self, user_ns: File, net_ns: File) {
         self.pinned = Some((user_ns, net_ns));
+    }
+
+    /// Make this guard the owner of its loopback lease: dropping it releases the address.
+    pub fn own_ip(&mut self, pool: Arc<LoopbackPool>) {
+        self.pool = Some(pool);
     }
 
     pub fn sandbox_ip(&self) -> Option<Ipv4Addr> {
