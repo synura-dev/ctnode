@@ -112,10 +112,10 @@ Phase 2: P1 snapshot/fork, P2 CRIU, P3 logs -f, P4 build Containerfile (ext)
 ## Task B1: Pasta tách khỏi daemon, pidfile có định danh [SEC]
 
 - **File**: `crates/node/src/crun_direct/net.rs` (`PastaHandle::spawn`), `crates/node/src/crun_direct/mod.rs` (`spawn_network`).
-- [ ] Test đỏ: `PastaHandle` lưu `<bundle>/pasta.json` = `{pid, starttime (/proc/pid/stat trường 22), exe}` (không lưu argv); `verify_identity(rec)` chỉ trả true khi `/proc/<pid>/exe` == pasta_bin và starttime khớp.
-- [ ] Spawn theo kết quả S0-c: bỏ `kill_on_drop`, `setsid` trong `pre_exec` (hoặc `systemd-run --user --scope`), stdout/stderr ra `<bundle>/pasta.log` (có cắt dung lượng), không để pipe nối về daemon.
-- [ ] Drop của guard KHÔNG còn kill pasta. Chỉ `stop`/`remove` (đường tường minh) mới kill, sau khi `verify_identity`.
-- [ ] Commit.
+- [x] Test đỏ: `PastaHandle` lưu `<bundle>/pasta.json` = `{pid, starttime (/proc/pid/stat trường 22), exe}` (không lưu argv); `verify_identity(rec)` chỉ trả true khi `/proc/<pid>/exe` == pasta_bin và starttime khớp.
+- [x] Spawn theo kết quả S0-c: bỏ `kill_on_drop`, `setsid` trong `pre_exec` (hoặc `systemd-run --user --scope`), stdout/stderr ra `<bundle>/pasta.log` (có cắt dung lượng), không để pipe nối về daemon.
+- [x] Drop của guard KHÔNG còn kill pasta. Chỉ `stop`/`remove` (đường tường minh) mới kill, sau khi `verify_identity`.
+- [x] Commit.
 - **Done-when**: unit `net::tests::pasta_identity_*` xanh (exe khác thì false, starttime khác thì false, pid không tồn tại thì false); IT host: `kill -9` daemon, sandbox Direct `wget` ra ngoài vẫn được, `ps -o pid,ppid` cho thấy ppid của pasta không phải daemon.
 
 ## Task B2: Daemon khởi động lại nhận lại sandbox, dọn pasta mồ côi (ctnode-0038) [SEC]
