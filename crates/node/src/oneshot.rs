@@ -21,13 +21,20 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-/// `direct` needs node policy and has no flag here.
 fn parse_egress(v: &str) -> Result<EgressPolicy, String> {
     match v {
         "none" => Ok(EgressPolicy::None),
         "allowlist" => Ok(EgressPolicy::ProxyAllowlist),
-        _ => Err("expected `none` or `allowlist`".into()),
+        "direct" => Ok(EgressPolicy::Direct),
+        _ => Err("expected `allowlist`, `none` or `direct`".into()),
     }
+}
+
+/// `*.` is dropped as the proxy's `Allowlist::new` does (an entry covers its subdomains), then the spec rule.
+fn parse_allow(v: &str) -> Result<String, String> {
+    let d = v.strip_prefix("*.").unwrap_or(v).to_string();
+    ctcommon::validate_egress_allow(std::slice::from_ref(&d))?;
+    Ok(d)
 }
 
 #[derive(clap::Subcommand, Clone, Debug, PartialEq)]
@@ -92,12 +99,15 @@ pub enum SbCmd {
         #[arg(long, requires = "gpu")]
         gpu_device: Option<String>,
         /// Publish a TCP port, HOST:SB or BIND:HOST:SB (loopback BIND only). HOST >= 1024, at most 16.
-        /// Direct egress only for now; fixed at create.
+        /// Needs `--egress direct` for now; fixed at create.
         #[arg(short = 'p', long = "publish")]
         publish: Vec<ctcommon::PortMap>,
-        /// Network: `allowlist` (default) or `none` (only `lo`).
-        #[arg(long, value_parser = parse_egress)]
+        /// Network: `allowlist`, `none` (only `lo`) or `direct` (NO egress filtering: full outbound network).
+        #[arg(long, value_parser = parse_egress, default_value = "allowlist")]
         egress: Option<EgressPolicy>,
+        /// Reachable domain and its subdomains (`*.example.com` = `example.com`); repeatable, `allowlist` only.
+        #[arg(long, value_parser = parse_allow)]
+        allow: Vec<String>,
         /// Optional runtime override for this sandbox (e.g. podman, crun, runsc-direct).
         #[arg(long = "sb-runtime")]
         runtime: Option<String>,
@@ -461,10 +471,15 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
             runtime,
             publish,
             egress,
+            allow,
         } => {
             let Some(key) = local_key(name) else {
                 return Ok(fail(2, "invalid name"));
             };
+            let egress = egress.unwrap_or(EgressPolicy::ProxyAllowlist);
+            if !allow.is_empty() && egress != EgressPolicy::ProxyAllowlist {
+                return Ok(fail(2, "--allow needs --egress allowlist"));
+            }
             let gui_spec = if *gui {
                 match detect_gui_spec() {
                     Ok(g) => Some(g),
@@ -489,8 +504,8 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 pids: 512,
                 nofile: 4096,
                 disk_bytes: 2 << 30,
-                egress: egress.unwrap_or(EgressPolicy::ProxyAllowlist),
-                egress_allow: vec![],
+                egress,
+                egress_allow: allow.clone(),
                 labels,
                 cpuset_cpus: None,
                 io_weight: None,
@@ -1070,6 +1085,7 @@ mod tests {
                 runtime: None,
                 publish: vec![],
                 egress: None,
+                allow: vec![],
             },
             SbCmd::Start { name: "a".into() },
             SbCmd::Restart { name: "a".into() },
@@ -1219,9 +1235,35 @@ mod tests {
                 _ => unreachable!(),
             })
         };
-        assert_eq!(of(&[]).unwrap(), None);
+        assert_eq!(of(&[]).unwrap(), Some(ctcommon::EgressPolicy::ProxyAllowlist));
+        assert_eq!(of(&["--egress", "direct"]).unwrap(), Some(ctcommon::EgressPolicy::Direct));
         assert_eq!(of(&["--egress", "none"]).unwrap(), Some(ctcommon::EgressPolicy::None));
-        assert!(of(&["--egress", "direct"]).is_err() && of(&["--egress", "off"]).is_err());
+        assert!(of(&["--egress", "Direct"]).is_err() && of(&["--egress", "off"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn create_allow_flag() {
+        use clap::Parser;
+        let cmd = |a: &[&str]| {
+            let v: Vec<&str> = ["p", "create", "x"].iter().chain(a).copied().collect();
+            P::try_parse_from(v).map(|p| p.c)
+        };
+        for bad in ["localhost", "GitHub.com", "1.2.3.4", "*", "a.*.com"] {
+            assert!(cmd(&["--allow", bad]).is_err(), "{bad}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let seen = daemon(d.path(), r#"{"ok":{"r":"id","id":"cid"}}"#);
+        for e in ["none", "direct"] {
+            let c = cmd(&["--egress", e, "--allow", "pypi.org"]).unwrap();
+            let o = run_with(d.path(), &c, || async { bail!("no") }).await.unwrap();
+            assert_eq!(o.code, 2, "{e}");
+            assert!(String::from_utf8(o.stderr).unwrap().contains("--allow"));
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        let c = cmd(&["--allow", "deb.debian.org", "--allow", "*.example.com"]).unwrap();
+        run_with(d.path(), &c, || async { bail!("no") }).await.unwrap();
+        let sent = seen.lock().unwrap().join("\n");
+        assert!(sent.contains(r#""egress_allow":["deb.debian.org","example.com"]"#), "{sent}");
     }
 
     #[test]
