@@ -5,7 +5,7 @@
 //! (their real size is not read back): conservative, never lets the node be over-committed.
 use ctcommon::{RtError, Runtime, SandboxSpec};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
@@ -42,6 +42,65 @@ pub(crate) fn pids_warning(node_pids: u64) -> Option<String> {
 /// `pids_warning` for this machine (tightest of kernel and cgroup pid limits).
 pub fn doctor_pids_warning(state_dir: &Path) -> Option<String> {
     pids_warning(Machine::detect(state_dir).pids)
+}
+
+/// Doctor warnings for state the removed server link left under `<state>`. Read-only: nothing is stopped or
+/// removed, `creds.json` is never opened, and only the `owner` field of a bundle's meta.json is looked at.
+pub fn legacy_state_lines(state: &Path) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Meta {
+        owner: Option<String>,
+    }
+    let mut out = Vec::new();
+    let creds = state.join("creds.json");
+    if creds.symlink_metadata().is_ok() {
+        out.push(format!(
+            "legacy: {} from server link is ignored (remove by hand if unused)",
+            creds.display()
+        ));
+    }
+    let (mut foreign, mut server) = (BTreeSet::new(), BTreeSet::new());
+    for driver in ["crun", "runsc"] {
+        let bundles = state.join(driver).join("bundles");
+        for e in std::fs::read_dir(bundles).into_iter().flatten().flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let id = e.file_name().to_string_lossy().escape_debug().to_string();
+            if !id.starts_with("l-") {
+                foreign.insert(id);
+            } else if std::fs::read(e.path().join("meta.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Meta>(&b).ok())
+                .is_some_and(|m| m.owner.as_deref() == Some("server"))
+            {
+                server.insert(id);
+            }
+        }
+    }
+    let list = |ids: &BTreeSet<String>| {
+        let head = ids.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        match ids.len().saturating_sub(5) {
+            0 => head,
+            n => format!("{head} +{n}"),
+        }
+    };
+    if !foreign.is_empty() {
+        out.push(format!(
+            "legacy: {} non-local sandbox(es) on disk are ignored: {} (nothing is stopped or removed; stop them, then remove {}/{{crun,runsc}}/bundles/<id> by hand)",
+            foreign.len(),
+            list(&foreign),
+            state.display()
+        ));
+    }
+    if !server.is_empty() {
+        out.push(format!(
+            "legacy: {} l- sandbox(es) still say owner=server and now run as local sandboxes: {}",
+            server.len(),
+            list(&server)
+        ));
+    }
+    out
 }
 
 /// `memory.max`: a number, or `max` (= no limit -> None).
@@ -1586,5 +1645,56 @@ mod tests {
                     && a.per_sandbox_disk_mb <= MAX_DISK / MIB
             );
         }
+    }
+
+    fn bundle(state: &Path, driver: &str, id: &str, meta: &str) {
+        let b = state.join(driver).join("bundles").join(id);
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("meta.json"), meta).unwrap();
+    }
+
+    #[test]
+    fn legacy_creds_and_non_local_bundles_are_flagged_and_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let s = d.path();
+        std::fs::write(s.join("creds.json"), "SECRET123").unwrap();
+        bundle(s, "crun", "l-a", r#"{"owner":"local"}"#);
+        bundle(s, "crun", "u1-b", r#"{"owner":"server","secret":"SECRET123"}"#);
+        bundle(s, "runsc", "u1-c", "not json");
+        let lines = legacy_state_lines(s);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("legacy: ") && lines[0].contains("creds.json"), "{lines:?}");
+        assert!(lines[1].starts_with("legacy: 2 non-local sandbox(es)"), "{lines:?}");
+        assert!(lines[1].contains("u1-b, u1-c"), "{lines:?}");
+        assert!(!lines.join("\n").contains("SECRET123"), "{lines:?}");
+        for p in ["creds.json", "crun/bundles/u1-b/meta.json", "runsc/bundles/u1-c/meta.json"] {
+            assert!(s.join(p).is_file(), "{p}");
+        }
+    }
+
+    #[test]
+    fn legacy_server_owner_on_local_key_is_flagged() {
+        let d = tempfile::tempdir().unwrap();
+        bundle(d.path(), "crun", "l-old", r#"{"owner":"server","image":"SECRET123"}"#);
+        bundle(d.path(), "crun", "l-new", r#"{"owner":"local"}"#);
+        bundle(d.path(), "crun", "l-bad", "not json");
+        let lines = legacy_state_lines(d.path());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("legacy: 1 l- sandbox(es)") && lines[0].contains("l-old"), "{lines:?}");
+        assert!(!lines[0].contains("l-new") && !lines[0].contains("SECRET123"), "{lines:?}");
+    }
+
+    #[test]
+    fn legacy_lines_list_five_ids_then_count_and_clean_state_is_silent() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(legacy_state_lines(d.path()).is_empty());
+        bundle(d.path(), "crun", "l-a", r#"{"owner":"local"}"#);
+        assert!(legacy_state_lines(d.path()).is_empty());
+        for i in 1..=7 {
+            bundle(d.path(), "crun", &format!("u{i}"), "{}");
+        }
+        let lines = legacy_state_lines(d.path());
+        assert!(lines[0].contains("u1, u2, u3, u4, u5 +2"), "{lines:?}");
+        assert!(!lines[0].contains("u6"), "{lines:?}");
     }
 }

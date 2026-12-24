@@ -109,11 +109,11 @@ T7a (docs) song song được từ sau T1       ┤
 ## Task 6b: Doctor cảnh báo state cũ + dọn doctor/help (song song với 6a)
 - **Phụ thuộc**: T5.
 - **File**: `crates/node/src/main.rs` (doctor, help), hàm thuần mới trong `crates/node/src/standalone.rs` hoặc module doctor hiện có (builder chọn nơi `doctor_pids_warning` đang sống; KHÔNG chạm `crates/common`, `core.rs`, `crun_direct/`).
-- [ ] Hàm thuần `legacy_state_lines(state: &Path) -> Vec<String>`: `creds.json` tồn tại -> 1 dòng D11; quét `state/crun/bundles` + (Podman: không gọi podman trong hàm thuần — chỉ crun/runsc trên đĩa) tên không `l-` -> 1 dòng, tối đa 5 id rồi `+N`. Không đọc nội dung creds; không xoá gì.
-- [ ] doctor in các dòng đó (mức warning, không đổi mã thoát). Doctor crun-direct: lỗi probe gVisor chỉ cảnh báo (thay `probe_exit/is_linked`, D7).
-- [ ] TDD đỏ-xanh: tempdir có `creds.json` (nội dung bí mật giả `SECRET123`) + bundles `l-a`, `u1-b`, `u1-c` -> 2 dòng; dòng không chứa `SECRET123`; tempdir sạch -> rỗng; file vẫn còn sau gọi.
+- [x] Hàm thuần `legacy_state_lines(state: &Path) -> Vec<String>`: `creds.json` tồn tại -> 1 dòng D11; quét `state/crun/bundles` + (Podman: không gọi podman trong hàm thuần — chỉ crun/runsc trên đĩa) tên không `l-` -> 1 dòng, tối đa 5 id rồi `+N`. Không đọc nội dung creds; không xoá gì.
+- [x] doctor in các dòng đó (mức warning, không đổi mã thoát). Doctor crun-direct: lỗi probe gVisor chỉ cảnh báo (thay `probe_exit/is_linked`, D7).
+- [x] TDD đỏ-xanh: tempdir có `creds.json` (nội dung bí mật giả `SECRET123`) + bundles `l-a`, `u1-b`, `u1-c` -> 2 dòng; dòng không chứa `SECRET123`; tempdir sạch -> rỗng; file vẫn còn sau gọi.
 - **Done-when**: `cargo test --offline -p ctnode --bin ctnode legacy_` pass (hoặc filter theo module chọn); 2 build xanh.
-- [ ] Commit `feat(node): doctor flags ignored legacy server state`.
+- [x] Commit `feat(node): doctor flags ignored legacy server state`.
 
 ## Task 7a: Docs/README/deploy (song song từ sau T1; không đụng `crates/`)
 - **File**: `README.md`, `deploy/v2/node-entrypoint.sh` (entrypoint node hosted: xoá file nếu chỉ phục vụ `join/run`, grep tham chiếu trong `deploy/`, `scripts/`), `docs/` ngoài `docs/superpowers/` (grep `join|--mode link|creds.json|front-link|ctnode run`), `scripts/*` nhắc `front-link`.
