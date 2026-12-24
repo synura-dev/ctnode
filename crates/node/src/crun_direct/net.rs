@@ -1,7 +1,7 @@
 //! Rootless networking for `CrunDirectDriver` via `pasta`, `LoopbackPool`, and `LoopbackForwarder`.
 //!
-//! In `ProxyAllowlist` mode, `pasta --splice-only` forwards only the proxy (and optional pkgcache)
-//! ports from the sandbox loopback into per-sandbox `LoopbackForwarder` listeners on the host.
+//! In `ProxyAllowlist` mode the sandbox netns has only `lo`, without `pasta`: the listeners of the
+//! proxy (and optional pkgcache) ports are bound inside it and served by a `LoopbackForwarder`.
 //! Each forwarder binds its outbound socket to a unique `127.10.x.y` loopback IP so `proxy::serve`
 //! and `pkgcache` identify each sandbox by `peer_addr().ip()` via `SandboxTable`.
 
@@ -41,12 +41,12 @@ pub enum CrunEgressMode {
     None,
     /// Rootless NAT via `pasta --config-net`.
     Direct,
-    /// Splice-only loopback forwarding to host proxy/pkgcache via `pasta --splice-only`.
+    /// Loopback only, plus listeners relayed to the host proxy/pkgcache.
     ProxyAllowlist,
 }
 
 /// Resolve the effective `CrunEgressMode` from sandbox policy, `pasta` availability, and optional override.
-/// Fail-closed (`RtError::Unavailable`) if networking is required but `pasta` is missing.
+/// Fail-closed (`RtError::Unavailable`) if `Direct` is wanted but `pasta` is missing.
 pub fn resolve_egress_mode(
     policy: EgressPolicy,
     pasta_bin: Option<&Path>,
@@ -59,7 +59,7 @@ pub fn resolve_egress_mode(
             EgressPolicy::ProxyAllowlist => CrunEgressMode::ProxyAllowlist,
         },
     };
-    if mode != CrunEgressMode::None && pasta_bin.is_none() {
+    if mode == CrunEgressMode::Direct && pasta_bin.is_none() {
         return Err(RtError::Unavailable(
             "crun-direct: pasta binary not found for requested egress mode".into(),
         ));
@@ -205,58 +205,7 @@ pub fn build_pasta_args_direct_holder(pid_file: &Path) -> Vec<String> {
     args
 }
 
-/// Build CLI arguments for `pasta` in `ProxyAllowlist` mode (`--splice-only`).
-/// Each entry in `forwards` is `(ns_port, host_fwd_port)` mapped via `-T <ns_port>:<host_fwd_port>`.
-pub fn build_pasta_args_splice(
-    pid_file: &Path,
-    container_pid: u32,
-    forwards: &[(u16, u16)],
-) -> Vec<String> {
-    let mut args = vec![
-        "--foreground".into(),
-        "--quiet".into(),
-        "--splice-only".into(),
-        "-t".into(),
-        "none".into(),
-        "-u".into(),
-        "none".into(),
-        "-U".into(),
-        "none".into(),
-    ];
-    for &(ns_port, fwd_port) in forwards {
-        args.push("-T".into());
-        args.push(format!("{ns_port}:{fwd_port}"));
-    }
-    args.push("--pid".into());
-    args.push(pid_file.to_string_lossy().into_owned());
-    args.push(container_pid.to_string());
-    args
-}
-
-/// Build CLI arguments for `pasta` in `ProxyAllowlist` mode (`--splice-only`) spawning a namespace holder.
-pub fn build_pasta_args_splice_holder(pid_file: &Path, forwards: &[(u16, u16)]) -> Vec<String> {
-    let mut args = vec![
-        "--foreground".into(),
-        "--quiet".into(),
-        "--splice-only".into(),
-        "-t".into(),
-        "none".into(),
-        "-u".into(),
-        "none".into(),
-        "-U".into(),
-        "none".into(),
-    ];
-    for &(ns_port, fwd_port) in forwards {
-        args.push("-T".into());
-        args.push(format!("{ns_port}:{fwd_port}"));
-    }
-    args.push("--pid".into());
-    args.push(pid_file.to_string_lossy().into_owned());
-    args.extend(PASTA_HOLDER_CMD.iter().map(|s| (*s).to_string()));
-    args
-}
-
-/// Async TCP forwarder that listens on `127.0.0.1:0` and connects outbound to `127.0.0.1:<upstream_port>`
+/// Async TCP forwarder that accepts on a listener in the sandbox's netns and connects outbound to `127.0.0.1:<upstream_port>`
 /// with its source IP bound to `sandbox_ip` (`127.10.x.y`).
 pub struct LoopbackForwarder {
     local_addr: SocketAddr,
@@ -267,26 +216,19 @@ pub struct LoopbackForwarder {
 }
 
 impl LoopbackForwarder {
-    /// Start a forwarder with the default concurrency limit (`DEFAULT_MAX_FORWARD_CONNS`).
-    pub async fn start(sandbox_ip: Ipv4Addr, upstream_port: u16) -> RtResult<Self> {
-        Self::start_with_limit(sandbox_ip, upstream_port, DEFAULT_MAX_FORWARD_CONNS).await
-    }
-
-    /// Start a forwarder with an explicit maximum concurrent connection limit.
-    pub async fn start_with_limit(
+    /// Relay what `listener` accepts, up to `DEFAULT_MAX_FORWARD_CONNS` at a time.
+    pub fn from_listener(
+        listener: std::net::TcpListener,
         sandbox_ip: Ipv4Addr,
         upstream_port: u16,
-        max_conns: usize,
     ) -> RtResult<Self> {
-        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-            .await
-            .map_err(|e| RtError::Other(format!("crun-direct: forwarder bind: {e}")))?;
-        let local_addr = listener
-            .local_addr()
-            .map_err(|e| RtError::Other(format!("crun-direct: forwarder local_addr: {e}")))?;
+        let fail = |e| RtError::Other(format!("crun-direct: forwarder listener: {e}"));
+        listener.set_nonblocking(true).map_err(fail)?;
+        let listener = TcpListener::from_std(listener).map_err(fail)?;
+        let local_addr = listener.local_addr().map_err(fail)?;
         let cancel = CancellationToken::new();
         let cancel_loop = cancel.clone();
-        let sem = Arc::new(Semaphore::new(max_conns.max(1)));
+        let sem = Arc::new(Semaphore::new(DEFAULT_MAX_FORWARD_CONNS));
         let upstream = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), upstream_port);
 
         let task = tokio::spawn(async move {
@@ -391,10 +333,6 @@ impl LoopbackForwarder {
         self.local_addr
     }
 
-    pub fn local_port(&self) -> u16 {
-        self.local_addr.port()
-    }
-
     pub fn sandbox_ip(&self) -> Ipv4Addr {
         self.sandbox_ip
     }
@@ -419,6 +357,10 @@ impl Drop for LoopbackForwarder {
             task.abort();
         }
     }
+}
+
+fn fd_path(f: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()))
 }
 
 /// Manages a running `pasta` child process (and optional namespace holder child)
@@ -591,10 +533,7 @@ impl PastaHandle {
     /// attach mode, `/proc/<holder_pid>/ns/{net,user}` in holder mode.
     pub fn ns_paths(&self) -> Option<(PathBuf, PathBuf)> {
         if let Some((user_ns, net_ns)) = &self.pinned {
-            let fd = |f: &File| {
-                PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()))
-            };
-            return Some((fd(net_ns), fd(user_ns)));
+            return Some((fd_path(net_ns), fd_path(user_ns)));
         }
         let hpid = self.holder_pid?;
         Some((
@@ -633,6 +572,8 @@ pub struct SandboxNetGuard {
     sandbox_ip: Option<Ipv4Addr>,
     pool: Option<Arc<LoopbackPool>>,
     table: Option<Arc<SandboxTable>>,
+    /// `(user, net)` namespaces of a sandbox that has no `pasta`.
+    pinned: Option<(File, File)>,
 }
 
 /// Alias matching the design plan naming.
@@ -654,15 +595,27 @@ impl SandboxNetGuard {
             sandbox_ip,
             pool,
             table,
+            pinned: None,
         }
+    }
+
+    pub fn pin_namespaces(&mut self, user_ns: File, net_ns: File) {
+        self.pinned = Some((user_ns, net_ns));
     }
 
     pub fn sandbox_ip(&self) -> Option<Ipv4Addr> {
         self.sandbox_ip
     }
 
+    pub fn add_forwarder(&mut self, forwarder: LoopbackForwarder) {
+        self.forwarders.push(forwarder);
+    }
+
     pub fn ns_paths(&self) -> Option<(PathBuf, PathBuf)> {
-        self.pasta.as_ref().and_then(PastaHandle::ns_paths)
+        match &self.pinned {
+            Some((user_ns, net_ns)) => Some((fd_path(net_ns), fd_path(user_ns))),
+            None => self.pasta.as_ref().and_then(PastaHandle::ns_paths),
+        }
     }
 
     /// Disarm this guard so dropping it does not release the IP or forget from `SandboxTable`
@@ -681,6 +634,7 @@ impl SandboxNetGuard {
         for mut fwd in self.forwarders.drain(..) {
             fwd.shutdown().await;
         }
+        self.pinned = None;
         if let (Some(ip), Some(pool)) = (self.sandbox_ip.take(), self.pool.take()) {
             pool.release(ip);
         }
@@ -782,10 +736,11 @@ mod tests {
             resolve_egress_mode(EgressPolicy::Direct, None, None),
             Err(RtError::Unavailable(_))
         ));
-        assert!(matches!(
-            resolve_egress_mode(EgressPolicy::ProxyAllowlist, None, None),
-            Err(RtError::Unavailable(_))
-        ));
+        // loopback only: no `pasta` involved
+        assert_eq!(
+            resolve_egress_mode(EgressPolicy::ProxyAllowlist, None, None).unwrap(),
+            CrunEgressMode::ProxyAllowlist
+        );
     }
 
     #[test]
@@ -806,36 +761,6 @@ mod tests {
                 "none",
                 "-U",
                 "none",
-                "--pid",
-                "/tmp/bundle/pasta.pid",
-                "4242",
-            ]
-        );
-    }
-
-    #[test]
-    fn build_pasta_args_splice_format() {
-        let args = build_pasta_args_splice(
-            Path::new("/tmp/bundle/pasta.pid"),
-            4242,
-            &[(3128, 41001), (3129, 41002)],
-        );
-        assert_eq!(
-            args,
-            vec![
-                "--foreground",
-                "--quiet",
-                "--splice-only",
-                "-t",
-                "none",
-                "-u",
-                "none",
-                "-U",
-                "none",
-                "-T",
-                "3128:41001",
-                "-T",
-                "3129:41002",
                 "--pid",
                 "/tmp/bundle/pasta.pid",
                 "4242",
@@ -878,16 +803,6 @@ mod tests {
                 "exec sleep infinity",
             ]
         );
-
-        let splice = build_pasta_args_splice_holder(
-            Path::new("/tmp/bundle/pasta.pid"),
-            &[(3128, 41001)],
-        );
-        assert!(splice.contains(&"-T".to_string()));
-        assert!(splice.contains(&"3128:41001".to_string()));
-        assert!(splice.contains(&"--".to_string()));
-        assert!(splice.contains(&"/bin/sh".to_string()));
-        assert!(splice.contains(&"exec sleep infinity".to_string()));
     }
 
     #[tokio::test]
@@ -905,9 +820,9 @@ mod tests {
         });
 
         let sandbox_ip = Ipv4Addr::new(127, 10, 42, 7);
-        let mut fwd = LoopbackForwarder::start(sandbox_ip, upstream_port)
-            .await
-            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut fwd =
+            LoopbackForwarder::from_listener(listener, sandbox_ip, upstream_port).unwrap();
 
         let mut client = TcpStream::connect(fwd.local_addr()).await.unwrap();
         client.write_all(b"ping").await.unwrap();

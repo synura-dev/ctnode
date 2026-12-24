@@ -826,7 +826,7 @@ impl Boot for RealBoot {
         }
         if self.driver == crate::driver::DriverKind::CrunDirect {
             // crun-direct skips Podman bridge & nftables, but still serves local proxy & pkgcache
-            // for pasta --splice-only loopback forwarders.
+            // for the loopback forwarders of allowlist sandboxes.
             let mut pc = ProxyCfg::new(std::net::SocketAddr::from((
                 [127, 0, 0, 1],
                 self.recipe.proxy_port,
@@ -855,6 +855,9 @@ impl Boot for RealBoot {
                         Metrics::set(&h.metrics.evictions, h.store.evicted());
                     }
                 });
+            }
+            if let Some(crun) = &self.crun_mon {
+                crun.rebind_allowlist().await;
             }
             return Ok(NetState { pk });
         }
@@ -918,6 +921,9 @@ impl Boot for RealBoot {
                         Metrics::set(&h.metrics.evictions, h.store.evicted());
                     }
                 });
+            }
+            if let Some(crun) = &self.crun_mon {
+                crun.rebind_allowlist().await;
             }
             let (egress, interval, host_public) = (
                 self.egress.clone(),

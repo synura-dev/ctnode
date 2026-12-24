@@ -5,14 +5,18 @@ use super::{uidmap, CrunDirectDriver};
 use ctcommon::runtime::{RtError, RtResult};
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(60);
+const BIND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Proxy and pkgcache: never more.
+const MAX_BIND_PORTS: usize = 2;
 /// The daemon's layer store, given to the helper: its own environment may point elsewhere.
 pub(crate) const LAYERS_ENV: &str = "CTNODE_USERNS_LAYERS_DIR";
 
@@ -112,6 +116,42 @@ impl CrunDirectDriver {
             .map_err(|e| RtError::Other(e.to_string()))
     }
 
+    /// Listeners on `127.0.0.1:<port>` of the network namespace in `ns`, one per port, made by
+    /// `ctnode __userns bind` and handed back over a socket pair on its stdin.
+    pub(crate) async fn bind_in_netns(
+        &self,
+        ns: &NsFds,
+        ports: &[u16],
+    ) -> io::Result<Vec<std::net::TcpListener>> {
+        // without a net fd the helper would listen on the host
+        let net = ns.net.as_ref().ok_or_else(|| io::Error::other("no network namespace"))?;
+        let (ours, theirs) = UnixStream::pair()?;
+        let mut cmd = Command::new(&self.cfg.helper_bin);
+        cmd.kill_on_drop(true)
+            .args(["__userns", "bind"])
+            .args(ports.iter().map(u16::to_string))
+            .stdin(Stdio::from(OwnedFd::from(theirs)));
+        // SAFETY: the hook only calls `setns`.
+        unsafe { cmd.pre_exec(setns_pre_exec(ns.user.as_raw_fd(), Some(net.as_raw_fd()))) };
+        let out = tokio::time::timeout(BIND_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "__userns bind timed out"))??;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "__userns bind ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        // the helper has exited: what it sent is queued, and nothing else may block us
+        ours.set_nonblocking(true)?;
+        let fds = recv_fds(&ours)?;
+        if fds.len() != ports.len() {
+            return Err(io::Error::other("__userns bind: wrong number of listeners"));
+        }
+        Ok(fds.into_iter().map(Into::into).collect())
+    }
+
     /// `ctnode __userns <op> --root <state_root> <path>` inside `ns`.
     async fn run_helper(&self, ns: &NsFds, op: &str, path: &Path) -> io::Result<()> {
         let mut cmd = Command::new(&self.cfg.helper_bin);
@@ -137,6 +177,107 @@ impl CrunDirectDriver {
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             )))
+        }
+    }
+}
+
+/// Room for the control message of [`MAX_BIND_PORTS`] descriptors, aligned for `cmsghdr`.
+type CmsgBuf = [u64; 8];
+
+fn send_fds(sock: RawFd, fds: &[RawFd]) -> io::Result<()> {
+    if fds.len() > MAX_BIND_PORTS {
+        return Err(io::Error::other("too many descriptors"));
+    }
+    let len = std::mem::size_of_val(fds) as u32;
+    let mut byte = [0u8];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut ctl: CmsgBuf = [0; 8];
+    // SAFETY: `msg` points at buffers that outlive the call; `ctl` holds `MAX_BIND_PORTS` descriptors.
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctl.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_SPACE(len) as _;
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(len) as _;
+        std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(c), len as usize);
+        if libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) != 1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn recv_fds(sock: &UnixStream) -> io::Result<Vec<OwnedFd>> {
+    let mut byte = [0u8];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut ctl: CmsgBuf = [0; 8];
+    let mut fds = Vec::new();
+    // SAFETY: `msg` points at buffers that outlive the call; each received descriptor is owned once.
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctl.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+        if libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut c = libc::CMSG_FIRSTHDR(&msg);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let data = libc::CMSG_DATA(c).cast::<RawFd>();
+                let n = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize)
+                    / std::mem::size_of::<RawFd>();
+                for i in 0..n {
+                    fds.push(OwnedFd::from_raw_fd(data.add(i).read_unaligned()));
+                }
+            }
+            c = libc::CMSG_NXTHDR(&msg, c);
+        }
+    }
+    Ok(fds)
+}
+
+/// The ports of `bind <port> [<port>]`: numbers only, never 0.
+fn parse_bind(args: &[OsString]) -> Option<Vec<u16>> {
+    let (op, ports) = args.split_first()?;
+    if op != "bind" || ports.is_empty() || ports.len() > MAX_BIND_PORTS {
+        return None;
+    }
+    ports
+        .iter()
+        .map(|p| p.to_str()?.parse::<u16>().ok().filter(|&p| p != 0))
+        .collect()
+}
+
+/// Runs inside the sandbox's namespaces; stdin is the daemon's socket.
+fn helper_bind(ports: &[u16]) -> i32 {
+    let mut listeners = Vec::with_capacity(ports.len());
+    for &port in ports {
+        match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+            Ok(l) => listeners.push(l),
+            Err(e) => {
+                eprintln!("__userns bind: port {port}: {e}");
+                return 1;
+            }
+        }
+    }
+    let fds: Vec<RawFd> = listeners.iter().map(AsRawFd::as_raw_fd).collect();
+    match send_fds(libc::STDIN_FILENO, &fds) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("__userns bind: send: {e}");
+            1
         }
     }
 }
@@ -343,6 +484,9 @@ fn migrate_upper(upper: &Path) -> io::Result<()> {
 pub fn helper_main(args: &[OsString]) -> i32 {
     // unset: an empty path resolves to nothing, so the layer store is off limits
     let layers = PathBuf::from(std::env::var_os(LAYERS_ENV).unwrap_or_default());
+    if let Some(ports) = parse_bind(args) {
+        return helper_bind(&ports);
+    }
     if let Some((root, path)) = parse_rm(args) {
         return helper_rm(&root, &layers, &path);
     }
@@ -352,7 +496,7 @@ pub fn helper_main(args: &[OsString]) -> i32 {
     if let Some((root, bundle)) = parse_root_path("wh-migrate", args) {
         return helper_wh_migrate(&root, &bundle);
     }
-    eprintln!("__userns: usage: rm --root <state_root> <path> | unpack --blob <p> --media <t> --dest <d> --max <n> | wh-migrate --root <state_root> <bundle>");
+    eprintln!("__userns: usage: rm --root <state_root> <path> | unpack --blob <p> --media <t> --dest <d> --max <n> | wh-migrate --root <state_root> <bundle> | bind <port> [<port>]");
     2
 }
 
@@ -440,6 +584,40 @@ mod tests {
             libc::lgetxattr(p.as_ptr(), name.as_ptr(), v.as_mut_ptr().cast(), v.len())
         };
         (n >= 0).then(|| v[..n as usize].to_vec())
+    }
+
+    #[test]
+    fn bind_argv_takes_only_real_ports() {
+        assert_eq!(parse_bind(&os(&["bind", "3128"])), Some(vec![3128]));
+        assert_eq!(parse_bind(&os(&["bind", "3128", "3129"])), Some(vec![3128, 3129]));
+        for bad in [
+            &["bind"][..],
+            &["bind", "0"],
+            &["bind", "3128", "0"],
+            &["bind", "x"],
+            &["bind", "65536"],
+            &["bind", "1", "2", "3"],
+            &["rm", "3128"],
+        ] {
+            assert_eq!(parse_bind(&os(bad)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn listeners_survive_the_trip_through_a_socket_pair() {
+        let listeners: Vec<_> = (0..MAX_BIND_PORTS)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let fds: Vec<RawFd> = listeners.iter().map(AsRawFd::as_raw_fd).collect();
+        let (a, b) = UnixStream::pair().unwrap();
+        send_fds(a.as_raw_fd(), &fds).unwrap();
+        let got: Vec<std::net::TcpListener> =
+            recv_fds(&b).unwrap().into_iter().map(Into::into).collect();
+        let addr = |l: &std::net::TcpListener| l.local_addr().unwrap();
+        assert_eq!(
+            got.iter().map(addr).collect::<Vec<_>>(),
+            listeners.iter().map(addr).collect::<Vec<_>>()
+        );
     }
 
     fn set_fuse_opaque(dir: &Path) {
