@@ -3,14 +3,15 @@
 //! for protocol errors). Lines are capped at `MAX_FRAME` (the biggest legal op is an `ArchivePut` of `MAX_BLOB` raw bytes
 //! in base64); a longer line gets an error and the connection is closed.
 //! Security: socket `<state>/cli/ctnode.sock` 0600 in its own 0700 dir, SO_PEERCRED uid must equal the daemon's euid (no
-//! allow-list; root is not special); at most `MAX_CONNS` connections; a connection idle for `IDLE` is closed. The
+//! allow-list; root is not special); at most `MAX_CONNS` connections; a connection idle for `IDLE` is closed (a
+//! `Shell` connection is not: it lives as long as its shell, at most `MAX_SHELLS` per sandbox). The
 //! stale-socket cleanup never follows a symlink and never removes a non-socket. It assumes the daemon already holds the
 //! `ctnode.lock` flock (task 8), so a socket found at startup is never a live peer's.
 //! Limits bookkeeping: every result goes through `Backend::after` (`NodeHooks::after`), so created `l-*`
 //! sandboxes enter the LimitStore (disk quota/monitor) and removed ones are cleaned.
 //! Keys: the local namespace is `l-*`. A key given without the `l-` prefix gets it added (create/find), so `ctnode`
 //! users write plain names; a key that already has `l-` is left alone. Container ids are never touched.
-use super::Frontend;
+use super::{fdpass, Frontend};
 use crate::agent::{dispatch, Hooks, NodeHooks};
 use crate::core::NodeCore;
 use crate::events::{kind_of_op, EventKind, EventSink, UsageEvent};
@@ -20,17 +21,51 @@ use ctcommon::proto::{RpcOk, RpcOp, MAX_FRAME};
 use ctcommon::{RtError, Runtime};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Interest};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::process::Child;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 const MAX_CONNS: usize = 16;
 const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_SHELLS: usize = 8;
+/// Open shells per sandbox id.
+type Shells = Arc<Mutex<BTreeMap<String, usize>>>;
+
+/// One of the `MAX_SHELLS` of a sandbox; given back on drop.
+struct ShellSlot(Shells, String);
+
+impl ShellSlot {
+    fn take(shells: &Shells, id: &str) -> Option<ShellSlot> {
+        let mut m = shells.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(id.to_string()).or_default();
+        if *n >= MAX_SHELLS {
+            return None;
+        }
+        *n += 1;
+        Some(ShellSlot(shells.clone(), id.to_string()))
+    }
+}
+
+impl Drop for ShellSlot {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
 
 pub struct Cli {
     sock: PathBuf,
@@ -64,6 +99,16 @@ pub(crate) trait Backend: Send + Sync {
     /// Actor label recorded in usage events.
     fn actor(&self) -> &str {
         "cli"
+    }
+    /// A shell on a new PTY inside sandbox `id`: (PTY master, process that ends with the shell).
+    async fn shell(
+        &self,
+        _id: &str,
+        _argv: Vec<String>,
+        _term: &str,
+        _size: (u16, u16),
+    ) -> Result<(OwnedFd, Child), RtError> {
+        Err(RtError::Rejected("shell unsupported".into()))
     }
 }
 
@@ -157,7 +202,8 @@ impl Rec {
             | RpcOp::Update { id, .. }
             | RpcOp::Restart { id }
             | RpcOp::Remove { id, .. }
-            | RpcOp::Exec { id, .. } => {
+            | RpcOp::Exec { id, .. }
+            | RpcOp::Shell { id, .. } => {
                 let m = ID_KEYS.lock().unwrap_or_else(|e| e.into_inner());
                 Some(m.get(id).unwrap_or(id).clone())
             }
@@ -335,6 +381,18 @@ impl Backend for NodeCore {
     fn events(&self) -> Arc<dyn EventSink> {
         NodeCore::events(self)
     }
+    async fn shell(
+        &self,
+        id: &str,
+        argv: Vec<String>,
+        term: &str,
+        size: (u16, u16),
+    ) -> Result<(OwnedFd, Child), RtError> {
+        let crun = self.active_driver.crun_handle().ok_or_else(|| {
+            RtError::Rejected("shell needs the crun-direct runtime".into())
+        })?;
+        crun.exec_tty(id, argv, term, size).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -394,6 +452,7 @@ pub(crate) async fn serve(
 ) -> Result<()> {
     let l = bind(sock)?;
     let slots = Arc::new(Semaphore::new(MAX_CONNS));
+    let shells = Shells::default();
     tracing::info!("cli socket {}", sock.display());
     loop {
         let (mut s, _) = tokio::select! {
@@ -417,9 +476,9 @@ pub(crate) async fn serve(
                 .await;
             continue;
         };
-        let (be, stop) = (be.clone(), stop.clone());
+        let (be, stop, shells) = (be.clone(), stop.clone(), shells.clone());
         tokio::spawn(async move {
-            tokio::select! { _ = conn(s, be, idle) => {}, _ = stop.cancelled() => {} }
+            tokio::select! { _ = conn(s, be, idle, shells) => {}, _ = stop.cancelled() => {} }
             drop(permit);
         });
     }
@@ -454,7 +513,7 @@ async fn read_line<R: AsyncBufReadExt + Unpin>(
     Ok(Some(buf)) // last line without newline
 }
 
-async fn conn(s: UnixStream, be: Arc<dyn Backend>, idle: std::time::Duration) {
+async fn conn(s: UnixStream, be: Arc<dyn Backend>, idle: std::time::Duration, shells: Shells) {
     let (rd, mut wr) = s.into_split();
     let mut rd = BufReader::new(rd);
     loop {
@@ -462,7 +521,12 @@ async fn conn(s: UnixStream, be: Arc<dyn Backend>, idle: std::time::Duration) {
         let out = match tokio::time::timeout(idle, read_line(&mut rd, MAX_FRAME)).await {
             Err(_) => return,
             Ok(Ok(None)) => return,
-            Ok(Ok(Some(l))) => handle(&be, &l).await,
+            // a shell takes over the connection: no idle limit from here on, same MAX_CONNS slot
+            Ok(Ok(Some(l))) => match serde_json::from_slice::<RpcOp>(&l) {
+                Ok(op @ RpcOp::Shell { .. }) => return shell(rd, wr, be, op, &shells).await,
+                Ok(op) => respond(&be, op).await,
+                Err(e) => err_msg(&format!("bad request: {e}")),
+            },
             Ok(Err(e)) => {
                 let _ = wr
                     .write_all(format!("{}\n", json!({"err": {"msg": e.to_string()}})).as_bytes())
@@ -473,6 +537,73 @@ async fn conn(s: UnixStream, be: Arc<dyn Backend>, idle: std::time::Duration) {
         if wr.write_all(out.as_bytes()).await.is_err() || wr.write_all(b"\n").await.is_err() {
             return;
         }
+    }
+}
+
+/// Serves `RpcOp::Shell`: the reply line carries the PTY master, so the daemon is not in the data
+/// path; `{"exit":code}` follows. A client that closes the connection gets its `crun exec` killed.
+async fn shell(
+    mut rd: BufReader<OwnedReadHalf>,
+    mut wr: OwnedWriteHalf,
+    be: Arc<dyn Backend>,
+    op: RpcOp,
+    shells: &Shells,
+) {
+    let mut rec = Rec::new(&*be, &op);
+    let ready = be.ensure(&op).await;
+    let RpcOp::Shell {
+        id,
+        argv,
+        rows,
+        cols,
+        term,
+    } = op
+    else {
+        return;
+    };
+    let slot = ShellSlot::take(shells, &id);
+    let started = match (&ready, &slot) {
+        (Err(e), _) => Err(RtError::Unavailable(format!("node not ready: {e:#}"))),
+        (_, None) => Err(RtError::Rejected("too many shells for this sandbox".into())),
+        _ => be.shell(&id, argv, &term, (rows, cols)).await,
+    };
+    let (master, mut child) = match started {
+        Ok(x) => x,
+        Err(e) => {
+            if let Some(rec) = rec.take() {
+                rec.fail(rt_class(&e));
+            }
+            let _ = wr
+                .write_all(format!("{}\n", json!({"err": e})).as_bytes())
+                .await;
+            return;
+        }
+    };
+    let line = format!("{}\n", json!({"ok": RpcOk::Unit {}}));
+    let s: &UnixStream = wr.as_ref();
+    let sent = s
+        .async_io(Interest::WRITABLE, || {
+            fdpass::send(s.as_raw_fd(), line.as_bytes(), master.as_raw_fd())
+        })
+        .await;
+    drop(master); // the client holds the only copy: its close hangs the shell up
+    if !matches!(sent, Ok(n) if n == line.len()) {
+        return;
+    }
+    let mut ignored = [0u8; 64];
+    let code = tokio::select! {
+        st = child.wait() => st.ok().and_then(|s| s.code().or_else(|| s.signal().map(|n| 128 + n))),
+        _ = async { while matches!(rd.read(&mut ignored).await, Ok(1..)) {} } => None,
+    };
+    drop(slot);
+    if let Some(rec) = rec {
+        let kind = rec.kind;
+        rec.emit(kind, true, json!({"exit_code": code}));
+    }
+    if let Some(code) = code {
+        let _ = wr
+            .write_all(format!("{}\n", json!({"exit": code})).as_bytes())
+            .await;
     }
 }
 
@@ -524,6 +655,10 @@ pub(crate) async fn handle(be: &Arc<dyn Backend>, line: &[u8]) -> String {
         Ok(o) => o,
         Err(e) => return err_msg(&format!("bad request: {e}")),
     };
+    respond(be, op).await
+}
+
+async fn respond(be: &Arc<dyn Backend>, op: RpcOp) -> String {
     if !supported(&op) {
         return err_msg("unsupported over cli");
     }
@@ -562,6 +697,27 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Backend for FakeBe {
+        /// The "PTY" is one end of a socket pair that the script holds as stdin/stdout.
+        async fn shell(
+            &self,
+            id: &str,
+            argv: Vec<String>,
+            _: &str,
+            _: (u16, u16),
+        ) -> Result<(OwnedFd, Child), RtError> {
+            if id != "id-l-a" {
+                return Err(RtError::NotFound);
+            }
+            let (master, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+            let child = tokio::process::Command::new("sh")
+                .args(["-c", &argv[0]])
+                .stdin(OwnedFd::from(inside.try_clone().unwrap()))
+                .stdout(OwnedFd::from(inside))
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            Ok((master.into(), child))
+        }
         async fn ensure(&self, op: &RpcOp) -> Result<()> {
             if matches!(op, RpcOp::Create { .. }) {
                 self.1.lock().unwrap().push("ensure_create");
@@ -854,6 +1010,107 @@ mod tests {
             u.be.2.lock().unwrap().is_empty(),
             "limits cleaned after remove"
         );
+    }
+
+    /// Sends a shell request; returns the connection, the first reply line and the fd it carried.
+    async fn shell(sock: &Path, id: &str, script: &str) -> (UnixStream, Value, Option<OwnedFd>) {
+        use std::os::fd::AsRawFd;
+        let mut s = UnixStream::connect(sock).await.unwrap();
+        let req = json!({"op": "shell", "id": id, "argv": [script], "rows": 30, "cols": 90, "term": "vt100"});
+        s.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (n, fd) = loop {
+            s.readable().await.unwrap();
+            match s.try_io(tokio::io::Interest::READABLE, || {
+                crate::front::fdpass::recv(s.as_raw_fd(), &mut buf)
+            }) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                r => break r.unwrap(),
+            }
+        };
+        let line = buf[..n].split(|b| *b == b'\n').next().unwrap();
+        (s, serde_json::from_slice(line).unwrap(), fd)
+    }
+    async fn line_of(s: &mut UnixStream) -> Value {
+        let mut out = String::new();
+        let mut r = BufReader::new(s);
+        tokio::time::timeout(std::time::Duration::from_secs(10), r.read_line(&mut out))
+            .await
+            .expect("a line")
+            .unwrap();
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+    }
+
+    #[tokio::test]
+    async fn shell_hands_over_the_pty_and_idle_does_not_cut_it() {
+        use std::io::{Read, Write};
+        let u = up().await; // idle = 1 s
+        let (mut s, first, fd) = shell(&u.sock, "id-l-a", "read x; echo $x; sleep 2; exit 3").await;
+        assert!(first["ok"].is_object(), "{first}");
+        let mut pty = std::os::unix::net::UnixStream::from(fd.expect("pty fd"));
+        pty.write_all(b"hi\n").unwrap();
+        let mut got = [0u8; 3];
+        pty.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hi\n");
+        assert_eq!(line_of(&mut s).await, json!({"exit": 3}));
+    }
+
+    #[tokio::test]
+    async fn shell_of_unknown_or_missing_id_is_an_error() {
+        let u = up().await;
+        let (_s, r, fd) = shell(&u.sock, "id-l-zz", "true").await;
+        assert!(r.get("err").is_some() && fd.is_none(), "{r}");
+        let r = ask(&u.sock, r#"{"op":"shell"}"#).await;
+        assert!(r["err"]["msg"].as_str().unwrap().contains("bad request"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn shell_ninth_of_a_sandbox_is_refused_and_slots_come_back() {
+        let u = up().await;
+        let mut open = Vec::new();
+        for _ in 0..8 {
+            let (s, r, fd) = shell(&u.sock, "id-l-a", "sleep 20").await;
+            assert!(r["ok"].is_object(), "{r}");
+            open.push((s, fd));
+        }
+        let (_s, r, fd) = shell(&u.sock, "id-l-a", "sleep 20").await;
+        assert!(r.to_string().contains("too many shells") && fd.is_none(), "{r}");
+        open.clear(); // clients gone: processes killed, slots freed
+        for i in 0.. {
+            let (_s, r, _fd) = shell(&u.sock, "id-l-a", "true").await;
+            if r["ok"].is_object() {
+                break;
+            }
+            assert!(i < 100, "{r}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_of_another_uid_is_rejected() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("cli").join("ctnode.sock");
+        let be = Arc::new(FakeBe(Default::default(), Default::default(), Default::default()));
+        let (s2, stop) = (sock.clone(), CancellationToken::new());
+        let st2 = stop.clone();
+        let other = unsafe { libc::geteuid() } + 1;
+        tokio::spawn(async move {
+            serve(&s2, other, be, st2, IDLE).await.unwrap()
+        });
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut s = UnixStream::connect(&sock).await.unwrap();
+        let _ = s
+            .write_all(b"{\"op\":\"shell\",\"id\":\"id-l-a\",\"argv\":[\"true\"]}\n")
+            .await;
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out).await;
+        assert!(out.is_empty(), "closed without a reply");
+        stop.cancel();
     }
 
     #[tokio::test]

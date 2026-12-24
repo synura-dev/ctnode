@@ -117,7 +117,7 @@ pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {
             cap: rt.capacity().await?,
         },
         // answered by `Hooks::local` (needs the node-side cache handle), never by the runtime
-        RpcOp::PkgCacheStats {} | RpcOp::PkgCacheSet { .. } => {
+        RpcOp::PkgCacheStats {} | RpcOp::PkgCacheSet { .. } | RpcOp::Shell { .. } => {
             return Err(RtError::Rejected("unsupported_op".into()))
         }
         RpcOp::XferPutOpen { xfer, max } => unit(rt.xfer_put_open(&xfer, max).await)?,

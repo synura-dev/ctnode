@@ -76,6 +76,19 @@ pub enum RpcOp {
         id: String,
         req: ExecReq,
     },
+    /// Interactive shell on a PTY (local cli socket only): one reply line carrying the PTY master
+    /// fd (`SCM_RIGHTS`), then `{"exit":code}`. Empty `argv` = the login shell of the image.
+    Shell {
+        id: String,
+        #[serde(default)]
+        argv: Vec<String>,
+        #[serde(default)]
+        rows: u16,
+        #[serde(default)]
+        cols: u16,
+        #[serde(default)]
+        term: String,
+    },
     ArchivePut {
         id: String,
         dir: String,

@@ -164,7 +164,7 @@ pub fn kind_of_op(op: &ctcommon::proto::RpcOp) -> Option<EventKind> {
         RpcOp::Pause { .. } => EventKind::SbPause,
         RpcOp::Unpause { .. } => EventKind::SbUnpause,
         RpcOp::Update { .. } => EventKind::SbUpdate,
-        RpcOp::Exec { .. } => EventKind::Exec,
+        RpcOp::Exec { .. } | RpcOp::Shell { .. } => EventKind::Exec,
         _ => return None,
     })
 }
