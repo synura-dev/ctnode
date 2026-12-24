@@ -24,9 +24,11 @@ setup() { # <scenario>: $T/{home,repo,bin,state}; old daemon "running" as a tran
   cp "$PROMOTE" "$r/scripts/release/promote.sh"
   : >"$r/crates/a/src/lib.rs"
   echo 'bin_front_mcp_bytes = 1000000' >"$r/scripts/bench/small-hw/budget.toml"
-  for f in scripts/release/smoke-store.sh scripts/bench/small-hw/check-budget.sh scripts/bench/stability/gate.sh; do
+  for f in scripts/bench/small-hw/check-budget.sh scripts/bench/stability/gate.sh; do
     echo 'exit 0' >"$r/$f"
   done
+  # $S/late-box: a sandbox appears while the gates run
+  echo "[ ! -e '$S/late-box' ] || : >'$S/boxes'" >"$r/scripts/release/smoke-store.sh"
   git -C "$r" init -q && git -C "$r" add . && git -C "$r" -c user.name=t -c user.email=t@t commit -qm t
   SHA=$(git -C "$r" rev-parse --short HEAD)
 
@@ -34,7 +36,9 @@ setup() { # <scenario>: $T/{home,repo,bin,state}; old daemon "running" as a tran
   stub "$T/cli" <<EOF
 case "\$1 \${2:-}" in
   "--version ") echo "ctnode 0 (stable $SHA)" ;;
-  "sb ls") echo '{"ok":{"items":[]}}' ;;
+  "sb ls")
+    if [ -e "$S/boxes" ]; then echo '{"ok":{"items":[{"key":"box-one","state":"running"}]}}'
+    else echo '{"ok":{"items":[]}}'; fi ;;
   "sb create")
     [ ! -e "$S/fail-smoke" ] || exit 1
     if [ -e "$S/hang-smoke" ]; then : >"$S/reached"; sleep 8; fi ;;
@@ -47,6 +51,7 @@ EOF
   ln -s "$H/dbg/gov" "$H/.local/bin/ctnode-power-governor"
 
   stub "$T/bin/devbox" <<EOF
+: >"$S/built"
 case "\$1" in cat) cat "$T/cli" ;; esac
 EOF
   # state/unit = what \`show\` prints; state/daemon = command line of the running daemon
@@ -75,7 +80,7 @@ echo "\$*" >"$S/daemon"
 EOF
 }
 
-promote() { env -u PROMOTE_INNER HOME="$H" PATH="$T/bin:$PATH" bash "$T/repo/scripts/release/promote.sh" >"$T/out" 2>&1; }
+promote() { env -u PROMOTE_INNER HOME="$H" PATH="$T/bin:$PATH" bash "$T/repo/scripts/release/promote.sh" "$@" >"$T/out" 2>&1; }
 
 term_when_reached() { # run promote, TERM it (as the outer `timeout` does: whole group) once a stub says so
   env -u PROMOTE_INNER HOME="$H" PATH="$T/bin:$PATH" bash "$T/repo/scripts/release/promote.sh" >"$T/out" 2>&1 &
@@ -160,6 +165,77 @@ sed -i "s|^FragmentPath=.*|FragmentPath=$H/.config/systemd/user/ctnode-daemon.se
 promote
 check rc $? 1
 old_state
+done_
+
+scenario sandboxes-before-build
+: >"$S/boxes"
+promote
+check rc $? 3
+check "nothing built" "$([ -e "$S/built" ] && echo built)" ""
+check "names only" "$(grep -o 'nothing changed: .*' "$T/out")" "nothing changed: box-one"
+old_state
+done_
+
+scenario build-only
+: >"$S/boxes"
+promote --build-only
+check rc $? 0
+check marker "$(jq -r .sha "$OPT/$SHA-stable/.verified")" "$(git -C "$T/repo" rev-parse HEAD)"
+check "marker sha256" "$(jq -r .sha256 "$OPT/$SHA-stable/.verified")" "$(sha256sum <"$T/cli" | cut -d' ' -f1)"
+old_state
+done_
+
+scenario late-sandbox-then-switch-only
+: >"$S/late-box"
+promote
+check rc $? 3
+old_state
+rm -f "$S/boxes" "$S/built"
+promote --switch-only
+check "rc switch-only" $? 0
+check "no rebuild" "$([ -e "$S/built" ] && echo built)" ""
+check ctnode "$(readlink "$H/.local/bin/ctnode")" "$OPT/stable/ctnode"
+check stable "$(readlink "$OPT/stable")" "$OPT/$SHA-stable"
+done_
+
+scenario switch-only-explicit-dir
+promote --build-only
+promote --switch-only "$OPT/$SHA-stable"
+check rc $? 0
+check stable "$(readlink "$OPT/stable")" "$OPT/$SHA-stable"
+done_
+
+scenario switch-only-sandboxes
+promote --build-only
+: >"$S/boxes"
+promote --switch-only
+check rc $? 3
+old_state
+done_
+
+refused() { # <scenario> <shell that spoils the verified candidate> <message>
+  scenario "$1"
+  promote --build-only
+  local c="$OPT/$SHA-stable"
+  eval "$2"
+  promote --switch-only
+  check rc $? 1
+  check reason "$(grep -c -- "refusing .*$3" "$T/out")" 1
+  old_state
+  done_
+}
+edit() { jq -c "$1" "$c/.verified" >"$c/.new" && mv "$c/.new" "$c/.verified"; }
+refused no-marker 'rm "$c/.verified"' 'no .verified'
+refused wrong-commit 'edit ".sha=\"0000\""' 'another commit'
+refused wrong-sha256 'echo "# x" >>"$c/ctnode"' 'sha256'
+refused expired 'edit ".ts -= 86401"' 'older than'
+refused missing-gate 'edit "del(.steps.gate)"' 'gate is missing'
+
+scenario dirty-build-only
+echo x >>"$T/repo/crates/a/src/lib.rs"
+promote --build-only
+check rc $? 0
+check "no marker" "$([ -e "$OPT/$SHA-stable/.verified" ] && echo y)" ""
 done_
 
 echo "test-promote: $FAILS failure(s)"

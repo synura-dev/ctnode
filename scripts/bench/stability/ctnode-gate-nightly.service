@@ -1,15 +1,18 @@
 # Re-checks the current stable binary (no cargo). Adjust REPO for another checkout; install: README.md.
+# The caps cover this unit only: daemons the gate and bench start are separate units with their own caps (lib.sh).
 [Unit]
 Description=ctnode nightly stability gate and bench against podman
-ConditionPathExists=%h/.local/opt/ctnode/stable/ctnode
 
 [Service]
-Type=oneshot
+# not oneshot: RuntimeMaxSec is ignored there
+Type=exec
 Environment="REPO=/media/networld/11. Agents/projects/ctnode"
 Environment="BIN=%h/.local/opt/ctnode/stable/ctnode"
 # the gate failing must not skip the bench; either failure marks the unit failed
-ExecStart=/bin/bash -c 'rc=0; bash "$REPO/scripts/bench/stability/gate.sh" --full --bin "$BIN" || rc=1; bash "$REPO/scripts/bench/stability/bench-vs-podman.sh" --bin "$BIN" || rc=1; exit $rc'
-TimeoutStartSec=2h
+ExecStart=/bin/bash -c '[ -x "$BIN" ] || { echo "no stable yet"; exit 0; }; rc=0; bash "$REPO/scripts/bench/stability/gate.sh" --full --bin "$BIN" || rc=1; bash "$REPO/scripts/bench/stability/bench-vs-podman.sh" --bin "$BIN" || rc=1; exit $rc'
+MemoryMax=3G
+CPUQuota=200%
+TasksMax=4096
+RuntimeMaxSec=7200
 Nice=10
-IOSchedulingClass=best-effort
-IOSchedulingPriority=7
+IOSchedulingClass=idle

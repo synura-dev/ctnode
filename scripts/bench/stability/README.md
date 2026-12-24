@@ -49,5 +49,6 @@ after `rm`, no helper left in the daemon unit, no sandbox cgroup with processes,
 ## Nightly timer
 
 `ctnode-gate-nightly.service` / `.timer` run `gate.sh --full` and the bench on the current stable binary
-(`~/.local/opt/ctnode/stable/ctnode`, see `scripts/release/`). No script installs them. Check `REPO`, copy both to `~/.config/systemd/user/`, then `systemctl --user daemon-reload` and
+(`~/.local/opt/ctnode/stable/ctnode`, see `scripts/release/`). The service is capped (3G, 2 CPUs, 4096 tasks, 2 h, nice 10, idle IO) and exits 0 with
+"no stable yet" until a first promote. No script installs them. Check `REPO`, copy both to `~/.config/systemd/user/`, then `systemctl --user daemon-reload` and
 `systemctl --user enable --now ctnode-gate-nightly.timer`.

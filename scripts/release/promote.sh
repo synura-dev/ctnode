@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
 # Build the stable channel, run every gate, then switch the user's daemon to it. See README.md.
-# usage: promote.sh [--dry-run]     (--dry-run: build and gates only; daemon and links untouched)
-# exit: 0 ok, 1 a gate or the switch failed (previous version restored), 2 usage, 3 deferred (sandboxes exist)
-# env: CARGO_SLOT (default tc-p1-c)
+# usage: promote.sh                              build, gates, switch
+#        promote.sh --build-only | --dry-run     build and gates, write <candidate>/.verified; daemon and links untouched
+#        promote.sh --switch-only [<candidate>]  switch to a verified build (default ~/.local/opt/ctnode/<HEAD>-stable)
+# exit: 0 ok, 1 a gate or the switch failed (previous version restored) or the candidate is refused, 2 usage,
+#       3 deferred (sandboxes exist)
+# env: CARGO_SLOT (default tc-p1-c), PROMOTE_MAX_AGE (seconds a .verified stays valid, default 86400)
 set -uo pipefail
 SELF="$(readlink -f "$0")"
 HERE="$(dirname "$SELF")"
 ROOT="$(cd "$HERE/../.." && pwd)"
 
-DRY=0
+usage() { echo "usage: promote.sh [--build-only | --dry-run | --switch-only [<candidate dir>]]" >&2; exit 2; }
+DRY=0 SWITCH_ONLY=0 CANDIDATE=''
 case "${1:-}" in
-  --dry-run) DRY=1 ;;
-  "") ;;
-  *) echo "usage: promote.sh [--dry-run]" >&2; exit 2 ;;
+  --dry-run | --build-only) DRY=1; [ $# = 1 ] || usage ;;
+  --switch-only)
+    SWITCH_ONLY=1
+    [ $# -le 2 ] || usage
+    if [ $# = 2 ]; then CANDIDATE=$(readlink -f -- "$2") && [ -n "$CANDIDATE" ] || usage; fi
+    ;;
+  "") [ $# = 0 ] || usage ;;
+  *) usage ;;
 esac
+MAX_AGE="${PROMOTE_MAX_AGE:-86400}"
+[[ $MAX_AGE =~ ^[0-9]+$ ]] || usage
 
 # per-step ceilings; the whole run gets their sum. TERM reaches the EXIT trap, which restores the previous version
 T_BUILD=900 T_COPY=120 T_TEST=1200 T_BUDGET=900 T_GATE=900 T_SMOKE=360 T_SWITCH=1500
@@ -50,6 +61,7 @@ exec > >(trap '' INT TERM; exec tee -a "$LOG") 2>&1
 
 cd "$ROOT" || exit 1
 SHA=$(git -c safe.directory="$ROOT" -C "$ROOT" rev-parse --short HEAD) || exit 1
+HEAD_FULL=$(git -c safe.directory="$ROOT" -C "$ROOT" rev-parse HEAD) || exit 1
 DIR="$OPT/$SHA-stable"
 PREV=$(dirname "$(readlink -f "$LINKS/ctnode")")
 STEPS='{}' RESULT=failed SWITCHED=0 BYTES=0
@@ -169,11 +181,62 @@ build() {
 
 is_dirty() { [ -n "$(git -c safe.directory="$ROOT" -C "$ROOT" status --porcelain --untracked-files=no)" ]; }
 
-if [ "$PREV" = "$DIR" ]; then RESULT=already-stable; exit 0; fi
-if is_dirty; then
-  [ "$DRY" = 1 ] || { say "uncommitted changes: commit first"; exit 1; }
-  say "warning: uncommitted changes; the binary says $SHA"
+require_no_sandboxes() {
+  local boxes
+  boxes=$(timeout 60 "$LINKS/ctnode" sb ls) || { say "sb ls failed"; exit 1; }
+  if ! jq -e '.ok.items == []' >/dev/null <<<"$boxes"; then
+    RESULT=deferred
+    say "deferred: sandboxes exist, nothing changed: $(jq -r '[.ok.items[]?.key] | join(" ")' <<<"$boxes")"
+    exit 3
+  fi
+}
+
+write_verified() { # only for a build of exactly the commit that is checked out
+  local sum
+  if is_dirty || [ "$(git -c safe.directory="$ROOT" -C "$ROOT" rev-parse HEAD)" != "$HEAD_FULL" ]; then
+    say "tree is dirty or HEAD moved: no .verified, --switch-only will refuse this build"
+    return 0
+  fi
+  sum=$(sha256sum <"$DIR/ctnode") || return 1
+  jq -nc --arg sha "$HEAD_FULL" --arg sum "${sum%% *}" --argjson ts "$(date +%s)" --arg time "$(date -Is)" \
+    --argjson steps "$STEPS" '{sha:$sha,ts:$ts,time:$time,sha256:$sum,steps:$steps}' >"$DIR/.verified.tmp" &&
+    mv "$DIR/.verified.tmp" "$DIR/.verified"
+}
+
+refuse() { RESULT=refused; say "refusing $DIR: $*"; exit 1; }
+
+check_verified() {
+  local m="$DIR/.verified" sum
+  [ -d "$DIR" ] && [ ! -L "$DIR" ] && [ "$(readlink -f "$DIR/..")" = "$(readlink -f "$OPT")" ] &&
+    [[ ${DIR##*/} =~ ^[0-9a-f]{7,40}-stable$ ]] || refuse "not a <sha>-stable directory of $OPT"
+  [ -f "$m" ] || refuse "no .verified (run --build-only)"
+  [ -x "$DIR/ctnode" ] && [ -x "$DIR/ctnode-app" ] || refuse "binaries missing"
+  jq -e --arg sha "$HEAD_FULL" '.sha == $sha' "$m" >/dev/null || refuse "verified for another commit than HEAD"
+  sum=$(sha256sum <"$DIR/ctnode") || refuse "cannot hash the binary"
+  jq -e --arg sum "${sum%% *}" '.sha256 == $sum' "$m" >/dev/null || refuse "sha256 of the binary differs"
+  jq -e --argjson now "$(date +%s)" --argjson max "$MAX_AGE" '($now - .ts) as $age | $age >= -60 and $age < $max' \
+    "$m" >/dev/null || refuse ".verified is older than ${MAX_AGE}s"
+  jq -e '. as $m | all(("build","test_default","test_stable","budget","gate","smoke"); $m.steps[.].rc == 0)' \
+    "$m" >/dev/null || refuse "a gate is missing from .verified"
+}
+
+if [ -n "$CANDIDATE" ]; then
+  # the same directory spelled through $OPT, which the links and pruning use
+  if [ "$(dirname "$CANDIDATE")" = "$(readlink -f "$OPT")" ]; then DIR="$OPT/${CANDIDATE##*/}"; else DIR=$CANDIDATE; fi
 fi
+if [ "$PREV" = "$(readlink -f "$DIR")" ]; then RESULT=already-stable; exit 0; fi
+
+if [ "$SWITCH_ONLY" = 1 ]; then
+  check_verified
+  require_no_sandboxes
+else
+  # before the long build: a switch that would be deferred is not worth building for
+  [ "$DRY" = 1 ] || require_no_sandboxes
+  if is_dirty; then
+    [ "$DRY" = 1 ] || { say "uncommitted changes: commit first"; exit 1; }
+    say "warning: uncommitted changes; the binary says $SHA"
+  fi
+  rm -f -- "$DIR/.verified" # the build it vouched for is about to be overwritten
 
 step build build
 step test_default box_cargo "$T_TEST" test --offline -p ctnode -p ctcommon
@@ -182,15 +245,12 @@ step budget env CARGO_SLOT="$SLOT" BUDGET_SKIP_TESTS=1 timeout "$T_BUDGET" bash 
 step gate env GATE_TIMEOUT="$T_GATE" bash scripts/bench/stability/gate.sh --quick --rounds 2 --bin "$DIR/ctnode"
 step smoke timeout -k 60 "$((T_SMOKE - 60))" bash "$HERE/smoke-store.sh" --bin "$DIR/ctnode"
 
-if [ "$DRY" = 1 ]; then RESULT=dry-run-passed; say "candidate: $DIR"; exit 0; fi
+  write_verified || { say "cannot write .verified"; exit 1; }
+  if [ "$DRY" = 1 ]; then RESULT=dry-run-passed; say "candidate: $DIR"; exit 0; fi
+  require_no_sandboxes # one may have appeared during the build; --switch-only reuses this build
+fi
 
 # ---- switch ----
-boxes=$(timeout 60 "$LINKS/ctnode" sb ls) || { say "sb ls failed: $boxes"; exit 1; }
-if ! jq -e '.ok.items == []' >/dev/null <<<"$boxes"; then
-  RESULT=deferred
-  say "deferred: sandboxes exist, nothing changed: $(jq -r '[.ok.items[]? | "\(.key):\(.state)"] | join(" ")' <<<"$boxes")"
-  exit 3
-fi
 
 apps() { timeout 60 "$LINKS/ctnode-app" ls | awk 'NR>1 {print $1}' | sort; }
 APPS_BEFORE=$(apps) || { say "app ls failed"; exit 1; }
