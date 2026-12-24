@@ -2359,6 +2359,7 @@ impl Runtime for CrunDirectDriver {
             return Err(RtError::Rejected("sandbox key must start with l-".into()));
         }
         ctcommon::validate_ports(&spec.ports).map_err(RtError::Rejected)?;
+        ctcommon::validate_egress_allow(&spec.egress_allow).map_err(RtError::Rejected)?;
         let (pasta, wide) = (self.cfg.pasta_bin.as_deref(), self.cfg.egress_override);
         let egress_mode = net::resolve_egress_mode(spec.egress, pasta, wide)?;
         if !spec.ports.is_empty() && egress_mode != net::CrunEgressMode::Direct {
@@ -4854,6 +4855,16 @@ case "$3" in state) echo '{"status":"stopped"}';; esac"#,
         drv.cfg.egress_override = Some(net::CrunEgressMode::None);
         let err = drv.create(&spec).await.unwrap_err().to_string();
         assert!(err.contains("ports need direct egress"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_bad_egress_allow_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drv = egress_meta_driver(tmp.path(), r#""direct""#);
+        let mut spec = sample_spec();
+        spec.egress_allow = vec!["1.2.3.4".into()];
+        let err = drv.create(&spec).await.unwrap_err().to_string();
+        assert!(err.contains("egress_allow: invalid hostname"), "{err}");
     }
 
     #[tokio::test]
