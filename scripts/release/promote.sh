@@ -15,9 +15,11 @@ case "${1:-}" in
   *) echo "usage: promote.sh [--dry-run]" >&2; exit 2 ;;
 esac
 
-# 45 min for the whole run; TERM reaches the EXIT trap, which restores the previous version
+# per-step ceilings; the whole run gets their sum. TERM reaches the EXIT trap, which restores the previous version
+T_BUILD=900 T_COPY=120 T_TEST=1200 T_BUDGET=900 T_GATE=900 T_SMOKE=360 T_SWITCH=1500
 if [ -z "${PROMOTE_INNER:-}" ]; then
-  PROMOTE_INNER=1 exec timeout -k 120 2700 nice -n 10 ionice -c2 -n7 bash "$SELF" "$@"
+  total=$((T_BUILD + T_COPY + 2 * T_TEST + T_BUDGET + T_GATE + T_SMOKE + T_SWITCH))
+  PROMOTE_INNER=1 exec timeout -k 300 "$total" nice -n 10 ionice -c2 -n7 bash "$SELF" "$@"
 fi
 
 OPT="$HOME/.local/opt/ctnode"
@@ -26,11 +28,25 @@ LOGDIR="$HOME/.cache/ctnode-promote"
 UNIT=ctnode-daemon
 SLOT="${CARGO_SLOT:-tc-p1-c}"
 TS=$(date +%Y%m%dT%H%M%S)
+
+# only symlinks are ever replaced; a real file in the way means this is not our layout: touch nothing
+for l in "$LINKS/ctnode" "$LINKS/ctnode-app"; do
+  [ -L "$l" ] || { echo "promote: $l is not a symlink: refusing" >&2; exit 1; }
+done
+if [ -e "$OPT/stable" ] && [ ! -L "$OPT/stable" ]; then
+  echo "promote: $OPT/stable is not a symlink: refusing" >&2
+  exit 1
+fi
+# raw link targets, restored verbatim on failure (empty RAW_STABLE = there was no stable link)
+RAW_CTNODE=$(readlink "$LINKS/ctnode")
+RAW_APP=$(readlink "$LINKS/ctnode-app")
+RAW_STABLE=$(readlink "$OPT/stable")
 mkdir -p "$OPT" "$LOGDIR"
 LOG="$LOGDIR/$TS.log"
 exec 8>"$LOGDIR/lock"
 flock -n 8 || { echo "promote: another run holds $LOGDIR/lock" >&2; exit 1; }
-exec > >(tee -a "$LOG") 2>&1
+# tee must outlive a group TERM, or the rollback dies of SIGPIPE on its first message
+exec > >(trap '' INT TERM; exec tee -a "$LOG") 2>&1
 
 cd "$ROOT" || exit 1
 SHA=$(git -c safe.directory="$ROOT" -C "$ROOT" rev-parse --short HEAD) || exit 1
@@ -40,20 +56,71 @@ STEPS='{}' RESULT=failed SWITCHED=0 BYTES=0
 
 say() { echo "promote: $*"; }
 
-link() { ln -sfn "$1" "$2.new" && mv -T "$2.new" "$2"; } # atomic replace
+link() { # <target> <link>: atomic replace, symlinks only
+  local p
+  for p in "$2" "$2.new"; do
+    [ -L "$p" ] || [ ! -e "$p" ] || { say "$p is not a symlink: refusing"; return 1; }
+  done
+  ln -sfn "$1" "$2.new" && mv -T "$2.new" "$2"
+}
 
-restart_daemon() {
+# what runs now: a unit file is restarted as is; a transient unit is rebuilt from what systemd reports
+UNIT_FILE=0 UNIT_BIN='' UNIT_ARGS=() UNIT_PROPS=()
+read_unit() {
+  local show frag='' exec_line='' env='' k v argv
+  show=$(timeout 30 systemctl --user show "$UNIT.service" -p FragmentPath,ExecStart,Environment,TasksMax,MemoryMax) || return 1
+  while IFS='=' read -r k v; do
+    case $k in
+      FragmentPath) frag=$v ;;
+      ExecStart) [ -z "$exec_line" ] || { say "$UNIT has several ExecStart"; return 1; }; exec_line=$v ;;
+      Environment) env=$v ;;
+      TasksMax | MemoryMax) [ -z "$v" ] || UNIT_PROPS+=(-p "$k=$v") ;;
+    esac
+  done <<<"$show"
+  UNIT_BIN=$(sed -n 's/^{ path=\(.*\) ; argv\[\]=.*/\1/p' <<<"$exec_line")
+  argv=$(sed -n 's/.* ; argv\[\]=\(.*\) ; ignore_errors=.*/\1/p' <<<"$exec_line")
+  [ -n "$UNIT_BIN" ] && [ -n "$argv" ] || { say "cannot read ExecStart of $UNIT (is it running?)"; return 1; }
+  if [ -n "$frag" ] && [[ $frag != */systemd/transient/* ]]; then
+    UNIT_FILE=1
+    [ "$UNIT_BIN" = "$OPT/stable/ctnode" ] || [ "$UNIT_BIN" = "$LINKS/ctnode" ] ||
+      { say "$frag starts $UNIT_BIN, not $OPT/stable/ctnode or $LINKS/ctnode: fix the unit first"; return 1; }
+    return 0
+  fi
+  read -ra UNIT_ARGS <<<"${argv#"$UNIT_BIN"}"
+  # shortcut: quoted or escaped Environment values are refused, not parsed
+  [[ $env != *[\"\'\\]* ]] || { say "$UNIT has a quoted Environment value: rebuild it by hand"; return 1; }
+  for v in $env; do UNIT_PROPS+=("--setenv=$v"); done
+}
+
+restart_daemon() { # <binary> (ignored for a unit file, whose ExecStart goes through the links)
+  if [ "$UNIT_FILE" = 1 ]; then
+    timeout 90 systemctl --user restart "$UNIT.service"
+    return
+  fi
   timeout 60 systemctl --user stop "$UNIT.service" 2>/dev/null || true
   systemctl --user reset-failed "$UNIT.service" 2>/dev/null || true
-  timeout 30 systemd-run --user -q --unit "$UNIT" -p TasksMax=16384 "$OPT/stable/ctnode" serve --mode cli
+  timeout 30 systemd-run --user -q --unit "$UNIT" "${UNIT_PROPS[@]}" "$1" "${UNIT_ARGS[@]}"
+}
+
+restore_links() {
+  local rc=0
+  link "$RAW_CTNODE" "$LINKS/ctnode" || rc=1
+  link "$RAW_APP" "$LINKS/ctnode-app" || rc=1
+  if [ -n "$RAW_STABLE" ]; then
+    link "$RAW_STABLE" "$OPT/stable" || rc=1
+  elif [ -L "$OPT/stable" ]; then
+    rm -- "$OPT/stable" || rc=1
+  fi
+  return "$rc"
 }
 
 finish() {
   local rc=$?
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' INT TERM PIPE # nothing may cut the rollback short
   if [ "$SWITCHED" = 1 ]; then
     say "restoring $PREV"
-    if link "$PREV" "$OPT/stable" && restart_daemon; then say "previous version running"; else
+    if restore_links && restart_daemon "$UNIT_BIN"; then say "previous version running"; else
       say "ROLLBACK FAILED: check $OPT/stable and $UNIT"
     fi
     [ "$rc" != 0 ] || rc=1
@@ -87,9 +154,9 @@ box_cargo() { # <timeout> <cargo args...>
 build() {
   local app max
   touch crates/*/src/lib.rs
-  box_cargo 900 build --release --offline -p ctnode --no-default-features --features channel-stable || return 1
+  box_cargo "$T_BUILD" build --release --offline -p ctnode --no-default-features --features channel-stable || return 1
   mkdir -p "$DIR"
-  timeout 120 devbox cat "/cargo/target/$SLOT/release/ctnode" >"$DIR/ctnode.tmp" || return 1
+  timeout "$T_COPY" devbox cat "/cargo/target/$SLOT/release/ctnode" >"$DIR/ctnode.tmp" || return 1
   chmod 755 "$DIR/ctnode.tmp" && mv "$DIR/ctnode.tmp" "$DIR/ctnode" || return 1
   "$DIR/ctnode" --version | grep -F "(stable $SHA)" || return 1
   app="$(dirname "$(readlink -f "$LINKS/ctnode-app")")/ctnode-app"
@@ -109,11 +176,11 @@ if is_dirty; then
 fi
 
 step build build
-step test_default box_cargo 1200 test --offline -p ctnode -p ctcommon
-step test_stable box_cargo 1200 test --offline -p ctnode -p ctcommon --no-default-features --features ctnode/channel-stable
-step budget env CARGO_SLOT="$SLOT" BUDGET_SKIP_TESTS=1 timeout 900 bash scripts/bench/small-hw/check-budget.sh --static
-step gate env GATE_TIMEOUT=900 bash scripts/bench/stability/gate.sh --quick --rounds 2 --bin "$DIR/ctnode"
-step smoke timeout -k 60 300 bash "$HERE/smoke-store.sh" --bin "$DIR/ctnode"
+step test_default box_cargo "$T_TEST" test --offline -p ctnode -p ctcommon
+step test_stable box_cargo "$T_TEST" test --offline -p ctnode -p ctcommon --no-default-features --features ctnode/channel-stable
+step budget env CARGO_SLOT="$SLOT" BUDGET_SKIP_TESTS=1 timeout "$T_BUDGET" bash scripts/bench/small-hw/check-budget.sh --static
+step gate env GATE_TIMEOUT="$T_GATE" bash scripts/bench/stability/gate.sh --quick --rounds 2 --bin "$DIR/ctnode"
+step smoke timeout -k 60 "$((T_SMOKE - 60))" bash "$HERE/smoke-store.sh" --bin "$DIR/ctnode"
 
 if [ "$DRY" = 1 ]; then RESULT=dry-run-passed; say "candidate: $DIR"; exit 0; fi
 
@@ -148,11 +215,13 @@ live_smoke() {
   [ "$(apps)" = "$APPS_BEFORE" ] || { echo "app list changed"; return 1; }
 }
 
+step unit read_unit
+
 switch() {
   SWITCHED=1
   timeout 60 systemctl --user stop "$UNIT.service" || true
   link "$DIR" "$OPT/stable" && link "$OPT/stable/ctnode" "$LINKS/ctnode" &&
-    link "$OPT/stable/ctnode-app" "$LINKS/ctnode-app" && restart_daemon
+    link "$OPT/stable/ctnode-app" "$LINKS/ctnode-app" && restart_daemon "$OPT/stable/ctnode"
 }
 
 smoke_live() {
