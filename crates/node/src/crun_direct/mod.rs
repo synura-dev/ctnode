@@ -1075,6 +1075,11 @@ fn add_rootfs_meta(meta: &mut Value, layers: &[String], upper: storage::UpperMod
     }
 }
 
+fn secure_store(layout: &crate::layout::HomeLayout) -> RtResult<()> {
+    image_store::secure_layer_store(layout)
+        .map_err(|e| RtError::Rejected(format!("crun-direct: {e:#}")))
+}
+
 /// `(layers, upper mode)` of a layout 2 bundle.
 fn rootfs_meta(meta: &Value) -> RtResult<(Vec<String>, storage::UpperMode)> {
     if meta.get("rootfs_layout").and_then(Value::as_u64) != Some(ROOTFS_LAYOUT) {
@@ -1442,6 +1447,7 @@ impl CrunDirectDriver {
                 "crun-direct: image {image:?} has no layers"
             )));
         }
+        secure_store(layout)?;
         Ok((layers, dirs))
     }
 
@@ -1499,6 +1505,7 @@ impl CrunDirectDriver {
         let Some(ref layout) = self.cfg.layout else {
             return Err(RtError::Other("crun-direct: no image store for this sandbox".into()));
         };
+        secure_store(layout)?;
         let store = image_store::ImageStore::new(layout.clone());
         layers
             .iter()
@@ -2541,7 +2548,10 @@ impl Runtime for CrunDirectDriver {
                 Ok::<_, RtError>(Some((ns, overlay)))
             }
             .await,
-            None => Ok(None),
+            // only rootful gets here; `crun` without the overlay would start on an empty rootfs
+            None => Err(RtError::Rejected(
+                "crun-direct: restart refused as root (no user namespace for the sandbox); run ctnode as a normal user".into(),
+            )),
         };
         let prepared = match prepared {
             Ok(v) => v,
@@ -4065,6 +4075,40 @@ wait"#,
             .expect_err("stale config must not be recreated")
             .to_string();
         assert!(err.contains("write config.json"), "{err}");
+        let log = std::fs::read_to_string(tmp.path().join("crun-fake.log")).unwrap();
+        assert!(!log.contains("create"), "{log}");
+        let pasta = std::fs::read_to_string(tmp.path().join("pasta-fake.pid")).unwrap();
+        assert!(!Path::new("/proc").join(pasta.trim()).exists(), "pasta left running");
+    }
+
+    #[tokio::test]
+    async fn restart_as_root_is_rejected_without_crun_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let bundle = bundle_with_meta(&state, "l-a", r#"{"owner":"local","egress":"direct"}"#);
+        std::fs::write(bundle.join("config.json"), r#"{"linux":{"namespaces":[]}}"#).unwrap();
+        let mut cfg = CrunDirectCfg::new(state, tmp.path().join("rootfs"));
+        cfg.rootless = false;
+        cfg.crun_bin = tmp.path().join("crun-fake");
+        cfg.pasta_bin = Some(tmp.path().join("pasta-fake"));
+        let pid = std::process::id();
+        fake_bin(
+            &cfg.crun_bin,
+            &format!(
+                r#"echo "$@" >> "$0.log"
+case "$3" in state) echo '{{"pid":{pid}}}';; esac"#
+            ),
+        );
+        fake_bin(
+            cfg.pasta_bin.as_deref().unwrap(),
+            r#"sleep 30 &
+echo $$ > "$0.pid"
+while [ "$1" != --pid ]; do shift; done
+echo $$ > "$2"
+wait"#,
+        );
+        let err = CrunDirectDriver::new(cfg).restart("l-a").await.unwrap_err();
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("as root")), "{err:?}");
         let log = std::fs::read_to_string(tmp.path().join("crun-fake.log")).unwrap();
         assert!(!log.contains("create"), "{log}");
         let pasta = std::fs::read_to_string(tmp.path().join("pasta-fake.pid")).unwrap();

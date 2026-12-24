@@ -355,7 +355,9 @@ pub fn build_tmpfs_mount_options(max_bytes: u64) -> Result<String> {
     if max_bytes == 0 {
         bail!("storage: tmpfs max_bytes must be > 0");
     }
-    Ok(format!("size={max_bytes},mode=0755"))
+    // one inode per 4 KiB of `size`: empty files cost kernel memory that `size=` does not count
+    let inodes = (max_bytes / 4096).clamp(4096, 1 << 20);
+    Ok(format!("size={max_bytes},mode=0755,nr_inodes={inodes}"))
 }
 
 fn path_to_cstring(path: &Path) -> Result<CString> {
@@ -591,7 +593,7 @@ mod tests {
         let ram = UpperMode::RamEphemeral { max_bytes: 4096 };
         let plan = OverlayPlan::new(&bundle, &[top, other], ram).unwrap();
         assert!(plan.lower_base.is_none());
-        assert_eq!(plan.ram.unwrap().opts.to_str().unwrap(), "size=4096,mode=0755");
+        assert_eq!(plan.ram.unwrap().opts.to_str().unwrap(), "size=4096,mode=0755,nr_inodes=4096");
         assert!(OverlayPlan::new(&bundle, &[base.join("gone")], UpperMode::Disk).is_err());
     }
 
@@ -599,9 +601,21 @@ mod tests {
     fn build_tmpfs_mount_options_validates_size() {
         assert_eq!(
             build_tmpfs_mount_options(64 * 1024 * 1024).expect("tmpfs opts"),
-            "size=67108864,mode=0755"
+            "size=67108864,mode=0755,nr_inodes=16384"
         );
         assert!(build_tmpfs_mount_options(0).is_err());
+    }
+
+    #[test]
+    fn tmpfs_inodes_scale_with_size_within_bounds() {
+        let inodes = |bytes| {
+            let opts = build_tmpfs_mount_options(bytes).unwrap();
+            let v = opts.split(',').find_map(|o| o.strip_prefix("nr_inodes="));
+            v.expect("nr_inodes").parse::<u64>().unwrap()
+        };
+        assert_eq!(inodes(1), 4096);
+        assert_eq!(inodes(1 << 30), 1 << 18);
+        assert_eq!(inodes(u64::MAX), 1 << 20);
     }
 
     #[test]
