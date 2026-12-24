@@ -956,7 +956,6 @@ impl Standalone {
         let cap = rt.capacity().await?;
         self.init.get_or_try_init(|| self.seed(rt)).await?;
         if let Some(why) = ram_low(self.read) {
-            tracing::warn!("create refused, memory nearly exhausted: {why}");
             return Err(rej(format!(
                 "not enough node capacity for another sandbox: memory nearly exhausted ({why})"
             )));
@@ -994,20 +993,20 @@ impl Standalone {
             tot.1,
             tot.2,
         ) {
-            let ratio = if e.contains(": memory (") {
-                Some(self.cfg.overcommit_ratio)
+            let mem = e.contains(": memory (");
+            let r = if mem {
+                self.cfg.overcommit_ratio
+            } else if e.contains(": cpus (") {
+                self.cfg.cpu_overcommit_ratio
             } else {
-                e.contains(": cpus (")
-                    .then_some(self.cfg.cpu_overcommit_ratio)
+                1.0
             };
-            if let Some(r) = ratio.filter(|r| *r > 1.0) {
+            if r > 1.0 {
                 e += &format!("; limit includes {r}x overcommit");
             }
-            if e.contains(": memory (") {
+            if mem {
                 let extra = extra / MIB;
-                return Err(rej(format!(
-                    "{e}; need includes {extra} MiB per-sandbox network overhead"
-                )));
+                e += &format!("; need includes {extra} MiB per-sandbox network overhead");
             }
             return Err(rej(e));
         }
