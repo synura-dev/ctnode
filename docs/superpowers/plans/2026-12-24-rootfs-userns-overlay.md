@@ -134,12 +134,31 @@ g holder PHẢI create+start (chưa start thì `/proc/<pid>/ns/user` Permission 
 
 ## Task R6: Kiểm cuối + số đo + review bảo mật
 - **Phụ thuộc**: R1-R5.
-- [ ] Full suite MỘT lần, nền, log file: `timeout 2700 devbox env CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/cargo/target/$B cargo test --offline --workspace > <scratch>/full.log 2>&1`; 0 failed; trích `test result:`.
+- [x] Full suite MỘT lần, nền, log file: `timeout 2700 devbox env CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/cargo/target/$B cargo test --offline --workspace > <scratch>/full.log 2>&1`; 0 failed; trích `test result:`.
 - [ ] IT gom đủ ca (một script, chạy 1 lần): chown/su/adduser; thư mục kiểu postgres (uid 999, 0700) tạo + ghi bởi uid 999; nginx-like bind :80 dưới uid 0 rồi worker uid khác (nếu image có sẵn local); whiteout xoá file lower thật; ca âm: `mount`, `umount /`, ghi secret ro, đọc file host ngoài mount, `unshare -U` lồng (theo quyết định seccomp T2: cho phép) — ghi kết quả từng dòng.
 - [ ] Bảng trước/sau (main trước R1 vs sau R5, cùng script, 1 lõi/1 GiB, n=12): create/stop p50-p90 3 chế độ, RSS/sandbox (không còn fuse-overlayfs), số tiến trình host/sandbox.
 - [ ] `reviewer` Opus bảo mật đọc diff R1..R5: pre_exec async-signal-safe, kiểm path `__userns`, fail closed, không mount host khi rootless, không log nội dung secret.
 - **Done-when**: 0 failed; bảng đủ cột; review 0 mức Cao.
-- [ ] Commit `docs(bench): rootfs userns results`.
+- [x] Commit `docs(bench): rootfs userns results`.
+
+**Kết quả R6** (2026-12-24, HEAD `7053f05`)
+
+Full suite: 1169 passed, 0 failed, 8 ignored (lib ctnode: `983 passed; 0 failed; 8 ignored`).
+
+Số đo: release default, daemon `--scope` CPUQuota=100% MemoryMax=1G, n=12, load máy 3,0-4,3 (không rảnh). "Trước" = số gốc `ad50e0f` của plan perf (không đo lại; `ad50e0f` chưa có caps/seccomp). Cột sau là p50 / p95.
+
+| Chỉ số | Direct trước | Direct sau | Allowlist trước | Allowlist sau | None sau |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| create (ms) | 143 | 110 / 144 | 133 | 123 / 133 | chưa đo |
+| exec `true` (ms) | 13 | 57 / 99 | 59 | 34 / 59 | chưa đo |
+| stop, timeout 3 s (ms) | ~3077 | 56 / 65 | ~3077 | 37 / 42 | chưa đo |
+| RSS/sandbox N=1,5,8 (MB, pasta + init) | ~18 | 20,1 / 20,1 / 20,1 | ~18 | 19,9 / 19,9 / 19,9 | chưa đo |
+
+- RSS sau: pasta ~18,2 MB + `sh`+`sleep` ~1,9-2,0 MB; 3 tiến trình/sandbox, không còn fuse-overlayfs. Daemon 14,8-15,1 MB, không tăng đáng kể theo N.
+- None chưa đo: daemon CLI không có đường chọn egress `none` (chỉ `egress_override` trong test).
+- exec Direct 57 ms so với 13 ms: chưa rõ do tải máy hay hồi quy, cần đo lại lúc máy rảnh.
+
+IT ca gom (Direct, daemon thật), PASS: `adduser`/`chown`/`su`; uid 999 ghi thư mục 0700; uid 0 bind :80; xoá file lower; `mount` và `umount /` bị từ chối; không đọc được file host; `unshare -U` lồng được; host không có mount của bundle; stop + start giữ whiteout và chủ sở hữu. Chưa chạy: ghi secret ro (daemon CLI không gắn secret), nginx worker khác uid (không có image local).
 
 ## Thay đổi với plan perf (`2026-12-24-small-hw-perf-safety.md`, chỉ phần chưa làm)
 - **T3a cũ (bỏ holder, crun tự tạo userns, pasta attach sau start) -> BỎ**: B cần userns có sẵn TRƯỚC `crun create` để mount overlay trong `pre_exec`. Thay bằng **T3a'**: holder giữ làm nguồn userns(+netns) mọi chế độ; xoá container holder ra khỏi đường găng (ghim fd -> `crun delete` holder chạy nền, lỗi chỉ log) + R-S/g nếu holder không cần `start`. Đích create Direct <= 120 ms (thay 90).
