@@ -817,11 +817,30 @@ impl RealBoot {
     }
 }
 
+fn spawn_evict(h: Arc<PkgCacheHandle>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let st = h.store.clone();
+            match tokio::task::spawn_blocking(move || st.evict_to_fit()).await {
+                Ok(n) if n > 0 => tracing::info!("pkgcache evicted {n} objects"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("pkgcache evict task failed: {e}"),
+            }
+            Metrics::set(&h.metrics.evictions, h.store.evicted());
+        }
+    });
+}
+
 /// Fail closed: sandboxes forward to this port, so whoever else holds it would apply ITS policy to them.
 async fn serve_proxy(cfg: ProxyCfg, table: Arc<crate::wire::SandboxTable>) -> Result<()> {
     let port = cfg.listen.port();
     proxy::serve_bound(cfg, table).await.map(drop).map_err(|e| {
-        anyhow::anyhow!("proxy port {port} is in use; set proxy_port in the recipe ({e})")
+        let why = match e.kind() {
+            std::io::ErrorKind::AddrInUse => "is in use".to_string(),
+            k => format!("cannot be bound ({k:?})"),
+        };
+        anyhow::anyhow!("proxy port {port} {why}; set proxy_port in the recipe ({e})")
     })
 }
 
@@ -851,18 +870,7 @@ impl Boot for RealBoot {
             .map(Arc::new);
             if let Some(h) = pk.clone() {
                 self.pkgcache_ready.store(true, Ordering::Release);
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
-                        let st = h.store.clone();
-                        match tokio::task::spawn_blocking(move || st.evict_to_fit()).await {
-                            Ok(n) if n > 0 => tracing::info!("pkgcache evicted {n} objects"),
-                            Ok(_) => {}
-                            Err(e) => tracing::warn!("pkgcache evict task failed: {e}"),
-                        }
-                        Metrics::set(&h.metrics.evictions, h.store.evicted());
-                    }
-                });
+                spawn_evict(h);
             }
             if let Some(crun) = &self.crun_mon {
                 crun.rebind_allowlist().await;
@@ -898,7 +906,7 @@ impl Boot for RealBoot {
             // fail closed, but never apply an empty ruleset over running sandboxes: state from labels first, one apply
             let found = bring_up(&self.egress, &self.lp).await?;
             self.confirm_direct_egress().await;
-            for f in found {
+            for f in &found {
                 if let (None, Some(d)) = (self.limits.snapshot().get(&f.key), f.disk_bytes) {
                     self.limits.set(&f.key, d, f.free);
                 }
@@ -908,7 +916,12 @@ impl Boot for RealBoot {
                 self.recipe.proxy_port,
             )));
             pc.host_public = self.host_public.clone();
-            serve_proxy(pc, self.egress.table.clone()).await?;
+            if let Err(e) = serve_proxy(pc, self.egress.table.clone()).await {
+                if !found.is_empty() {
+                    tracing::warn!("sandboxes exist and nft table inet ctnode still accepts them on host port {}, held by another process: stop the Allowlist sandboxes or free the port", self.recipe.proxy_port);
+                }
+                return Err(e);
+            }
             let pk = start_pkgcache(
                 &self.recipe,
                 self.egress.table.clone(),
@@ -917,18 +930,11 @@ impl Boot for RealBoot {
             .await
             .map(Arc::new);
             if let Some(h) = pk.clone() {
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
-                        let st = h.store.clone();
-                        match tokio::task::spawn_blocking(move || st.evict_to_fit()).await {
-                            Ok(n) if n > 0 => tracing::info!("pkgcache evicted {n} objects"),
-                            Ok(_) => {}
-                            Err(e) => tracing::warn!("pkgcache evict task failed: {e}"),
-                        }
-                        Metrics::set(&h.metrics.evictions, h.store.evicted());
-                    }
-                });
+                self.egress.set_pkgcache_port(Some(h.addr.port())).await;
+                if let Err(e) = self.egress.resync().await {
+                    tracing::error!("egress apply for pkgcache: {e:#}");
+                }
+                spawn_evict(h);
             }
             if let Some(crun) = &self.crun_mon {
                 crun.rebind_allowlist().await;
@@ -2394,6 +2400,70 @@ HELPER_ON = "1"
         // net() runs before any create/start dispatch, so its error means nothing gets registered
         let e = RealBoot::new(&cfg).net().await.err().expect("a foreign proxy must not be used");
         assert!(e.to_string().contains("set proxy_port in the recipe"), "{e:#}");
+    }
+
+    /// Podman-branch config: empty fake podman, no-op applier (no nft probe), sibling (no gVisor install).
+    #[cfg(feature = "runtime-podman")]
+    fn podman_cfg(d: &std::path::Path, proxy_port: u16, cache_port: u16) -> AgentCfg {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sock = d.join("p.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let _ = s.read(&mut [0u8; 4096]).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+                    .await;
+            }
+        });
+        let mut recipe = crate::recipe::NodeRecipe::default();
+        recipe.proxy_port = proxy_port;
+        recipe.pkg_cache.port = cache_port;
+        recipe.pkg_cache.dir = d.join("pkgcache").to_string_lossy().into();
+        recipe.egress_apply_cmd = Some(["sh", "-c", "cat >/dev/null"].map(String::from).to_vec());
+        AgentCfg {
+            recipe,
+            sock,
+            driver: crate::driver::DriverKind::Podman,
+            topology: crate::recipe::Topology::Sibling,
+            ..AgentCfg::test(d)
+        }
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    #[tokio::test]
+    async fn real_boot_net_podman_refuses_a_taken_proxy_port() {
+        let d = tempfile::tempdir().unwrap();
+        let foreign = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let cfg = podman_cfg(d.path(), foreign.local_addr().unwrap().port(), 0);
+        let e = RealBoot::new(&cfg).net().await.err().expect("a foreign proxy must not be used");
+        assert!(e.to_string().contains("is in use; set proxy_port"), "{e:#}");
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    #[tokio::test]
+    async fn real_boot_net_podman_opens_the_cache_port_only_when_bound() {
+        let d = tempfile::tempdir().unwrap();
+        let foreign = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let boot = RealBoot::new(&podman_cfg(d.path(), 0, foreign.local_addr().unwrap().port()));
+        assert!(boot.net().await.unwrap().pk.is_none());
+        assert_eq!(boot.egress.pkgcache_port().await, None);
+
+        let d = tempfile::tempdir().unwrap();
+        let boot = RealBoot::new(&podman_cfg(d.path(), 0, 0));
+        let pk = boot.net().await.unwrap().pk.expect("cache up");
+        assert_eq!(boot.egress.pkgcache_port().await, Some(pk.addr.port()));
+    }
+
+    #[tokio::test]
+    async fn proxy_bind_errors_are_told_apart() {
+        // TEST-NET-1 is never a local address
+        let pc = ProxyCfg::new("192.0.2.1:0".parse().unwrap());
+        let e = serve_proxy(pc, Arc::new(crate::wire::SandboxTable::default()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("AddrNotAvailable") && !e.contains("in use"), "{e}");
     }
 
     #[tokio::test]

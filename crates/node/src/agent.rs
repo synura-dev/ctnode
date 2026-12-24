@@ -393,7 +393,7 @@ async fn start_pkgcache_with_bind(
     match res {
         Ok(h) => Some(h),
         Err(e) => {
-            tracing::error!("pkgcache disabled: {e:#}");
+            tracing::warn!("pkgcache disabled, port {} is not opened to sandboxes: {e:#}", recipe.pkg_cache.port);
             None
         }
     }

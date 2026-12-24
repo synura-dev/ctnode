@@ -120,6 +120,7 @@ pub fn ruleset(
     recipe: &NodeRecipe,
     host_public: &[IpAddr],
     subnets: &[(IpAddr, u8, Option<String>)],
+    pkgcache_port: Option<u16>,
 ) -> String {
     let r = nft::render(&recipe.blocked_ports, host_public, subnets);
     let (head, tail) = r
@@ -139,12 +140,8 @@ pub fn ruleset(
                 &t[..t.len() - 5],
                 recipe.proxy_port
             );
-            if recipe.pkg_cache.enabled {
-                o += &format!(
-                    "{} tcp dport {} accept\n",
-                    &t[..t.len() - 5],
-                    recipe.pkg_cache.port
-                );
+            if let Some(port) = pkgcache_port {
+                o += &format!("{} tcp dport {port} accept\n", &t[..t.len() - 5]);
             }
         }
         o += line;
@@ -289,6 +286,7 @@ pub fn detect_host_public() -> Vec<IpAddr> {
 
 #[derive(Default)]
 struct St {
+    pkgcache_port: Option<u16>,
     subnets: BTreeMap<String, (IpAddr, u8, Option<String>)>,
     /// networks added in this process (gateway IP for `Gate::verify`)
     nets: HashMap<String, NetRef>,
@@ -393,12 +391,24 @@ impl Egress {
             &self.recipe,
             &self.host_public.read().unwrap().clone(),
             &subnets,
+            st.pkgcache_port,
         );
         if force || st.last != text {
             a.apply(&text).await?;
             st.last = text;
         }
         Ok(())
+    }
+
+    /// The package cache listener we own. Unset = no accept rule: whoever else holds that port gets nothing.
+    #[cfg(any(test, feature = "runtime-podman"))]
+    pub async fn set_pkgcache_port(&self, port: Option<u16>) {
+        self.st.lock().await.pkgcache_port = port;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn pkgcache_port(&self) -> Option<u16> {
+        self.st.lock().await.pkgcache_port
     }
 
     /// Re-applies the current ruleset (periodic; recovers flushed rules).
@@ -644,7 +654,7 @@ mod tests {
             ..Default::default()
         };
         r.pkg_cache.enabled = true;
-        let s = ruleset(&r, &[], &[("10.89.7.0".parse().unwrap(), 24, None)]);
+        let s = ruleset(&r, &[], &[("10.89.7.0".parse().unwrap(), 24, None)], Some(3129));
         let acc = s
             .find("ip saddr 10.89.7.0/24 tcp dport 3128 accept")
             .expect("accept");
@@ -656,9 +666,8 @@ mod tests {
             .find("ip saddr 10.89.7.0/24 tcp dport 3129 accept")
             .expect("cache accept");
         assert!(acc2 < drop);
-        // cache disabled: only the proxy port
-        r.pkg_cache.enabled = false;
-        let s = ruleset(&r, &[], &[("10.89.7.0".parse().unwrap(), 24, None)]);
+        // cache not listening (even if enabled): only the proxy port
+        let s = ruleset(&r, &[], &[("10.89.7.0".parse().unwrap(), 24, None)], None);
         assert!(s.contains("tcp dport 3128 accept") && !s.contains("3129"));
     }
 
@@ -795,6 +804,24 @@ mod tests {
             eg.table.policy_for("10.89.2.2".parse().unwrap()).is_none(),
             "by_ip cleared although apply failed"
         );
+    }
+
+    #[tokio::test]
+    async fn cache_port_is_accepted_only_after_the_cache_bound() {
+        let rec = Arc::new(Rec {
+            calls: Default::default(),
+            delay: false,
+            fail: false,
+        });
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), Some(rec.clone()));
+        eg.add("k1", nr("10.89.1.0"), EgressPolicy::Direct, &[])
+            .await
+            .unwrap();
+        let last = || rec.calls.lock().unwrap().last().cloned().unwrap();
+        assert!(!last().contains("tcp dport 3129"), "{}", last());
+        eg.set_pkgcache_port(Some(3129)).await;
+        eg.resync().await.unwrap();
+        assert!(last().contains("iifname \"br0\" tcp dport 3129 accept"), "{}", last());
     }
 
     #[tokio::test]
