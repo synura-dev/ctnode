@@ -5,7 +5,7 @@ crun-direct becomes the default runtime only when it passes both parts.
 | Part | Script | Target |
 | --- | --- | --- |
 | A. stability | `gate.sh` | 0 failed steps over N rounds |
-| B. overhead vs plain rootless podman | `bench-vs-podman.sh` | helper RSS per sandbox, daemon RSS, stop p50, exec p50, density >= 10x; create p50 >= 3x |
+| B. overhead vs plain rootless podman | `bench-vs-podman.sh` | management RAM per sandbox (N=10) and measured density per network mode, stop p50, exec p50 >= 10x; create p50 >= 3x |
 | B. run time inside the sandbox | same | CPU, disk write/read, loopback network not slower than podman + 5% |
 
 ## Run
@@ -33,11 +33,13 @@ after `rm`, no helper left in the daemon unit, no sandbox cgroup with processes,
 ## How the numbers are measured
 
 - Both sides are timed through their CLI. Latency uses 512MiB / 0.5 cpu and pasta networking on both.
-- Helpers = every process that is not the workload (conmon, pasta, forwarders; for ctnode also the daemon's
-  growth), divided by 8 sandboxes.
-- Daemon RSS is compared with podman's only resident process, the rootless pause process (a few kB), so a
-  10x win there is not reachable for any daemon; the number is reported as it is.
-- Density is an estimate: 2GiB / (sandbox cgroup `memory.current` + helper RSS). It does not fill the machine.
+- Network modes: ctnode `none` and `proxy_allowlist` (no pasta) against podman `--network none`; ctnode `direct`
+  against podman default (pasta).
+- Management RAM = RSS of every process that is not the workload (daemon, pasta, conmon, podman pause),
+  divided by 10 sandboxes. Shared pages count once per process on both sides.
+- Density = sandboxes (64MiB / 0.1 cpu, `sleep`) alive in a slice with MemoryMax=2G, until a create fails or 60.
+  ctnode refuses on declared limits (admission), podman does not; the reason is in `density_stops`.
+- Stop: the sandbox handles SIGTERM; `ctnode sb stop` against `podman stop` (default `-t 10`, and `-t 0`).
 - CPU/disk/net are medians of 3 at 1 cpu, timed inside the sandbox with `/proc/uptime` (10 ms steps).
   Disk read comes from page cache on both sides.
 - Run on an idle machine; `load1` is stored in the history line.
