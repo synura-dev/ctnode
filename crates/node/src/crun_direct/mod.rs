@@ -1094,11 +1094,20 @@ async fn du_access(cfg: Arc<CrunDirectCfg>, id: String) -> Result<monitor::DuAcc
     Ok(monitor::DuAccess::Run(pre))
 }
 
+/// The sandbox's own cgroup, from the status file `crun create` writes under `crun_root` and keeps
+/// until `crun delete` (independent of the init pid).
+fn status_cgroup_dir(crun_root: &Path, id: &str) -> Option<PathBuf> {
+    let status = std::fs::read(crun_root.join(id).join("status")).ok()?;
+    let status: Value = serde_json::from_slice(&status).ok()?;
+    crate::events::health::sandbox_cgroup_dir(status.get("cgroup-path")?.as_str()?, id)
+}
+
 /// Meter over everything a sandbox writes in its bundle. Paths are built here from the validated key.
 fn disk_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
     let cfg_interval = cfg.monitor_interval;
     let cfg = Arc::new(cfg.clone());
     let bundles = cfg.state_root.join("bundles");
+    let crun_root = cfg.state_root.join("root");
     let dirs = monitor::MeterPaths::Dirs(Arc::new(move |key: &str| {
         let bundle = bundles.join(key);
         ["upper", "ovl_work", "work", "ram", "console.log", "console.log.1"]
@@ -1107,7 +1116,15 @@ fn disk_meter(cfg: &CrunDirectCfg) -> Arc<WorkMeter> {
     }));
     let access: monitor::AccessFn = Arc::new(move |id| Box::pin(du_access(cfg.clone(), id)));
     let interval = cfg_interval;
-    Arc::new(WorkMeter::with_paths(dirs, interval).with_access(access))
+    // an idle sandbox (cgroup CPU time unchanged) is not walked again for up to 6 passes
+    let idle: monitor::IdleFn = Arc::new(move |key| {
+        monitor::usage_usec(&status_cgroup_dir(&crun_root, key)?)
+    });
+    Arc::new(
+        WorkMeter::with_paths(dirs, interval)
+            .with_access(access)
+            .with_idle(idle, interval * 6),
+    )
 }
 
 #[derive(Clone)]
@@ -1549,15 +1566,21 @@ impl CrunDirectDriver {
     /// Rotates the `console.log` of every sandbox in `limits`: the log counts against `disk_bytes`, so it
     /// is held to min(64 MiB, a quarter of it) per copy and a chatty sandbox is not stopped for it.
     pub(crate) async fn rotate_logs(&self, limits: &HashMap<String, (u64, bool)>) {
-        let logs: Vec<(PathBuf, u64)> = limits
+        let logs: Vec<(String, PathBuf, u64)> = limits
             .iter()
             .filter(|(id, _)| self.check(id).is_ok())
             .map(|(id, &(disk, _))| {
-                (self.bundle_dir(id).join("console.log"), (disk / 4).min(MAX_LOG_BYTES))
+                let log = self.bundle_dir(id).join("console.log");
+                (id.clone(), log, (disk / 4).min(MAX_LOG_BYTES))
             })
             .collect();
+        let meter = self.disk_meter.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            for (log, cap) in logs {
+            for (id, log, cap) in logs {
+                // a rotation shrinks what counts without the sandbox running: measure again
+                if std::fs::metadata(&log).is_ok_and(|m| m.len() > cap) {
+                    meter.bump(&id, 0);
+                }
                 if let Err(e) = ops::rotate_log(&log, cap) {
                     tracing::warn!("rotate {}: {e}", log.display());
                 }
@@ -2401,10 +2424,7 @@ impl Runtime for CrunDirectDriver {
 
     async fn cgroup_dir(&self, id: &str) -> Option<PathBuf> {
         self.check(id).ok()?;
-        // written by `crun create`, kept until `crun delete`: independent of the init pid
-        let status = std::fs::read(self.crun_root().join(id).join("status")).ok()?;
-        let status: Value = serde_json::from_slice(&status).ok()?;
-        crate::events::health::sandbox_cgroup_dir(status.get("cgroup-path")?.as_str()?, id)
+        status_cgroup_dir(&self.crun_root(), id)
     }
 
     async fn disk_used(&self, id: &str) -> RtResult<Option<u64>> {
@@ -2489,7 +2509,12 @@ impl Runtime for CrunDirectDriver {
             return Err(RtError::NotFound);
         }
         let dest = resolve_archive_dest(&bundle.join("work"), dir)?;
-        tokio::task::spawn_blocking(move || ops::archive_put_tar(&dest, &tar))
+        let (meter, key) = (self.disk_meter.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let r = ops::archive_put_tar(&dest, &tar);
+            meter.bump(&key, 0);
+            r
+        })
             .await
             .map_err(|e| RtError::Other(format!("crun-direct: archive_put task: {e}")))??;
         Ok(())
@@ -2520,8 +2545,11 @@ impl Runtime for CrunDirectDriver {
         let xfer = xfer.to_string();
         let work = bundle.join("work");
         let path = path.to_string();
+        let (meter, key) = (self.disk_meter.clone(), id.to_string());
         tokio::task::spawn_blocking(move || {
-            store.put_commit(&xfer, &work, &path, archive, unpacked_max)
+            let r = store.put_commit(&xfer, &work, &path, archive, unpacked_max);
+            meter.bump(&key, 0);
+            r
         })
         .await
         .map_err(|e| RtError::Other(format!("crun-direct: xfer_put_commit task: {e}")))?
@@ -3696,6 +3724,30 @@ wait"#,
         let data = driver.xfer_get_read("g1", 0, 64).await.unwrap();
         assert_eq!(data, b"hello crun!");
         driver.xfer_close("g1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_side_writes_mark_the_sandbox_for_measurement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("crun");
+        let bundle = bundle_with_meta(&root, "l-a", r#"{"owner":"server"}"#);
+        std::fs::create_dir_all(bundle.join("work")).unwrap();
+        let driver = CrunDirectDriver::new(CrunDirectCfg::new(root, tmp.path().join("rootfs")));
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.finish().unwrap();
+        driver.archive_put("l-a", "/work", tar.into_inner().unwrap()).await.unwrap();
+        assert!(driver.disk_meter.is_dirty("l-a"), "archive_put");
+
+        driver.disk_meter.forget("l-a");
+        driver.xfer_put_open("x1", 100).await.unwrap();
+        driver.xfer_put_chunk("x1", 0, b"hi".to_vec()).await.unwrap();
+        driver.xfer_put_commit("l-a", "x1", "f", false, 100).await.unwrap();
+        assert!(driver.disk_meter.is_dirty("l-a"), "xfer_put_commit");
+
+        driver.disk_meter.forget("l-a");
+        std::fs::write(bundle.join("console.log"), vec![7u8; 100]).unwrap();
+        driver.rotate_logs(&[("l-a".to_string(), (40u64, true))].into()).await;
+        assert!(driver.disk_meter.is_dirty("l-a"), "rotation");
     }
 
     #[tokio::test]
