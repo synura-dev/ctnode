@@ -50,6 +50,7 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 ```
 - `crun_direct/mod.rs` bị T1, T2, T3a, T3b, T4 chạm -> tuần tự. T6 chạm `monitor.rs` + vùng `disk_meter/du_access` của `mod.rs` (khác hàm) -> song song được với T2-T4; xung đột text thì T6 rebase.
 - T5 (`standalone.rs`) cần biến thể `EgressPolicy::None` của T4 -> sau T4; song song với T6/T7.
+- **Sửa 2026-12-24 (plan `2026-12-24-rootfs-userns-overlay.md`, chỉ phần chưa làm)**: thứ tự mới `T2 -> R1..R5 (rootfs) -> T3a' -> T3b' -> T4' -> T5`; T6 song song nhưng phải merge trước R5. T3a cũ BỎ (rootfs cần userns có sẵn trước `crun create`); T3a'/T3b'/T4' định nghĩa ở mục "Thay đổi với plan perf" của plan rootfs và thay nội dung Task 3a/3b/4 dưới đây khi mâu thuẫn.
 
 ## Task 0: Chuẩn bị (builder nhỏ + main)
 - **File**: `scripts/bench/small-hw/` (mới): `bench.py`, `run.sh`, `daemon.sh`, `wrap.sh`, `probe.py`, `extra.py`, `trace.py` copy từ `/tmp/claude-1000/s/310411449116/scratchpad/perf/`; `scripts/bench/small-hw/README.md`.
@@ -108,6 +109,7 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 - [x] Commit `feat(crun)!: podman rootless default caps with default seccomp profile`.
 
 ## Task 3a: Bỏ holder container, pasta attach sau `crun start` (Direct và Allowlist)
+- **ĐÃ THAY bằng T3a' (plan rootfs)**: holder giữ làm nguồn userns(+netns) mọi chế độ; chỉ đưa `crun delete` holder ra khỏi đường găng. Nội dung dưới đây chỉ để tham khảo.
 - **Phụ thuộc**: T2, S1-e. Review bảo mật Opus (netns).
 - **File**: `crates/node/src/crun_direct/mod.rs` (`start_network_holder`, `spawn_network`, `start_ns_holder`, `delete_ns_holder`, `sweep_netns_holders`, đường create/start/restart/bring_up), `crates/node/src/crun_direct/net.rs` (`build_pasta_args_*`, `PastaHandle`), test.
 - [ ] Create: crun tự tạo userns (+ uidMappings) và netns mới; sau `crun start` (init đã dumpable) gọi pasta attach vào `/proc/<init>/ns/{user,net}`; pasta chưa sẵn sàng -> `crun delete --force` + lỗi (fail closed, như nay).
@@ -118,6 +120,7 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 - [ ] Commit `perf(crun): attach pasta to the sandbox after start, drop the netns holder`.
 
 ## Task 3b: Allowlist không pasta (bind listener trong netns sandbox, fd về daemon)
+- **Sửa theo plan rootfs (T3b')**: helper nhận fd user/net đã ghim của holder (kế thừa) thay vì `--pid`, chạy trước `crun create`, là op `bind` của `ctnode __userns` (R1); phụ thuộc R5 thay cho T3a.
 - **Phụ thuộc**: T3a, S1-c/d. Review bảo mật Opus.
 - **File**: mới `crates/node/src/crun_direct/nsbind.rs`, `crates/node/src/main.rs` (subcommand ẩn `__nsbind` xử lý ĐẦU `main` trước khi dựng tokio), `crates/node/src/crun_direct/net.rs` (`LoopbackForwarder::from_listener`), `crates/node/src/crun_direct/mod.rs` (nhánh `ProxyAllowlist` của network setup + bring_up), test.
 - [ ] `__nsbind --pid <p> --port <a>[,<b>] --fd <n>`: process mới (đơn luồng) mở `/proc/<p>/ns/user` + `/proc/<p>/ns/net`, `setns` user rồi net (libc), tạo `TcpListener` `127.0.0.1:<port>` (backlog 128, CLOEXEC), gửi fd qua `SCM_RIGHTS` trên socketpair kế thừa `--fd`, thoát 0. Không đọc gì khác; argv chỉ số. Timeout 2 s phía daemon.
@@ -130,6 +133,7 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 - [ ] Commit `perf(crun)!: allowlist sandboxes get loopback-only netns without pasta`.
 
 ## Task 4: Egress `none`
+- **Sửa theo plan rootfs (T4')**: None vẫn tạo holder (chỉ userns, cho mount rootfs); netns do crun tạo mới. Đích create None <= 90 ms (thay 60).
 - **Phụ thuộc**: T3b. Review bảo mật Opus.
 - **File**: `crates/common/src/limits.rs` (`EgressPolicy::None`, serde `none`), `crates/common/src/sbspec.rs` (`egress: none`, docker `--network none` nếu parser có), `crates/node/src/crun_direct/net.rs` (`resolve_egress_mode`), `crates/node/src/crun_direct/mod.rs` (meta `"none"`, restart parse map tường minh 3 giá trị, giá trị lạ -> lỗi chứ không phải allowlist), `crates/node/src/podman/*` (`--network=none`), `crates/node/src/runsc_direct.rs`, `crates/node/src/local.rs`, `crates/node/src/spec/*`, `crates/node/src/wire.rs`/`egress/*` (match thêm nhánh), `crates/node/src/front/{cli.rs,mcp.rs}` (giá trị cho phép), test.
 - [ ] Builder grep `EgressPolicy::` toàn `crates/` -> mọi `match` thêm nhánh `None` (compiler bắt). Không dùng `_ =>` mới.
