@@ -53,6 +53,8 @@ pub struct Port {
 pub struct Resources {
     pub cpus: Option<f64>,
     pub memory: Option<String>,
+    /// Disk cap. With the crun-direct RAM upper (`CTNODE_CRUN_UPPER_MODE=ram`) rootfs writes go to a
+    /// tmpfs of at most this and half of `memory`, lost when the sandbox stops.
     pub disk: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpuset_cpus: Option<String>,

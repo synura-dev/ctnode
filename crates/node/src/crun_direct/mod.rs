@@ -112,6 +112,8 @@ pub struct CrunDirectNetSpec {
     pub userns_path: Option<PathBuf>,
 }
 
+/// `CTNODE_CRUN_UPPER_MODE=ram` puts rootfs writes in a tmpfs that is lost when the sandbox stops
+/// (cap: `CTNODE_CRUN_RAM_UPPER_MAX_BYTES`, then [`ram_upper_cap`]).
 fn detect_upper_mode_from_env() -> storage::UpperMode {
     let is_ram = std::env::var("CTNODE_CRUN_UPPER_MODE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "ram" | "ram_ephemeral" | "tmpfs"))
@@ -379,18 +381,7 @@ pub fn doctor_lines() -> Vec<String> {
         detect_podman_bin().as_deref(),
         runsc.as_deref(),
     );
-    lines.push(match storage::detect_backend() {
-        Ok(storage::OverlayBackend::KernelOverlay { userxattr: true }) => {
-            "overlayfs: ok (kernel userxattr)".to_string()
-        }
-        Ok(storage::OverlayBackend::KernelOverlay { userxattr: false }) => {
-            "overlayfs: ok (kernel)".to_string()
-        }
-        Ok(storage::OverlayBackend::FuseOverlayfs { bin }) => {
-            format!("overlayfs: ok (fuse-overlayfs: {})", bin.display())
-        }
-        Err(e) => format!("overlayfs: unavailable ({e})"),
-    });
+    lines.push(overlayfs_line(storage::kernel_supports_userxattr_overlay()).to_string());
     lines.push(uidmap::detect_id_map_plan().doctor_line());
     lines.push(disk_cap_line(detect_upper_mode_from_env()));
     lines.push(seccomp_line(detect_crun_bin().as_deref(), Duration::from_secs(3)));
@@ -869,9 +860,28 @@ fn seccomp_line(crun: Option<&Path>, limit: Duration) -> String {
     }
 }
 
+fn overlayfs_line(supported: bool) -> &'static str {
+    if supported {
+        "overlayfs: userxattr ok (in sandbox userns)"
+    } else {
+        "overlayfs: missing (kernel < 5.11): crun-direct disabled"
+    }
+}
+
+/// tmpfs pages are charged to the sandbox's memory cgroup: stay within half of it, so a full upper
+/// answers ENOSPC rather than waking the OOM killer, and never above `disk_bytes` (0 = unset).
+fn ram_upper_cap(max_bytes: u64, disk_bytes: u64, memory_bytes: u64) -> u64 {
+    let cap = max_bytes.min(memory_bytes / 2);
+    if disk_bytes > 0 {
+        cap.min(disk_bytes)
+    } else {
+        cap
+    }
+}
+
 fn disk_cap_line(upper: storage::UpperMode) -> String {
     let ram = match upper {
-        storage::UpperMode::RamEphemeral { .. } => ", upper tmpfs (ram mode)",
+        storage::UpperMode::RamEphemeral { .. } => ", ram upper: lost on stop (tmpfs, at most min(disk_bytes, memory/2); needs Linux >= 6.6)",
         storage::UpperMode::Disk => "",
     };
     format!(
@@ -2024,7 +2034,12 @@ impl Runtime for CrunDirectDriver {
             }
         };
 
-        let upper_mode = self.cfg.upper_mode;
+        let upper_mode = match self.cfg.upper_mode {
+            storage::UpperMode::RamEphemeral { max_bytes } => storage::UpperMode::RamEphemeral {
+                max_bytes: ram_upper_cap(max_bytes, spec.disk_bytes, spec.memory_bytes),
+            },
+            disk => disk,
+        };
         let planned = storage::OverlayPlan::new(&bundle, &lowerdirs, upper_mode).and_then(|plan| {
             Ok((plan, storage::LayerUseLock::acquire_shared(&lowerdirs)?))
         });
@@ -3335,6 +3350,23 @@ mod tests {
     }
 
     #[test]
+    fn ram_upper_cap_stays_under_disk_and_half_of_memory() {
+        const M: u64 = 1 << 20;
+        assert_eq!(ram_upper_cap(512 * M, 4096 * M, 256 * M), 128 * M);
+        assert_eq!(ram_upper_cap(512 * M, 64 * M, 4096 * M), 64 * M);
+        assert_eq!(ram_upper_cap(32 * M, 4096 * M, 4096 * M), 32 * M);
+        assert_eq!(ram_upper_cap(512 * M, 0, 4096 * M), 512 * M);
+    }
+
+    #[test]
+    fn doctor_says_ram_upper_is_lost_and_old_kernels_are_refused() {
+        let ram = disk_cap_line(storage::UpperMode::RamEphemeral { max_bytes: 1 });
+        assert!(ram.contains("ram upper: lost on stop"), "{ram}");
+        assert_eq!(overlayfs_line(true), "overlayfs: userxattr ok (in sandbox userns)");
+        assert_eq!(overlayfs_line(false), "overlayfs: missing (kernel < 5.11): crun-direct disabled");
+    }
+
+    #[test]
     fn disk_cap_line_says_the_daemon_must_run() {
         let line = disk_cap_line(storage::UpperMode::Disk);
         assert!(line.contains("disk cap enforced only while daemon runs"), "{line}");
@@ -3349,10 +3381,7 @@ mod tests {
         );
         assert!(disk.ends_with("hard: /tmp tmpfs only"), "{disk}");
         let ram = disk_cap_line(storage::UpperMode::RamEphemeral { max_bytes: 1 });
-        assert!(
-            ram.ends_with("hard: /tmp tmpfs only, upper tmpfs (ram mode)"),
-            "{ram}"
-        );
+        assert!(ram.contains("hard: /tmp tmpfs only, ram upper: "), "{ram}");
     }
 
     #[tokio::test]

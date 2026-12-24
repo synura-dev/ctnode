@@ -116,11 +116,11 @@ g holder PHẢI create+start (chưa start thì `/proc/<pid>/ns/user` Permission 
 ## Task R4: RamEphemeral trong ns + dọn fuse/commit chết
 - **Phụ thuộc**: R3. Review thường.
 - **File**: `crates/node/src/crun_direct/storage.rs` (bỏ `mount_fuse_overlayfs`, `build_fuse_overlayfs_args`, `detect_fuse_overlayfs_bin`, `select_backend` nhánh fuse, `commit_upper_to*`, `CommitStats`; giữ `unmount_and_cleanup` + `try_fusermount` cho layout 1), `crates/node/src/crun_direct/mod.rs` (doctor `:380-390`, `disk_cap_line`, `detect_upper_mode_from_env` doc), test tương ứng.
-- [ ] Ma trận tham chiếu trước khi xoá: `grep -rn "fuse_overlayfs\|FuseOverlayfs\|commit_upper\|CommitStats\|CTNODE_FUSE_OVERLAYFS_BIN" crates/ docs/ README*` -> ghi vào báo cáo, sửa hết (doc/README/doctor).
-- [ ] RamEphemeral: tmpfs trong ns (R3) -> mất khi container dừng; doc + dòng doctor ghi "ram upper: lost on stop".
-- [ ] Doctor: `overlayfs: userxattr ok (in sandbox userns)` / `missing (kernel < 5.11): crun-direct disabled`.
+- [x] Ma trận tham chiếu trước khi xoá: `grep -rn "fuse_overlayfs\|FuseOverlayfs\|commit_upper\|CommitStats\|CTNODE_FUSE_OVERLAYFS_BIN" crates/ docs/ README*` -> ghi vào báo cáo, sửa hết (doc/README/doctor).
+- [x] RamEphemeral: tmpfs trong ns (R3) -> mất khi container dừng; doc + dòng doctor ghi "ram upper: lost on stop".
+- [x] Doctor: `overlayfs: userxattr ok (in sandbox userns)` / `missing (kernel < 5.11): crun-direct disabled`.
 - **Done-when**: `cargo test --offline -p ctnode crun_direct::storage` + `crun_direct::` pass; grep ma trận chỉ còn nhánh legacy unmount; IT RamEphemeral: ghi file, stop, start -> file mất, host không còn tmpfs nào trong mountinfo.
-- [ ] Commit `refactor(crun)!: drop fuse-overlayfs and dead commit path`.
+- [x] Commit `refactor(crun)!: drop fuse-overlayfs and dead commit path`.
 
 ## Task R5: Đo đĩa sandbox đã dừng + migrate bundle cũ
 - **Phụ thuộc**: R4, perf T6 merged (cùng `du_run` pre_exec). Review bảo mật Opus.
