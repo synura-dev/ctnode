@@ -48,6 +48,6 @@ after `rm`, no helper left in the daemon unit, no sandbox cgroup with processes,
 
 ## Nightly timer
 
-`ctnode-gate-nightly.service` / `.timer` are samples and are not installed by any script. Edit the two
-paths, copy both to `~/.config/systemd/user/`, then `systemctl --user daemon-reload` and
+`ctnode-gate-nightly.service` / `.timer` run `gate.sh --full` and the bench on the current stable binary
+(`~/.local/opt/ctnode/stable/ctnode`, see `scripts/release/`). No script installs them. Check `REPO`, copy both to `~/.config/systemd/user/`, then `systemctl --user daemon-reload` and
 `systemctl --user enable --now ctnode-gate-nightly.timer`.

@@ -48,6 +48,8 @@ runtime-podman = [] # LocalPodman, libpod client, podman driver
 embed-gvisor = []
 test-crun = [] # honour CTNODE_ALLOW_CRUN in release builds (tests only)
 front-mcp = ["dep:axum", "dep:rmcp"]
+# verified release channel: crun-direct only (build with --no-default-features, so no podman driver)
+channel-stable = ["front-mcp"]
 
 [build-dependencies]
 sha2.workspace = true

@@ -4,6 +4,7 @@
 //! A `flock` lease on `<state>/gpu-keeper.lock` keeps a second node/keeper from doubling up.
 use super::{GpuInventory, GpuOpt, GpuRecipe, VramReading};
 use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// Pure decision: keeper opt on, GPU configured, persistence off.
@@ -26,16 +27,26 @@ pub struct Keeper {
     _fds: Vec<File>,
 }
 
+// Unlock explicitly: a fork in flight keeps a copy of the fd (and so the lock) until its exec.
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        unlock(&self._lock);
+    }
+}
+
+fn unlock(f: &File) {
+    // SAFETY: valid fd owned by `f`.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+}
+
 impl Keeper {
     /// `None` = another keeper holds the lease, or the lock file cannot be made. Device open
     /// failures are warned once and skipped (never fatal).
     pub fn acquire(state_dir: &Path, dev_root: &Path, indices: &[u32]) -> Option<Keeper> {
-        use std::os::unix::io::AsRawFd;
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
-            .custom_flags_cloexec()
             .open(state_dir.join("gpu-keeper.lock"))
             .ok()?;
         // SAFETY: valid fd owned by `lock`; non-blocking exclusive lock, released when the fd closes.
@@ -52,7 +63,7 @@ impl Keeper {
             if !p.exists() && n == "nvidia-uvm" {
                 continue; // optional
             }
-            match std::fs::OpenOptions::new().read(true).write(true).custom_flags_cloexec().open(&p) {
+            match std::fs::OpenOptions::new().read(true).write(true).open(&p) {
                 Ok(f) => fds.push(f),
                 Err(e) if !warned => {
                     warned = true;
@@ -101,17 +112,6 @@ pub async fn run(state_dir: PathBuf, dev_root: PathBuf, gpu: GpuRecipe, inv: Box
     };
     tracing::info!("gpu keeper: started");
     std::future::pending::<()>().await; // fds live until the task is dropped with the runtime
-}
-
-/// `O_CLOEXEC` is std's default; this keeps the intent explicit and greppable.
-trait CloexecExt {
-    fn custom_flags_cloexec(&mut self) -> &mut Self;
-}
-impl CloexecExt for std::fs::OpenOptions {
-    fn custom_flags_cloexec(&mut self) -> &mut Self {
-        use std::os::unix::fs::OpenOptionsExt;
-        self.custom_flags(libc::O_CLOEXEC)
-    }
 }
 
 #[cfg(test)]
@@ -178,12 +178,14 @@ mod tests {
 
     /// Probe the lease without keeping it (flock EX|NB then release).
     fn lease_held(st: &Path) -> bool {
-        use std::os::unix::io::AsRawFd;
         let Ok(f) = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(st.join("gpu-keeper.lock")) else {
             return false;
         };
         // SAFETY: valid fd owned by `f`.
         let got = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if got {
+            unlock(&f);
+        }
         !got
     }
 

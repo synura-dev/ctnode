@@ -45,3 +45,32 @@ pub mod updater;
 pub mod wire;
 pub mod workshift;
 pub mod xfer;
+
+/// Release channel; `channel-stable` builds offer only the verified runtime (crun-direct).
+pub const CHANNEL: &str = if cfg!(feature = "channel-stable") {
+    "stable"
+} else {
+    "dev"
+};
+
+/// Why `runtime` is refused on `channel` (None = offered). gVisor is refused at run time: cfg-gating it is too wide.
+pub(crate) fn channel_refusal(channel: &str, runtime: &str) -> Option<String> {
+    (channel == "stable" && matches!(runtime, "podman" | "gvisor" | "ct-runsc" | "runsc-direct"))
+        .then(|| format!("runtime {runtime} is not in the stable channel (crun only); use a dev build"))
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::channel_refusal;
+
+    #[test]
+    fn stable_refuses_unverified_runtimes_only() {
+        for r in ["podman", "gvisor", "ct-runsc", "runsc-direct"] {
+            assert!(channel_refusal("stable", r).unwrap().contains(r));
+            assert!(channel_refusal("dev", r).is_none());
+        }
+        for r in ["crun", "crun-direct"] {
+            assert!(channel_refusal("stable", r).is_none());
+        }
+    }
+}

@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=gvisor.lock");
     println!("cargo:rerun-if-env-changed=CT_GVISOR_TARBALL");
+    version_env();
     if std::env::var_os("CARGO_FEATURE_EMBED_GVISOR").is_none() {
         println!("cargo:rustc-env=GVISOR_EMBEDDED=0");
         return;
@@ -40,4 +41,29 @@ fn main() {
     println!("cargo:rustc-env=GVISOR_TARBALL={}", copy.display());
     println!("cargo:rustc-env=GVISOR_VERSION={}", lock.version);
     println!("cargo:rustc-env=GVISOR_SHA512={}", lock.sha512);
+}
+
+/// `ctnode --version`: "<version> (<channel> <sha>)". promote.sh passes CTNODE_BUILD_SHA.
+fn version_env() {
+    println!("cargo:rerun-if-env-changed=CTNODE_BUILD_SHA");
+    let git = |args: &[&str]| {
+        let o = std::process::Command::new("git").args(args).output().ok()?;
+        let s = String::from_utf8(o.stdout).ok()?.trim().to_string();
+        (o.status.success() && !s.is_empty()).then_some(s)
+    };
+    if let Some(head) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {
+        if std::path::Path::new(&head).is_file() {
+            println!("cargo:rerun-if-changed={head}");
+        }
+    }
+    let sha = std::env::var("CTNODE_BUILD_SHA")
+        .ok()
+        .or_else(|| git(&["rev-parse", "--short", "HEAD"]))
+        .unwrap_or_else(|| "unknown".into());
+    let channel = match std::env::var_os("CARGO_FEATURE_CHANNEL_STABLE") {
+        Some(_) => "stable",
+        None => "dev",
+    };
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    println!("cargo:rustc-env=CTNODE_VERSION={version} ({channel} {sha})");
 }

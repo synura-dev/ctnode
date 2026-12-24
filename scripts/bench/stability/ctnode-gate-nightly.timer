@@ -1,4 +1,4 @@
-# Sample, not installed.
+# Install: see README.md.
 [Unit]
 Description=ctnode nightly stability gate
 

@@ -1,11 +1,12 @@
-# Sample, not installed. Set REPO and BIN.
+# Re-checks the current stable binary (no cargo). Adjust REPO for another checkout; install: README.md.
 [Unit]
 Description=ctnode nightly stability gate and bench against podman
+ConditionPathExists=%h/.local/opt/ctnode/stable/ctnode
 
 [Service]
 Type=oneshot
-Environment="REPO=/path/to/ctnode"
-Environment="BIN=/path/to/release/ctnode"
+Environment="REPO=/media/networld/11. Agents/projects/ctnode"
+Environment="BIN=%h/.local/opt/ctnode/stable/ctnode"
 # the gate failing must not skip the bench; either failure marks the unit failed
 ExecStart=/bin/bash -c 'rc=0; bash "$REPO/scripts/bench/stability/gate.sh" --full --bin "$BIN" || rc=1; bash "$REPO/scripts/bench/stability/bench-vs-podman.sh" --bin "$BIN" || rc=1; exit $rc'
 TimeoutStartSec=2h

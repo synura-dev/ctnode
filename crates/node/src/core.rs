@@ -513,20 +513,7 @@ impl NodeCore {
             }
             None => crate::ext_host::ExtensionRegistry::default(),
         };
-        // Runtimes declared by extensions: verified + probed by the core (the manifest's own level claim is never trusted).
-        let runtime_reg = match &cfg.ext_dir {
-            Some(dir) => {
-                crate::runtime_ext::load_extension_runtimes(
-                    ext_reg.extensions(),
-                    dir,
-                    &cfg.ext_trusted_keys,
-                    &cfg.state_dir,
-                    probe,
-                )
-                .await
-            }
-            None => Default::default(),
-        };
+        let runtime_reg = load_runtimes(&cfg, &ext_reg, probe, crate::CHANNEL).await;
         // Verified runtimes join the recipe: `spec::select_runtime` picks per create and the gate uses the level of the runtime it picked.
         cfg.recipe.ext_runtimes = runtime_reg.runtimes().to_vec();
         let ext_features = ext_reg.feature_tags();
@@ -542,6 +529,9 @@ impl NodeCore {
         #[cfg(feature = "runtime-podman")]
         let lp = real.lp.clone();
         let limits = real.limits.clone();
+        if let Some(why) = crate::channel_refusal(crate::CHANNEL, &cfg.driver.to_string()) {
+            anyhow::bail!("driver init failed: {why}");
+        }
         let active_driver = Self::build_driver_registry(
             &cfg,
             #[cfg(feature = "runtime-podman")]
@@ -1277,18 +1267,6 @@ mod tests {
                 boot.guards.staging().unwrap()
             ));
         }
-    }
-
-    #[cfg(not(feature = "runtime-podman"))]
-    #[tokio::test]
-    async fn podman_runtime_handle_rejects_instead_of_panicking() {
-        let (_d, c) = core(Arc::new(Count::default()));
-        let rt = c.active_runtime();
-        assert!(!rt.isolated_ready());
-        assert!(matches!(
-            rt.list().await,
-            Err(ctcommon::RtError::Rejected(m)) if m == "driver podman not built (enable feature runtime-podman)"
-        ));
     }
 
     fn counts(b: &Count) -> [usize; 4] {
@@ -2082,9 +2060,7 @@ HELPER_ON = "1"
         assert_eq!(core.cfg.recipe.gpu.ext, None);
     }
 
-    #[cfg(feature = "runtime-podman")]
     struct FixedProbe;
-    #[cfg(feature = "runtime-podman")]
     #[async_trait::async_trait]
     impl ctcommon::isolation::IsolationProbe for FixedProbe {
         async fn probe(
@@ -2102,7 +2078,6 @@ HELPER_ON = "1"
         }
     }
 
-    #[cfg(feature = "runtime-podman")]
     fn ext_cfg(d: &std::path::Path, ext_dir: std::path::PathBuf) -> AgentCfg {
         AgentCfg { ext_dir: Some(ext_dir), ext_trusted_keys: vec![
                 crate::ext_host::test_sign::mk_pub(),
@@ -2110,7 +2085,39 @@ HELPER_ON = "1"
             ], ..AgentCfg::test(d) }
     }
 
-    #[cfg(feature = "runtime-podman")]
+    /// An extension runtime that declares gVisor under any name is still runsc-direct: not on stable.
+    #[tokio::test]
+    async fn stable_channel_registers_no_extension_runtime() {
+        let d = tempfile::tempdir().unwrap();
+        let ext = d.path().join("ext.d");
+        std::fs::create_dir_all(&ext).unwrap();
+        write_rt_ext(&ext, "ct-gv", true);
+        let cfg = ext_cfg(d.path(), ext.clone());
+        let ext_reg =
+            crate::ext_host::ExtensionRegistry::load_dir(&ext, &cfg.ext_trusted_keys).unwrap();
+        let dev = load_runtimes(&cfg, &ext_reg, &FixedProbe, "dev").await;
+        assert_eq!(dev.runtimes().len(), 1, "{:?}", dev.rejected());
+        let stable = load_runtimes(&cfg, &ext_reg, &FixedProbe, "stable").await;
+        assert!(stable.runtimes().is_empty());
+        assert_eq!(
+            stable.rejected(),
+            &[("ct-gv".to_string(), "not_in_stable_channel".to_string())]
+        );
+    }
+
+    /// The channel bail in the init, not only the pure `channel_refusal`.
+    #[cfg(feature = "channel-stable")]
+    #[tokio::test]
+    async fn stable_start_refuses_unverified_driver() {
+        use crate::driver::DriverKind;
+        for driver in [DriverKind::RunscDirect, DriverKind::Podman] {
+            let d = tempfile::tempdir().unwrap();
+            let cfg = AgentCfg { driver, ..AgentCfg::test(d.path()) };
+            let e = NodeCore::start(cfg).await.err().unwrap().to_string();
+            assert!(e.contains("not in the stable channel"), "{e}");
+        }
+    }
+
     /// Runtime fixture: the binary carries a real (prehashed) minisign signature from runtime_ext tests; `sha_ok=false` declares a wrong digest.
     fn write_rt_ext(dir: &std::path::Path, name: &str, sha_ok: bool) {
         use sha2::Digest;
@@ -2552,6 +2559,28 @@ pub fn usable_ext_level(
         })
         .map(|rt| rt.verified)
         .max()
+}
+
+/// Runtimes declared by extensions: verified + probed by the core (the manifest's own level claim is never trusted),
+/// minus what `channel` does not offer.
+async fn load_runtimes(
+    cfg: &AgentCfg,
+    ext_reg: &crate::ext_host::ExtensionRegistry,
+    probe: &dyn ctcommon::isolation::IsolationProbe,
+    channel: &str,
+) -> crate::runtime_ext::RuntimeRegistry {
+    let Some(dir) = &cfg.ext_dir else {
+        return Default::default();
+    };
+    crate::runtime_ext::load_extension_runtimes(
+        ext_reg.extensions(),
+        dir,
+        &cfg.ext_trusted_keys,
+        &cfg.state_dir,
+        probe,
+    )
+    .await
+    .offered_on(channel)
 }
 
 /// Same filter as `spec::select_runtime` for extension runtimes: isolation floor, and no args.
