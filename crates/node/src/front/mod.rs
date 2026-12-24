@@ -1,7 +1,6 @@
-//! Frontend contract: modules that drive the shared `NodeCore` (link now; cli/mcp later).
+//! Frontend contract: modules that drive the shared `NodeCore` (cli, mcp, admin).
 pub mod admin;
 pub mod cli;
-pub mod link;
 #[cfg(feature = "front-mcp")]
 pub mod mcp;
 

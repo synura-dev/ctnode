@@ -45,12 +45,11 @@ rmcp = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
 
 [features]
-default = ["front-mcp", "front-link", "runtime-podman"]
+default = ["front-mcp", "runtime-podman"]
 runtime-podman = [] # LocalPodman, libpod client, podman driver
 embed-gvisor = []
 test-crun = [] # honour CTNODE_ALLOW_CRUN in release builds (tests only)
 front-mcp = ["dep:axum", "dep:rmcp"]
-front-link = []
 
 [build-dependencies]
 sha2.workspace = true

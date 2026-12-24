@@ -931,14 +931,6 @@ pub fn local_pkgcache(h: Option<&PkgCacheHandle>, op: &RpcOp) -> Option<Result<R
     }
 }
 
-/// Full node: core (proxy, firewall, monitor) + the `link` frontend (WS loop), supervised.
-pub async fn run(cfg: AgentCfg) -> Result<()> {
-    let core = crate::core::NodeCore::start(cfg).await?;
-    core.stop_below_floor().await;
-    let fronts: Vec<Box<dyn crate::front::Frontend>> = vec![Box::new(crate::front::link::Link)];
-    crate::front::supervise(core, fronts, tokio_util::sync::CancellationToken::new()).await
-}
-
 /// Request id of a `{"t":"req","id":N,..}` frame whose `op` this build cannot decode.
 fn req_id(t: &str) -> Option<u64> {
     let v: serde_json::Value = serde_json::from_str(t).ok()?;
