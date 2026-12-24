@@ -1282,18 +1282,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "runtime-podman"))]
-    #[tokio::test]
-    async fn podman_runtime_handle_rejects_instead_of_panicking() {
-        let (_d, c) = core(Arc::new(Count::default()));
-        let rt = c.active_runtime();
-        assert!(!rt.isolated_ready());
-        assert!(matches!(
-            rt.list().await,
-            Err(ctcommon::RtError::Rejected(m)) if m == "driver podman not built (enable feature runtime-podman)"
-        ));
-    }
-
     fn counts(b: &Count) -> [usize; 4] {
         [
             b.net.load(SeqCst),

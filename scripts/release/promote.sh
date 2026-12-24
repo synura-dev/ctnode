@@ -109,8 +109,9 @@ if is_dirty; then
 fi
 
 step build build
-step test box_cargo 1200 test --offline -p ctnode -p ctcommon --no-default-features --features ctnode/channel-stable
-step budget env CARGO_SLOT="$SLOT" timeout 900 bash scripts/bench/small-hw/check-budget.sh --static
+step test_default box_cargo 1200 test --offline -p ctnode -p ctcommon
+step test_stable box_cargo 1200 test --offline -p ctnode -p ctcommon --no-default-features --features ctnode/channel-stable
+step budget env CARGO_SLOT="$SLOT" BUDGET_SKIP_TESTS=1 timeout 900 bash scripts/bench/small-hw/check-budget.sh --static
 step gate env GATE_TIMEOUT=900 bash scripts/bench/stability/gate.sh --quick --rounds 2 --bin "$DIR/ctnode"
 step smoke timeout -k 60 300 bash "$HERE/smoke-store.sh" --bin "$DIR/ctnode"
 

@@ -2,7 +2,8 @@
 # Core budget gate. Ceilings live in budget.toml; numbers may only go down.
 # usage: check-budget.sh --static                 (no daemon; release builds in devbox, offline; before each merge)
 #        check-budget.sh --dynamic <results.txt>  (output of run.sh; weekly / per release)
-# env: CARGO_SLOT (default tc-p1-a), BUDGET (default budget.toml next to this script)
+# env: CARGO_SLOT (default tc-p1-a), BUDGET (default budget.toml next to this script),
+#      BUDGET_SKIP_TESTS=1 (--static: the caller already ran both test feature sets)
 set -euo pipefail
 HERE="$(dirname "$(readlink -f "$0")")"
 ROOT="$(cd "$HERE/../../.." && pwd)"
@@ -68,6 +69,14 @@ static() {
   dups="$(cargo_box tree --offline -p ctnode -e normal --prefix none |
     awk '$2 ~ /^v/ && !seen[$1" "$2]++ { n[$1]++ } END { d=0; for (c in n) if (n[c]>1) d++; print d }')"
   judge static dup_crates "$dups"
+  [ "${BUDGET_SKIP_TESTS:-}" = 1 ] || tests
+}
+
+# both feature sets, so cfg(not(feature)) tests cannot rot unnoticed
+tests() {
+  cargo_box test --offline -p ctnode -p ctcommon >&2 || { echo "FAIL  tests: default features"; fail=1; }
+  cargo_box test --offline -p ctnode -p ctcommon --no-default-features --features ctnode/channel-stable >&2 ||
+    { echo "FAIL  tests: stable features"; fail=1; }
 }
 
 dynamic() {

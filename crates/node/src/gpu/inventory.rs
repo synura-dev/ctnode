@@ -134,11 +134,13 @@ mod tests {
     }
 
     fn script(body: &str) -> (tempfile::TempDir, NvidiaSmi) {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("smi.sh");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let src = d.path().join("smi.src");
+        std::fs::write(&src, format!("#!/bin/sh\n{body}\n")).unwrap();
+        // `install` writes the executable in its own process: no test thread's fork can inherit a
+        // write fd on it (that is ETXTBSY on exec).
+        assert!(std::process::Command::new("install").args(["-m", "755"]).args([&src, &p]).status().unwrap().success());
         let bin = p.to_string_lossy().into_owned();
         (d, NvidiaSmi { bin })
     }
@@ -166,11 +168,7 @@ mod tests {
     // A hung probe must not be retried: the 4-column query here would answer, so a retry turns into Ok.
     #[tokio::test]
     async fn timeout_is_not_retried() {
-        let (_d, s) = script("[ \"$1\" = probe ] && exit 0\ncase \"$1\" in *compute_cap*) sleep 10;; esac\necho '0, GPU-a, 3072, 3007'");
-        // ETXTBSY (a parallel test forked while the script was open for write) would also reach the retry.
-        while std::process::Command::new(&s.bin).arg("probe").status().is_err() {
-            std::thread::yield_now();
-        }
+        let (_d, s) = script("case \"$1\" in *compute_cap*) sleep 10;; esac\necho '0, GPU-a, 3072, 3007'");
         assert!(s.read(0).await.unwrap_err().contains("timeout"));
     }
     #[tokio::test]

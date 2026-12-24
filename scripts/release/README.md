@@ -9,7 +9,8 @@ gVisor are refused at run time. `ctnode --version` and `ctnode doctor` show the 
     bash scripts/release/promote.sh --dry-run   # build + gates, daemon and links untouched
     bash scripts/release/promote.sh             # same, then switch the daemon
 
-Gates: release build under the front-mcp size ceiling, tests with the stable features,
+Gates: release build under the front-mcp size ceiling, tests with both the default and the
+stable features,
 `check-budget.sh --static`, `gate.sh --quick --rounds 2`, `smoke-store.sh`. The switch happens only when
 `ctnode sb ls` is empty (else exit 3, nothing changed); a failed live smoke restores the previous version.
 
