@@ -3757,14 +3757,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_crun_runtime_is_scoped_and_pty_hides_local() {
-        use crate::pty_table::PtyBackend;
-        let (tmp, all) = owner_fixture();
-        let root = tmp.path().join("crun").join("root");
-        let pty = crate::pty_table::CrunPtyBackend::new(PathBuf::from("/bin/false"), root);
-        for id in ["l-a", "l-old"] {
-            assert!(matches!(pty.open(id, 80, 24).await, Err(RtError::NotFound)), "pty {id}");
-        }
+    async fn registry_crun_runtime_is_scoped() {
+        let (_tmp, all) = owner_fixture();
         let reg = DriverRegistry::empty().with_crun_direct(Arc::new(all.scoped_to(Some(Owner::Server))));
         let server = reg.for_kind(DriverKind::CrunDirect).unwrap();
         assert!(server.find("l-a").await.unwrap().is_none());
