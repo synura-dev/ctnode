@@ -1256,6 +1256,28 @@ impl CrunDirectDriver {
         }
     }
 
+    /// Unpacks `image` from its local blobs, else pulls it; layers keep their owners when
+    /// this user has sub-ID ranges.
+    async fn fetch_image(
+        &self,
+        mut store: image_store::ImageStore,
+        image: &str,
+    ) -> RtResult<image_store::ImageMeta> {
+        if uidmap::detect_id_map_plan().is_multi_uid() {
+            let userns = self.maint.get(self).await?.user.try_clone().map_err(|e| {
+                RtError::Other(format!("crun-direct: maintenance userns: {e}"))
+            })?;
+            store = store.with_userns(userns, self.cfg.helper_bin.clone());
+        }
+        let failed = |what: &str, e| {
+            RtError::Other(format!("crun-direct: {what} image {image:?}: {e:#}"))
+        };
+        match store.restore(image).await.map_err(|e| failed("unpack", e))? {
+            Some(meta) => Ok(meta),
+            None => store.pull(image).await.map_err(|e| failed("pull", e)),
+        }
+    }
+
     fn secrets_store_dir(&self) -> PathBuf {
         self.cfg
             .secrets_dir
@@ -1827,9 +1849,7 @@ impl Runtime for CrunDirectDriver {
                 let store = image_store::ImageStore::new(layout.clone());
                 let meta = match store.get_cached(&spec.image) {
                     Ok(Some(cached)) => cached,
-                    Ok(None) | Err(_) => store.pull(&spec.image).await.map_err(|e| {
-                        RtError::Other(format!("crun-direct: pull image {:?}: {e}", spec.image))
-                    })?,
+                    Ok(None) | Err(_) => self.fetch_image(store.clone(), &spec.image).await?,
                 };
                 let mut dirs = Vec::with_capacity(meta.layers.len());
                 // ImageMeta.layers is base -> top; overlayfs lowerdir is top -> base.
