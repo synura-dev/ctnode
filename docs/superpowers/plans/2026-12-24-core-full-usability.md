@@ -188,10 +188,12 @@ Phase 2: P1 snapshot/fork, P2 CRIU, P3 logs -f, P4 build Containerfile (ext)
 ## Task E1: `ctnode sb cp` vào/ra
 
 - **File**: `crates/node/src/front/cli.rs` (`supported()` mở xfer cho cli, sửa comment `shortcut:`), `crates/node/src/oneshot.rs` (`SbCmd::Cp{src,dst}` dạng `id:/path`).
-- [ ] Dùng lại `xfer_put/get` của driver (`mod.rs:2858-2923`), không viết lại. Áp cùng giới hạn kích thước và kiểm đường dẫn (không `..` thoát khỏi rootfs, không theo symlink ra ngoài) như đường xfer hiện có.
-- [ ] Kiểm thêm: `HOME` trong process config có trỏ vào `/work` không (Q6), ghi kết quả vào báo cáo.
-- [ ] Commit.
+- [x] Dùng lại `xfer_put/get` của driver (`mod.rs:2858-2923`), không viết lại. Áp cùng giới hạn kích thước và kiểm đường dẫn (không `..` thoát khỏi rootfs, không theo symlink ra ngoài) như đường xfer hiện có.
+- [x] Kiểm thêm: `HOME` trong process config có trỏ vào `/work` không (Q6), ghi kết quả vào báo cáo.
+- [x] Commit.
 - **Done-when**: `oneshot::tests::cp_*` và `cli::tests::supported_xfer` xanh; IT host: chép file 10 MB vào rồi ra, `sha256sum` khớp.
+
+**Kết quả E1 (2026-12-24)**: chỉ chép một file (tối đa 256 MiB, daemon tự kẹp), đường sandbox phải là `id:/work/...` (xfer của driver gốc tại `work/`), không giữ mode. IT host: 10 MB vào/ra khớp sha256; `..` và symlink ra ngoài bị từ chối. Q6: `HOME=/root` (alpine, crun tự đặt), KHÔNG trỏ vào `/work` → cần Task nhỏ đặt `HOME=/work`. Còn hở (có sẵn, `ops.rs`): `get_read` mở lại file theo đường dẫn nên sandbox có thể tráo symlink giữa `get_open` và `get_read`.
 
 ## Task F1: `sb ls` rẻ (ctnode-0037), tuỳ chọn cpu.burst (ctnode-0039)
 

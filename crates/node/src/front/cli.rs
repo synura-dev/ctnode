@@ -489,19 +489,27 @@ pub(crate) fn localize(op: RpcOp) -> Result<RpcOp, RtError> {
     })
 }
 
-// shortcut: xfer streaming and pkgcache ops are not offered to the cli; cli users move files with exec/archive_put
+// shortcut: pkgcache ops are not offered to the cli
 fn supported(op: &RpcOp) -> bool {
-    !matches!(
-        op,
-        RpcOp::XferPutOpen { .. }
-            | RpcOp::XferPutChunk { .. }
-            | RpcOp::XferPutCommit { .. }
-            | RpcOp::XferGetOpen { .. }
-            | RpcOp::XferGetRead { .. }
-            | RpcOp::XferClose { .. }
-            | RpcOp::PkgCacheStats {}
-            | RpcOp::PkgCacheSet { .. }
-    )
+    !matches!(op, RpcOp::PkgCacheStats {} | RpcOp::PkgCacheSet { .. })
+}
+
+/// Largest file moved over the cli socket (`sb cp`).
+pub(crate) const XFER_MAX_BYTES: u64 = crate::crun_direct::ops::DEFAULT_ARCHIVE_MAX_BYTES;
+
+/// The client's transfer ceilings are not trusted (0 = unlimited in the store).
+fn clamp_xfer(mut op: RpcOp) -> RpcOp {
+    if let RpcOp::XferPutOpen { max, .. }
+    | RpcOp::XferGetOpen { max, .. }
+    | RpcOp::XferPutCommit {
+        unpacked_max: max, ..
+    } = &mut op
+    {
+        if *max == 0 || *max > XFER_MAX_BYTES {
+            *max = XFER_MAX_BYTES;
+        }
+    }
+    op
 }
 
 fn err_msg(m: &str) -> String {
@@ -516,7 +524,7 @@ pub(crate) async fn handle(be: &Arc<dyn Backend>, line: &[u8]) -> String {
     if !supported(&op) {
         return err_msg("unsupported over cli");
     }
-    let v: Value = match run_local(be.clone(), op).await {
+    let v: Value = match run_local(be.clone(), clamp_xfer(op)).await {
         Ok(ok) => json!({"ok": ok}),
         Err(LocalErr::NotReady(e)) => return err_msg(&format!("node not ready: {e:#}")),
         Err(LocalErr::Rt(e)) => json!({"err": e}),
@@ -888,12 +896,49 @@ mod tests {
     #[tokio::test]
     async fn unsupported_and_bad_ops_answer_errors() {
         let u = up().await;
-        let r = ask(&u.sock, r#"{"op":"xfer_close","xfer":"a"}"#).await;
+        let r = ask(&u.sock, r#"{"op":"pkg_cache_stats"}"#).await;
         assert_eq!(r["err"]["msg"], "unsupported over cli");
         assert!(ask(&u.sock, "not json").await["err"]["msg"]
             .as_str()
             .unwrap()
             .starts_with("bad request"));
+    }
+
+    #[test]
+    fn supported_xfer() {
+        for line in [
+            r#"{"op":"xfer_put_open","xfer":"a","max":1}"#,
+            r#"{"op":"xfer_put_chunk","xfer":"a","seq":0,"data_b64":""}"#,
+            r#"{"op":"xfer_put_commit","id":"l-a","xfer":"a","path":"f","archive":false,"unpacked_max":0}"#,
+            r#"{"op":"xfer_get_open","id":"l-a","xfer":"a","path":"f","archive":false,"max":0}"#,
+            r#"{"op":"xfer_get_read","xfer":"a","offset":0,"len":1}"#,
+            r#"{"op":"xfer_close","xfer":"a"}"#,
+        ] {
+            let op: RpcOp = serde_json::from_str(line).unwrap();
+            assert!(supported(&op), "{line}");
+        }
+    }
+
+    #[test]
+    fn supported_xfer_caps_are_set_by_the_server() {
+        for asked in [0, u64::MAX] {
+            let op = RpcOp::XferPutOpen {
+                xfer: "a".into(),
+                max: asked,
+            };
+            let RpcOp::XferPutOpen { max, .. } = clamp_xfer(op) else {
+                panic!()
+            };
+            assert_eq!(max, XFER_MAX_BYTES);
+        }
+        let op = RpcOp::XferGetOpen {
+            id: "l-a".into(),
+            xfer: "a".into(),
+            path: "f".into(),
+            archive: false,
+            max: 7,
+        };
+        assert!(matches!(clamp_xfer(op), RpcOp::XferGetOpen { max: 7, .. }));
     }
 
     #[test]

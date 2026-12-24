@@ -7,12 +7,14 @@
 //! Output: one JSON line (`{"ok":..}` on stdout, `{"err":..}` on stderr); `exec` prints raw stdout/stderr and exits with the
 //! command's code; `logs` prints the raw log bytes.
 use crate::agent::AgentCfg;
-use crate::front::cli::{handle, Backend, Tagged};
+use crate::front::cli::{handle, Backend, Tagged, XFER_MAX_BYTES};
 use crate::standalone::local_key;
 use anyhow::{bail, Context, Result};
-use ctcommon::proto::{RpcOk, RpcOp};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ctcommon::proto::{RpcOk, RpcOp, XFER_CHUNK};
 use ctcommon::{EgressPolicy, ExecReq, SandboxSpec};
 use serde_json::Value;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -41,6 +43,11 @@ pub enum SbCmd {
     },
     Stats {
         name: String,
+    },
+    /// Copy one file, max 256 MiB, to or from `NAME:/work/PATH` (mode bits are not kept). Needs a daemon (`ctnode serve`).
+    Cp {
+        src: String,
+        dst: String,
     },
     /// Remove (and purge /work).
     Rm {
@@ -117,7 +124,7 @@ impl SbCmd {
     }
     fn name(&self) -> Option<&str> {
         match self {
-            SbCmd::Ls => None,
+            SbCmd::Ls | SbCmd::Cp { .. } => None,
             SbCmd::Inspect { name }
             | SbCmd::Logs { name, .. }
             | SbCmd::Exec { name, .. }
@@ -260,7 +267,143 @@ fn gpu_spec(gpu: bool, mem: Option<u32>, device: Option<String>) -> Option<ctcom
     })
 }
 
+/// `NAME:/work/REL` -> (NAME, REL); Ok(None) = a host path.
+fn sb_path(arg: &str) -> Result<Option<(&str, &str)>, &'static str> {
+    let Some((name, path)) = arg.split_once(":/") else {
+        return Ok(None);
+    };
+    if local_key(name).is_none() {
+        return Ok(None);
+    }
+    match path.strip_prefix("work/") {
+        Some(rel)
+            if !rel.is_empty() && !rel.ends_with('/') && rel.split('/').all(|c| c != "..") =>
+        {
+            Ok(Some((name, rel)))
+        }
+        _ => Err("sandbox path must be a file under /work (no `..`)"),
+    }
+}
+
+/// Host -> sandbox in `XFER_CHUNK` pieces through the staged `xfer_put_*` ops.
+async fn put(w: &mut Wire, id: String, xfer: &str, host: &str, rel: &str) -> Result<Option<Outcome>> {
+    // checked before open: opening a FIFO would block
+    if !std::fs::metadata(host)
+        .with_context(|| format!("stat {host}"))?
+        .is_file()
+    {
+        return Ok(Some(fail(2, format!("not a regular file: {host}"))));
+    }
+    let mut f = std::fs::File::open(host).with_context(|| format!("open {host}"))?;
+    let open = RpcOp::XferPutOpen {
+        xfer: xfer.into(),
+        max: XFER_MAX_BYTES,
+    };
+    if let Err(e) = w.ok(open).await? {
+        return Ok(Some(err_out(&e)));
+    }
+    let mut buf = Vec::new();
+    for seq in 0.. {
+        buf.clear();
+        (&mut f).take(XFER_CHUNK as u64).read_to_end(&mut buf)?;
+        if buf.is_empty() {
+            break;
+        }
+        let chunk = RpcOp::XferPutChunk {
+            xfer: xfer.into(),
+            seq,
+            data_b64: STANDARD.encode(&buf),
+        };
+        if let Err(e) = w.ok(chunk).await? {
+            return Ok(Some(err_out(&e)));
+        }
+    }
+    let commit = RpcOp::XferPutCommit {
+        id,
+        xfer: xfer.into(),
+        path: rel.into(),
+        archive: false,
+        unpacked_max: XFER_MAX_BYTES,
+    };
+    Ok(w.ok(commit).await?.err().map(|e| err_out(&e)))
+}
+
+/// Sandbox -> host: written next to the target, renamed over it only when complete (a symlink there is replaced).
+async fn get(w: &mut Wire, id: String, xfer: &str, rel: &str, host: &str) -> Result<Option<Outcome>> {
+    let open = RpcOp::XferGetOpen {
+        id,
+        xfer: xfer.into(),
+        path: rel.into(),
+        archive: false,
+        max: XFER_MAX_BYTES,
+    };
+    let size = match w.ok(open).await? {
+        Ok(RpcOk::XferSize { bytes }) => bytes,
+        Ok(_) => bail!("unexpected reply"),
+        Err(e) => return Ok(Some(err_out(&e))),
+    };
+    let mut dst = PathBuf::from(host);
+    if dst.is_dir() {
+        dst.push(rel.rsplit('/').next().unwrap_or(rel));
+    }
+    let tmp = dst.with_file_name(format!(".{xfer}.tmp"));
+    let mut f = std::fs::File::create_new(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let done: Result<Option<Outcome>> = async {
+        let mut offset = 0;
+        while offset < size {
+            let read = RpcOp::XferGetRead {
+                xfer: xfer.into(),
+                offset,
+                len: XFER_CHUNK as u32,
+            };
+            let data = match w.ok(read).await? {
+                Ok(RpcOk::Bytes { data }) if !data.is_empty() => data,
+                Ok(_) => bail!("file changed while being copied"),
+                Err(e) => return Ok(Some(err_out(&e))),
+            };
+            f.write_all(&data)?;
+            offset += data.len() as u64;
+        }
+        std::fs::rename(&tmp, &dst).with_context(|| format!("write {}", dst.display()))?;
+        Ok(None)
+    }
+    .await;
+    if !matches!(done, Ok(None)) {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// `sb cp`: exactly one side is in the sandbox. Path safety inside /work is the daemon's job (`XferStore`).
+async fn cp(w: &mut Wire, src: &str, dst: &str) -> Result<Outcome> {
+    let (name, rel, host, up) = match (sb_path(src), sb_path(dst)) {
+        (Err(e), _) | (_, Err(e)) => return Ok(fail(2, e)),
+        (Ok(None), Ok(Some((name, rel)))) => (name, rel, src, true),
+        (Ok(Some((name, rel))), Ok(None)) => (name, rel, dst, false),
+        _ => return Ok(fail(2, "cp needs exactly one side as NAME:/work/PATH")),
+    };
+    let id = match w.id_of(name).await? {
+        Ok(id) => id,
+        Err(o) => return Ok(o),
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let xfer = format!("cp-{}-{nanos}", std::process::id());
+    let done = if up {
+        put(w, id, &xfer, host, rel).await
+    } else {
+        get(w, id, &xfer, rel, host).await
+    };
+    // frees the daemon's session and staging file (a committed put is already gone)
+    let _ = w.ok(RpcOp::XferClose { xfer }).await;
+    Ok(done?.unwrap_or_default())
+}
+
 async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
+    if let SbCmd::Cp { src, dst } = cmd {
+        return cp(w, src, dst).await;
+    }
     // create has no id yet; everything else resolves the name first
     let op = match cmd {
         SbCmd::Ls => RpcOp::List {},
@@ -374,7 +517,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                     }
                     RpcOp::Update { id, patch }
                 }
-                SbCmd::Ls | SbCmd::Create { .. } => unreachable!(),
+                SbCmd::Ls | SbCmd::Cp { .. } | SbCmd::Create { .. } => unreachable!(),
             }
         }
     };
@@ -620,6 +763,147 @@ mod tests {
             }
         });
         seen
+    }
+
+    /// Fake daemon whose xfer ops hit a real `XferStore` over `<dir>/work`.
+    fn xfer_daemon(dir: &Path) {
+        use crate::crun_direct::ops::XferStore;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        std::fs::create_dir_all(dir.join("cli")).unwrap();
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let l = UnixListener::bind(dir.join("cli").join("ctnode.sock")).unwrap();
+        let store = XferStore::new(dir.join("staging"));
+        let work = dir.join("work");
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                let (rd, mut wr) = s.into_split();
+                let mut rd = BufReader::new(rd).lines();
+                while let Ok(Some(line)) = rd.next_line().await {
+                    let r = match serde_json::from_str::<RpcOp>(&line).unwrap() {
+                        RpcOp::Find { .. } => Ok(RpcOk::MaybeId {
+                            id: Some("l-box".into()),
+                        }),
+                        RpcOp::XferPutOpen { xfer, max } => {
+                            store.put_open(&xfer, max).map(|()| RpcOk::Unit {})
+                        }
+                        RpcOp::XferPutChunk {
+                            xfer,
+                            seq,
+                            data_b64,
+                        } => store
+                            .put_chunk(&xfer, seq, &STANDARD.decode(data_b64).unwrap())
+                            .map(|()| RpcOk::Unit {}),
+                        RpcOp::XferPutCommit {
+                            xfer,
+                            path,
+                            archive,
+                            unpacked_max,
+                            ..
+                        } => store
+                            .put_commit(&xfer, &work, &path, archive, unpacked_max)
+                            .map(|(bytes, unpacked)| RpcOk::XferDone { bytes, unpacked }),
+                        RpcOp::XferGetOpen {
+                            xfer,
+                            path,
+                            archive,
+                            max,
+                            ..
+                        } => store
+                            .get_open(&xfer, &work, &path, archive, max)
+                            .map(|bytes| RpcOk::XferSize { bytes }),
+                        RpcOp::XferGetRead { xfer, offset, len } => store
+                            .get_read(&xfer, offset, len)
+                            .map(|data| RpcOk::Bytes { data }),
+                        RpcOp::XferClose { xfer } => store.close(&xfer).map(|()| RpcOk::Unit {}),
+                        o => panic!("unexpected {o:?}"),
+                    };
+                    let v = match r {
+                        Ok(ok) => serde_json::json!({"ok": ok}),
+                        Err(e) => serde_json::json!({"err": e}),
+                    };
+                    wr.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+                }
+            }
+        });
+    }
+
+    async fn cp(state: &Path, src: &str, dst: &str) -> Outcome {
+        let cmd = SbCmd::Cp {
+            src: src.into(),
+            dst: dst.into(),
+        };
+        run_with(state, &cmd, || async { bail!("no local core") })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cp_in_then_out_keeps_bytes_and_leaves_no_temp() {
+        let d = tempfile::tempdir().unwrap();
+        xfer_daemon(d.path());
+        let data: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        let src = d.path().join("in.bin");
+        std::fs::write(&src, &data).unwrap();
+        let o = cp(d.path(), src.to_str().unwrap(), "box:/work/sub/a.bin").await;
+        assert_eq!(o.code, 0, "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read(d.path().join("work/sub/a.bin")).unwrap(), data);
+        // into a host directory: keeps the sandbox file name
+        let out = d.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let o = cp(d.path(), "box:/work/sub/a.bin", out.to_str().unwrap()).await;
+        assert_eq!(o.code, 0, "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read(out.join("a.bin")).unwrap(), data);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "no temp left");
+    }
+
+    #[tokio::test]
+    async fn cp_refuses_bad_paths() {
+        let d = tempfile::tempdir().unwrap();
+        xfer_daemon(d.path());
+        std::fs::write(d.path().join("h"), b"x").unwrap();
+        let h = d.path().join("h");
+        let h = h.to_str().unwrap();
+        for (s, t) in [
+            (h, "box:/work/../x"),
+            (h, "box:/work/a/../../x"),
+            (h, "box:/etc/x"),
+            (h, "box:/work/"),
+            (h, "box:/work/dir/"),
+            ("box:/work/a", "box:/work/b"),
+            (h, h),
+        ] {
+            assert_eq!(cp(d.path(), s, t).await.code, 2, "{s} -> {t}");
+        }
+        assert!(!d.path().join("x").exists());
+    }
+
+    #[tokio::test]
+    async fn cp_does_not_follow_symlinks_out_of_work() {
+        let d = tempfile::tempdir().unwrap();
+        xfer_daemon(d.path());
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"s").unwrap();
+        std::os::unix::fs::symlink(&outside, d.path().join("work/dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), d.path().join("work/file")).unwrap();
+        let got = d.path().join("got");
+        for p in ["box:/work/dir/secret", "box:/work/file"] {
+            let o = cp(d.path(), p, got.to_str().unwrap()).await;
+            assert_eq!(o.code, TOOL_ERR, "{p}");
+            assert!(!got.exists(), "{p}");
+        }
+        std::fs::write(d.path().join("h"), b"new").unwrap();
+        let h = d.path().join("h");
+        let o = cp(d.path(), h.to_str().unwrap(), "box:/work/dir/secret").await;
+        assert_eq!(o.code, TOOL_ERR);
+        assert_eq!(std::fs::read(outside.join("secret")).unwrap(), b"s");
+    }
+
+    #[tokio::test]
+    async fn cp_needs_a_daemon() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(cp(d.path(), "/etc/hostname", "box:/work/h").await.code, 2);
     }
 
     #[tokio::test]
