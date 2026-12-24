@@ -359,6 +359,14 @@ async fn start(
     ctnode::serve::serve(cfg, &plan.modes, plan.mcp_addr, stop).await
 }
 
+fn init_log() { // stderr, WARN+; `RUST_LOG=info|debug` (bare level) for more
+    let level = std::env::var("RUST_LOG").ok().and_then(|v| v.parse().ok());
+    tracing_subscriber::fmt()
+        .with_max_level(level.unwrap_or(tracing::Level::WARN))
+        .with_writer(std::io::stderr)
+        .init();
+}
+
 /// Lock first, then the frontends.
 async fn daemon(plan: Plan, run: RunOpts) -> Result<()> {
     let pol = load_policy(&run)?; // fail closed, before anything is written
@@ -400,6 +408,7 @@ async fn amain() -> Result<()> {
             eprintln!("error: {e:#}");
             std::process::exit(2)
         });
+        init_log();
         return daemon(plan, run).await;
     }
     match cmd {

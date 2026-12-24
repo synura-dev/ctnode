@@ -36,6 +36,7 @@ ruzstd = "0.8"
 tar.workspace = true
 flate2.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 tokio-util = "0.7"
 axum = { workspace = true, optional = true }
 rmcp = { workspace = true, optional = true }
@@ -57,4 +58,3 @@ toml.workspace = true
 tempfile = "3"
 ring = "0.17"
 axum.workspace = true
-tracing-subscriber.workspace = true
