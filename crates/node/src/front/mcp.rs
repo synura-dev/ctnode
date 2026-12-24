@@ -1161,6 +1161,7 @@ mod tests {
                     key: k.clone(),
                     id: format!("id-{k}"),
                     state: "running".into(),
+                    ports: vec![],
                 })
                 .collect())
         }

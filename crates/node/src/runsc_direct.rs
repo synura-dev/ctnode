@@ -634,6 +634,7 @@ impl Runtime for RunscDirectDriver {
                     key: id.clone(),
                     id,
                     state,
+                    ports: vec![],
                 })
             })
             .collect())

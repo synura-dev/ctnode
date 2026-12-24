@@ -903,6 +903,7 @@ mod tests {
                 key: "l-a".into(),
                 id: "id1".into(),
                 state: "running".into(),
+                ports: vec![],
             }])
         }
         async fn inspect(&self, _: &str) -> ctcommon::RtResult<ctcommon::runtime::SandboxInfo> {

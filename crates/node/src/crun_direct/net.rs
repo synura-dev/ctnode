@@ -6,7 +6,7 @@
 //! and `pkgcache` identify each sandbox by `peer_addr().ip()` via `SandboxTable`.
 
 use crate::wire::SandboxTable;
-use ctcommon::limits::EgressPolicy;
+use ctcommon::limits::{EgressPolicy, PortMap};
 use ctcommon::runtime::{RtError, RtResult};
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -207,6 +207,24 @@ pub fn build_pasta_args_direct_holder(pid_file: &Path) -> Vec<String> {
     ];
     args.extend(PASTA_HOLDER_CMD.iter().map(|s| (*s).to_string()));
     args
+}
+
+/// Replace `-t none` by one forward per published port, on its (loopback) bind address only.
+pub fn publish_ports(args: &mut Vec<String>, ports: &[PortMap]) {
+    if let Some(i) = args.iter().position(|a| a == "-t").filter(|_| !ports.is_empty()) {
+        let forward = |p: &PortMap| ["-t".into(), format!("{}/{}:{}", p.bind, p.host, p.container)];
+        args.splice(i..i + 2, ports.iter().flat_map(forward));
+    }
+}
+
+/// Bind and release each host port: `pasta` would not say which one is taken.
+pub fn check_ports_free(ports: &[PortMap]) -> RtResult<()> {
+    for p in ports {
+        std::net::TcpListener::bind((p.bind, p.host)).map_err(|e| {
+            RtError::Rejected(format!("crun-direct: host port {} unavailable: {e}", p.host))
+        })?;
+    }
+    Ok(())
 }
 
 /// Async TCP forwarder that accepts on a listener in the sandbox's netns and connects outbound to `127.0.0.1:<upstream_port>`
@@ -871,5 +889,19 @@ mod tests {
 
         assert_eq!(pool.allocated_count(), 0);
         assert!(crate::egress::proxy::PolicyLookup::policy_for(&*table, IpAddr::V4(ip)).is_none());
+    }
+
+    #[test]
+    fn pasta_publish() {
+        let ports = ["18080:8080", "[::1]:19000:90"].map(|p| p.parse().unwrap());
+        let base = build_pasta_args_direct_holder(Path::new("/p"));
+        let mut args = base.clone();
+        publish_ports(&mut args, &[]);
+        assert_eq!(args, base);
+        publish_ports(&mut args, &ports);
+        let s = args.join(" ");
+        assert!(s.contains("-T none -t 127.0.0.1/18080:8080 -t ::1/19000:90 -u none"), "{s}");
+        let attach = build_pasta_args_attach(&args, Path::new("/u"), Path::new("/n")).unwrap();
+        assert!(attach.join(" ").contains("-t 127.0.0.1/18080:8080"), "{attach:?}");
     }
 }

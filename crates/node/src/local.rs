@@ -1297,6 +1297,7 @@ impl Runtime for LocalPodman {
                     .unwrap_or_else(|| c.name.trim_start_matches('/').to_string()),
                 id: c.id,
                 state: c.state,
+                ports: vec![],
             })
             .collect())
     }
