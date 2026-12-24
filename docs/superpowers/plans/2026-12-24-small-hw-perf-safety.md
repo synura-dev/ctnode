@@ -110,6 +110,7 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 - [x] Commit `feat(crun)!: podman rootless default caps with default seccomp profile`.
 
 ## Task 3a: Bỏ holder container, pasta attach sau `crun start` (Direct và Allowlist)
+- **T3a' BỎ (2026-12-24, theo số đo)**: xoá holder nền làm xong + review Opus (TB=2 race xoá nhầm holder cùng tên, đã sửa) nhưng A/B 3 lượt máy rảnh không cho p95 giảm ổn định >= 10% (R1 -14%/+8%, R2 +86%/+14%, R3 -15%/-30%); không đáng thêm code + rủi ro. Nhánh `perf/t3a` (fbc06dd) đã xoá. Ghi nhận: create đã chiếm id nguyên tử bằng `create_dir(bundle)`; restart/start cùng id chưa có khoá (task riêng).
 - **ĐÃ THAY bằng T3a' (plan rootfs)**: holder giữ làm nguồn userns(+netns) mọi chế độ; chỉ đưa `crun delete` holder ra khỏi đường găng. Nội dung dưới đây chỉ để tham khảo.
 - **Phụ thuộc**: T2, S1-e. Review bảo mật Opus (netns).
 - **File**: `crates/node/src/crun_direct/mod.rs` (`start_network_holder`, `spawn_network`, `start_ns_holder`, `delete_ns_holder`, `sweep_netns_holders`, đường create/start/restart/bring_up), `crates/node/src/crun_direct/net.rs` (`build_pasta_args_*`, `PastaHandle`), test.
