@@ -2,7 +2,7 @@
 //! ceilings and a reservation counter shared by both frontends (one chokepoint: `front::cli::run_local`).
 //! Missing file = defaults; a corrupt file is an error (fail closed). Non-`l-` sandboxes are never touched.
 //! shortcut: sandboxes that already existed when the counter initialised are charged at the per-sandbox ceilings
-//! (their real size is not read back): conservative, never lets the node be over-committed.
+//! (their real size is not read back): conservative, never charged less than their real size.
 use ctcommon::{RtError, Runtime, SandboxSpec};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
@@ -120,12 +120,13 @@ pub(crate) fn parse_cpu_max(s: &str) -> Option<f64> {
 
 /// `MemTotal` of /proc/meminfo in bytes.
 pub(crate) fn parse_meminfo(s: &str) -> Option<u64> {
-    let l = s.lines().find(|l| l.starts_with("MemTotal:"))?;
-    l.split_whitespace()
-        .nth(1)?
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(1024)
+    field(s, "MemTotal:")?.checked_mul(1024)
+}
+
+/// The number after `key` at the start of a line (`MemTotal: 5 kB`, `inactive_file 5`).
+fn field(s: &str, key: &str) -> Option<u64> {
+    let v = s.lines().find_map(|l| l.strip_prefix(key))?;
+    v.split_whitespace().next()?.parse().ok()
 }
 
 impl Machine {
@@ -215,7 +216,6 @@ impl Machine {
 
     /// Auto-computed per-sandbox defaults and safe count ceiling for dogfooding on this machine.
     /// Also bounds disk and pids by `self.usable()` so totals never exceed usable machine resources.
-    #[allow(dead_code)]
     pub(crate) fn auto_limits(&self) -> AutoLimits {
         let mut a = compute_auto_limits(self.mem / MIB, self.cpus);
         let u = self.usable();
@@ -316,6 +316,59 @@ pub fn compute_auto_limits(host_ram_mb: u64, host_cpus: f64) -> AutoLimits {
     }
 }
 
+/// CPUs as integer milli-CPUs: sums and comparisons must not drift like f64 does.
+fn milli(cpus: f64) -> u64 {
+    (cpus * 1000.0).round() as u64
+}
+
+fn read_file(p: &str) -> Option<String> {
+    std::fs::read_to_string(p).ok()
+}
+
+/// Real RAM nearly gone, whatever the declared limits allow: free memory below min(256 MiB, 10%) of the host
+/// (`MemAvailable`) or of any capped ancestor cgroup (inactive page cache counts as free). Unreadable = no verdict.
+fn ram_low(read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let low = |avail: u64, total: u64, what: &str| {
+        let floor = (256 * MIB).min(total / 10);
+        (avail < floor).then(|| {
+            format!(
+                "{what} has {} MiB free, floor {} MiB",
+                avail / MIB,
+                floor / MIB
+            )
+        })
+    };
+    if let Some(s) = read("/proc/meminfo") {
+        if let (Some(t), Some(a)) = (field(&s, "MemTotal:"), field(&s, "MemAvailable:")) {
+            if let Some(e) = low(a << 10, t << 10, "host") {
+                return Some(e);
+            }
+        }
+    }
+    let rel = read("/proc/self/cgroup").and_then(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("0::").map(|p| p.trim().to_string()))
+    });
+    let mut dir = rel.map(|p| p.trim_end_matches('/').to_string());
+    while let Some(d) = dir {
+        let base = format!("/sys/fs/cgroup{d}");
+        let max = read(&format!("{base}/memory.max")).and_then(|s| parse_mem_max(&s));
+        let cur =
+            read(&format!("{base}/memory.current")).and_then(|s| s.trim().parse::<u64>().ok());
+        if let (Some(max), Some(cur)) = (max, cur) {
+            let cache = read(&format!("{base}/memory.stat"))
+                .and_then(|s| field(&s, "inactive_file "))
+                .unwrap_or(0);
+            let avail = max.saturating_sub(cur.saturating_sub(cache));
+            if let Some(e) = low(avail, max, "the node's cgroup") {
+                return Some(e);
+            }
+        }
+        dir = d.rsplit_once('/').map(|(h, _)| h.to_string());
+    }
+    None
+}
+
 fn free_disk(dir: &Path) -> u64 {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
@@ -343,6 +396,10 @@ struct StandaloneFile {
     overhead_mib_direct: Option<i64>,
     overhead_mib_allowlist: Option<i64>,
     overhead_mib_none: Option<i64>,
+    /// sum of sandbox memory limits may reach this times the usable RAM (each keeps its own memory.max); 1.0..=8.0
+    overcommit_ratio: Option<f64>,
+    /// same for cpu limits; 1.0..=8.0
+    cpu_overcommit_ratio: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +421,9 @@ pub(crate) struct StandaloneCfg {
     pub images: Vec<String>,
     /// bytes charged per sandbox on top of its memory limit, indexed by `EgressPolicy as usize`
     pub overhead: [u64; 3],
+    /// how far the summed limits may exceed `total_memory_bytes` / `total_cpus`
+    pub overcommit_ratio: f64,
+    pub cpu_overcommit_ratio: f64,
 }
 
 /// Old fixed values, kept only so unit tests of the other modules keep their numbers.
@@ -382,6 +442,8 @@ impl Default for StandaloneCfg {
             node_pids: u64::MAX,
             images: vec!["docker.io/library/*".into()],
             overhead: [0; 3],
+            overcommit_ratio: 1.0,
+            cpu_overcommit_ratio: 1.0,
         }
     }
 }
@@ -436,7 +498,25 @@ impl StandaloneCfg {
             }
             ok as u64 * MIB
         });
+        let mut ratio = |name: &str, set: Option<f64>, default: f64| {
+            let v = set.unwrap_or(default);
+            let ok = if v.is_nan() {
+                default
+            } else {
+                v.clamp(1.0, 8.0)
+            };
+            if ok != v {
+                w.push(format!(
+                    "standalone.toml: {name} {v} is outside 1.0..=8.0; using {ok}"
+                ));
+            }
+            ok
+        };
+        let overcommit_ratio = ratio("overcommit_ratio", f.overcommit_ratio, 3.0);
+        let cpu_overcommit_ratio = ratio("cpu_overcommit_ratio", f.cpu_overcommit_ratio, 4.0);
         let cfg = StandaloneCfg {
+            overcommit_ratio,
+            cpu_overcommit_ratio,
             overhead,
             max_sandboxes: f.max_sandboxes,
             max_cpus,
@@ -469,7 +549,7 @@ impl StandaloneCfg {
     ) -> Option<String> {
         const P: &str = "not enough node capacity for another sandbox";
         let lim_cpus = cap_cpus.min(self.total_cpus);
-        if need_cpus > lim_cpus {
+        if milli(need_cpus) > milli(lim_cpus) {
             return Some(format!(
                 "{P}: cpus (limit {lim_cpus:.1}, need {need_cpus:.1})"
             ));
@@ -506,6 +586,15 @@ impl StandaloneCfg {
         None
     }
 
+    /// The config and the node's capacity with cpu/memory scaled by the overcommit ratios (disk and pids are not).
+    fn overcommitted(&self, cpus: f64, mem: u64) -> (Self, f64, u64) {
+        let mut c = self.clone();
+        let scale = |b: u64| (b as f64 * self.overcommit_ratio) as u64;
+        c.total_cpus *= self.cpu_overcommit_ratio;
+        c.total_memory_bytes = scale(c.total_memory_bytes);
+        (c, cpus * self.cpu_overcommit_ratio, scale(mem))
+    }
+
     pub(crate) fn load(state_dir: &Path) -> Result<Self, String> {
         let (c, warns) = Self::load_with(state_dir, &Machine::detect(state_dir))?;
         for w in warns {
@@ -533,8 +622,8 @@ impl StandaloneCfg {
             .max_sandboxes
             .map_or("none (hardware-bound)".to_string(), |n| n.to_string());
         format!(
-            "standalone limits: max_sandboxes: {}; per-sandbox cpus<={:.1} mem<={}MiB disk<={}MiB; total cpus={:.1} mem={}MiB disk={}MiB pids={}; memory overhead per sandbox allowlist/direct/none={:?}MiB; images={:?}",
-            count, self.max_cpus, self.max_memory_bytes / MIB, self.max_disk_bytes / MIB, self.total_cpus, self.total_memory_bytes / MIB, self.total_disk_bytes / MIB, self.total_pids, self.overhead.map(|b| b / MIB), self.images
+            "standalone limits: max_sandboxes: {}; per-sandbox cpus<={:.1} mem<={}MiB disk<={}MiB; total cpus={:.1} (limits may sum to {}x) mem={}MiB (limits may sum to {}x) disk={}MiB pids={}; memory overhead per sandbox allowlist/direct/none={:?}MiB; images={:?}",
+            count, self.max_cpus, self.max_memory_bytes / MIB, self.max_disk_bytes / MIB, self.total_cpus, self.cpu_overcommit_ratio, self.total_memory_bytes / MIB, self.overcommit_ratio, self.total_disk_bytes / MIB, self.total_pids, self.overhead.map(|b| b / MIB), self.images
         )
     }
 }
@@ -690,6 +779,8 @@ pub(crate) struct Standalone {
     cfg: StandaloneCfg,
     st: Mutex<St>,
     init: OnceCell<()>,
+    /// file reader of the free-RAM check
+    pub(crate) read: fn(&str) -> Option<String>,
 }
 
 fn rej(m: impl Into<String>) -> RtError {
@@ -702,6 +793,8 @@ impl Standalone {
             cfg,
             st: Mutex::new(St::default()),
             init: OnceCell::new(),
+            // unit tests must not depend on how full the test host is
+            read: if cfg!(test) { |_| None } else { read_file },
         })
     }
 
@@ -862,6 +955,11 @@ impl Standalone {
     ) -> Result<Reservation, RtError> {
         let cap = rt.capacity().await?;
         self.init.get_or_try_init(|| self.seed(rt)).await?;
+        if let Some(why) = ram_low(self.read) {
+            return Err(rej(format!(
+                "not enough node capacity for another sandbox: memory nearly exhausted ({why})"
+            )));
+        }
         let mut g = self.st.lock().unwrap();
         if g.map.contains_key(&spec.key) {
             return Err(rej("sandbox already exists"));
@@ -873,7 +971,7 @@ impl Standalone {
         let overhead = self.cfg.overhead[spec.egress as usize];
         let mem = spec.memory_bytes.checked_add(overhead);
         let mut tot = (mem, Some(spec.disk_bytes), Some(pids));
-        let (mut cpus, mut extra) = (spec.cpus, overhead);
+        let (mut cpus, mut extra) = (milli(spec.cpus), overhead);
         for e in g.map.values() {
             extra = extra.saturating_add(e.overhead);
             tot = (
@@ -883,22 +981,32 @@ impl Standalone {
                 tot.1.and_then(|t| t.checked_add(e.disk)),
                 tot.2.and_then(|t| t.checked_add(e.pids)),
             );
-            cpus += e.cpus;
+            cpus = cpus.saturating_add(milli(e.cpus));
         }
-        if let Some(e) = self.cfg.capacity_shortfall(
-            cap.cpus,
-            cap.memory_bytes,
+        let (cfg, cap_cpus, cap_mem) = self.cfg.overcommitted(cap.cpus, cap.memory_bytes);
+        if let Some(mut e) = cfg.capacity_shortfall(
+            cap_cpus,
+            cap_mem,
             cap.disk_bytes,
-            cpus,
+            cpus as f64 / 1000.0,
             tot.0,
             tot.1,
             tot.2,
         ) {
-            if e.contains(": memory (") {
+            let mem = e.contains(": memory (");
+            let r = if mem {
+                self.cfg.overcommit_ratio
+            } else if e.contains(": cpus (") {
+                self.cfg.cpu_overcommit_ratio
+            } else {
+                1.0
+            };
+            if r > 1.0 {
+                e += &format!("; limit includes {r}x overcommit");
+            }
+            if mem {
                 let extra = extra / MIB;
-                return Err(rej(format!(
-                    "{e}; need includes {extra} MiB per-sandbox network overhead"
-                )));
+                e += &format!("; need includes {extra} MiB per-sandbox network overhead");
             }
             return Err(rej(e));
         }
@@ -1405,6 +1513,51 @@ mod tests {
             .capacity_shortfall(8.0, u64::MAX, u64::MAX, 1.0, None, Some(1), Some(1))
             .unwrap();
         assert!(e.contains("memory") && e.contains("need overflow"), "{e}");
+    }
+
+    #[test]
+    fn overcommit_ratios_default_and_are_clamped_with_a_warning() {
+        let m = Machine {
+            pids: 100_000,
+            mem: 16 * GIB,
+            cpus: 8.0,
+            disk: 100 * GIB,
+        };
+        let ratios = |t| {
+            let (c, w) = loaded(t, m);
+            (c.overcommit_ratio, c.cpu_overcommit_ratio, w.len())
+        };
+        assert_eq!(ratios(None), (3.0, 4.0, 0));
+        let t = "overcommit_ratio = 1.5\ncpu_overcommit_ratio = 8.0\n";
+        assert_eq!(ratios(Some(t)), (1.5, 8.0, 0));
+        let t = "overcommit_ratio = 0.5\ncpu_overcommit_ratio = 100.0\n";
+        assert_eq!(ratios(Some(t)), (1.0, 8.0, 2));
+        let t = "overcommit_ratio = nan\ncpu_overcommit_ratio = -1.0\n";
+        assert_eq!(ratios(Some(t)), (3.0, 1.0, 2));
+    }
+
+    #[test]
+    fn ram_low_looks_at_host_and_capped_cgroups_and_ignores_page_cache() {
+        let run = |avail: u64, cur: u64, cache: u64| {
+            ram_low(|p| match p {
+                "/proc/meminfo" => Some(format!(
+                    "MemTotal: 8388608 kB\nMemAvailable: {} kB\n",
+                    avail << 10
+                )),
+                "/proc/self/cgroup" => Some("0::/s.slice/d.service\n".into()),
+                "/sys/fs/cgroup/s.slice/memory.max" => Some((1000 * MIB).to_string()),
+                "/sys/fs/cgroup/s.slice/memory.current" => Some((cur * MIB).to_string()),
+                "/sys/fs/cgroup/s.slice/memory.stat" => {
+                    Some(format!("anon 1\ninactive_file {}\n", cache * MIB))
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(run(4096, 500, 0), None);
+        assert!(run(200, 500, 0).unwrap().starts_with("host has 200 MiB"));
+        assert!(run(4096, 950, 0).unwrap().contains("cgroup has 50 MiB"));
+        assert_eq!(run(4096, 950, 200), None);
+        assert_eq!(ram_low(|_| None), None);
     }
 
     fn loaded(toml: Option<&str>, m: Machine) -> (StandaloneCfg, Vec<String>) {

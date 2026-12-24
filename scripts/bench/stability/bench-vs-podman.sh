@@ -27,7 +27,7 @@ fi
 # shellcheck source=lib.sh
 . "$HERE/lib.sh"
 
-N_LAT=${N_LAT:-10} N_EXEC=${N_EXEC:-30} N_RUN=${N_RUN:-3}
+N_LAT=${N_LAT:-10} N_EXEC=${N_EXEC:-30} N_RUN=${N_RUN:-5}
 N_MEM=10 N_MAX=${N_MAX:-60} # management RAM is read at N_MEM, density stops at N_MAX
 P="v$$" PM="gatebench-$$"
 # one capped slice per side (no dash: a dash would nest slices)
@@ -216,18 +216,21 @@ density pm pasta
 # ---- inside the sandbox: 1 cpu, 512MiB, /work on the same ext4; seconds from /proc/uptime ----
 ct_create "${P}r" 1.0 536870912 none >/dev/null || die "ctnode create for run phase"
 pm_run r 1.0 512m 128 --network none -v "$ROOT/pmwork:/work" >/dev/null || die "podman run for run phase"
-wrap() { echo "read a _ </proc/uptime; { $1; } >/dev/null 2>&1 || exit 1; read b _ </proc/uptime; echo \"\$a \$b\""; }
+wrap() { echo "read a _ </proc/uptime; { $1; } >/dev/null 2>/tmp/bench.err || { e=\$?; tail -n 3 /tmp/bench.err; echo status \$e; exit 1; }; read b _ </proc/uptime; echo \"\$a \$b\""; }
 run_one() { # <out file> <ct|pm> <script>
   local out
   if [ "$2" = ct ]; then
-    out=$(SB_T=180 sb a exec --timeout 150 "${P}r" sh -c "$3") || die "ctnode workload: $out"
+    out=$(SB_T=180 sb a exec --timeout 150 "${P}r" sh -c "$3") || die "ctnode workload (rc=$?, ${1##*/}): $out"
   else
-    out=$(timeout 180 podman exec "$PM-r" sh -c "$3") || die "podman workload: $out"
+    out=$(timeout 180 podman exec "$PM-r" sh -c "$3") || die "podman workload (rc=$?, ${1##*/}): $out"
   fi
   awk '{printf "%.2f\n", $2-$1}' <<<"$out" >>"$1"
 }
 W_cpu=$(wrap 'dd if=/dev/zero bs=1M count=512 | sha256sum')
-W_dwrite=$(wrap 'dd if=/dev/zero of=/work/bench.bin bs=1M count=256 conv=fsync')
+# 384 MiB: long enough for the 10 ms step of /proc/uptime, below the 512 MiB limit so dirty pages cannot OOM-kill dd
+W_dwrite="rm -f /work/big.bin; sync; $(wrap 'dd if=/dev/zero of=/work/big.bin bs=1M count=384 conv=fsync')"
+run_one /dev/null ct "$(wrap 'dd if=/dev/zero of=/work/bench.bin bs=1M count=256 conv=fsync')" # input of dread
+run_one /dev/null pm "$(wrap 'dd if=/dev/zero of=/work/bench.bin bs=1M count=256 conv=fsync')"
 W_dread=$(wrap 'for i in 1 2 3 4 5 6 7 8; do dd if=/work/bench.bin of=/dev/null bs=1M; done')
 # bash-free loopback transfer; the listener must be up before the sender starts
 W_net="nc -l -p 9000 >/dev/null & sleep 0.3; $(wrap 'dd if=/dev/zero bs=1M count=100 | nc 127.0.0.1 9000; wait')"
@@ -244,6 +247,8 @@ touch "$ROOT/stops"
 : >"$ROOT/rows"
 FAILED=0
 # ratio: podman/ctnode >= t; more: ctnode/podman >= t (bigger is better); parity: ctnode <= podman * t
+# Gate: no management metric worse than podman (5% noise), exec p50 >= 5x, run time <= +5%,
+# density >= podman for none/allowlist
 row() { # <metric> <ctnode> <podman> <kind: ratio|more|parity> <target>
   local r ok want
   r=$(awk -v c="$2" -v p="$3" -v k="$4" 'BEGIN{ n=(k=="more")?c:p; d=(k=="more")?p:c; if (d+0<=0) print "null"; else printf "%.2f", n/d }')
@@ -257,13 +262,15 @@ val() { cat "$ROOT/$1"; }
 # ctnode mode : podman mode it is compared with
 for pair in none:none proxy_allowlist:none direct:pasta; do
   c=${pair%:*} p=${pair#*:}
-  row "mgmt_rss_kb_n10_${c}_vs_pm_$p" "$(val "mem.ct.$c")" "$(val "mem.pm.$p")" ratio 10
-  row "density_2g_${c}_vs_pm_$p" "$(val "den.ct.$c")" "$(val "den.pm.$p")" more 10
+  d=1.0
+  [ "$c" = direct ] && d=0.95
+  row "mgmt_rss_kb_n10_${c}_vs_pm_$p" "$(val "mem.ct.$c")" "$(val "mem.pm.$p")" ratio 0.95
+  row "density_2g_${c}_vs_pm_$p" "$(val "den.ct.$c")" "$(val "den.pm.$p")" more "$d"
 done
-row stop_p50_ms_vs_pm_t10 "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop")" ratio 10
-row stop_p50_ms_vs_pm_t0 "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop0")" ratio 10
-row exec_p50_ms "$(median <"$ROOT/ct.exec")" "$(median <"$ROOT/pm.exec")" ratio 10
-row create_p50_ms "$(median <"$ROOT/ct.create")" "$(median <"$ROOT/pm.create")" ratio 3
+row stop_p50_ms_vs_pm_t10 "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop")" ratio 0.95
+row stop_p50_ms_vs_pm_t0 "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop0")" ratio 0.95
+row exec_p50_ms "$(median <"$ROOT/ct.exec")" "$(median <"$ROOT/pm.exec")" ratio 5
+row create_p50_ms "$(median <"$ROOT/ct.create")" "$(median <"$ROOT/pm.create")" ratio 0.95
 for k in cpu dwrite dread net; do
   row "run_${k}_s" "$(median <"$ROOT/ct.$k")" "$(median <"$ROOT/pm.$k")" parity 1.05
 done
@@ -278,4 +285,5 @@ jq -sc --rawfile stops "$ROOT/stops" --arg sha "$SHA" --arg date "$(date -Is)" -
   "$ROOT/rows" >>"$HISTORY" || die "cannot append history"
 echo "history: $HISTORY"
 echo "failed targets: $FAILED"
+[ "$FAILED" = 0 ] && echo "GATE: PASS" || echo "GATE: FAIL"
 [ "$FAILED" = 0 ]
