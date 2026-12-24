@@ -91,14 +91,14 @@ g holder PHẢI create+start (chưa start thì `/proc/<pid>/ns/user` Permission 
 ## Task R2: Layer v2 giữ uid + whiteout chuẩn overlay
 - **Phụ thuộc**: R1. Review thường (+ phần tar: kiểm traversal giữ nguyên).
 - **File**: `crates/node/src/crun_direct/image_store.rs` (`unpack_layer`, `unpack_tar_reader`, `get_cached`, `layer_dir`), `crates/node/src/paths.rs` hoặc nơi định nghĩa `HomeLayout::image_layers_dir` (thêm `image_layers_v2_dir`; builder grep `fn image_layers_dir`), `crates/node/src/main.rs` (op `unpack`), `crates/node/src/crun_direct/userns.rs` (spawn op), test.
-- [ ] `unpack_tar_reader(.., mode: UnpackMode::{V1Legacy, V2})`: V2 = `set_preserve_ownerships(true)`, `.wh.X` -> `mknod(X, S_IFCHR, 0)` (sau khi `sanitize_tar_path` + `ensure_no_symlink_ancestors` như cũ), `.wh..wh..opq` -> `setxattr(dir, "user.overlay.opaque", "y")`; vẫn bỏ block/char/fifo khác; giữ trần `max_unpacked_bytes`; bỏ bit setuid/setgid? KHÔNG (cần cho `su`; `noNewPrivileges` + quyền 0700 của store giới hạn) — ghi lý do trong doc comment.
-- [ ] `ctnode __userns unpack --blob <p> --media <t> --dest <tmpdir> --max <n>`: chạy trong `MaintUserns`, dest phải là `.tmp-*` trong `image_layers_v2_dir`; daemon rename atomic như cũ (lock `<hex>.unpack.lock` giữ ở daemon).
-- [ ] uid/gid tar ngoài mapping -> lỗi rõ (mục quyết định 7). Single-uid plan (không subuid) -> giải nén trong daemon, ownership bỏ, whiteout theo R-S/e.
-- [ ] `get_cached`: chỉ coi là có khi đủ layer trong v2; thiếu -> giải nén lại từ blob nếu blob còn (không mạng), thiếu blob -> pull. Không xoá `image_layers` v1.
-- [ ] Thư mục `image_layers_v2_dir` tạo mode 0700.
-- [ ] TDD: tar giả có `etc/passwd` uid 0, `var/lib/pg` uid 999 mode 0700, `a/.wh.b`, `c/.wh..wh..opq` -> sau unpack (IT host trong userns): uid/mode đúng (đọc trong userns), `a/b` là char 0/0, `c` có xattr; test cũ traversal/symlink/`.wh...` vẫn đỏ đúng chỗ; uid 200000 -> lỗi.
+- [x] `unpack_tar_reader(.., mode: UnpackMode::{V1Legacy, V2})`: V2 = `set_preserve_ownerships(true)`, `.wh.X` -> `mknod(X, S_IFCHR, 0)` (sau khi `sanitize_tar_path` + `ensure_no_symlink_ancestors` như cũ), `.wh..wh..opq` -> `setxattr(dir, "user.overlay.opaque", "y")`; vẫn bỏ block/char/fifo khác; giữ trần `max_unpacked_bytes`; bỏ bit setuid/setgid? KHÔNG (cần cho `su`; `noNewPrivileges` + quyền 0700 của store giới hạn) — ghi lý do trong doc comment.
+- [x] `ctnode __userns unpack --blob <p> --media <t> --dest <tmpdir> --max <n>`: chạy trong `MaintUserns`, dest phải là `.tmp-*` trong `image_layers_v2_dir`; daemon rename atomic như cũ (lock `<hex>.unpack.lock` giữ ở daemon).
+- [x] uid/gid tar ngoài mapping -> lỗi rõ (mục quyết định 7). Single-uid plan (không subuid) -> giải nén trong daemon, ownership bỏ, whiteout theo R-S/e.
+- [x] `get_cached`: chỉ coi là có khi đủ layer trong v2; thiếu -> giải nén lại từ blob nếu blob còn (không mạng), thiếu blob -> pull. Không xoá `image_layers` v1.
+- [x] Thư mục `image_layers_v2_dir` tạo mode 0700.
+- [x] TDD: tar giả có `etc/passwd` uid 0, `var/lib/pg` uid 999 mode 0700, `a/.wh.b`, `c/.wh..wh..opq` -> sau unpack (IT host trong userns): uid/mode đúng (đọc trong userns), `a/b` là char 0/0, `c` có xattr; test cũ traversal/symlink/`.wh...` vẫn đỏ đúng chỗ; uid 200000 -> lỗi.
 - **Done-when**: `cargo test --offline -p ctnode crun_direct::image_store` pass (unit); IT host 4 dòng trên ok; 2 build xanh.
-- [ ] Commit `feat(image): v2 layers keep owners and use overlay-native whiteouts`.
+- [x] Commit `feat(image): v2 layers keep owners and use overlay-native whiteouts`.
 
 ## Task R3: Mount rootfs trong ns của sandbox (create + restart)
 - **Phụ thuộc**: R2. Review bảo mật Opus (namespace, mount).

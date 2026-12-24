@@ -118,6 +118,11 @@ impl HomeLayout {
         self.images_dir().join("layers")
     }
 
+    /// Layers that keep tar owners and use overlay-native whiteouts.
+    pub fn image_layers_v2_dir(&self) -> PathBuf {
+        self.images_dir().join("layers_v2")
+    }
+
     pub fn image_refs_dir(&self) -> PathBuf {
         self.images_dir().join("refs")
     }

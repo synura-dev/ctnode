@@ -15,10 +15,16 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{lchown, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +37,7 @@ const DEFAULT_MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_UNPACKED_LAYER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_CONFIG_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
+const USERNS_UNPACK_TIMEOUT: Duration = Duration::from_secs(600);
 
 const ACCEPT_MANIFEST: &str = concat!(
     "application/vnd.oci.image.index.v1+json, ",
@@ -315,6 +322,8 @@ pub struct ImageStore {
     max_manifest_bytes: usize,
     max_blob_bytes: u64,
     allow_http: bool,
+    /// `(userns, helper binary)`: unpack inside this namespace so layers keep their owners.
+    userns: Option<(Arc<OwnedFd>, PathBuf)>,
 }
 
 impl ImageStore {
@@ -325,7 +334,13 @@ impl ImageStore {
             max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
             allow_http: false,
+            userns: None,
         }
+    }
+
+    pub fn with_userns(mut self, userns: OwnedFd, helper_bin: PathBuf) -> Self {
+        self.userns = Some((Arc::new(userns), helper_bin));
+        self
     }
 
     pub fn with_allow_http(mut self, allow: bool) -> Self {
@@ -349,7 +364,7 @@ impl ImageStore {
 
     pub fn layer_dir(&self, hex_digest: &str) -> Result<PathBuf> {
         validate_sha256_hex(hex_digest)?;
-        Ok(self.layout.image_layers_dir().join(hex_digest))
+        Ok(self.layout.image_layers_v2_dir().join(hex_digest))
     }
 
     pub fn blob_path(&self, hex_digest: &str) -> Result<PathBuf> {
@@ -394,6 +409,30 @@ impl ImageStore {
             if !dir.is_dir() {
                 return Ok(None);
             }
+        }
+        Ok(Some(meta))
+    }
+
+    /// Rebuilds the missing layers of a pulled ref from the local blobs, without network.
+    /// None when the ref was never pulled or a blob is gone.
+    pub async fn restore(&self, raw_ref: &str) -> Result<Option<ImageMeta>> {
+        let Some(meta) = self.get_ref(raw_ref)? else {
+            return Ok(None);
+        };
+        let mut blobs = Vec::with_capacity(meta.layers.len());
+        for hex in &meta.layers {
+            let blob = self.blob_path(hex)?;
+            if !blob.is_file() {
+                return Ok(None);
+            }
+            blobs.push((hex, blob));
+        }
+        if blobs.is_empty() {
+            return Ok(None);
+        }
+        for (hex, blob) in blobs {
+            // empty media type: the compression is read from the blob itself
+            self.unpack_layer(&blob, hex, "").await?;
         }
         Ok(Some(meta))
     }
@@ -532,7 +571,8 @@ impl ImageStore {
         Ok(dest)
     }
 
-    /// Unpacks a tar / tar.gz / tar.zst layer blob atomically into `store/images/layers/<hex>`.
+    /// Unpacks a tar / tar.gz / tar.zst layer blob atomically into `store/images/layers_v2/<hex>`,
+    /// inside the user namespace when one is set. The store is 0700: layers keep setuid bits.
     /// Uses per-digest `flock` (`<hex>.unpack.lock`) and RAII `TempGuard` for `.tmp-*`.
     pub async fn unpack_layer(
         &self,
@@ -540,53 +580,63 @@ impl ImageStore {
         hex_digest: &str,
         media_type: &str,
     ) -> Result<PathBuf> {
-        validate_sha256_hex(hex_digest)?;
-        let dest_dir = self.layout.image_layers_dir().join(hex_digest);
+        let dest_dir = self.layer_dir(hex_digest)?;
         if dest_dir.is_dir() {
             return Ok(dest_dir);
         }
 
-        let lock_path = self
-            .layout
-            .image_layers_dir()
-            .join(format!("{hex_digest}.unpack.lock"));
-        let lock = acquire_lock_async(lock_path).await?;
+        let layers = self.layout.image_layers_v2_dir();
+        fs::create_dir_all(&layers)
+            .and_then(|()| fs::set_permissions(&layers, fs::Permissions::from_mode(0o700)))
+            .with_context(|| format!("create layer store {}", layers.display()))?;
+        let _lock = acquire_lock_async(layers.join(format!("{hex_digest}.unpack.lock"))).await?;
         if dest_dir.is_dir() {
             return Ok(dest_dir);
         }
 
-        let tmp_dir = self
-            .layout
-            .image_layers_dir()
-            .join(format!(".tmp-{hex_digest}-{}", next_tmp_suffix()));
-        let blob_owned = blob_path.to_path_buf();
-        let media_owned = media_type.to_string();
-        let dest_clone = dest_dir.clone();
+        let tmp_dir = layers.join(format!(".tmp-{hex_digest}-{}", next_tmp_suffix()));
+        fs::create_dir(&tmp_dir)
+            .with_context(|| format!("create tmp layer dir {}", tmp_dir.display()))?;
+        let mut guard = TempGuard::dir(tmp_dir.clone());
 
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let _lock = lock;
-            if dest_clone.is_dir() {
-                return Ok(());
+        match &self.userns {
+            Some((userns, helper)) => {
+                let mut cmd = tokio::process::Command::new(helper);
+                cmd.kill_on_drop(true)
+                    .args(["__userns", "unpack", "--blob"])
+                    .arg(blob_path)
+                    .args(["--media", media_type, "--dest"])
+                    .arg(&tmp_dir)
+                    .arg("--max")
+                    .arg(DEFAULT_MAX_UNPACKED_LAYER_BYTES.to_string())
+                    .env(super::userns::LAYERS_ENV, &layers)
+                    .stdin(Stdio::null());
+                // SAFETY: the hook only calls `setns`; `userns` outlives the child's spawn.
+                unsafe {
+                    cmd.pre_exec(super::userns::setns_pre_exec(userns.as_raw_fd(), None))
+                };
+                let out = tokio::time::timeout(USERNS_UNPACK_TIMEOUT, cmd.output())
+                    .await
+                    .context("image_store: unpack in user namespace timed out")?
+                    .context("image_store: run __userns unpack")?;
+                if !out.status.success() {
+                    bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+                }
             }
-            fs::create_dir_all(&tmp_dir)
-                .with_context(|| format!("create tmp layer dir {}", tmp_dir.display()))?;
-            let mut guard = TempGuard::dir(tmp_dir);
+            None => {
+                let (blob, media) = (blob_path.to_path_buf(), media_type.to_string());
+                tokio::task::spawn_blocking(move || {
+                    let max = DEFAULT_MAX_UNPACKED_LAYER_BYTES;
+                    unpack_archive_into(&blob, &tmp_dir, &media, max, None)
+                })
+                .await
+                .context("join unpack_layer task")??;
+            }
+        }
 
-            unpack_archive_into(
-                &blob_owned,
-                guard.path(),
-                &media_owned,
-                DEFAULT_MAX_UNPACKED_LAYER_BYTES,
-            )?;
-
-            fs::rename(guard.path(), &dest_clone)
-                .with_context(|| format!("atomic rename layer to {}", dest_clone.display()))?;
-            guard.defuse();
-            Ok(())
-        })
-        .await
-        .context("join unpack_layer task")??;
-
+        fs::rename(guard.path(), &dest_dir)
+            .with_context(|| format!("atomic rename layer to {}", dest_dir.display()))?;
+        guard.defuse();
         Ok(dest_dir)
     }
 
@@ -1119,11 +1169,12 @@ fn detect_compression(blob_path: &Path, media_type: &str) -> Result<LayerCompres
     Ok(LayerCompression::RawTar)
 }
 
-fn unpack_archive_into(
+pub(crate) fn unpack_archive_into(
     blob_path: &Path,
     dest_dir: &Path,
     media_type: &str,
     max_unpacked_bytes: u64,
+    ids: Option<&IdLimits>,
 ) -> Result<()> {
     let comp = detect_compression(blob_path, media_type)?;
     let file = File::open(blob_path)
@@ -1131,14 +1182,14 @@ fn unpack_archive_into(
     match comp {
         LayerCompression::Gzip => {
             let dec = flate2::read::GzDecoder::new(file);
-            unpack_tar_reader(dec, dest_dir, max_unpacked_bytes)
+            unpack_tar_reader(dec, dest_dir, max_unpacked_bytes, ids)
         }
         LayerCompression::Zstd => {
             let dec = ruzstd::decoding::StreamingDecoder::new(file)
                 .map_err(|e| anyhow!("zstd decoder init: {e:?}"))?;
-            unpack_tar_reader(dec, dest_dir, max_unpacked_bytes)
+            unpack_tar_reader(dec, dest_dir, max_unpacked_bytes, ids)
         }
-        LayerCompression::RawTar => unpack_tar_reader(file, dest_dir, max_unpacked_bytes),
+        LayerCompression::RawTar => unpack_tar_reader(file, dest_dir, max_unpacked_bytes, ids),
     }
 }
 
@@ -1247,10 +1298,113 @@ fn ensure_no_symlink_ancestors(base: &Path, rel: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Owners that exist in the user namespace doing the unpack, as `(first id, count)` ranges.
+#[derive(Debug)]
+pub(crate) struct IdLimits {
+    uids: Vec<(u64, u64)>,
+    gids: Vec<(u64, u64)>,
+}
+
+impl IdLimits {
+    /// From the contents of `/proc/self/{uid,gid}_map` (`inside outside count` lines).
+    pub(crate) fn from_maps(uid_map: &str, gid_map: &str) -> Self {
+        let ranges = |map: &str| {
+            map.lines()
+                .filter_map(|l| {
+                    let mut p = l.split_whitespace().map(str::parse::<u64>);
+                    let (inside, _, count) = (p.next()?.ok()?, p.next()?.ok()?, p.next()?.ok()?);
+                    Some((inside, count))
+                })
+                .collect()
+        };
+        Self {
+            uids: ranges(uid_map),
+            gids: ranges(gid_map),
+        }
+    }
+
+    fn map(ranges: &[(u64, u64)], id: u64) -> Option<u32> {
+        ranges
+            .iter()
+            .any(|&(first, n)| id >= first && id - first < n)
+            .then(|| u32::try_from(id).ok())
+            .flatten()
+    }
+
+    fn owner(&self, header: &tar::Header, rel: &Path) -> Result<(u32, u32)> {
+        let check = |kind: &str, ranges: &[(u64, u64)], id: u64| {
+            Self::map(ranges, id).ok_or_else(|| {
+                anyhow!(
+                    "image_store: {rel:?} is owned by {kind} {id}, outside the sub-{kind} range \
+                     of this user (extend /etc/sub{kind})"
+                )
+            })
+        };
+        Ok((
+            check("uid", &self.uids, header.uid().context("tar uid")?)?,
+            check("gid", &self.gids, header.gid().context("tar gid")?)?,
+        ))
+    }
+}
+
+fn is_whiteout(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_char_device() && meta.rdev() == 0
+}
+
+fn c_path(path: &Path) -> Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).context("nul byte in path")
+}
+
+/// Marks a directory as hiding everything below it in lower layers.
+fn set_opaque(dir: &Path) -> Result<()> {
+    let p = c_path(dir)?;
+    // SAFETY: NUL-terminated strings and a one byte value, all alive for the call.
+    let rc = unsafe {
+        libc::lsetxattr(
+            p.as_ptr(),
+            c"user.overlay.opaque".as_ptr(),
+            b"y".as_ptr().cast(),
+            1,
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("set opaque on {}", dir.display()));
+    }
+    Ok(())
+}
+
+/// OCI `.wh.` entry `name` inside `parent`, written the way overlayfs reads it.
+fn apply_whiteout(parent: &Path, name: &OsStr) -> Result<()> {
+    if name == ".wh..opq" {
+        return set_opaque(parent);
+    }
+    let victim = parent.join(name);
+    match fs::symlink_metadata(&victim) {
+        // replaced by this same layer: a directory must still hide the lower one
+        Ok(meta) if meta.is_dir() => set_opaque(&victim),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let p = c_path(&victim)?;
+            // SAFETY: NUL-terminated path; a 0/0 char device needs no privilege.
+            if unsafe { libc::mknod(p.as_ptr(), libc::S_IFCHR, 0) } != 0 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("create whiteout {}", victim.display()));
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Unpacks a layer. With `ids` (inside a user namespace) entries keep their tar owners;
+/// without, everything stays owned by the caller.
 fn unpack_tar_reader<R: Read>(
     reader: R,
     dest_dir: &Path,
     max_unpacked_bytes: u64,
+    ids: Option<&IdLimits>,
 ) -> Result<()> {
     let mut archive = tar::Archive::new(reader);
     archive.set_preserve_permissions(true);
@@ -1258,6 +1412,8 @@ fn unpack_tar_reader<R: Read>(
     archive.set_unpack_xattrs(false);
 
     let mut total_written: u64 = 0;
+    // applied last, children first: a read-only or foreign-owned dir must not block its entries
+    let mut dirs: BTreeMap<PathBuf, (u32, Option<(u32, u32)>)> = BTreeMap::new();
 
     for entry_res in archive.entries().context("read tar entries")? {
         let mut entry = entry_res.context("read tar entry")?;
@@ -1269,18 +1425,17 @@ fn unpack_tar_reader<R: Read>(
         let entry_type = entry.header().entry_type();
 
         // Validate OCI whiteout names strictly: reject `.wh.`, `.wh..`, `.wh...`, nested `.wh.`, or separators.
-        if let Some(fname) = rel_path.file_name().and_then(|n| n.to_str()) {
-            if let Some(target_name) = fname.strip_prefix(".wh.") {
-                if target_name != ".wh..opq"
-                    && (target_name.is_empty()
-                        || target_name == "."
-                        || target_name == ".."
-                        || target_name.contains('/')
-                        || target_name.contains('\\')
-                        || target_name.starts_with(".wh."))
-                {
-                    bail!("image_store: invalid whiteout entry: {:?}", rel_path);
-                }
+        let whiteout = rel_path
+            .file_name()
+            .and_then(|n| n.as_bytes().strip_prefix(b".wh."));
+        if let Some(name) = whiteout {
+            if name != b".wh..opq"
+                && (matches!(name, b"" | b"." | b"..")
+                    || name.contains(&b'/')
+                    || name.contains(&b'\\')
+                    || name.starts_with(b".wh."))
+            {
+                bail!("image_store: invalid whiteout entry: {:?}", rel_path);
             }
         }
 
@@ -1297,21 +1452,46 @@ fn unpack_tar_reader<R: Read>(
         ensure_no_symlink_ancestors(dest_dir, &rel_path)?;
 
         let target_path = dest_dir.join(&rel_path);
-        // If target already exists as a symlink, remove it before overwriting.
+        if let Some(name) = whiteout {
+            apply_whiteout(
+                target_path.parent().unwrap_or(dest_dir),
+                OsStr::from_bytes(name),
+            )?;
+            continue;
+        }
+        let owner = ids
+            .map(|l| l.owner(entry.header(), &rel_path))
+            .transpose()?;
+        let mode = entry.header().mode().ok().map(|m| m & 0o7777);
+        // Symlinks and whiteouts in the way are removed, never written through; so is a file
+        // about to be rewritten (it may be a hardlink).
+        let mut hides_lower = false;
         if let Ok(meta) = fs::symlink_metadata(&target_path) {
-            if meta.file_type().is_symlink() {
+            let replaced_whiteout = is_whiteout(&meta) && !entry_type.is_character_special();
+            if meta.file_type().is_symlink()
+                || replaced_whiteout
+                || (!meta.is_dir() && entry_type.is_file())
+            {
                 fs::remove_file(&target_path)?;
+                hides_lower = replaced_whiteout && entry_type.is_dir();
             }
         }
 
         if entry_type.is_dir() {
             fs::create_dir_all(&target_path)?;
+            if hides_lower {
+                set_opaque(&target_path)?;
+            }
+            dirs.insert(target_path, (mode.unwrap_or(0o755), owner));
         } else if entry_type.is_symlink() {
             let link_name = entry.link_name()?.unwrap().into_owned();
             if target_path.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&target_path);
             }
             std::os::unix::fs::symlink(&link_name, &target_path)?;
+            if let Some((uid, gid)) = owner {
+                lchown(&target_path, Some(uid), Some(gid))?;
+            }
         } else if entry_type.is_hard_link() {
             let link_name = entry.link_name()?.unwrap().into_owned();
             let clean_link = sanitize_tar_path(&link_name)?
@@ -1342,12 +1522,25 @@ fn unpack_tar_reader<R: Read>(
                     "image_store: unpacked layer exceeds max size ({max_unpacked_bytes} bytes)"
                 );
             }
-            if let Ok(mode) = entry.header().mode() {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(mode & 0o7777));
+            // chown first: it clears setuid/setgid
+            if let Some((uid, gid)) = owner {
+                lchown(&target_path, Some(uid), Some(gid))?;
+            }
+            if let Some(mode) = mode {
+                fs::set_permissions(&target_path, fs::Permissions::from_mode(mode))?;
             }
         }
         // Skip block/char devices & fifos in rootless unpack.
+    }
+
+    for (dir, (mode, owner)) in dirs.into_iter().rev() {
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        if let Some((uid, gid)) = owner {
+            lchown(&dir, Some(uid), Some(gid))?;
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?;
     }
 
     Ok(())
@@ -1483,7 +1676,16 @@ mod tests {
     }
 
     fn temp_layout() -> (tempfile::TempDir, HomeLayout) {
-        let tmp = tempfile::tempdir().unwrap();
+        layout_in(tempfile::tempdir().unwrap())
+    }
+
+    /// Beside the test binary: `/tmp` may be overlayfs, which refuses to create whiteouts.
+    fn temp_layout_for_whiteouts() -> (tempfile::TempDir, HomeLayout) {
+        let exe = std::env::current_exe().unwrap();
+        layout_in(tempfile::tempdir_in(exe.parent().unwrap()).unwrap())
+    }
+
+    fn layout_in(tmp: tempfile::TempDir) -> (tempfile::TempDir, HomeLayout) {
         let layout = HomeLayout::new(
             tmp.path().join("home"),
             tmp.path().join("cache"),
@@ -1828,5 +2030,149 @@ mod tests {
         // Cache miss: removing one layer dir invalidates cache
         fs::remove_dir_all(&l2_dir).unwrap();
         assert_eq!(store.get_cached(img_ref).unwrap(), None);
+    }
+
+    fn tar_of(entries: &[(&str, tar::EntryType, u32, u64)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, kind, mode, uid) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(*kind);
+            h.set_size(0);
+            h.set_mode(*mode);
+            h.set_uid(*uid);
+            h.set_gid(*uid);
+            builder.append_data(&mut h, path, &b""[..]).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    async fn unpack_raw(layout: &HomeLayout, tar: &[u8]) -> PathBuf {
+        let hex = hex_encode(&Sha256::digest(tar));
+        let blob = layout.blobs_dir().join(&hex);
+        fs::write(&blob, tar).unwrap();
+        ImageStore::new(layout.clone())
+            .unpack_layer(&blob, &hex, "application/vnd.oci.image.layer.v1.tar")
+            .await
+            .unwrap()
+    }
+
+    fn is_opaque(dir: &Path) -> bool {
+        let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        let mut buf = [0u8; 4];
+        let n = unsafe {
+            libc::lgetxattr(c.as_ptr(), c"user.overlay.opaque".as_ptr(), buf.as_mut_ptr().cast(), 4)
+        };
+        n == 1 && buf[0] == b'y'
+    }
+
+    #[tokio::test]
+    async fn unpack_turns_whiteouts_into_overlay_form_and_keeps_modes() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+        use tar::EntryType::{Directory as D, Regular as F};
+        let (_tmp, layout) = temp_layout_for_whiteouts();
+        let dir = unpack_raw(
+            &layout,
+            &tar_of(&[
+                ("a/.wh.b", F, 0o644, 0),
+                ("c/.wh..wh..opq", F, 0o644, 0),
+                ("c/new", F, 0o644, 0),
+                // replaced in the same layer, in both orders
+                ("d/.wh.e", F, 0o644, 0),
+                ("d/e", D, 0o755, 0),
+                ("d/g", D, 0o755, 0),
+                ("d/.wh.g", F, 0o644, 0),
+                ("d/.wh.f", F, 0o644, 0),
+                ("d/f", F, 0o600, 0),
+                ("var/lib/pg", D, 0o700, 0),
+                ("tmp", D, 0o1777, 0),
+                ("bin/su", F, 0o4755, 0),
+            ]),
+        )
+        .await;
+        let meta = |p: &str| fs::symlink_metadata(dir.join(p)).unwrap();
+        assert!(!dir.join("a/.wh.b").exists() && !dir.join("c/.wh..wh..opq").exists());
+        assert!(meta("a/b").file_type().is_char_device(), "a/b not a whiteout");
+        assert_eq!(meta("a/b").rdev(), 0);
+        assert!(is_opaque(&dir.join("c")));
+        assert!(is_opaque(&dir.join("d/e")) && is_opaque(&dir.join("d/g")));
+        assert!(!is_opaque(&dir.join("d")));
+        assert!(meta("d/f").file_type().is_file());
+        let mode = |p: &str| meta(p).permissions().mode() & 0o7777;
+        assert_eq!(mode("var/lib/pg"), 0o700);
+        assert_eq!(mode("tmp"), 0o1777);
+        assert_eq!(mode("bin/su"), 0o4755);
+        let store_dir = fs::metadata(dir.parent().unwrap()).unwrap();
+        assert_eq!(store_dir.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn get_cached_ignores_v1_layers_and_leaves_them() {
+        let (_tmp, layout) = temp_layout();
+        let store = ImageStore::new(layout.clone());
+        let img = "https://127.0.0.1:1/offline/old:v1";
+        let hex = "a".repeat(64);
+        let v1 = layout.image_layers_dir().join(&hex);
+        fs::create_dir_all(&v1).unwrap();
+        let meta = ImageMeta {
+            image: img.to_string(),
+            manifest_digest: format!("sha256:{hex}"),
+            layers: vec![hex],
+            config: ImageConfig::default(),
+        };
+        store.save_ref_meta(&ImageRef::parse(img).unwrap(), &meta).unwrap();
+        assert_eq!(store.get_cached(img).unwrap(), None);
+        assert!(v1.is_dir());
+    }
+
+    #[tokio::test]
+    async fn restore_rebuilds_v2_layers_from_local_blobs_only() {
+        let (_tmp, layout) = temp_layout();
+        let store = ImageStore::new(layout.clone());
+        // nothing listens here: any network use fails
+        let img = "https://127.0.0.1:1/offline/blob:v1";
+        let tar = tar_of(&[("etc", tar::EntryType::Directory, 0o755, 0)]);
+        let hex = hex_encode(&Sha256::digest(&tar));
+        let meta = ImageMeta {
+            image: img.to_string(),
+            manifest_digest: format!("sha256:{hex}"),
+            layers: vec![hex.clone()],
+            config: ImageConfig::default(),
+        };
+        store.save_ref_meta(&ImageRef::parse(img).unwrap(), &meta).unwrap();
+        assert_eq!(store.restore(img).await.unwrap(), None);
+
+        fs::write(layout.blobs_dir().join(&hex), &tar).unwrap();
+        assert_eq!(store.restore(img).await.unwrap(), Some(meta.clone()));
+        assert!(store.layer_dir(&hex).unwrap().join("etc").is_dir());
+        assert_eq!(store.get_cached(img).unwrap(), Some(meta));
+    }
+
+    #[test]
+    fn unpack_keeps_mapped_owners_and_refuses_ids_outside_the_range() {
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let limits = IdLimits::from_maps(
+            &format!("0 1000 1\n1 100000 65536\n{euid} {euid} 1\n"),
+            &format!("0 1000 1\n1 100000 65536\n{egid} {egid} 1\n"),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = |id: u32, gid: u32| {
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(0);
+            h.set_mode(0o4750);
+            h.set_uid(id.into());
+            h.set_gid(gid.into());
+            b.append_data(&mut h, format!("f{id}"), &b""[..]).unwrap();
+            b.into_inner().unwrap()
+        };
+        unpack_tar_reader(&entry(euid, egid)[..], tmp.path(), 1024, Some(&limits)).unwrap();
+        let meta = fs::metadata(tmp.path().join(format!("f{euid}"))).unwrap();
+        assert_eq!((meta.uid(), meta.gid(), meta.mode() & 0o7777), (euid, egid, 0o4750));
+
+        let err = unpack_tar_reader(&entry(200_000, 0)[..], tmp.path(), 1024, Some(&limits))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("uid 200000") && err.contains("/etc/subuid"), "{err}");
+        assert!(!tmp.path().join("f200000").exists());
     }
 }
