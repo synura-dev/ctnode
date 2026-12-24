@@ -380,6 +380,11 @@ fn main() -> Result<()> {
         eprintln!("runsc-ct: {:#}", ctnode::gvisor::wrap::exec_wrapper());
         std::process::exit(1);
     }
+    // hidden helper run by the daemon inside a user namespace: sync, and no home migration.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if argv.first().is_some_and(|a| a == "__userns") {
+        std::process::exit(ctnode::crun_direct::userns::helper_main(&argv[1..]));
+    }
     let _ = ctnode::layout::HomeLayout::from_env().migrate_if_needed();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

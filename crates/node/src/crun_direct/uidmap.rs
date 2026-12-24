@@ -1,11 +1,10 @@
 //! Rootless user-namespace UID/GID mapping (`/etc/subuid`, `/etc/subgid`, `newuidmap`/`newgidmap`)
-//! and rootless directory cleanup helper for `CrunDirectDriver`.
+//! and the plain directory removal tried first by `CrunDirectDriver`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// A single sub-ID range parsed from `/etc/subuid` or `/etc/subgid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,67 +303,13 @@ pub fn detect_id_map_plan() -> IdMapPlan {
     )
 }
 
-/// Remove a directory tree, falling back to a rootless user-namespace `rm -rf` helper
-/// (`unshare --user --map-auto` or `podman unshare`) if `std::fs::remove_dir_all` fails
-/// with `PermissionDenied` (`EACCES`/`EPERM`) due to files owned by subordinate UIDs.
+/// `remove_dir_all` that treats a missing path as done. Entries owned by subordinate UIDs fail with
+/// `PermissionDenied`: `CrunDirectDriver::remove_tree` then retries inside the maintenance userns.
 pub fn remove_dir_all_rootless(path: &Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) if e.kind() != io::ErrorKind::PermissionDenied => return Err(e),
-        _ => {}
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
-
-    let first_err = match std::fs::remove_dir_all(path) {
-        Ok(()) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => e,
-        Err(e) => return Err(e),
-    };
-
-    // Attempt 1: util-linux `unshare --user --map-auto -- rm -rf -- <path>`
-    if let Some(unshare) = find_binary(
-        "CTNODE_UNSHARE_BIN",
-        &["/usr/bin/unshare", "/usr/local/bin/unshare"],
-        "unshare",
-    ) {
-        if let Ok(status) = Command::new(&unshare)
-            .arg("--user")
-            .arg("--map-auto")
-            .arg("--")
-            .arg("rm")
-            .arg("-rf")
-            .arg("--")
-            .arg(path)
-            .status()
-        {
-            if status.success() && !path.exists() {
-                return Ok(());
-            }
-        }
-    }
-
-    // Attempt 2: `podman unshare -- rm -rf -- <path>`
-    if let Some(podman) = find_binary(
-        "CTNODE_PODMAN_BIN",
-        &["/usr/bin/podman", "/usr/local/bin/podman"],
-        "podman",
-    ) {
-        if let Ok(status) = Command::new(&podman)
-            .arg("unshare")
-            .arg("--")
-            .arg("rm")
-            .arg("-rf")
-            .arg("--")
-            .arg(path)
-            .status()
-        {
-            if status.success() && !path.exists() {
-                return Ok(());
-            }
-        }
-    }
-
-    Err(first_err)
 }
 
 #[cfg(test)]
