@@ -5,7 +5,7 @@
 # +3% over the measured value
 bin_default_bytes = 18716591
 bin_front_mcp_bytes = 17143212
-loc_code = 37420
+loc_code = 37441
 # exact counts, no margin
 shortcut_count = 62
 allow_dead_code_count = 12

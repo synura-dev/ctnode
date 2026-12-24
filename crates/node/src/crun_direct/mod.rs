@@ -958,12 +958,11 @@ fn record_ns_ids(meta: &mut Value, net_guard: Option<&net::NetGuard>) {
     }
 }
 
-fn pidfd_open(pid: u64) -> RtResult<std::os::fd::OwnedFd> {
+fn pidfd_open(pid: u64) -> std::io::Result<std::os::fd::OwnedFd> {
     // SAFETY: a plain syscall; the descriptor it returns is owned by nobody else.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
     if fd < 0 {
-        let e = std::io::Error::last_os_error();
-        return Err(RtError::Other(format!("crun-direct: pidfd_open {pid}: {e}")));
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `fd` is a fresh, valid descriptor.
     Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd as std::os::fd::RawFd) })
@@ -1965,7 +1964,8 @@ impl CrunDirectDriver {
         };
         // the pid may be reused at any time: hold it, ask `crun` (which checks the start time)
         // again, and require it to be alive after its namespaces are open
-        let pidfd = pidfd_open(pid)?;
+        let pidfd = pidfd_open(pid)
+            .map_err(|e| RtError::Other(format!("crun-direct: pidfd_open {pid}: {e}")))?;
         if self.init_pid(id).await? != Some(pid) {
             return Err(RtError::Other("init changed while rebinding".into()));
         }
@@ -4867,7 +4867,7 @@ case "$3" in state) echo '{"status":"stopped"}';; esac"#,
             let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
             let starttime = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap();
             let exe = std::fs::canonicalize("/usr/bin/sleep").unwrap();
-            let rec = format!(r#"{{"pid":{},"starttime":{starttime},"exe":{exe:?}}}"#, child.id());
+            let rec = format!(r#"{{"pid":{},"starttime":{starttime},"comm":"sleep","exe":{exe:?}}}"#, child.id());
             std::fs::write(&record, rec).unwrap();
             if remove {
                 drv.remove("l-a", false).await.unwrap();
