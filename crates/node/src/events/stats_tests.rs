@@ -96,6 +96,7 @@ impl Runtime for FakeRt {
                     "" => "running".into(),
                     s => s.into(),
                 },
+                ports: vec![],
             })
             .collect())
     }

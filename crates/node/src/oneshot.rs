@@ -92,6 +92,7 @@ pub enum SbCmd {
         #[arg(long, requires = "gpu")]
         gpu_device: Option<String>,
         /// Publish a TCP port, HOST:SB or BIND:HOST:SB (loopback BIND only). HOST >= 1024, at most 16.
+        /// Direct egress only for now; fixed at create.
         #[arg(short = 'p', long = "publish")]
         publish: Vec<ctcommon::PortMap>,
         /// Network: `allowlist` (default) or `none` (only `lo`).

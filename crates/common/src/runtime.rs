@@ -75,6 +75,8 @@ pub struct SandboxState {
     pub key: String,
     pub id: String,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<crate::PortMap>,
 }
 /// Sanitized: never env/cmd/mounts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

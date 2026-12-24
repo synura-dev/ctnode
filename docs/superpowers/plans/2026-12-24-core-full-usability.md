@@ -91,10 +91,10 @@ Phase 2: P1 snapshot/fork, P2 CRIU, P3 logs -f, P4 build Containerfile (ext)
 ## Task A2: Publish cổng cho Direct qua pasta `-t` [SEC]
 
 - **File**: `crates/node/src/crun_direct/net.rs` (args builder Direct), `crates/node/src/crun_direct/mod.rs` (`start_network_holder`, meta lưu ports để restart dùng lại).
-- [ ] Test đỏ: `build_pasta_args_*` có ports thì cho ra `-t 127.0.0.1/18080:8080`; không có ports thì vẫn `-t none`; `-u none` giữ nguyên.
-- [ ] Trước khi spawn, kiểm cổng host còn trống bằng bind thử rồi đóng ngay, để báo lỗi rõ thay vì để pasta chết. Ghi ports vào meta bundle; restart đọc lại.
-- [ ] Đổi cổng phải restart (pasta không thêm cổng lúc đang chạy). Ghi điều này vào `--help` của create.
-- [ ] Commit.
+- [x] Test đỏ: `build_pasta_args_*` có ports thì cho ra `-t 127.0.0.1/18080:8080`; không có ports thì vẫn `-t none`; `-u none` giữ nguyên.
+- [x] Trước khi spawn, kiểm cổng host còn trống bằng bind thử rồi đóng ngay, để báo lỗi rõ thay vì để pasta chết. Ghi ports vào meta bundle; restart đọc lại.
+- [x] Đổi cổng phải restart (pasta không thêm cổng lúc đang chạy). Ghi điều này vào `--help` của create. (Thực tế: cổng cố định từ create, chưa có lệnh đổi; `--help` ghi như vậy.)
+- [x] Commit.
 - **Done-when**: unit `cargo test --offline -p ctnode net::tests::pasta_publish` xanh; IT host: create `-p 18080:8080`, `python3 -m http.server 8080` trong sandbox, `curl -s -o /dev/null -w '%{http_code}' 127.0.0.1:18080` trả 200, `ss -ltn` chỉ thấy `127.0.0.1:18080`.
 - **Ngân sách**: create p50 Direct không tăng quá 5 ms.
 

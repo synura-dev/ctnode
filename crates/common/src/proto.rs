@@ -296,6 +296,7 @@ mod tests {
             key: "k".into(),
             id: "i".into(),
             state: "running".into(),
+            ports: vec![],
         };
         for ev in [
             NodeEvent::DiskOver { key: "k".into() },

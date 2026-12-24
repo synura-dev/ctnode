@@ -1100,8 +1100,20 @@ fn bundle_meta(spec: &SandboxSpec) -> Value {
         "egress": spec.egress.as_str(),
         "egress_allow": spec.egress_allow,
         "secrets": spec.secrets,
+        "ports": spec.ports,
     });
     meta
+}
+
+/// Published ports recorded in `meta.json`, held to the same rules as at create.
+fn meta_ports(meta: &Value) -> RtResult<Vec<ctcommon::PortMap>> {
+    let Some(v) = meta.get("ports") else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_value::<Vec<ctcommon::PortMap>>(v.clone())
+        .ok()
+        .filter(|p| ctcommon::validate_ports(p).is_ok())
+        .ok_or_else(|| RtError::Rejected("crun-direct: bad ports in meta.json".into()))
 }
 
 /// The egress policy recorded in `meta.json`. Old bundles record none (allowlist); a value this
@@ -1818,6 +1830,7 @@ impl CrunDirectDriver {
         &self,
         id: &str,
         egress_allow: &[String],
+        ports: &[ctcommon::PortMap],
         bundle: &Path,
         egress_mode: net::CrunEgressMode,
         sandbox_ip: Option<std::net::Ipv4Addr>,
@@ -1832,7 +1845,9 @@ impl CrunDirectDriver {
                     ));
                 };
                 let pid_file = bundle.join("pasta.pid");
-                let args = net::build_pasta_args_direct_holder(&pid_file);
+                net::check_ports_free(ports)?;
+                let mut args = net::build_pasta_args_direct_holder(&pid_file);
+                net::publish_ports(&mut args, ports);
                 let pasta = self
                     .spawn_network(id, bundle, pasta_bin, &args, pid_file, id_map)
                     .await?;
@@ -2266,7 +2281,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     fn supports(&self, feature: &str) -> bool {
-        matches!(feature, "xfer1" | "egress_none")
+        matches!(feature, "xfer1" | "egress_none" | "ports")
     }
 
     async fn pause(&self, id: &str) -> RtResult<()> {
@@ -2333,6 +2348,11 @@ impl Runtime for CrunDirectDriver {
         validate_name(&spec.key)?;
         if !crate::standalone::is_local_key(&spec.key) {
             return Err(RtError::Rejected("sandbox key must start with l-".into()));
+        }
+        if !spec.ports.is_empty() && spec.egress != EgressPolicy::Direct {
+            return Err(RtError::Rejected(
+                "crun-direct: ports need direct egress (allowlist/none not supported yet)".into(),
+            ));
         }
         // shortcut: a rootful daemon is refused instead of mapping the sandbox to a sub-uid range.
         if !self.cfg.rootless {
@@ -2492,6 +2512,7 @@ impl Runtime for CrunDirectDriver {
                 .start_network_holder(
                     &id,
                     &spec.egress_allow,
+                    &spec.ports,
                     &bundle,
                     egress_mode,
                     sandbox_ip,
@@ -2685,6 +2706,7 @@ impl Runtime for CrunDirectDriver {
         }
 
         let egress_allow = meta_strings(&meta, "egress_allow");
+        let ports = meta_ports(&meta)?;
         let egress_mode = net::resolve_egress_mode(
             egress_policy,
             self.cfg.pasta_bin.as_deref(),
@@ -2720,6 +2742,7 @@ impl Runtime for CrunDirectDriver {
                 .start_network_holder(
                     id,
                     &egress_allow,
+                    &ports,
                     &bundle,
                     egress_mode,
                     sandbox_ip,
@@ -2905,6 +2928,7 @@ impl Runtime for CrunDirectDriver {
                 _ => "stopped".to_string(),
             };
             out.push(SandboxState {
+                ports: meta_ports(&read_meta(&self.bundle_dir(&name))).unwrap_or_default(),
                 key: name.clone(),
                 id: name,
                 state,
@@ -4192,6 +4216,7 @@ exec sleep 30"#,
             .start_network_holder(
                 "l-a",
                 &[],
+                &[],
                 &bundle,
                 net::CrunEgressMode::Direct,
                 None,
@@ -4253,7 +4278,7 @@ case "$3" in {crun_case} state) echo '{{"pid":{pid}}}';; esac"#
         );
         let driver = CrunDirectDriver::new(cfg);
         let err = driver
-            .start_network_holder("l-a", &[], &bundle, net::CrunEgressMode::Direct, None, Some(&plan))
+            .start_network_holder("l-a", &[], &[], &bundle, net::CrunEgressMode::Direct, None, Some(&plan))
             .await
             .err()
             .expect("must fail")
@@ -4830,5 +4855,40 @@ case "$3" in state) echo '{"status":"stopped"}';; esac"#,
             driver.cgroup_dir("l-sb-1").await,
             Some("/sys/fs/cgroup/user.slice/app.slice/l-sb-1".into())
         );
+    }
+
+    #[test]
+    fn ports_meta_round_trip_and_bad_meta_refused() {
+        let mut spec = sample_spec();
+        spec.ports = vec!["18080:8080".parse().unwrap()];
+        assert_eq!(meta_ports(&bundle_meta(&spec)).unwrap(), spec.ports);
+        assert!(meta_ports(&json!({})).unwrap().is_empty());
+        for bad in [json!(7), json!([{"host":18080,"container":1,"bind":"0.0.0.0"}])] {
+            assert!(meta_ports(&json!({ "ports": bad })).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ports_need_direct_egress_and_a_free_host_port() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drv = egress_meta_driver(tmp.path(), r#""direct""#);
+        assert!(drv.supports("ports"));
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let mut spec = sample_spec();
+        spec.ports = vec![format!("{port}:80").parse().unwrap()];
+        for egress in [EgressPolicy::ProxyAllowlist, EgressPolicy::None] {
+            spec.egress = egress;
+            let err = drv.create(&spec).await.unwrap_err().to_string();
+            assert!(err.contains("ports need direct egress"), "{err}");
+        }
+        let err = drv
+            .start_network_holder("l-a", &[], &spec.ports, tmp.path(), net::CrunEgressMode::Direct, None, None)
+            .await
+            .err()
+            .expect("busy port")
+            .to_string();
+        assert!(err.contains(&format!("host port {port} unavailable")), "{err}");
+        assert!(!tmp.path().join("pasta-fake.log").exists(), "pasta ran");
     }
 }
