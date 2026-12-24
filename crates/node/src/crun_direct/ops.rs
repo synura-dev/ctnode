@@ -360,6 +360,27 @@ fn read_link_at(dir: &File, name: &OsStr) -> io::Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)))
 }
 
+/// Open for reading the inode an `O_PATH` fd holds; only for regular files and directories.
+fn reopen(f: &File) -> io::Result<File> {
+    File::open(format!("/proc/self/fd/{}", f.as_raw_fd()))
+}
+
+/// Take one entry's share of the archive `budget`: header, long-name record and padded content.
+fn charge(budget: &mut u64, path: &Path, link: Option<&Path>, len: u64) -> io::Result<()> {
+    let mut cost = 512 + len.next_multiple_of(512);
+    for name in [Some(path), link].into_iter().flatten() {
+        let n = name.as_os_str().len() as u64;
+        // longer than the header field: GNU adds a second header plus the name
+        if n > 100 {
+            cost += 512 + (n + 1).next_multiple_of(512);
+        }
+    }
+    *budget = budget
+        .checked_sub(cost)
+        .ok_or_else(|| io::Error::other("archive exceeds max size"))?;
+    Ok(())
+}
+
 fn fs_err(what: &str, path: &Path, e: io::Error) -> RtError {
     match e.raw_os_error() {
         Some(libc::ENOENT) => RtError::NotFound,
@@ -400,29 +421,23 @@ fn pack_entry<W: Write>(
     budget: &mut u64,
 ) -> io::Result<()> {
     let mut header = tar::Header::new_gnu();
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = match open_at(dir, name, flags, 0) {
-        Ok(f) => f,
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            let link = open_at(dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
-            header.set_metadata(&link.metadata()?);
-            return tar.append_link(&mut header, as_path, read_link_at(dir, name)?);
-        }
-        // a unix socket has nothing to pack
-        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let meta = file.metadata()?;
+    // look before opening: a fifo or device must never be opened
+    let node = open_at(dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+    let meta = node.metadata()?;
     header.set_metadata(&meta);
-    if meta.is_dir() {
+    if meta.is_symlink() {
+        let link = read_link_at(dir, name)?;
+        charge(budget, as_path, Some(&link), 0)?;
+        tar.append_link(&mut header, as_path, link)?;
+    } else if meta.is_dir() {
+        charge(budget, as_path, None, 0)?;
         tar.append_data(&mut header, as_path, io::empty())?;
-        pack_dir(tar, &file, as_path, depth + 1, budget)?;
+        pack_dir(tar, &reopen(&node)?, as_path, depth + 1, budget)?;
     } else if meta.is_file() {
         let len = meta.len();
-        *budget = budget
-            .checked_sub(len)
-            .ok_or_else(|| io::Error::other("archive exceeds max size"))?;
+        charge(budget, as_path, None, len)?;
         // exactly `len` bytes even if the file changes under us, or the tar stream would be corrupt
+        let file = reopen(&node)?;
         tar.append_data(&mut header, as_path, file.chain(io::repeat(0)).take(len))?;
     }
     Ok(())
@@ -821,8 +836,9 @@ impl XferStore {
             // SAFETY: valid fds and NUL-terminated names.
             cvt(unsafe { libc::renameat(from_fd, from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) }.into())
         };
-        if rename(libc::AT_FDCWD, &from).is_ok() {
-            return Ok(());
+        match rename(libc::AT_FDCWD, &from) {
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+            r => return r.map(drop),
         }
         // staging_dir on another filesystem: copy to a sibling, then rename atomically
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -854,9 +870,17 @@ impl XferStore {
         let open_err = |e| fs_err("open xfer get target", &target, e);
         // the work root has a host-only parent, so it is a plain component of its own walk
         let (dir, name) = open_parent(&target, false).map_err(open_err)?;
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        let source = open_at(&dir, name, flags, 0).map_err(open_err)?;
-        let meta = source.metadata().map_err(open_err)?;
+        let node = open_at(&dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0).map_err(open_err)?;
+        let meta = node.metadata().map_err(open_err)?;
+        if meta.is_symlink() {
+            return Err(open_err(io::Error::from_raw_os_error(libc::ELOOP)));
+        }
+        // anything else (fifo, device, socket) stays unopened
+        let source = if meta.is_dir() || meta.is_file() {
+            reopen(&node).map_err(open_err)?
+        } else {
+            node
+        };
 
         let (file, size) = if archive {
             let tmp_path = self.next_tmp_path("get")?;
@@ -1224,5 +1248,58 @@ mod tests {
         use tar::EntryType as T;
         let want = [("b", T::Directory), ("b/f", T::Regular), ("out", T::Symlink)];
         assert_eq!(seen, want.map(|(p, t)| (p.to_string(), t)));
+    }
+
+    #[test]
+    fn move_into_does_not_copy_after_a_non_exdev_rename_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        fs::write(&src, b"x").unwrap();
+        // renaming a file onto a directory is EISDIR
+        fs::create_dir_all(dst.join("d")).unwrap();
+        File::open(&dst)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(XferStore::move_into(&src, &dst.join("d")).is_err());
+        // a copy fallback would have created and removed a sibling in `dst`
+        assert_eq!(
+            fs::metadata(&dst).unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+    }
+
+    #[test]
+    fn pack_budget_counts_tar_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..8 {
+            File::create(tmp.path().join(format!("empty{i}"))).unwrap();
+        }
+        let dir = open_dir(&fs::canonicalize(tmp.path()).unwrap(), false).unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut budget = 2048;
+        let res = pack_dir(&mut tar, &dir, Path::new(""), 0, &mut budget);
+        assert!(res.is_err(), "8 headers must not fit in 2048 bytes");
+    }
+
+    #[test]
+    fn xfer_get_never_opens_a_fifo_for_reading() {
+        let (_tmp, work, _host, store) = swap_fixture();
+        let fifo = work.join("p");
+        let c = cstr(fifo.as_os_str()).unwrap();
+        // SAFETY: NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // blocks until somebody opens the fifo for reading
+        let path = fifo.clone();
+        let writer = std::thread::spawn(move || OpenOptions::new().write(true).open(path));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        store.get_open("dir", &work, "", true, 0).unwrap();
+        store.get_open("one", &work, "p", true, 0).unwrap();
+        assert!(store.get_open("raw", &work, "p", false, 0).is_err());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let opened = writer.is_finished();
+        let _reader = File::open(&fifo).unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(!opened, "the fifo was opened for reading");
     }
 }
