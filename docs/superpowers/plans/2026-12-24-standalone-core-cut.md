@@ -101,10 +101,10 @@ T7a (docs) song song được từ sau T1       ┤
 ## Task 6a: `crates/common` — xoá proto link (song song với 6b)
 - **Phụ thuộc**: T5.
 - **File**: `crates/common/src/proto.rs` (:25-156 `node_proof_msg`, `normalize_server_url`, `NodeMsg`, `ServerMsg`, `PTY_*`, `PtyOp`, `PtyEv`; :395-437 `JoinReq/JoinResp`; `RpcOp::Data*`, `RpcOk::SnapDone`, `RpcOp::Capacity` nếu D5 cho phép; test tương ứng :440-940), `crates/common/src/runtime.rs` (`data_*` trait methods), `crates/common/src/limits.rs` (`SandboxSpec.data`), xoá `crates/common/src/storage.rs` (nếu `vol_id_ok`/`FEATURE_DATA`/`node_req_msg` hết người dùng), `crates/common/src/roles.rs` (chỉ `capability_tags/roles_from_features/tier_from_features` nếu hết người gọi), `crates/common/src/lib.rs`, `crates/common/Cargo.toml` (hmac/sha2 nếu hết dùng), và chỗ gọi còn sót trong `crates/node` (chỉ sửa compile, không đổi hành vi).
-- [ ] Giữ: `RpcOp/RpcOk` phần cli dùng, `NodeEvent`, `encode/decode`, `MAX_FRAME/MAX_BLOB/XFER_CHUNK/xfer_id_ok`, `PROTO_VERSION` nếu socket cli dùng (grep).
-- [ ] `SandboxSpec` bỏ `data`: kiểm `deny_unknown_fields` — spec cũ của người dùng có `data` sẽ bị từ chối rõ ràng (chấp nhận được, pre-launch); ghi vào báo cáo.
+- [x] Giữ: `RpcOp/RpcOk` phần cli dùng, `NodeEvent`, `encode/decode`, `MAX_FRAME/MAX_BLOB/XFER_CHUNK/xfer_id_ok`, `PROTO_VERSION` nếu socket cli dùng (grep).
+- [x] `SandboxSpec` bỏ `data`: kiểm `deny_unknown_fields` — spec cũ của người dùng có `data` sẽ bị từ chối rõ ràng (chấp nhận được, pre-launch); ghi vào báo cáo.
 - **Done-when**: `cargo test --offline -p ctcommon` pass; 2 build ctnode + `--no-run` xanh; `grep -rn "NodeMsg\|ServerMsg\|JoinReq\|PtyOp\|node_proof_msg\|DataSnapshot" crates/` rỗng.
-- [ ] Commit `refactor(common)!: drop link protocol, PTY and data volume types`.
+- [x] Commit `refactor(common)!: drop link protocol, PTY and data volume types`.
 
 ## Task 6b: Doctor cảnh báo state cũ + dọn doctor/help (song song với 6a)
 - **Phụ thuộc**: T5.
