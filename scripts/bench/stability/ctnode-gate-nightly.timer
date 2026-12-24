@@ -1,0 +1,11 @@
+# Sample, not installed.
+[Unit]
+Description=ctnode nightly stability gate
+
+[Timer]
+OnCalendar=*-*-* 02:30
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
