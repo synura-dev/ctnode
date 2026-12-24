@@ -490,6 +490,9 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
             };
             let mut labels = std::collections::BTreeMap::new();
             if let Some(rt) = runtime.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(why) = crate::channel_refusal(crate::CHANNEL, rt) {
+                    return Ok(fail(2, why));
+                }
                 labels.insert("ct.runtime".to_string(), rt.to_string());
             }
             // shortcut: same defaults as the mcp frontend's sandbox_create (0.5 cpu, 512 MiB, 2 GiB); no flags for them yet

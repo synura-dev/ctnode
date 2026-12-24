@@ -5,7 +5,7 @@ use ctnode::{monitor::MonitorCfg, recipe::NodeRecipe, serve::Mode};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "ctnode", version)]
+#[command(name = "ctnode", version = env!("CTNODE_VERSION"))]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -664,6 +664,7 @@ async fn amain() -> Result<()> {
             Ok(())
         }
         Cmd::Doctor { run } => {
+            println!("channel: {}", ctnode::CHANNEL);
             if let Some(w) = ctnode::secrets::doctor_warning(&ctnode::secrets::store_dir(
                 &ctnode::paths::Paths::current().data,
             )) {

@@ -542,6 +542,9 @@ impl NodeCore {
         #[cfg(feature = "runtime-podman")]
         let lp = real.lp.clone();
         let limits = real.limits.clone();
+        if let Some(why) = crate::channel_refusal(crate::CHANNEL, &cfg.driver.to_string()) {
+            anyhow::bail!("driver init failed: {why}");
+        }
         let active_driver = Self::build_driver_registry(
             &cfg,
             #[cfg(feature = "runtime-podman")]
