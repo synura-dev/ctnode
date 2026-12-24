@@ -887,15 +887,22 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "runtime-podman")]
     use crate::agent::AgentCfg;
+    #[cfg(feature = "runtime-podman")]
     use crate::core::{Boot, NetState};
     #[cfg(feature = "runtime-podman")]
     use crate::local::LocalPodman;
+    #[cfg(feature = "runtime-podman")]
     use crate::monitor::LimitStore;
+    #[cfg(feature = "runtime-podman")]
     use ctcommon::app_runner::AppLimits;
+    #[cfg(feature = "runtime-podman")]
     use std::collections::BTreeMap;
 
+    #[cfg(feature = "runtime-podman")]
     struct NoopBoot;
+    #[cfg(feature = "runtime-podman")]
     #[async_trait::async_trait]
     impl Boot for NoopBoot {
         async fn net(&self) -> Result<NetState> {
@@ -909,6 +916,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "runtime-podman")]
     async fn rpc(stream: &mut UnixStream, req: Value) -> Value {
         let mut line = serde_json::to_string(&req).unwrap();
         line.push('\n');
@@ -1291,6 +1299,7 @@ mod tests {
         core
     }
 
+    #[cfg(feature = "runtime-podman")]
     async fn tail_as(core: &NodeCore, ext: &str, params: Value) -> AdminResp {
         let req = AdminReq {
             id: "1".into(),

@@ -143,7 +143,9 @@ mod tests {
 
     const G: Duration = Duration::from_millis(200);
 
+    #[cfg(feature = "runtime-podman")]
     struct LastWords;
+    #[cfg(feature = "runtime-podman")]
     #[async_trait::async_trait]
     impl Frontend for LastWords {
         fn name(&self) -> &'static str {

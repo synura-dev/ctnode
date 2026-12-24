@@ -715,17 +715,21 @@ fn report_node_events(ev: Vec<NodeEvent>, sink: &dyn EventSink) {
 /// The real resources (podman, nft, proxy, pkgcache, monitor).
 struct RealBoot {
     driver: crate::driver::DriverKind,
+    #[cfg(feature = "runtime-podman")]
     topology: crate::recipe::Topology,
     active_rt: Option<Arc<dyn Runtime>>,
     /// Unscoped crun-direct handle for the disk monitor; None without a crun-direct driver.
     crun_mon: Option<Arc<crate::crun_direct::CrunDirectDriver>>,
+    #[cfg(feature = "runtime-podman")]
     cfg_sock: std::path::PathBuf,
+    #[cfg(feature = "runtime-podman")]
     state_dir: std::path::PathBuf,
     mcfg: monitor::MonitorCfg,
     recipe: crate::recipe::NodeRecipe,
     host_public: Arc<RwLock<Vec<std::net::IpAddr>>>,
     egress: Arc<Egress>,
     pkgcache_ready: Arc<AtomicBool>,
+    #[cfg(feature = "runtime-podman")]
     work: Arc<WorkMeter>,
     guards: NodeGuards,
     #[cfg(feature = "runtime-podman")]
@@ -779,16 +783,20 @@ impl RealBoot {
         let limits = Arc::new(LimitStore::open(cfg.state_dir.join("limits.json")));
         RealBoot {
             driver: cfg.driver,
+            #[cfg(feature = "runtime-podman")]
             topology: cfg.topology,
             active_rt: None,
             crun_mon: None,
+            #[cfg(feature = "runtime-podman")]
             cfg_sock: cfg.sock.clone(),
+            #[cfg(feature = "runtime-podman")]
             state_dir: cfg.state_dir.clone(),
             mcfg: cfg.monitor.clone(),
             recipe,
             host_public,
             egress,
             pkgcache_ready: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "runtime-podman")]
             work,
             guards,
             #[cfg(feature = "runtime-podman")]
@@ -1440,7 +1448,7 @@ mod tests {
         .unwrap();
         let drv = reg.for_name("ct-gv").unwrap();
         assert_eq!(drv.kind(), DriverKind::RunscDirect);
-        // the fake runsc at `rt.path` is what actually runs; the server handle refuses local keys
+        // the fake runsc at `rt.path` is what actually runs
         let id = drv.create(&sample_spec("l-a", "alpine")).await.unwrap();
         assert_eq!(id, "l-a");
         assert!(drv.create(&sample_spec("l-a", "alpine")).await.is_err());
@@ -1918,7 +1926,7 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
     #[test]
     fn node_events_go_to_the_usage_log() {
         let sink = crate::events::VecSink::default();
-        let ev = ["l-a", "l-a"]
+        let ev = ["l-a", "l-b"]
             .into_iter()
             .flat_map(|k| {
                 let key = k.to_string();
@@ -1934,7 +1942,9 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         report_node_events(ev, &sink);
         assert_eq!(sink.0.lock().unwrap().len(), 10);
         let got: Vec<_> = sink.0.lock().unwrap().iter().filter_map(|e| e.sb.clone()).collect();
-        assert!(got.iter().any(|k| k == "l-a") && got.iter().any(|k| k == "l-a"), "{got:?}");
+        for k in ["l-a", "l-b"] {
+            assert_eq!(got.iter().filter(|g| *g == k).count(), 5, "{got:?}");
+        }
     }
 
     #[test]
@@ -2035,7 +2045,9 @@ HELPER_ON = "1"
         assert_eq!(core.cfg.recipe.gpu.ext, None);
     }
 
+    #[cfg(feature = "runtime-podman")]
     struct FixedProbe;
+    #[cfg(feature = "runtime-podman")]
     #[async_trait::async_trait]
     impl ctcommon::isolation::IsolationProbe for FixedProbe {
         async fn probe(
@@ -2053,6 +2065,7 @@ HELPER_ON = "1"
         }
     }
 
+    #[cfg(feature = "runtime-podman")]
     fn ext_cfg(d: &std::path::Path, ext_dir: std::path::PathBuf) -> AgentCfg {
         AgentCfg { ext_dir: Some(ext_dir), ext_trusted_keys: vec![
                 crate::ext_host::test_sign::mk_pub(),
@@ -2060,6 +2073,7 @@ HELPER_ON = "1"
             ], ..AgentCfg::test(d) }
     }
 
+    #[cfg(feature = "runtime-podman")]
     /// Runtime fixture: the binary carries a real (prehashed) minisign signature from runtime_ext tests; `sha_ok=false` declares a wrong digest.
     fn write_rt_ext(dir: &std::path::Path, name: &str, sha_ok: bool) {
         use sha2::Digest;

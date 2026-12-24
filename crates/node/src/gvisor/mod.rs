@@ -105,6 +105,7 @@ pub fn ensure_installed(state: &Path, cfg: &crate::recipe::GvisorCfg) {
     }
 }
 
+#[cfg(feature = "runtime-podman")]
 /// Canary cleanup cap (own timeout, separate from the probe budget).
 const CLEANUP_CAP: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -188,7 +189,7 @@ fn warn_due(
     due
 }
 
-/// Probe + gate the recipe; returns the Hello features. Never fails: a refused probe yields `gvisor-err:<code>` tags.
+/// Probe + gate the recipe; returns the feature tags. Never fails: a refused probe yields `gvisor-err:<code>` tags.
 /// A failed probe is retried by the caller (`retry_until`); a PASS is never re-checked while running.
 pub async fn startup(
     recipe: &mut crate::recipe::NodeRecipe,

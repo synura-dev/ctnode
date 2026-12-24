@@ -9,7 +9,9 @@ use ctnode::crun_direct::{self, image_store::ImageStore, CrunDirectCfg, CrunDire
 use ctnode::layout::HomeLayout;
 use ctnode::runsc_direct::{RunscDirectCfg, RunscDirectDriver};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "runtime-podman")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -489,7 +489,7 @@ pub(crate) fn localize(op: RpcOp) -> Result<RpcOp, RtError> {
     })
 }
 
-// shortcut: xfer streaming and pkgcache ops are server-link only; cli users move files with exec/archive_put
+// shortcut: xfer streaming and pkgcache ops are not offered to the cli; cli users move files with exec/archive_put
 fn supported(op: &RpcOp) -> bool {
     !matches!(
         op,

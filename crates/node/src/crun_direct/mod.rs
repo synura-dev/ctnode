@@ -1121,6 +1121,8 @@ pub struct CrunDirectDriver {
 
 impl CrunDirectDriver {
     pub fn new(cfg: CrunDirectCfg) -> Self {
+        // shortcut: the pre-`xfer-local` dir is removed only when empty; leftovers stay for the owner.
+        let _ = std::fs::remove_dir(cfg.state_root.join("xfer"));
         let xfer = Arc::new(ops::XferStore::new(cfg.state_root.join("xfer-local")));
         Self {
             disk_meter: disk_meter(&cfg),
@@ -3107,7 +3109,7 @@ mod tests {
             spec.key = key.into();
             async move { CrunDirectDriver::new(cfg).create(&spec).await }
         };
-        for key in ["l-a", "l-a"] {
+        for key in ["l-a", "l-b"] {
             for (probe, want) in [
                 (low as fn(&Path) -> _, "1024 MiB free, reserve 5120 MiB"),
                 (unreadable, "free space unreadable"),
@@ -3123,6 +3125,21 @@ mod tests {
             assert!(!format!("{err:?}").contains("host disk"), "{err:?}");
         }
         assert!(!root.join("bundles").exists());
+    }
+
+    /// Pre-`xfer-local` staging dir: an empty one goes at boot, one with files is never touched.
+    #[test]
+    fn boot_drops_only_an_empty_legacy_xfer_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let boot = |n: &str| CrunDirectDriver::new(CrunDirectCfg::new(d.path().join(n), d.path().join("rootfs")));
+        for n in ["empty", "full"] {
+            std::fs::create_dir_all(d.path().join(n).join("xfer")).unwrap();
+        }
+        std::fs::write(d.path().join("full/xfer/f"), b"x").unwrap();
+        boot("empty");
+        boot("full");
+        assert!(!d.path().join("empty/xfer").exists());
+        assert!(d.path().join("full/xfer/f").exists());
     }
 
     #[test]

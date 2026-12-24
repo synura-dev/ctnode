@@ -559,6 +559,7 @@ pub(crate) fn local_key(name: &str) -> Option<String> {
     let ok = !rest.is_empty()
         && rest.len() <= 24
         && !rest.starts_with('-')
+        && !rest.starts_with("ct-probe-") // gVisor canary namespace
         && rest
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
@@ -978,6 +979,14 @@ mod tests {
                 && local_key("A").is_none()
                 && local_key("-x").is_none()
         );
+    }
+
+    /// `l-ct-probe-*` is the gVisor canary's namespace: no user name may land in it.
+    #[test]
+    fn local_key_refuses_the_canary_prefix() {
+        assert_eq!(local_key("ct-probe-0"), None);
+        assert_eq!(local_key("l-ct-probe-0123456789abcdef"), None);
+        assert_eq!(local_key("ct-probes").as_deref(), Some("l-ct-probes"));
     }
 
     #[test]

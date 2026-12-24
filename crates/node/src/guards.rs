@@ -15,18 +15,22 @@ pub struct NodeGuards {
     /// Late direct-egress readiness set by `set_direct_egress` (e.g. after lazy nft auto-probe); None = the base recipe's.
     direct_egress: Arc<RwLock<Option<bool>>>,
     quota: Arc<crate::disk_quota::QuotaState>,
-    /// None = no file transfer (no `xfer1` in Hello).
+    /// None = no file transfer (`supports("xfer1")` is false).
     staging: Option<Arc<crate::xfer::staging::FsStaging>>,
+    #[cfg(feature = "runtime-podman")]
     work: Arc<crate::monitor::WorkMeter>,
 }
 
 impl NodeGuards {
     pub fn new(work: Arc<crate::monitor::WorkMeter>) -> Self {
+        #[cfg(not(feature = "runtime-podman"))]
+        let _ = work; // only the podman runtime reads the /work meter
         Self {
             gv: Default::default(),
             direct_egress: Default::default(),
             quota: Default::default(),
             staging: None,
+            #[cfg(feature = "runtime-podman")]
             work,
         }
     }
@@ -55,13 +59,14 @@ impl NodeGuards {
         &self.quota
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-podman"))]
     /// Shares the node's /work meter (cache filled by the disk task).
     pub(crate) fn with_work_meter(mut self, w: Arc<crate::monitor::WorkMeter>) -> Self {
         self.work = w;
         self
     }
 
+    #[cfg(feature = "runtime-podman")]
     pub(crate) fn work(&self) -> &crate::monitor::WorkMeter {
         &self.work
     }

@@ -1,5 +1,5 @@
 //! gVisor readiness probe (fail closed): cgroup controllers, runsc, platform, canary sandboxes.
-//! Codes are a fixed short set (no paths, no raw output) so they can go in Hello features.
+//! Codes are a fixed short set (no paths, no raw output) so they can go in feature tags.
 use crate::recipe::{GvisorCfg, GvisorPlatform, NodeRecipe};
 use std::sync::Arc;
 
@@ -98,7 +98,7 @@ pub struct Ready {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub code: &'static str,
-    /// Operator detail for logs only; never sent to the server.
+    /// Operator detail for logs only; never part of a result tag.
     pub detail: String,
 }
 
@@ -284,7 +284,7 @@ pub fn gate_gvisor(r: &mut NodeRecipe, res: &Result<Ready, Vec<Refusal>>) {
     };
 }
 
-/// Hello features for the result.
+/// Feature tags for the result.
 pub fn features_for(res: &Result<Ready, Vec<Refusal>>) -> Vec<String> {
     match res {
         Ok(_) => vec!["gvisor".into()],

@@ -740,7 +740,7 @@ impl ExtensionRegistry {
         })
     }
 
-    /// Capability/role tags to advertise in `Hello.features`: `ext:<name>` plus each extension's declared `features`.
+    /// Capability/role tags of the loaded extensions: `ext:<name>` plus each extension's declared `features`.
     pub fn feature_tags(&self) -> Vec<String> {
         let mut out = Vec::new();
         for ext in &self.extensions {

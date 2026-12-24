@@ -97,13 +97,18 @@ impl TelemetryHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "runtime-podman")]
     use crate::agent::AgentCfg;
+    #[cfg(feature = "runtime-podman")]
     use crate::core::{Boot, NetState};
     #[cfg(feature = "runtime-podman")]
     use crate::local::LocalPodman;
+    #[cfg(feature = "runtime-podman")]
     use crate::monitor::LimitStore;
 
+    #[cfg(feature = "runtime-podman")]
     struct NoopBoot;
+    #[cfg(feature = "runtime-podman")]
     #[async_trait::async_trait]
     impl Boot for NoopBoot {
         async fn net(&self) -> anyhow::Result<NetState> {

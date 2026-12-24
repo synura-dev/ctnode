@@ -8,7 +8,7 @@ use crate::pkgcache::{
 };
 use crate::recipe::NodeRecipe;
 use crate::spec::{aptroot_cfg_dir, aptroot_cfg_files, pkgcache_cfg_dir, pkgcache_cfg_files};
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-podman"))]
 use crate::wire::Applier;
 use crate::wire::SandboxTable;
 #[cfg(feature = "runtime-podman")]
@@ -162,8 +162,6 @@ pub trait Hooks: Send + Sync {
         None
     }
 }
-pub struct NoHooks;
-impl Hooks for NoHooks {}
 
 /// Direct egress needs the node-side filter: only an applier command that worked enables it.
 pub fn gate_direct(recipe: &mut NodeRecipe, applied: bool) {
@@ -960,7 +958,9 @@ mod tests {
         assert!(r.direct_egress_ready);
     }
 
+    #[cfg(feature = "runtime-podman")]
     struct CountApply(Mutex<usize>);
+    #[cfg(feature = "runtime-podman")]
     #[async_trait::async_trait]
     impl Applier for CountApply {
         async fn apply(&self, _: &str) -> Result<()> {

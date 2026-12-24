@@ -6,7 +6,9 @@
 use super::health::{self, HealthCfg, HealthProbe};
 use super::log::{self, LogCfg};
 use super::{from_node_event, EventKind, EventSink, NoopSink, UsageEvent};
-use crate::front::cli::{run_local, Backend, LocalErr, TELEMETRY_NS};
+use crate::front::cli::{run_local, Backend, LocalErr};
+#[cfg(feature = "runtime-podman")]
+use crate::front::cli::TELEMETRY_NS;
 use crate::monitor::{self, MonitorCfg};
 use ctcommon::proto::{RpcOk, RpcOp};
 use ctcommon::{ExecOut, ExecReq, RtError, Runtime, SandboxSpec};
