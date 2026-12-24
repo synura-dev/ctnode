@@ -3,6 +3,7 @@
 pub mod image_store;
 pub mod net;
 pub mod ops;
+pub mod seccomp;
 pub mod storage;
 pub mod uidmap;
 
@@ -391,6 +392,7 @@ pub fn doctor_lines() -> Vec<String> {
     });
     lines.push(uidmap::detect_id_map_plan().doctor_line());
     lines.push(disk_cap_line(detect_upper_mode_from_env()));
+    lines.push(seccomp_line(detect_crun_bin().as_deref()));
     lines
 }
 
@@ -797,6 +799,10 @@ pub fn build_oci_spec(
         }
     }
 
+    let profile = seccomp::oci_profile(&seccomp::DEFAULT_CAPS, std::env::consts::ARCH)
+        .map_err(|e| RtError::Unavailable(format!("crun-direct: {e}")))?;
+    linux.insert("seccomp".into(), profile);
+
     Ok(json!({
         "ociVersion": "1.0.2",
         "process": {
@@ -808,10 +814,10 @@ pub fn build_oci_spec(
             "noNewPrivileges": true,
             "rlimits": rlimits,
             "capabilities": {
-                "bounding": [],
-                "effective": [],
+                "bounding": seccomp::DEFAULT_CAPS,
+                "effective": seccomp::DEFAULT_CAPS,
                 "inheritable": [],
-                "permitted": [],
+                "permitted": seccomp::DEFAULT_CAPS,
                 "ambient": []
             }
         },
@@ -832,6 +838,17 @@ fn disk_reserve(total: u64) -> u64 {
 
 fn disk_reserve_ok(total: u64, avail: u64) -> bool {
     avail >= disk_reserve(total)
+}
+
+fn seccomp_line(crun: Option<&Path>) -> String {
+    let ok = crun
+        .and_then(|bin| std::process::Command::new(bin).arg("--version").output().ok())
+        .is_some_and(|o| seccomp::crun_has_seccomp(&String::from_utf8_lossy(&o.stdout)));
+    if ok {
+        "seccomp: ok (podman default profile and capabilities; no-new-privileges: su/sudo from a non-root user cannot gain root)".to_string()
+    } else {
+        "seccomp: unavailable (crun built without seccomp; crun sandboxes are refused)".to_string()
+    }
 }
 
 fn disk_cap_line(upper: storage::UpperMode) -> String {
@@ -1027,6 +1044,32 @@ fn bundle_meta(spec: &SandboxSpec) -> Value {
     meta
 }
 
+/// Arguments of `crun exec`. crun does not carry `noNewPrivileges` of config.json into an exec,
+/// so the flag is mandatory; capabilities and seccomp are inherited.
+fn exec_args(root: &Path, id: &str, req: &ExecReq) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> =
+        vec!["--root".into(), root.into(), "exec".into(), "--no-new-privs".into()];
+    if let Some(ref wd) = req.workdir {
+        args.extend(["--cwd".into(), wd.into()]);
+    }
+    for (k, v) in &req.env {
+        args.extend(["--env".into(), format!("{k}={v}").into()]);
+    }
+    args.push(id.into());
+    args.extend(req.argv.iter().map(Into::into));
+    args
+}
+
+/// A crun built without seccomp would start the sandbox unfiltered: refuse (fail closed).
+async fn require_seccomp(cfg: &CrunDirectCfg) -> RtResult<()> {
+    let out = crun_output(cfg, &["--version"], cfg.cmd_timeout).await?;
+    if out.status.success() && seccomp::crun_has_seccomp(&String::from_utf8_lossy(&out.stdout)) {
+        Ok(())
+    } else {
+        Err(RtError::Unavailable("crun built without seccomp".into()))
+    }
+}
+
 /// `crun --root <state_root>/root <args>`, killed on timeout.
 async fn crun_output(
     cfg: &CrunDirectCfg,
@@ -1118,6 +1161,8 @@ pub struct CrunDirectDriver {
     loopback_pool: Arc<net::LoopbackPool>,
     active_guards: Arc<Mutex<HashMap<String, ActiveSandboxGuards>>>,
     xfer: Arc<ops::XferStore>,
+    /// Set once `crun --version` has reported seccomp support.
+    seccomp_ok: Arc<AtomicBool>,
     /// Node safety state (local-sandbox accounting); None = nothing local is accounted.
     guards: Option<crate::guards::NodeGuards>,
 }
@@ -1133,6 +1178,7 @@ impl CrunDirectDriver {
             loopback_pool: Arc::new(net::LoopbackPool::new()),
             active_guards: Default::default(),
             xfer,
+            seccomp_ok: Arc::default(),
             guards: None,
         }
     }
@@ -1728,6 +1774,13 @@ impl Runtime for CrunDirectDriver {
                 )));
             }
             Err(e) => return Err(RtError::Other(format!("create bundle dir: {e}"))),
+        }
+        if !self.seccomp_ok.load(Ordering::Relaxed) {
+            if let Err(e) = require_seccomp(&self.cfg).await {
+                let _ = std::fs::remove_dir(&bundle);
+                return Err(e);
+            }
+            self.seccomp_ok.store(true, Ordering::Relaxed);
         }
         let workdir = bundle.join("work");
         if let Err(e) = std::fs::create_dir(&workdir) {
@@ -2422,16 +2475,8 @@ impl Runtime for CrunDirectDriver {
         if req.argv.is_empty() {
             return Err(RtError::Rejected("crun-direct: empty argv".into()));
         }
-        let root = self.crun_root();
         let mut cmd = Command::new(&self.cfg.crun_bin);
-        cmd.arg("--root").arg(&root).arg("exec");
-        if let Some(ref wd) = req.workdir {
-            cmd.arg("--cwd").arg(wd);
-        }
-        for (k, v) in &req.env {
-            cmd.arg("--env").arg(format!("{k}={v}"));
-        }
-        cmd.arg(id).args(&req.argv);
+        cmd.args(exec_args(&self.crun_root(), id, &req));
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2706,6 +2751,14 @@ mod tests {
         assert_eq!(oci["ociVersion"], "1.0.2");
         assert_eq!(oci["process"]["cwd"], "/work");
         assert_eq!(oci["process"]["noNewPrivileges"], true);
+        let caps = &oci["process"]["capabilities"];
+        for set in ["bounding", "effective", "permitted"] {
+            assert_eq!(caps[set], json!(seccomp::DEFAULT_CAPS), "{set}");
+        }
+        for set in ["inheritable", "ambient"] {
+            assert_eq!(caps[set], json!([]), "{set}");
+        }
+        assert_eq!(oci["linux"]["seccomp"]["defaultAction"], "SCMP_ACT_ERRNO");
         assert_eq!(oci["root"]["path"], "/var/lib/ctnode/rootfs/alpine");
         assert_eq!(oci["root"]["readonly"], false);
         assert_eq!(oci["hostname"], "l-sb-crun-1");
@@ -3300,6 +3353,37 @@ mod tests {
         let err = driver.create(&sample_spec()).await.unwrap_err();
         assert!(matches!(err, RtError::Rejected(ref m) if m.contains("already exists")));
         assert!(sentinel.is_file(), "existing bundle work must not be deleted");
+    }
+
+    #[test]
+    fn exec_argv_sets_no_new_privs() {
+        let req = ExecReq {
+            argv: vec!["id".into(), "-u".into()],
+            env: Default::default(),
+            workdir: Some("/work".into()),
+            timeout_secs: 5,
+            cap: 0,
+        };
+        let args = exec_args(Path::new("/s/root"), "l-a", &req);
+        let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["--root", "/s/root", "exec", "--no-new-privs", "--cwd", "/work", "l-a", "id", "-u"]);
+    }
+
+    #[tokio::test]
+    async fn create_refuses_crun_without_seccomp() {
+        fn roomy(_: &Path) -> Option<(u64, u64)> {
+            Some((100 << 30, 50 << 30))
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs_dir = tmp.path().join("rootfs");
+        std::fs::create_dir_all(rootfs_dir.join("alpine")).unwrap();
+        let mut cfg = CrunDirectCfg::new(tmp.path().join("crun"), rootfs_dir);
+        cfg.crun_bin = tmp.path().join("crun-fake");
+        fake_bin(&cfg.crun_bin, r#"echo "+SYSTEMD +CAP""#);
+        cfg.host_disk = roomy;
+        let err = CrunDirectDriver::new(cfg).create(&sample_spec()).await.unwrap_err();
+        assert!(matches!(err, RtError::Unavailable(ref m) if m == "crun built without seccomp"), "{err:?}");
+        assert!(!tmp.path().join("crun/bundles/l-sb-crun-1").exists());
     }
 
     #[tokio::test]
