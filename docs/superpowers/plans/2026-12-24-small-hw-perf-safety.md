@@ -55,11 +55,12 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 ## Task 0: Chuẩn bị (builder nhỏ + main)
 - **File**: `scripts/bench/small-hw/` (mới): `bench.py`, `run.sh`, `daemon.sh`, `wrap.sh`, `probe.py`, `extra.py`, `trace.py` copy từ `/tmp/claude-1000/s/310411449116/scratchpad/perf/`; `scripts/bench/small-hw/README.md`.
 - [ ] Main: commit plan này; xác nhận core-cut T5 đã merge (`git log --oneline -1` trên main ghi vào báo cáo).
-- [ ] Bỏ đường dẫn cứng: script nhận `CTNODE_BIN`, `CTNODE_HOME`, `OUT` qua env; mặc định in usage và thoát 2. Không copy `home/`, `state/`, log.
-- [ ] README: lệnh đo create/exec/stop (n=12), RAM (RSS daemon + pasta + fuse-overlayfs), CPU nền 60 s (N=8, có/không 20k file).
-- [ ] Chạy 1 lần trên main (bin release) -> bảng "trước" trong README.
+- [x] Bỏ đường dẫn cứng: script nhận `CTNODE_BIN`, `CTNODE_HOME`, `OUT` qua env; mặc định in usage và thoát 2. Không copy `home/`, `state/`, log. (`daemon.sh`/`probe.py`/`extra.py`/`trace.py` gộp vào `bench.py` + `wrap.sh`.)
+- [x] README: lệnh đo create/exec/stop (n=12), RAM (RSS daemon + pasta + helper), CPU nền 60 s (N=8, có/không 20k file); exec `cpus>=1` + `nr_throttled`.
+- [x] Chạy 1 lần trên main (bin release) -> bảng "trước" trong README.
+- [x] Phần B ngân sách (duyệt 2026-12-24): `budget.toml` + `check-budget.sh --static` (trước mỗi merge) / `--dynamic <results.txt>` (tuần/release); trần chỉ được hạ.
 - **Done-when**: `bash scripts/bench/small-hw/run.sh` không env -> exit 2 + usage; với env -> in đủ 5 dòng chỉ số; `grep -rn "/tmp/claude-1000" scripts/bench` rỗng.
-- [ ] Commit `chore(bench): small-hardware bench scripts`.
+- [x] Commit `chore(bench): small-hardware bench scripts and core budget gate`.
 
 ## Spike S1: Kiểm khả thi trên host thật (chỉ báo cáo, không merge code)
 - **File**: chỉ scratchpad của builder. <= 20 phút.
