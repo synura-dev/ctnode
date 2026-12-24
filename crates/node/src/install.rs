@@ -197,7 +197,7 @@ pub fn install(p: &Paths, r: &dyn Runner, in_container: bool) -> Result<Delegati
     ensure_delegation(p, r)
 }
 
-pub const NEXT_STEP: &str = "next: run deploy/v2/join-node.sh to start the node container";
+pub const NEXT_STEP: &str = "next: run `ctnode doctor`, then `ctnode serve`";
 pub const PURGE_HINT: &str = "node container, Quadlet unit and volume are NOT removed; remove them yourself (systemctl --user disable --now <unit>; podman rm -f <node>; podman volume rm <vol>)";
 
 /// `ctnode uninstall` (host): remove the marked delegate drop-in (one sudo). Returns whether it was removed.

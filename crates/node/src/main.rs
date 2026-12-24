@@ -111,7 +111,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: McpCmd,
     },
-    /// Probe gVisor readiness (no server connection): prints codes + fix hints, exit 0 ok / 1 not ready.
+    /// Probe sandbox runtime readiness: prints codes + fix hints, exit 0 ok / 1 not ready.
     Doctor {
         #[command(flatten)]
         run: RunOpts,
@@ -666,6 +666,9 @@ async fn amain() -> Result<()> {
             if let Some(w) = ctnode::doctor_pids_warning(&run.state) {
                 println!("warning: {w}");
             }
+            for l in ctnode::legacy_state_lines(&run.state) {
+                println!("warning: {l}");
+            }
             // the drop-in is podman configuration: a build without podman must not fail on it
             #[cfg(feature = "runtime-podman")]
             if let Some(p) = ctnode::gvisor::probe::installed_runtime_problem() {
@@ -807,7 +810,7 @@ async fn amain() -> Result<()> {
             let built = cfg!(feature = "runtime-podman");
             let probe_code = probe_exit(code, run.driver);
             if probe_code != code {
-                println!("warning: gVisor probe failed; ignored: crun-direct, node not joined");
+                println!("warning: gVisor probe failed; ignored: crun-direct runs without gVisor");
             }
             let exit = doctor_exit(
                 probe_code,
