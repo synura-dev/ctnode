@@ -497,7 +497,7 @@ fn supported(op: &RpcOp) -> bool {
 /// Largest file moved over the cli socket (`sb cp`).
 pub(crate) const XFER_MAX_BYTES: u64 = crate::crun_direct::ops::DEFAULT_ARCHIVE_MAX_BYTES;
 
-/// The client's transfer ceilings are not trusted (0 = unlimited in the store).
+/// The client's transfer ceilings and read length are not trusted (0 = unlimited in the store).
 fn clamp_xfer(mut op: RpcOp) -> RpcOp {
     if let RpcOp::XferPutOpen { max, .. }
     | RpcOp::XferGetOpen { max, .. }
@@ -508,6 +508,9 @@ fn clamp_xfer(mut op: RpcOp) -> RpcOp {
         if *max == 0 || *max > XFER_MAX_BYTES {
             *max = XFER_MAX_BYTES;
         }
+    }
+    if let RpcOp::XferGetRead { len, .. } = &mut op {
+        *len = (*len).min(ctcommon::proto::XFER_CHUNK as u32);
     }
     op
 }
@@ -939,6 +942,19 @@ mod tests {
             max: 7,
         };
         assert!(matches!(clamp_xfer(op), RpcOp::XferGetOpen { max: 7, .. }));
+    }
+
+    #[test]
+    fn supported_xfer_read_len_is_capped_at_one_chunk() {
+        let op = RpcOp::XferGetRead {
+            xfer: "a".into(),
+            offset: 0,
+            len: u32::MAX,
+        };
+        let RpcOp::XferGetRead { len, .. } = clamp_xfer(op) else {
+            panic!()
+        };
+        assert_eq!(len as usize, ctcommon::proto::XFER_CHUNK);
     }
 
     #[test]
