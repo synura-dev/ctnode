@@ -1,8 +1,8 @@
-//! NodeCore: one shared runtime + node resources; frontends (link, later cli/mcp) only borrow it.
+//! NodeCore: one shared runtime + node resources; frontends (cli, mcp, admin) only borrow it.
 //! Heavy resources start lazily, once, concurrency-safe (`tokio::sync::OnceCell`): `net()` (egress + proxy + resync + pkgcache),
 //! `gvisor()` (probe + retry), `monitor()` (disk task), `xfer()` (staging sweeper). `ensure_for(op)` is the trigger point for
-//! dispatch; the `link` frontend calls `eager()` so `ctnode run/join` behaves as before.
-//! shortcut: the xfer staging dir is still created at construction (it decides the `xfer1` Hello tag); only the sweeper is lazy.
+//! dispatch.
+//! shortcut: the xfer staging dir is still created at construction; only the sweeper is lazy.
 use crate::agent::*;
 use crate::events::from_node_event;
 use crate::events::{clean_text, EventKind, EventSink, NoopSink, UsageEvent};
@@ -28,16 +28,10 @@ use tokio::sync::OnceCell;
 pub(crate) struct NetState {
     pub(crate) pk: Option<Arc<PkgCacheHandle>>,
 }
-/// Result of `gvisor()`: probe tags for the Hello (replaced by a late PASS).
-pub(crate) struct GvState {
-    pub(crate) gv: Arc<RwLock<Vec<String>>>,
-}
-
-/// What the lazy cells run. The real impl talks to podman/nft; tests count calls.
 #[async_trait::async_trait]
 pub(crate) trait Boot: Send + Sync {
     async fn net(&self) -> Result<NetState>;
-    async fn gvisor(&self) -> GvState;
+    async fn gvisor(&self);
     fn monitor(&self);
     fn xfer(&self);
     /// Any managed sandbox running now (they need the proxy/nft up at once).
@@ -135,8 +129,6 @@ pub(crate) struct NodeCore {
     pub(crate) guards: NodeGuards,
     pub(crate) active_driver: Arc<dyn crate::driver::SandboxDriver>,
     pub(crate) limits: Arc<LimitStore>,
-    pub(crate) gv_changed: Arc<tokio::sync::Notify>,
-    pub(crate) outbox: Outbox,
     /// Usage event sink: empty (discard) until the daemon opens it (`front::open_events`).
     pub(crate) events: EventCell,
     pub pty: Arc<dyn PtyBackend>,
@@ -147,7 +139,7 @@ pub(crate) struct NodeCore {
     pub(crate) runtimes: crate::runtime_ext::RuntimeRegistry,
     boot: Arc<dyn Boot>,
     net: OnceCell<NetState>,
-    gv: OnceCell<GvState>,
+    gv: OnceCell<()>,
     mon: OnceCell<()>,
     xfer: OnceCell<()>,
     sa: std::sync::Mutex<Option<Arc<crate::standalone::Standalone>>>,
@@ -262,9 +254,6 @@ impl NodeCore {
             ccfg.refuse_server = crun_refuses_server(&cfg.recipe);
             ccfg.monitor_interval = cfg.monitor.interval;
             ccfg.layout = Some(crate::layout::HomeLayout::from_env());
-            if !cfg.creds.node_id.is_empty() {
-                ccfg.node_id = cfg.creds.node_id.clone();
-            }
             ccfg.egress_table = Some(egress_table.clone());
             ccfg.proxy_port = cfg.recipe.proxy_port;
             ccfg.pkgcache_ready = pkgcache_ready.clone();
@@ -288,9 +277,6 @@ impl NodeCore {
                 ccfg.crun_bin = crun_bin;
                 ccfg.monitor_interval = cfg.monitor.interval;
                 ccfg.layout = Some(crate::layout::HomeLayout::from_env());
-                if !cfg.creds.node_id.is_empty() {
-                    ccfg.node_id = cfg.creds.node_id.clone();
-                }
                 ccfg.egress_table = Some(egress_table.clone());
                 ccfg.proxy_port = cfg.recipe.proxy_port;
                 ccfg.pkgcache_ready = pkgcache_ready.clone();
@@ -595,8 +581,6 @@ impl NodeCore {
         cfg: AgentCfg,
         #[cfg(feature = "runtime-podman")] lp: Arc<LocalPodman>,
         limits: Arc<LimitStore>,
-        outbox: Outbox,
-        gv_changed: Arc<tokio::sync::Notify>,
         boot: Arc<dyn Boot>,
         active_driver: Arc<dyn crate::driver::SandboxDriver>,
     ) -> Arc<NodeCore> {
@@ -623,8 +607,6 @@ impl NodeCore {
             lp,
             active_driver,
             limits,
-            gv_changed,
-            outbox,
             events: Default::default(),
             pty,
             ext_features: vec![],
@@ -647,8 +629,6 @@ impl NodeCore {
         cfg: AgentCfg,
         #[cfg(feature = "runtime-podman")] lp: Arc<LocalPodman>,
         limits: Arc<LimitStore>,
-        outbox: Outbox,
-        gv_changed: Arc<tokio::sync::Notify>,
         boot: Arc<dyn Boot>,
     ) -> Arc<NodeCore> {
         #[cfg(feature = "runtime-podman")]
@@ -667,8 +647,6 @@ impl NodeCore {
             #[cfg(feature = "runtime-podman")]
             lp,
             limits,
-            outbox,
-            gv_changed,
             boot,
             active_driver,
         )
@@ -736,11 +714,7 @@ impl NodeCore {
         let mut real = RealBoot::new(&cfg);
         #[cfg(feature = "runtime-podman")]
         let lp = real.lp.clone();
-        let (limits, outbox, gvc) = (
-            real.limits.clone(),
-            real.outbox.clone(),
-            real.gv_changed.clone(),
-        );
+        let limits = real.limits.clone();
         let active_driver = Self::build_driver_registry(
             &cfg,
             #[cfg(feature = "runtime-podman")]
@@ -772,8 +746,6 @@ impl NodeCore {
             lp,
             active_driver,
             limits,
-            gv_changed: gvc,
-            outbox,
             events,
             pty,
             ext_features,
@@ -813,8 +785,8 @@ impl NodeCore {
             .await
     }
     /// gVisor probe + retry, once.
-    pub(crate) async fn gvisor(&self) -> &GvState {
-        self.gv.get_or_init(|| self.boot.gvisor()).await
+    pub(crate) async fn gvisor(&self) {
+        self.gv.get_or_init(|| self.boot.gvisor()).await;
     }
     /// Disk monitor task, once. Needs `net()` first (limits are seeded from the running sandboxes it finds).
     pub(crate) async fn monitor(&self) -> Result<()> {
@@ -867,32 +839,6 @@ impl NodeCore {
         Ok(())
     }
 
-    /// Everything, as the old `agent::run` did (the `link` frontend: Hello needs the gvisor flag).
-    pub(crate) async fn eager(&self) -> Result<()> {
-        self.net().await?;
-        self.gvisor().await;
-        self.monitor().await?;
-        self.xfer().await;
-        Ok(())
-    }
-
-    /// Hooks for the WS loop; call after `eager()`.
-    pub(crate) async fn hooks(&self) -> Result<Arc<NodeHooks>> {
-        let pk = self.net().await?.pk.clone();
-        let gv = self.gvisor().await.gv.clone();
-        Ok(Arc::new(NodeHooks {
-            guards: self.guards.clone(),
-            rt: self.active_runtime(),
-            limits: self.limits.clone(),
-            pk,
-            gv,
-            gv_changed: self.gv_changed.clone(),
-            roles: self.cfg.roles.clone(),
-            tier: self.cfg.tier,
-            topology: self.cfg.topology,
-            ext_features: self.ext_features.clone(),
-        }))
-    }
 }
 
 /// Failed measurements in a row after which a running crun-direct sandbox is stopped.
@@ -957,18 +903,10 @@ fn crun_monitor_handle(
         .crun_unscoped()
 }
 
-/// The usage log gets every event; the server never hears about local (`l-`) sandboxes.
-fn report_node_events(ev: Vec<NodeEvent>, sink: &dyn EventSink, outbox: &Outbox) {
+/// Every monitor event goes to the usage log.
+fn report_node_events(ev: Vec<NodeEvent>, sink: &dyn EventSink) {
     for ev in ev {
         sink.emit(from_node_event(&ev));
-        let (NodeEvent::DiskOver { key }
-        | NodeEvent::CpuHot { key }
-        | NodeEvent::Stopped { key }
-        | NodeEvent::MeasureFailed { key }
-        | NodeEvent::DiskUnmeasurable { key }) = &ev;
-        if !key.starts_with("l-") {
-            outbox.push(ev);
-        }
     }
 }
 
@@ -993,9 +931,7 @@ struct RealBoot {
     #[cfg(feature = "runtime-podman")]
     lp_mon: Arc<LocalPodman>,
     limits: Arc<LimitStore>,
-    outbox: Outbox,
     events: EventCell,
-    gv_changed: Arc<tokio::sync::Notify>,
 }
 
 impl RealBoot {
@@ -1058,9 +994,7 @@ impl RealBoot {
             #[cfg(feature = "runtime-podman")]
             lp_mon,
             limits,
-            outbox: Default::default(),
             events: Default::default(),
-            gv_changed: Default::default(),
         }
     }
 
@@ -1193,26 +1127,15 @@ impl Boot for RealBoot {
         }
     }
 
-    async fn gvisor(&self) -> GvState {
-        if self.driver == crate::driver::DriverKind::RunscDirect {
-            // runsc binary was already verified fail-closed in NodeCore::new; do not probe podman.sock
-            return GvState {
-                gv: Arc::new(RwLock::new(vec!["gvisor".to_string()])),
-            };
+    async fn gvisor(&self) {
+        // runsc-direct: the runsc binary was already verified fail-closed at start; crun-direct uses neither Podman nor gVisor
+        if matches!(
+            self.driver,
+            crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::CrunDirect
+        ) {
+            return;
         }
-        if self.driver == crate::driver::DriverKind::CrunDirect {
-            // crun-direct does not use Podman or gVisor; do not probe podman.sock
-            return GvState {
-                gv: Arc::new(RwLock::new(vec![])),
-            };
-        }
-        #[cfg(not(feature = "runtime-podman"))]
-        {
-            // no probe: the create gate of `guards` stays closed
-            GvState {
-                gv: Arc::new(RwLock::new(vec![])),
-            }
-        }
+        // without Podman there is no probe: the create gate of `guards` stays closed
         #[cfg(feature = "runtime-podman")]
         {
             if self.topology == crate::recipe::Topology::Sibling {
@@ -1220,47 +1143,38 @@ impl Boot for RealBoot {
                 let mut recipe = self.recipe.clone();
                 recipe.gvisor_ready = true;
                 self.lp.set_gvisor(&recipe);
-                return GvState {
-                    gv: Arc::new(RwLock::new(vec!["gvisor".to_string()])),
-                };
+                return;
             }
             crate::gvisor::ensure_installed(&self.state_dir, &self.recipe.gvisor);
             let mut recipe = self.recipe.clone();
-            let gv = crate::gvisor::probe_node(&self.cfg_sock, &self.state_dir, &mut recipe).await;
+            crate::gvisor::probe_node(&self.cfg_sock, &self.state_dir, &mut recipe).await;
             self.lp.set_gvisor(&recipe); // opens (or keeps closed) the create gate for every clone of lp
-            let gv = Arc::new(RwLock::new(gv));
             if !recipe.gvisor_ready {
-                // A failure may be transient (podman not up yet, canary clash): retry with backoff until PASS (fail closed meanwhile),
-                // then open the create gate and force a reconnect so the next Hello advertises `gvisor`.
-                let (gvs, lp, sock, state, changed) = (
-                    gv.clone(),
+                // A failure may be transient (podman not up yet, canary clash): retry with backoff until PASS (fail closed
+                // meanwhile), then open the create gate.
+                let (lp, sock, state) = (
                     self.lp.clone(),
                     self.cfg_sock.clone(),
                     self.state_dir.clone(),
-                    self.gv_changed.clone(),
                 );
                 let base = self.recipe.clone();
                 tokio::spawn(async move {
                     let n = crate::gvisor::retry_until(
                         || {
-                            let (gvs, lp, sock, state) =
-                                (gvs.clone(), lp.clone(), sock.clone(), state.clone());
+                            let (lp, sock, state) = (lp.clone(), sock.clone(), state.clone());
                             let mut r = base.clone();
                             async move {
-                                let f = crate::gvisor::probe_node(&sock, &state, &mut r).await;
-                                lp.set_gvisor(&r); // gate first: never advertise before creates are accepted
-                                *gvs.write().unwrap() = f;
+                                crate::gvisor::probe_node(&sock, &state, &mut r).await;
+                                lp.set_gvisor(&r);
                                 r.gvisor_ready
                             }
                         },
                         crate::gvisor::retry_delay,
                     )
                     .await;
-                    tracing::info!("gvisor ready after {n} retries; re-advertising");
-                    changed.notify_one();
+                    tracing::info!("gvisor ready after {n} retries");
                 });
             }
-            GvState { gv }
         }
     }
 
@@ -1268,9 +1182,8 @@ impl Boot for RealBoot {
         if let Some(crun) = self.crun_mon.clone() {
             // shortcut: soft cap only (a sandbox can overshoot until the next pass). A hard per-sandbox quota needs
             // project quota (CAP_SYS_ADMIN); the root helper in `disk_quota` only covers podman's storage.
-            let (limits, outbox, events, mcfg) = (
+            let (limits, events, mcfg) = (
                 self.limits.clone(),
-                self.outbox.clone(),
                 self.events.clone(),
                 self.mcfg.clone(),
             );
@@ -1289,7 +1202,7 @@ impl Boot for RealBoot {
                             mcfg.interval.as_millis()
                         );
                     }
-                    report_node_events(ev, &*sink_of(&events), &outbox);
+                    report_node_events(ev, &*sink_of(&events));
                 }
             });
         }
@@ -1302,11 +1215,10 @@ impl Boot for RealBoot {
         // shortcut: the disk monitor and quota bring-up only cover podman containers.
         #[cfg(feature = "runtime-podman")]
         {
-            // hard disk cap bring-up lives here so every path that starts sandboxes (create, start, link) gets it
-            start_disk_quota(self.lp.clone(), self.gv_changed.clone());
-            let (lp, outbox, mcfg, limits, work) = (
+            // hard disk cap bring-up lives here so every path that starts sandboxes (create, start) gets it
+            start_disk_quota(self.lp.clone());
+            let (lp, mcfg, limits, work) = (
                 self.lp_mon.clone(),
-                self.outbox.clone(),
                 self.mcfg.clone(),
                 self.limits.clone(),
                 self.work.clone(),
@@ -1338,10 +1250,10 @@ impl Boot for RealBoot {
                             &capped,
                         )
                         .await;
-                        report_node_events(ev, &*sink_of(&events), &outbox);
+                        report_node_events(ev, &*sink_of(&events));
                     }
                     let ev = monitor::tick(&*lp, &soft, &mut fails, &mcfg).await;
-                    report_node_events(ev, &*sink_of(&events), &outbox);
+                    report_node_events(ev, &*sink_of(&events));
                 }
             });
         }
@@ -1436,12 +1348,9 @@ mod tests {
             }
             Ok(NetState { pk: None })
         }
-        async fn gvisor(&self) -> GvState {
+        async fn gvisor(&self) {
             self.gv.fetch_add(1, SeqCst);
             tokio::task::yield_now().await;
-            GvState {
-                gv: Arc::new(RwLock::new(vec!["gvisor".into()])),
-            }
         }
         fn monitor(&self) {
             self.mon.fetch_add(1, SeqCst);
@@ -1459,66 +1368,18 @@ mod tests {
 
     fn core(b: Arc<Count>) -> (tempfile::TempDir, Arc<NodeCore>) {
         let d = tempfile::tempdir().unwrap();
-        let cfg = AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe: Default::default(),
-            sock: d.path().join("no.sock"),
-            monitor: monitor::MonitorCfg {
-                interval: Duration::from_secs(3600),
-                disk_fails_stop: 3,
-                measure_fails_stop: 6,
-                cpu_hot_secs: 0,
-            },
-            state_dir: d.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver: crate::driver::DriverKind::Podman,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = AgentCfg::test(d.path());
         #[cfg(feature = "runtime-podman")]
         let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
         let limits = Arc::new(LimitStore::open(d.path().join("l.json")));
         (
             d,
-            NodeCore::assemble(cfg, #[cfg(feature = "runtime-podman")] lp, limits, Default::default(), Default::default(), b),
+            NodeCore::assemble(cfg, #[cfg(feature = "runtime-podman")] lp, limits, b),
         )
     }
 
     fn joint_cfg(d: &std::path::Path, driver: crate::driver::DriverKind) -> AgentCfg {
-        AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe: Default::default(),
-            sock: d.join("no.sock"),
-            monitor: monitor::MonitorCfg {
-                interval: Duration::from_secs(3600),
-                disk_fails_stop: 3,
-                measure_fails_stop: 6,
-                cpu_hot_secs: 0,
-            },
-            state_dir: d.to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        }
+        AgentCfg { driver, ..AgentCfg::test(d) }
     }
 
     #[cfg(not(feature = "runtime-podman"))]
@@ -1739,17 +1600,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(counts(&b), [2, 0, 1, 0]);
-    }
-
-    #[tokio::test]
-    async fn eager_starts_everything_once_and_hooks_follow() {
-        let b = Arc::new(Count::default());
-        let (_d, c) = core(b.clone());
-        c.eager().await.unwrap();
-        c.eager().await.unwrap();
-        let h = c.hooks().await.unwrap();
-        assert_eq!(counts(&b), [1, 1, 1, 1]);
-        assert!(h.pk.is_none() && h.gv.read().unwrap().contains(&"gvisor".to_string()));
     }
 
     fn ext_rt(
@@ -2003,31 +1853,7 @@ mod tests {
             crate::crun_direct::CrunDirectDriver::new(ccfg)
                 .scoped_to(Some(crate::front::Owner::Server)),
         );
-        let cfg = || AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe: Default::default(),
-            sock: d.join("no.sock"),
-            monitor: monitor::MonitorCfg {
-                interval: Duration::from_secs(3600),
-                disk_fails_stop: 3,
-                measure_fails_stop: 6,
-                cpu_hot_secs: 0,
-            },
-            state_dir: d.to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver: crate::driver::DriverKind::CrunDirect,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = || AgentCfg { driver: crate::driver::DriverKind::CrunDirect, ..AgentCfg::test(d) };
         #[cfg(feature = "runtime-podman")]
         let lp = Arc::new(LocalPodman::new(cfg().sock, cfg().recipe));
         let limits = Arc::new(LimitStore::open(d.join("l.json")));
@@ -2036,8 +1862,6 @@ mod tests {
             #[cfg(feature = "runtime-podman")]
             lp,
             limits,
-            Default::default(),
-            Default::default(),
             Arc::new(Count::default()),
             drv,
         );
@@ -2060,8 +1884,6 @@ mod tests {
         assert_eq!(keys(&local).await, ["l-a"]);
         let link = c.active_runtime();
         assert_eq!(keys(&link).await, ["u1-a"]);
-        let hooks = c.hooks().await.unwrap();
-        assert_eq!(keys(&hooks.rt).await, ["u1-a"]);
         for bad in ["u1-junk", "l-odd"] {
             for rt in [&local, &link] {
                 assert!(matches!(rt.inspect(bad).await, Err(ctcommon::runtime::RtError::NotFound)));
@@ -2111,7 +1933,7 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
     /// The daemon's monitor enforces the soft cap on local and server sandboxes, through the server-scoped
     /// registry driver, and only tells the server about its own.
     #[tokio::test]
-    async fn crun_monitor_stops_over_cap_and_keeps_local_off_the_outbox() {
+    async fn crun_monitor_stops_over_cap() {
         use crate::events::{EventKind, VecSink};
         const VOL: &str = "0123456789abcdef0123456789abcdef";
         let d = tempfile::tempdir().unwrap();
@@ -2169,9 +1991,6 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
             .collect();
         over.sort();
         assert_eq!(over, ["l-a", "u1-a", "u1-v"]);
-        let sent = format!("{:?}", boot.outbox.drain());
-        assert!(sent.contains("\"u1-a\"") && sent.contains("\"u1-v\""), "{sent}");
-        assert!(!sent.contains("\"l-a\""), "{sent}");
         assert!(!boot.guards.quota_state().is_ready(), "a soft cap never advertises disk-hard");
     }
 
@@ -2356,9 +2175,8 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
     }
 
     #[test]
-    fn local_events_never_reach_the_outbox() {
+    fn node_events_go_to_the_usage_log() {
         let sink = crate::events::VecSink::default();
-        let outbox = Outbox::default();
         let ev = ["l-a", "u1-a"]
             .into_iter()
             .flat_map(|k| {
@@ -2372,10 +2190,10 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
                 ]
             })
             .collect();
-        report_node_events(ev, &sink, &outbox);
+        report_node_events(ev, &sink);
         assert_eq!(sink.0.lock().unwrap().len(), 10);
-        let sent = format!("{:?}", outbox.drain());
-        assert!(sent.contains("u1-a") && !sent.contains("l-a"), "{sent}");
+        let got: Vec<_> = sink.0.lock().unwrap().iter().filter_map(|e| e.sb.clone()).collect();
+        assert!(got.iter().any(|k| k == "l-a") && got.iter().any(|k| k == "u1-a"), "{got:?}");
     }
 
     /// A linked node that also runs local sandboxes must not advertise what they hold to the server.
@@ -2555,31 +2373,7 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
         let drv: Arc<dyn crate::driver::SandboxDriver> =
             Arc::new(crate::runsc_direct::RunscDirectDriver::new(rcfg));
 
-        let cfg = AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe: Default::default(),
-            sock: d.path().join("no.sock"),
-            monitor: monitor::MonitorCfg {
-                interval: Duration::from_secs(3600),
-                disk_fails_stop: 3,
-                measure_fails_stop: 6,
-                cpu_hot_secs: 0,
-            },
-            state_dir: d.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver: crate::driver::DriverKind::RunscDirect,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = AgentCfg { driver: crate::driver::DriverKind::RunscDirect, ..AgentCfg::test(d.path()) };
         #[cfg(feature = "runtime-podman")]
         let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
         let limits = Arc::new(LimitStore::open(d.path().join("l.json")));
@@ -2588,8 +2382,6 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
             #[cfg(feature = "runtime-podman")]
             lp,
             limits,
-            Default::default(),
-            Default::default(),
             Arc::new(Count::default()),
             drv,
         );
@@ -2609,39 +2401,14 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
     #[tokio::test]
     async fn real_boot_runsc_direct_net_skips_podman_socket() {
         let d = tempfile::tempdir().unwrap();
-        let make_cfg = |driver| AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe: Default::default(),
-            sock: d.path().join("missing-podman.sock"),
-            monitor: monitor::MonitorCfg {
-                interval: Duration::from_secs(3600),
-                disk_fails_stop: 3,
-                measure_fails_stop: 6,
-                cpu_hot_secs: 0,
-            },
-            state_dir: d.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let make_cfg = |driver| AgentCfg { sock: d.path().join("missing-podman.sock"), driver, ..AgentCfg::test(d.path()) };
         let boot_direct = RealBoot::new(&make_cfg(crate::driver::DriverKind::RunscDirect));
         let net = boot_direct
             .net()
             .await
             .expect("runsc-direct net() must not require podman.sock");
         assert!(net.pk.is_none());
-        let gv = boot_direct.gvisor().await;
-        assert!(gv.gv.read().unwrap().contains(&"gvisor".to_string()));
+        boot_direct.gvisor().await;
 
         // Podman driver must remain fail-closed when podman.sock is missing
         let boot_podman = RealBoot::new(&make_cfg(crate::driver::DriverKind::Podman));
@@ -2674,31 +2441,7 @@ HELPER_ON = "1"
             &ext_dir.join("helper.toml"),
         );
 
-        let cfg = AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe: Default::default(),
-            sock: d.path().join("no.sock"),
-            monitor: monitor::MonitorCfg {
-                interval: Duration::from_secs(3600),
-                disk_fails_stop: 3,
-                measure_fails_stop: 6,
-                cpu_hot_secs: 0,
-            },
-            state_dir: d.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver: crate::driver::DriverKind::Podman,
-            topology: crate::recipe::Topology::Sibling,
-            host_state_dir: Some(std::path::PathBuf::from("/host/ctnode")),
-            ext_dir: Some(ext_dir),
-            ext_trusted_keys: vec![crate::ext_host::test_sign::mk_pub()],
-        };
+        let cfg = AgentCfg { topology: crate::recipe::Topology::Sibling, host_state_dir: Some(std::path::PathBuf::from("/host/ctnode")), ext_dir: Some(ext_dir), ext_trusted_keys: vec![crate::ext_host::test_sign::mk_pub()], ..AgentCfg::test(d.path()) };
         let core = NodeCore::start(cfg).await.unwrap();
         assert_eq!(core.cfg.recipe.topology, crate::recipe::Topology::Sibling);
         assert_eq!(
@@ -2733,34 +2476,10 @@ HELPER_ON = "1"
     }
 
     fn ext_cfg(d: &std::path::Path, ext_dir: std::path::PathBuf) -> AgentCfg {
-        AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe: Default::default(),
-            sock: d.join("no.sock"),
-            monitor: monitor::MonitorCfg {
-                interval: Duration::from_secs(3600),
-                disk_fails_stop: 3,
-                measure_fails_stop: 6,
-                cpu_hot_secs: 0,
-            },
-            state_dir: d.to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver: crate::driver::DriverKind::Podman,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: Some(ext_dir),
-            ext_trusted_keys: vec![
+        AgentCfg { ext_dir: Some(ext_dir), ext_trusted_keys: vec![
                 crate::ext_host::test_sign::mk_pub(),
                 crate::runtime_ext::tests::PK.to_string(),
-            ],
-        }
+            ], ..AgentCfg::test(d) }
     }
 
     /// Runtime fixture: the binary carries a real (prehashed) minisign signature from runtime_ext tests; `sha_ok=false` declares a wrong digest.
@@ -2874,31 +2593,7 @@ HELPER_ON = "1"
     #[tokio::test]
     async fn node_core_start_sibling_without_host_state_dir_fails_closed() {
         let d = tempfile::tempdir().unwrap();
-        let cfg = AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe: Default::default(),
-            sock: d.path().join("no.sock"),
-            monitor: monitor::MonitorCfg {
-                interval: Duration::from_secs(3600),
-                disk_fails_stop: 3,
-                measure_fails_stop: 6,
-                cpu_hot_secs: 0,
-            },
-            state_dir: d.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver: crate::driver::DriverKind::Podman,
-            topology: crate::recipe::Topology::Sibling,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = AgentCfg { topology: crate::recipe::Topology::Sibling, ..AgentCfg::test(d.path()) };
         let err = NodeCore::start(cfg)
             .await
             .err()
@@ -2914,31 +2609,7 @@ HELPER_ON = "1"
             allow_crun_for_tests: true,
             ..Default::default()
         };
-        let cfg = AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe,
-            sock: d.path().join("no.sock"),
-            monitor: monitor::MonitorCfg {
-                interval: Duration::from_secs(3600),
-                disk_fails_stop: 3,
-                measure_fails_stop: 6,
-                cpu_hot_secs: 0,
-            },
-            state_dir: d.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver: crate::driver::DriverKind::Podman,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = AgentCfg { recipe, ..AgentCfg::test(d.path()) };
         let boot = RealBoot::new(&cfg);
         let scoped = boot.lp.scoped(crate::front::Owner::Local);
         assert!(!boot.lp.effective_recipe().direct_egress_ready);
@@ -3112,31 +2783,7 @@ HELPER_ON = "1"
         let mut recipe = crate::recipe::NodeRecipe::default();
         recipe.proxy_port = 0; // ephemeral port so test never collides
         recipe.pkg_cache.enabled = false;
-        let cfg = AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe,
-            sock: d.path().join("nonexistent-podman.sock"),
-            monitor: monitor::MonitorCfg {
-                interval: Duration::from_secs(3600),
-                disk_fails_stop: 3,
-                measure_fails_stop: 6,
-                cpu_hot_secs: 0,
-            },
-            state_dir: d.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver: crate::driver::DriverKind::CrunDirect,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = AgentCfg { recipe, sock: d.path().join("nonexistent-podman.sock"), driver: crate::driver::DriverKind::CrunDirect, ..AgentCfg::test(d.path()) };
         let boot = RealBoot::new(&cfg);
         let net = boot.net().await.expect("CrunDirect RealBoot::net must succeed without podman/nft");
         assert!(net.pk.is_none());

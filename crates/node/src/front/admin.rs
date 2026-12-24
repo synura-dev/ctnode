@@ -891,7 +891,7 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
 mod tests {
     use super::*;
     use crate::agent::AgentCfg;
-    use crate::core::{Boot, GvState, NetState};
+    use crate::core::{Boot, NetState};
     #[cfg(feature = "runtime-podman")]
     use crate::local::LocalPodman;
     use crate::monitor::LimitStore;
@@ -904,11 +904,7 @@ mod tests {
         async fn net(&self) -> Result<NetState> {
             Ok(NetState { pk: None })
         }
-        async fn gvisor(&self) -> GvState {
-            GvState {
-                gv: Default::default(),
-            }
-        }
+        async fn gvisor(&self) {}
         fn monitor(&self) {}
         fn xfer(&self) {}
         async fn has_running(&self) -> Result<bool> {
@@ -930,34 +926,13 @@ mod tests {
     #[tokio::test]
     async fn admin_uds_ndjson_roundtrip() {
         let td = tempfile::tempdir().unwrap();
-        let cfg = AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "http://127.0.0.1:1".parse().unwrap(),
-                node_id: "test-node".into(),
-                node_token: "test-token".into(),
-                server_secret: "test-secret".into(),
-            },
-            recipe: crate::recipe::NodeRecipe::default(),
-            sock: td.path().join("podman.sock"),
-            monitor: crate::monitor::MonitorCfg::default(),
-            state_dir: td.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::default(),
-            driver: crate::driver::DriverKind::Podman,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = AgentCfg { sock: td.path().join("podman.sock"), monitor: crate::monitor::MonitorCfg::default(), ..AgentCfg::test(td.path()) };
         let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
         let limits = Arc::new(LimitStore::open(td.path().join("limits.json")));
         let mut core = Arc::try_unwrap(NodeCore::assemble(
             cfg,
             lp,
             limits,
-            Default::default(),
-            Default::default(),
             Arc::new(NoopBoot),
         ))
         .ok()
@@ -1140,34 +1115,13 @@ mod tests {
     #[tokio::test]
     async fn ext_channel_binds_ext_id_and_enforces_permissions() {
         let td = tempfile::tempdir().unwrap();
-        let cfg = AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "http://127.0.0.1:1".parse().unwrap(),
-                node_id: "test-node".into(),
-                node_token: "test-token".into(),
-                server_secret: "test-secret".into(),
-            },
-            recipe: crate::recipe::NodeRecipe::default(),
-            sock: td.path().join("podman.sock"),
-            monitor: crate::monitor::MonitorCfg::default(),
-            state_dir: td.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::default(),
-            driver: crate::driver::DriverKind::Podman,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = AgentCfg { sock: td.path().join("podman.sock"), monitor: crate::monitor::MonitorCfg::default(), ..AgentCfg::test(td.path()) };
         let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
         let limits = Arc::new(LimitStore::open(td.path().join("limits.json")));
         let mut core = Arc::try_unwrap(NodeCore::assemble(
             cfg,
             lp,
             limits,
-            Default::default(),
-            Default::default(),
             Arc::new(NoopBoot),
         ))
         .ok()
@@ -1307,34 +1261,13 @@ mod tests {
 
     #[cfg(feature = "runtime-podman")]
     fn events_core(td: &Path) -> NodeCore {
-        let cfg = AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "http://127.0.0.1:1".parse().unwrap(),
-                node_id: "test-node".into(),
-                node_token: "test-token".into(),
-                server_secret: "test-secret".into(),
-            },
-            recipe: crate::recipe::NodeRecipe::default(),
-            sock: td.join("podman.sock"),
-            monitor: crate::monitor::MonitorCfg::default(),
-            state_dir: td.to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::default(),
-            driver: crate::driver::DriverKind::Podman,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = AgentCfg { sock: td.join("podman.sock"), monitor: crate::monitor::MonitorCfg::default(), ..AgentCfg::test(td) };
         let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
         let limits = Arc::new(LimitStore::open(td.join("limits.json")));
         let mut core = Arc::try_unwrap(NodeCore::assemble(
             cfg,
             lp,
             limits,
-            Default::default(),
-            Default::default(),
             Arc::new(NoopBoot),
         ))
         .ok()
