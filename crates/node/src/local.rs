@@ -2261,25 +2261,6 @@ mod runtime_tests {
             .is_some());
     }
 
-    #[tokio::test]
-    async fn owner_pty_open_refuses_foreign_owner_and_unmanaged() {
-        use crate::pty_table::{PodmanBackend, PtyBackend};
-        let (_d, sock, log) = owner_podman();
-        let lp = LocalPodman::new(sock, recipe());
-        let loc = PodmanBackend(Arc::new(lp.scoped(crate::front::Owner::Local)));
-        for id in ["a", "b", "zz"] {
-            assert!(
-                matches!(loc.open(id, 80, 24).await, Err(RtError::NotFound)),
-                "{id}"
-            );
-        }
-        assert!(
-            !has(&log, "/exec"),
-            "no exec may reach podman: {:?}",
-            log.lock().unwrap()
-        );
-    }
-
     fn spec_for(key: &str) -> SandboxSpec {
         SandboxSpec {
             key: key.into(),

@@ -73,10 +73,10 @@ T7a (docs) song song được từ sau T1       ┤
 ## Task 3: Gỡ PTY (D1)
 - **Phụ thuộc**: T2.
 - **File**: xoá `crates/node/src/pty_table.rs`, `crates/node/src/podman/pty.rs`; `crates/node/src/podman/mod.rs` (:21 `pub use pty::PtyHandle`, `mod pty`), `crates/node/src/lib.rs`, `crates/node/src/core.rs` (`pty` field :142, `make_pty_backend` :563-590, test :2473-2540), `crates/node/src/crun_direct/mod.rs` (test :3761-3770), `crates/node/src/local.rs` (test :2266).
-- [ ] Không đụng `crates/common` ở Task này (PtyOp/PtyEv xoá ở T6a).
-- [ ] Kiểm `podman/exec_stream.rs` còn được exec thường dùng (podman/exec.rs:109) -> giữ.
+- [x] Không đụng `crates/common` ở Task này (PtyOp/PtyEv xoá ở T6a).
+- [x] Kiểm `podman/exec_stream.rs` còn được exec thường dùng (podman/exec.rs:109) -> giữ.
 - **Done-when**: 2 build + `--no-run` xanh; `cargo test --offline -p ctnode core::` pass; `grep -rn "pty_table\|PtyBackend\|PtyHandle" crates/node` rỗng.
-- [ ] Commit `refactor(node)!: drop server-only PTY`.
+- [x] Commit `refactor(node)!: drop server-only PTY`.
 
 ## Task 4: Gỡ volume `/data` và RPC Data* (D4)
 - **Phụ thuộc**: T3.

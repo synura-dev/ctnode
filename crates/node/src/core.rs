@@ -12,9 +12,6 @@ use crate::guards::NodeGuards;
 use crate::local::LocalPodman;
 use crate::monitor::{self, LimitStore, WorkMeter};
 use crate::pkgcache::metrics::Metrics;
-#[cfg(feature = "runtime-podman")]
-use crate::pty_table::PodmanBackend;
-use crate::pty_table::PtyBackend;
 use crate::wire::{self, Applier, CmdApplier, Egress};
 use anyhow::Result;
 use ctcommon::proto::{NodeEvent, RpcOp};
@@ -131,7 +128,6 @@ pub(crate) struct NodeCore {
     pub(crate) limits: Arc<LimitStore>,
     /// Usage event sink: empty (discard) until the daemon opens it (`front::open_events`).
     pub(crate) events: EventCell,
-    pub pty: Arc<dyn PtyBackend>,
     pub(crate) ext_features: Vec<String>,
     pub(crate) ext_mgr: Arc<crate::ext_mgr::ExtensionManager>,
     pub(crate) telemetry: Arc<crate::telemetry::TelemetryHub>,
@@ -546,35 +542,6 @@ impl NodeCore {
         }
     }
 
-    fn make_pty_backend(
-        cfg: &AgentCfg,
-        #[cfg(feature = "runtime-podman")] lp: &Arc<LocalPodman>,
-    ) -> Arc<dyn PtyBackend> {
-        use crate::driver::DriverKind;
-        match cfg.driver {
-            DriverKind::CrunDirect => {
-                let crun_bin = crate::crun_direct::detect_crun_bin()
-                    .unwrap_or_else(|| std::path::PathBuf::from("crun"));
-                Arc::new(
-                    crate::pty_table::CrunPtyBackend::new(
-                        crun_bin,
-                        cfg.state_dir.join("crun").join("root"),
-                    )
-                    .refusing_server(crun_refuses_server(&cfg.recipe)),
-                )
-            }
-            #[cfg(feature = "runtime-podman")]
-            DriverKind::Podman => Arc::new(PodmanBackend(Arc::new(
-                lp.scoped(crate::front::Owner::Server),
-            ))),
-            #[cfg(not(feature = "runtime-podman"))]
-            DriverKind::Podman => Arc::new(crate::pty_table::UnsupportedPty::new(cfg.driver)),
-            DriverKind::RunscDirect | DriverKind::External => {
-                Arc::new(crate::pty_table::UnsupportedPty::new(cfg.driver))
-            }
-        }
-    }
-
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
     #[cfg(test)]
     pub(crate) fn assemble_with_driver(
@@ -584,11 +551,6 @@ impl NodeCore {
         boot: Arc<dyn Boot>,
         active_driver: Arc<dyn crate::driver::SandboxDriver>,
     ) -> Arc<NodeCore> {
-        let pty = Self::make_pty_backend(
-            &cfg,
-            #[cfg(feature = "runtime-podman")]
-            &lp,
-        );
         #[cfg(feature = "runtime-podman")]
         let guards = lp.guards().clone();
         #[cfg(not(feature = "runtime-podman"))]
@@ -608,7 +570,6 @@ impl NodeCore {
             active_driver,
             limits,
             events: Default::default(),
-            pty,
             ext_features: vec![],
             ext_mgr,
             telemetry: Arc::new(crate::telemetry::TelemetryHub::new()),
@@ -734,11 +695,6 @@ impl NodeCore {
         real.active_rt = Some(Self::boot_runtime(&active_driver));
         real.crun_mon = crun_mon;
         let events = real.events.clone();
-        let pty = Self::make_pty_backend(
-            &cfg,
-            #[cfg(feature = "runtime-podman")]
-            &lp,
-        );
         let core = Arc::new(NodeCore {
             cfg,
             guards: real.guards.clone(),
@@ -747,7 +703,6 @@ impl NodeCore {
             active_driver,
             limits,
             events,
-            pty,
             ext_features,
             ext_mgr,
             telemetry: Arc::new(crate::telemetry::TelemetryHub::new()),
@@ -1788,21 +1743,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn pty_backend_fails_closed_without_a_pty_path() {
-        use crate::driver::DriverKind;
-        for kind in [DriverKind::RunscDirect, DriverKind::External] {
-            let (_d, mut c) = core(Arc::new(Count::default()));
-            Arc::get_mut(&mut c).unwrap().cfg.driver = kind;
-            let pty = NodeCore::make_pty_backend(&c.cfg, #[cfg(feature = "runtime-podman")] &c.lp);
-            let e = pty.open("sb", 80, 24).await.err().expect("must refuse");
-            assert_eq!(
-                e,
-                ctcommon::RtError::Rejected("terminal_unsupported".into())
-            );
-        }
-    }
-
     #[cfg(feature = "runtime-podman")]
     #[test]
     fn node_core_driver_podman_default() {
@@ -2288,7 +2228,6 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
     #[tokio::test]
     async fn crun_server_leftovers_below_floor_are_refused_and_stopped() {
         use crate::front::Owner;
-        use crate::pty_table::PtyBackend as _;
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let (mut c, _) = crun_core(d.path());
@@ -2337,25 +2276,6 @@ if [ -e "$dir/$id.dead" ]; then echo '{"status":"stopped"}'; else echo '{"status
                 let got = e.map(|e| e.to_string()).unwrap_or_default();
                 assert_eq!(got.contains("isolation_below_floor"), !allow, "allow={allow} {op}: {got}");
             }
-        }
-        let pty = crate::pty_table::CrunPtyBackend::new("/bin/true".into(), d.path().join("crun").join("root"))
-            .refusing_server(true);
-        let e = pty.open("u1-a", 80, 24).await.err().expect("pty must be refused");
-        assert!(e.to_string().contains("isolation_below_floor"), "{e}");
-    }
-
-    #[tokio::test]
-    async fn crun_pty_opens_server_sandboxes_only() {
-        use crate::pty_table::PtyBackend as _;
-        let d = tempfile::tempdir().unwrap();
-        crun_core(d.path());
-        let pty = crate::pty_table::CrunPtyBackend::new(
-            std::path::PathBuf::from("/bin/true"),
-            d.path().join("crun").join("root"),
-        );
-        assert!(pty.open("u1-a", 80, 24).await.is_ok());
-        for id in ["l-a", "u1-junk", "l-odd"] {
-            assert!(matches!(pty.open(id, 80, 24).await, Err(ctcommon::runtime::RtError::NotFound)));
         }
     }
 

@@ -4,7 +4,6 @@
 mod archive;
 pub(crate) mod exec;
 pub(crate) mod exec_stream;
-mod pty;
 
 use anyhow::{anyhow, Context, Result};
 use http_body_util::{BodyExt, Full};
@@ -18,7 +17,6 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 
 pub use exec::ExecOut;
-pub use pty::PtyHandle;
 
 const BASE: &str = "/v5.0.0/libpod";
 /// Max bytes of an error body we keep for messages.
