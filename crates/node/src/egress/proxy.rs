@@ -156,17 +156,6 @@ impl Drop for CapGuard {
     }
 }
 
-pub fn serve(cfg: ProxyCfg, policy: Arc<dyn PolicyLookup>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        match serve_bound(cfg, policy).await {
-            Ok((_, h)) => {
-                let _ = h.await;
-            }
-            Err(e) => tracing::error!("egress proxy bind failed: {e}"),
-        }
-    })
-}
-
 /// Bind first and return the bound address (tests use port 0).
 pub async fn serve_bound(
     cfg: ProxyCfg,

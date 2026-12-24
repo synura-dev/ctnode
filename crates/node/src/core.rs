@@ -817,6 +817,14 @@ impl RealBoot {
     }
 }
 
+/// Fail closed: sandboxes forward to this port, so whoever else holds it would apply ITS policy to them.
+async fn serve_proxy(cfg: ProxyCfg, table: Arc<crate::wire::SandboxTable>) -> Result<()> {
+    let port = cfg.listen.port();
+    proxy::serve_bound(cfg, table).await.map(drop).map_err(|e| {
+        anyhow::anyhow!("proxy port {port} is in use; set proxy_port in the recipe ({e})")
+    })
+}
+
 #[async_trait::async_trait]
 impl Boot for RealBoot {
     async fn net(&self) -> Result<NetState> {
@@ -832,7 +840,7 @@ impl Boot for RealBoot {
                 self.recipe.proxy_port,
             )));
             pc.host_public = self.host_public.clone();
-            proxy::serve(pc, self.egress.table.clone());
+            serve_proxy(pc, self.egress.table.clone()).await?;
             let pk = start_pkgcache_on(
                 &self.recipe,
                 self.egress.table.clone(),
@@ -900,7 +908,7 @@ impl Boot for RealBoot {
                 self.recipe.proxy_port,
             )));
             pc.host_public = self.host_public.clone();
-            proxy::serve(pc, self.egress.table.clone());
+            serve_proxy(pc, self.egress.table.clone()).await?;
             let pk = start_pkgcache(
                 &self.recipe,
                 self.egress.table.clone(),
@@ -2373,6 +2381,19 @@ HELPER_ON = "1"
             resolve_runsc_bin(empty.path(), None),
             std::path::PathBuf::from("runsc")
         );
+    }
+
+    #[tokio::test]
+    async fn real_boot_net_refuses_a_taken_proxy_port() {
+        let d = tempfile::tempdir().unwrap();
+        let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut recipe = crate::recipe::NodeRecipe::default();
+        recipe.proxy_port = foreign.local_addr().unwrap().port();
+        recipe.pkg_cache.enabled = false;
+        let cfg = AgentCfg { recipe, driver: crate::driver::DriverKind::CrunDirect, ..AgentCfg::test(d.path()) };
+        // net() runs before any create/start dispatch, so its error means nothing gets registered
+        let e = RealBoot::new(&cfg).net().await.err().expect("a foreign proxy must not be used");
+        assert!(e.to_string().contains("set proxy_port in the recipe"), "{e:#}");
     }
 
     #[tokio::test]
