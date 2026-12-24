@@ -125,12 +125,13 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 - **Sửa theo plan rootfs (T3b')**: helper nhận fd user/net đã ghim của holder (kế thừa) thay vì `--pid`, chạy trước `crun create`, là op `bind` của `ctnode __userns` (R1); phụ thuộc R5 thay cho T3a.
 - **Phụ thuộc**: T3a, S1-c/d. Review bảo mật Opus.
 - **File**: mới `crates/node/src/crun_direct/nsbind.rs`, `crates/node/src/main.rs` (subcommand ẩn `__nsbind` xử lý ĐẦU `main` trước khi dựng tokio), `crates/node/src/crun_direct/net.rs` (`LoopbackForwarder::from_listener`), `crates/node/src/crun_direct/mod.rs` (nhánh `ProxyAllowlist` của network setup + bring_up), test.
-- [ ] `__nsbind --pid <p> --port <a>[,<b>] --fd <n>`: process mới (đơn luồng) mở `/proc/<p>/ns/user` + `/proc/<p>/ns/net`, `setns` user rồi net (libc), tạo `TcpListener` `127.0.0.1:<port>` (backlog 128, CLOEXEC), gửi fd qua `SCM_RIGHTS` trên socketpair kế thừa `--fd`, thoát 0. Không đọc gì khác; argv chỉ số. Timeout 2 s phía daemon.
-- [ ] Daemon: nhận fd -> `std::net::TcpListener::from_raw_fd` -> tokio -> `LoopbackForwarder` dùng listener này (accept trong netns sandbox, connect tới proxy từ IP `127.10.x.y` như cũ: giữ nhận diện của `SandboxTable`/proxy/pkgcache không đổi).
-- [ ] Sandbox Allowlist: không pasta, không route ra ngoài; netns chỉ `lo`. Nếu S1-c cho thấy lo DOWN: helper bật lo (ioctl SIOCSIFFLAGS) trước bind.
-- [ ] Daemon restart: bring_up chạy lại `__nsbind` cho mỗi sandbox Allowlist đang chạy (fd cũ chết cùng daemon -> cổng trống).
-- [ ] Bất biến an toàn (test IT): từ sandbox Allowlist `wget http://1.1.1.1` (không proxy) thất bại; chỉ cổng proxy/pkgcache nghe trên 127.0.0.1; host không có cổng TCP mới mở (`ss -ltn` trước/sau giống nhau); sandbox A không kết nối được listener của B.
-- [ ] TDD: test thuần parse argv `__nsbind` (từ chối port 0, pid không số); test unit gửi/nhận fd qua socketpair trong cùng tiến trình (không setns).
+- [x] `__nsbind --pid <p> --port <a>[,<b>] --fd <n>`: process mới (đơn luồng) mở `/proc/<p>/ns/user` + `/proc/<p>/ns/net`, `setns` user rồi net (libc), tạo `TcpListener` `127.0.0.1:<port>` (backlog 128, CLOEXEC), gửi fd qua `SCM_RIGHTS` trên socketpair kế thừa `--fd`, thoát 0. Không đọc gì khác; argv chỉ số. Timeout 2 s phía daemon.
+- [x] Daemon: nhận fd -> `std::net::TcpListener::from_raw_fd` -> tokio -> `LoopbackForwarder` dùng listener này (accept trong netns sandbox, connect tới proxy từ IP `127.10.x.y` như cũ: giữ nhận diện của `SandboxTable`/proxy/pkgcache không đổi).
+- [x] Sandbox Allowlist: không pasta, không route ra ngoài; netns chỉ `lo`. Nếu S1-c cho thấy lo DOWN: helper bật lo (ioctl SIOCSIFFLAGS) trước bind.
+- [x] Daemon restart: bring_up chạy lại `__nsbind` cho mỗi sandbox Allowlist đang chạy (fd cũ chết cùng daemon -> cổng trống).
+- [x] Bất biến an toàn (test IT): từ sandbox Allowlist `wget http://1.1.1.1` (không proxy) thất bại; chỉ cổng proxy/pkgcache nghe trên 127.0.0.1; host không có cổng TCP mới mở (`ss -ltn` trước/sau giống nhau); sandbox A không kết nối được listener của B.
+- [x] TDD: test thuần parse argv `__nsbind` (từ chối port 0, pid không số); test unit gửi/nhận fd qua socketpair trong cùng tiến trình (không setns).
+- **Kết quả T3b' (2026-12-24)**: op `__userns bind` (không tạo `nsbind.rs`); `lo` đã UP sẵn. RSS/sandbox Allowlist 20374 -> 2014 kB; create p50 145 -> 82 ms (đích <= 70 của plan chưa đạt; lượt đo main lúc load ~2); exec p50 17 -> 12 ms; stop p50 40 -> 32 ms. Chưa IT tải gói qua pkgcache cổng 3129 (chỉ thấy listener).
 - **Done-when**: `cargo test --offline -p ctnode nsbind` + `crun_direct::` + `wire::` + `egress::` pass; IT Allowlist: create p50 <= 70 ms (trước 133), RAM mỗi sandbox <= 4 MB (trước ~18), proxy allow/deny đúng như `it_proxy`.
 - [ ] Commit `perf(crun)!: allowlist sandboxes get loopback-only netns without pasta`.
 

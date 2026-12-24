@@ -944,6 +944,13 @@ struct ActiveSandboxGuards {
     net_guard: Option<net::NetGuard>,
 }
 
+fn meta_strings(meta: &Value, key: &str) -> Vec<String> {
+    meta.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
+        .unwrap_or_default()
+}
+
 async fn rollback_create(
     drv: &CrunDirectDriver,
     net_guard: Option<net::NetGuard>,
@@ -1623,9 +1630,9 @@ impl CrunDirectDriver {
         Ok(Some(v))
     }
 
-    /// Start `pasta` (and `LoopbackForwarder`s + `SandboxTable` in `ProxyAllowlist` mode) on a
-    /// user+network namespace pair that `crun create` then joins: see [`Self::spawn_network`].
-    /// `pasta` cannot attach to the sandbox itself, whose init is non-dumpable until `crun start`.
+    /// Network of a sandbox on a user+network namespace pair that `crun create` then joins:
+    /// `pasta` for `Direct` (see [`Self::spawn_network`]; it cannot attach to the sandbox itself,
+    /// whose init is non-dumpable until `crun start`), listeners inside it for `ProxyAllowlist`.
     async fn start_network_holder(
         &self,
         id: &str,
@@ -1635,18 +1642,15 @@ impl CrunDirectDriver {
         sandbox_ip: Option<std::net::Ipv4Addr>,
         id_map: Option<&uidmap::IdMapPlan>,
     ) -> RtResult<Option<net::NetGuard>> {
-        if egress_mode == net::CrunEgressMode::None {
-            return Ok(None);
-        }
-        let Some(ref pasta_bin) = self.cfg.pasta_bin else {
-            return Err(RtError::Unavailable(
-                "crun-direct: pasta binary not found for requested egress mode".into(),
-            ));
-        };
-        let pid_file = bundle.join("pasta.pid");
         match egress_mode {
             net::CrunEgressMode::None => Ok(None),
             net::CrunEgressMode::Direct => {
+                let Some(ref pasta_bin) = self.cfg.pasta_bin else {
+                    return Err(RtError::Unavailable(
+                        "crun-direct: pasta binary not found for requested egress mode".into(),
+                    ));
+                };
+                let pid_file = bundle.join("pasta.pid");
                 let args = net::build_pasta_args_direct_holder(&pid_file);
                 let pasta = self
                     .spawn_network(id, bundle, pasta_bin, &args, pid_file, id_map)
@@ -1664,71 +1668,123 @@ impl CrunDirectDriver {
                 let ip = sandbox_ip.ok_or_else(|| {
                     RtError::Other("crun-direct: missing loopback IP for ProxyAllowlist".into())
                 })?;
-                if let Some(ref table) = self.cfg.egress_table {
-                    table.set(id, EgressPolicy::ProxyAllowlist, egress_allow);
-                    table.bind(id, IpAddr::V4(ip));
-                }
-                let mut forwarders = Vec::new();
-                let mut forwards = Vec::new();
-                let fwd_proxy = match net::LoopbackForwarder::start(ip, self.cfg.proxy_port).await
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        if let Some(ref table) = self.cfg.egress_table {
-                            table.forget(id);
-                        }
-                        return Err(e);
-                    }
-                };
-                forwards.push((self.cfg.proxy_port, fwd_proxy.local_port()));
-                forwarders.push(fwd_proxy);
-
-                if self.cfg.pkgcache_ready.load(Ordering::Acquire) {
-                    if let Some(pk_port) = self.cfg.pkgcache_port {
-                        match net::LoopbackForwarder::start(ip, pk_port).await {
-                            Ok(fwd_pk) => {
-                                forwards.push((pk_port, fwd_pk.local_port()));
-                                forwarders.push(fwd_pk);
-                            }
-                            Err(e) => {
-                                for mut f in forwarders {
-                                    f.shutdown().await;
-                                }
-                                if let Some(ref table) = self.cfg.egress_table {
-                                    table.forget(id);
-                                }
-                                return Err(e);
-                            }
-                        }
-                    }
-                }
-
-                let args = net::build_pasta_args_splice_holder(&pid_file, &forwards);
-                let pasta = match self
-                    .spawn_network(id, bundle, pasta_bin, &args, pid_file, id_map)
-                    .await
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        for mut f in forwarders {
-                            f.shutdown().await;
-                        }
-                        if let Some(ref table) = self.cfg.egress_table {
-                            table.forget(id);
-                        }
-                        return Err(e);
-                    }
-                };
-                Ok(Some(net::NetGuard::new(
-                    id.to_string(),
-                    Some(pasta),
-                    forwarders,
-                    Some(ip),
-                    Some(self.loopback_pool.clone()),
-                    self.cfg.egress_table.clone(),
-                )))
+                let plan = id_map.cloned().unwrap_or_else(uidmap::detect_id_map_plan);
+                let name = format!("{id}-netns");
+                let dir = bundle.join("netholder");
+                let ns = userns::holder_fds(self, &dir, &name, &plan, true).await?;
+                self.allowlist_guard(id, egress_allow, ip, ns).await.map(Some)
             }
         }
+    }
+
+    /// Serve proxy (and pkgcache) from inside `ns` and register `id` in the egress table.
+    async fn allowlist_guard(
+        &self,
+        id: &str,
+        egress_allow: &[String],
+        ip: std::net::Ipv4Addr,
+        ns: userns::NsFds,
+    ) -> RtResult<net::NetGuard> {
+        let mut ports = vec![self.cfg.proxy_port];
+        if self.cfg.pkgcache_ready.load(Ordering::Acquire) {
+            ports.extend(self.cfg.pkgcache_port);
+        }
+        let listeners = self
+            .bind_in_netns(&ns, &ports)
+            .await
+            .map_err(|e| RtError::Other(format!("crun-direct: listen in sandbox netns: {e}")))?;
+        let net_ns = ns
+            .net
+            .ok_or_else(|| RtError::Other("crun-direct: netns holder: no net fd".into()))?;
+        // registered before the first accept
+        if let Some(ref table) = self.cfg.egress_table {
+            table.set(id, EgressPolicy::ProxyAllowlist, egress_allow);
+            table.bind(id, IpAddr::V4(ip));
+        }
+        // from here on, dropping the guard forgets the table entry and releases the address
+        let mut guard = net::NetGuard::new(
+            id.to_string(),
+            None,
+            Vec::new(),
+            Some(ip),
+            Some(self.loopback_pool.clone()),
+            self.cfg.egress_table.clone(),
+        );
+        for (listener, port) in listeners.into_iter().zip(ports) {
+            guard.add_forwarder(net::LoopbackForwarder::from_listener(listener, ip, port)?);
+        }
+        guard.pin_namespaces(ns.user.into(), net_ns.into());
+        Ok(guard)
+    }
+
+    /// The listeners of an earlier daemon died with it: bind them again for the allowlist
+    /// sandboxes that are still up. A failure leaves that sandbox without network.
+    pub async fn rebind_allowlist(&self) {
+        let up = match self.list().await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!("crun-direct: proxy listeners not restored: {e}");
+                return;
+            }
+        };
+        for sb in up {
+            if !matches!(sb.state.as_str(), "running" | "paused" | "created") {
+                continue;
+            }
+            if let Err(e) = self.rebind_one(&sb.id).await {
+                tracing::warn!("crun-direct: {}: proxy listeners not restored: {e}", sb.id);
+            }
+        }
+    }
+
+    async fn rebind_one(&self, id: &str) -> RtResult<()> {
+        let meta = read_meta(&self.bundle_dir(id));
+        let attached = |g: &ActiveSandboxGuards| g.net_guard.is_some();
+        if meta.get("egress").and_then(Value::as_str) == Some("direct")
+            || self.cfg.egress_override.is_some_and(|m| m != net::CrunEgressMode::ProxyAllowlist)
+            || self.active_guards.lock().unwrap().get(id).is_some_and(attached)
+        {
+            return Ok(());
+        }
+        let pid = self
+            .state_json(id)
+            .await?
+            .and_then(|st| st.get("pid").and_then(Value::as_u64))
+            .filter(|&pid| pid > 0)
+            .ok_or_else(|| RtError::Other("no init pid".into()))?;
+        let ns = userns::NsFds {
+            user: self.open_ns(pid, "user")?.into(),
+            net: Some(self.open_ns(pid, "net")?.into()),
+        };
+        let ip = self.loopback_pool.alloc()?;
+        let allow = meta_strings(&meta, "egress_allow");
+        let guard = self
+            .allowlist_guard(id, &allow, ip, ns)
+            .await
+            .inspect_err(|_| self.loopback_pool.release(ip))?;
+        self.active_guards
+            .lock()
+            .unwrap()
+            .entry(id.to_string())
+            .or_insert(ActiveSandboxGuards {
+                rootfs: None,
+                net_guard: None,
+            })
+            .net_guard = Some(guard);
+        Ok(())
+    }
+
+    /// Open a namespace of `pid`, refusing the daemon's own.
+    fn open_ns(&self, pid: u64, kind: &str) -> RtResult<std::fs::File> {
+        let path = format!("/proc/{pid}/ns/{kind}");
+        let ns = std::fs::File::open(&path)
+            .map_err(|e| RtError::Other(format!("crun-direct: open {path}: {e}")))?;
+        if is_same_file(&ns, &self.cfg.own_ns_dir.join(kind)).unwrap_or(true) {
+            return Err(RtError::Other(format!(
+                "crun-direct: netns holder did not get its own {kind} namespace"
+            )));
+        }
+        Ok(ns)
     }
 
     /// Rootless: the user namespace must come from `crun` (only it maps the sub-uid range and may
@@ -1788,19 +1844,8 @@ impl CrunDirectDriver {
         .await
         .map_err(|e| RtError::Other(format!("crun-direct: netns holder not ready: {e}")))?;
         // a holder that died early can leave its pid to an unrelated process
-        let open = |kind: &str| {
-            let path = format!("/proc/{pid}/ns/{kind}");
-            let ns = std::fs::File::open(&path)
-                .map_err(|e| RtError::Other(format!("crun-direct: open {path}: {e}")))?;
-            if is_same_file(&ns, &self.cfg.own_ns_dir.join(kind)).unwrap_or(true) {
-                return Err(RtError::Other(format!(
-                    "crun-direct: netns holder did not get its own {kind} namespace"
-                )));
-            }
-            Ok(ns)
-        };
-        let user_ns = open("user")?;
-        let net_ns = if with_net { Some(open("net")?) } else { None };
+        let user_ns = self.open_ns(pid, "user")?;
+        let net_ns = if with_net { Some(self.open_ns(pid, "net")?) } else { None };
         Ok((pid, user_ns, net_ns))
     }
 
@@ -2450,16 +2495,7 @@ impl Runtime for CrunDirectDriver {
             Some("direct") => EgressPolicy::Direct,
             _ => EgressPolicy::ProxyAllowlist,
         };
-        let egress_allow: Vec<String> = meta
-            .get("egress_allow")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let egress_allow = meta_strings(&meta, "egress_allow");
         let egress_mode = net::resolve_egress_mode(
             egress_policy,
             self.cfg.pasta_bin.as_deref(),
@@ -2482,16 +2518,7 @@ impl Runtime for CrunDirectDriver {
             )
         });
 
-        let secret_names: Vec<String> = meta
-            .get("secrets")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let secret_names = meta_strings(&meta, "secrets");
         if !secret_names.is_empty() {
             let store_dir = self.secrets_store_dir();
             crate::secrets::ensure_staged_for_sandbox(&store_dir, &bundle, &secret_names)
@@ -4029,6 +4056,29 @@ case "$3" in {crun_case} state) echo '{{"pid":{pid}}}';; esac"#
         let tmp = tempfile::tempdir().unwrap();
         let (err, _) = failing_holder(tmp.path(), "", false).await;
         assert!(err.contains("pasta exited early"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn allowlist_listener_failure_registers_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = CrunDirectCfg::new(tmp.path().join("state"), tmp.path().join("rootfs"));
+        let table = Arc::new(crate::wire::SandboxTable::default());
+        cfg.egress_table = Some(table.clone());
+        let driver = CrunDirectDriver::new(cfg);
+        // joining our own user namespace is refused by the kernel, so the helper never runs
+        let own = |kind: &str| std::fs::File::open(format!("/proc/self/ns/{kind}")).unwrap();
+        let ns = userns::NsFds {
+            user: own("user").into(),
+            net: Some(own("net").into()),
+        };
+        let ip = driver.loopback_pool.alloc().unwrap();
+        let err = driver
+            .allowlist_guard("l-a", &["example.com".into()], ip, ns)
+            .await
+            .err()
+            .expect("must fail");
+        assert!(err.to_string().contains("listen in sandbox netns"), "{err}");
+        assert!(crate::egress::proxy::PolicyLookup::policy_for(&*table, IpAddr::V4(ip)).is_none());
     }
 
     #[tokio::test]
