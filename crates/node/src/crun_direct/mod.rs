@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -192,7 +193,6 @@ const INIT_EXEC_POLL: Duration = Duration::from_millis(5);
 const INIT_SCRIPT: &str = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done";
 
 fn is_same_file(open: &std::fs::File, other: &Path) -> std::io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
     let (a, b) = (open.metadata()?, std::fs::metadata(other)?);
     Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
@@ -395,7 +395,7 @@ pub fn format_doctor_lines(crun: Option<&Path>, pasta: Option<&Path>) -> Vec<Str
     };
     let pasta_line = match pasta {
         Some(p) => format!("pasta: ok ({})", p.display()),
-        None => "pasta: not found (crun-direct will use isolated no-net)".to_string(),
+        None => "pasta: not found (Direct egress has no network; allowlist sandboxes do not need it)".to_string(),
     };
     vec![crun_line, pasta_line]
 }
@@ -938,6 +938,47 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     Ok((buf, truncated))
 }
 
+#[cfg(test)]
+type TestBind = Arc<dyn Fn(&[u16]) -> std::io::Result<Vec<std::net::TcpListener>> + Send + Sync>;
+
+/// `meta.json` keys: `[dev, ino]` of the namespaces the sandbox was created in.
+const USERNS_ID: &str = "userns_id";
+const NETNS_ID: &str = "netns_id";
+const REBIND_BACKOFF: Duration = Duration::from_millis(500);
+
+fn record_ns_ids(meta: &mut Value, net_guard: Option<&net::NetGuard>) {
+    let Some((net_ns, user_ns)) = net_guard.and_then(net::NetGuard::ns_paths) else {
+        return;
+    };
+    for (key, path) in [(USERNS_ID, user_ns), (NETNS_ID, net_ns)] {
+        if let Ok(m) = std::fs::metadata(path) {
+            meta[key] = json!([m.dev(), m.ino()]);
+        }
+    }
+}
+
+fn pidfd_open(pid: u64) -> RtResult<std::os::fd::OwnedFd> {
+    // SAFETY: a plain syscall; the descriptor it returns is owned by nobody else.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(RtError::Other(format!("crun-direct: pidfd_open {pid}: {e}")));
+    }
+    // SAFETY: `fd` is a fresh, valid descriptor.
+    Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd as std::os::fd::RawFd) })
+}
+
+/// A pidfd becomes readable when its process exits.
+fn pidfd_exited(fd: &std::os::fd::OwnedFd) -> bool {
+    let mut p = libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(fd),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd`, no wait.
+    unsafe { libc::poll(&mut p, 1, 0) != 0 }
+}
+
 struct ActiveSandboxGuards {
     /// Keeps the image layers locked against GC; the mount itself lives in the container.
     rootfs: Option<storage::LayerUseLock>,
@@ -1273,6 +1314,10 @@ pub struct CrunDirectDriver {
     pub(crate) disk_meter: Arc<WorkMeter>,
     loopback_pool: Arc<net::LoopbackPool>,
     active_guards: Arc<Mutex<HashMap<String, ActiveSandboxGuards>>>,
+    id_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Stands in for the `__userns bind` helper, which needs a real user namespace.
+    #[cfg(test)]
+    test_bind: Option<TestBind>,
     xfer: Arc<ops::XferStore>,
     /// Shared maintenance user namespace, made on first use.
     maint: Arc<userns::MaintUserns>,
@@ -1292,6 +1337,9 @@ impl CrunDirectDriver {
             cfg,
             loopback_pool: Arc::new(net::LoopbackPool::new()),
             active_guards: Default::default(),
+            id_locks: Default::default(),
+            #[cfg(test)]
+            test_bind: None,
             xfer,
             maint: Arc::default(),
             seccomp_ok: Arc::default(),
@@ -1399,6 +1447,51 @@ impl CrunDirectDriver {
                 timeout.as_secs()
             ))),
         }
+    }
+
+    async fn stop_locked(&self, id: &str, timeout_secs: u64) -> RtResult<()> {
+        let _ = self
+            .run_crun(&["kill", id, "TERM"], self.cfg.cmd_timeout)
+            .await;
+        let wait_secs = timeout_secs.min(10);
+        let mut stopped = false;
+        if wait_secs > 0 {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+            // init exits within milliseconds of TERM: look soon, then back off
+            let mut poll = Duration::from_millis(20);
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(poll).await;
+                poll = Duration::from_millis(100);
+                if let Ok(Some(st)) = self.state_json(id).await {
+                    if st.get("status").and_then(Value::as_str) != Some("running") {
+                        stopped = true;
+                        break;
+                    }
+                } else {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        if !stopped {
+            let _ = self
+                .run_crun(&["kill", id, "KILL"], self.cfg.cmd_timeout)
+                .await;
+        }
+        let net_guard = self
+            .active_guards
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .and_then(|g| g.net_guard.take());
+        if let Some(mut ng) = net_guard {
+            ng.shutdown().await;
+        } else if let Some(ref table) = self.cfg.egress_table {
+            table.forget(id);
+        }
+        // what it wrote last is counted by the next read
+        self.disk_meter.expire(id);
+        Ok(())
     }
 
     /// Namespaces `crun create` runs in: those pinned for `pasta`, else a user namespace from a
@@ -1701,19 +1794,21 @@ impl CrunDirectDriver {
             table.set(id, EgressPolicy::ProxyAllowlist, egress_allow);
             table.bind(id, IpAddr::V4(ip));
         }
-        // from here on, dropping the guard forgets the table entry and releases the address
+        // from here on, dropping the guard forgets the table entry; the address stays the
+        // caller's until everything is up, so that it is released exactly once
         let mut guard = net::NetGuard::new(
             id.to_string(),
             None,
             Vec::new(),
             Some(ip),
-            Some(self.loopback_pool.clone()),
+            None,
             self.cfg.egress_table.clone(),
         );
         for (listener, port) in listeners.into_iter().zip(ports) {
             guard.add_forwarder(net::LoopbackForwarder::from_listener(listener, ip, port)?);
         }
         guard.pin_namespaces(ns.user.into(), net_ns.into());
+        guard.own_ip(self.loopback_pool.clone());
         Ok(guard)
     }
 
@@ -1731,6 +1826,10 @@ impl CrunDirectDriver {
             if !matches!(sb.state.as_str(), "running" | "paused" | "created") {
                 continue;
             }
+            if self.rebind_one(&sb.id).await.is_ok() {
+                continue;
+            }
+            tokio::time::sleep(REBIND_BACKOFF).await;
             if let Err(e) = self.rebind_one(&sb.id).await {
                 tracing::warn!("crun-direct: {}: proxy listeners not restored: {e}", sb.id);
             }
@@ -1738,6 +1837,8 @@ impl CrunDirectDriver {
     }
 
     async fn rebind_one(&self, id: &str) -> RtResult<()> {
+        // a restart or remove in flight must not have its guard replaced under it
+        let _lifecycle = self.lock_id(id).await;
         let meta = read_meta(&self.bundle_dir(id));
         let attached = |g: &ActiveSandboxGuards| g.net_guard.is_some();
         if meta.get("egress").and_then(Value::as_str) == Some("direct")
@@ -1746,15 +1847,34 @@ impl CrunDirectDriver {
         {
             return Ok(());
         }
-        let pid = self
-            .state_json(id)
-            .await?
-            .and_then(|st| st.get("pid").and_then(Value::as_u64))
-            .filter(|&pid| pid > 0)
-            .ok_or_else(|| RtError::Other("no init pid".into()))?;
+        let Some(pid) = self.init_pid(id).await? else {
+            return Ok(()); // stopped or removed since it was listed
+        };
+        // the pid may be reused at any time: hold it, ask `crun` (which checks the start time)
+        // again, and require it to be alive after its namespaces are open
+        let pidfd = pidfd_open(pid)?;
+        if self.init_pid(id).await? != Some(pid) {
+            return Err(RtError::Other("init changed while rebinding".into()));
+        }
+        let user = self.open_ns(pid, "user")?;
+        let net_ns = self.open_ns(pid, "net")?;
+        if pidfd_exited(&pidfd) {
+            return Err(RtError::Other("init exited while rebinding".into()));
+        }
+        // bundles of an older ctnode record no identity: the checks above are all they get
+        for (key, ns) in [(USERNS_ID, &user), (NETNS_ID, &net_ns)] {
+            let wrong = meta.get(key).is_some_and(|want| {
+                ns.metadata().map(|m| json!([m.dev(), m.ino()])).ok().as_ref() != Some(want)
+            });
+            if wrong {
+                return Err(RtError::Other(format!(
+                    "init is not in the namespaces of this sandbox ({key} differs)"
+                )));
+            }
+        }
         let ns = userns::NsFds {
-            user: self.open_ns(pid, "user")?.into(),
-            net: Some(self.open_ns(pid, "net")?.into()),
+            user: user.into(),
+            net: Some(net_ns.into()),
         };
         let ip = self.loopback_pool.alloc()?;
         let allow = meta_strings(&meta, "egress_allow");
@@ -1772,6 +1892,27 @@ impl CrunDirectDriver {
             })
             .net_guard = Some(guard);
         Ok(())
+    }
+
+    /// Pid of the sandbox's init; `None` once it has stopped.
+    async fn init_pid(&self, id: &str) -> RtResult<Option<u64>> {
+        let Some(st) = self.state_json(id).await? else {
+            return Ok(None);
+        };
+        if st.get("status").and_then(Value::as_str) == Some("stopped") {
+            return Ok(None);
+        }
+        Ok(st.get("pid").and_then(Value::as_u64).filter(|&pid| pid > 0))
+    }
+
+    /// Serialises the operations that replace a sandbox's network guard.
+    async fn lock_id(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.id_locks.lock().unwrap();
+            locks.retain(|_, l| Arc::strong_count(l) > 1);
+            locks.entry(id.to_string()).or_default().clone()
+        };
+        lock.lock_owned().await
     }
 
     /// Open a namespace of `pid`, refusing the daemon's own.
@@ -2342,6 +2483,7 @@ impl Runtime for CrunDirectDriver {
 
         let mut meta = bundle_meta(spec);
         add_rootfs_meta(&mut meta, &layers, upper_mode);
+        record_ns_ids(&mut meta, net_guard.as_ref());
         if let Err(e) = std::fs::write(bundle.join("meta.json"), meta.to_string()) {
             rollback_create(self, net_guard, bundle).await;
             return Err(RtError::Other(format!("write meta.json: {e}")));
@@ -2412,52 +2554,13 @@ impl Runtime for CrunDirectDriver {
 
     async fn stop(&self, id: &str, timeout_secs: u64) -> RtResult<()> {
         self.check(id)?;
-        let _ = self
-            .run_crun(&["kill", id, "TERM"], self.cfg.cmd_timeout)
-            .await;
-        let wait_secs = timeout_secs.min(10);
-        let mut stopped = false;
-        if wait_secs > 0 {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
-            // init exits within milliseconds of TERM: look soon, then back off
-            let mut poll = Duration::from_millis(20);
-            while tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(poll).await;
-                poll = Duration::from_millis(100);
-                if let Ok(Some(st)) = self.state_json(id).await {
-                    if st.get("status").and_then(Value::as_str) != Some("running") {
-                        stopped = true;
-                        break;
-                    }
-                } else {
-                    stopped = true;
-                    break;
-                }
-            }
-        }
-        if !stopped {
-            let _ = self
-                .run_crun(&["kill", id, "KILL"], self.cfg.cmd_timeout)
-                .await;
-        }
-        let net_guard = self
-            .active_guards
-            .lock()
-            .unwrap()
-            .get_mut(id)
-            .and_then(|g| g.net_guard.take());
-        if let Some(mut ng) = net_guard {
-            ng.shutdown().await;
-        } else if let Some(ref table) = self.cfg.egress_table {
-            table.forget(id);
-        }
-        // what it wrote last is counted by the next read
-        self.disk_meter.expire(id);
-        Ok(())
+        let _lifecycle = self.lock_id(id).await;
+        self.stop_locked(id, timeout_secs).await
     }
 
     async fn restart(&self, id: &str) -> RtResult<()> {
         self.check(id)?;
+        let _lifecycle = self.lock_id(id).await;
         let bundle = self.bundle_dir(id);
         if !bundle.is_dir() {
             return Err(RtError::NotFound);
@@ -2481,7 +2584,7 @@ impl Runtime for CrunDirectDriver {
         } else {
             None
         };
-        self.stop(id, 5).await?;
+        self.stop_locked(id, 5).await?;
         let _ = self
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
@@ -2556,7 +2659,12 @@ impl Runtime for CrunDirectDriver {
             .as_ref()
             .and_then(net::NetGuard::ns_paths)
             .map(|(net, _)| net);
-        if let Err(e) = rewrite_namespaces(&bundle, netns.as_deref(), self.cfg.rootless) {
+        let mut now = read_meta(&bundle); // the migration may have rewritten it
+        record_ns_ids(&mut now, net_guard.as_ref());
+        if let Err(e) = rewrite_namespaces(&bundle, netns.as_deref(), self.cfg.rootless).and_then(|()| {
+            std::fs::write(bundle.join("meta.json"), now.to_string())
+                .map_err(|e| RtError::Other(format!("write meta.json: {e}")))
+        }) {
             if let Some(mut ng) = net_guard {
                 ng.shutdown().await;
             }
@@ -2633,6 +2741,7 @@ impl Runtime for CrunDirectDriver {
 
     async fn remove(&self, id: &str, purge_work: bool) -> RtResult<()> {
         self.check(id)?;
+        let _lifecycle = self.lock_id(id).await;
         let _ = self
             .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
             .await;
@@ -4079,6 +4188,152 @@ case "$3" in {crun_case} state) echo '{{"pid":{pid}}}';; esac"#
             .expect("must fail");
         assert!(err.to_string().contains("listen in sandbox netns"), "{err}");
         assert!(crate::egress::proxy::PolicyLookup::policy_for(&*table, IpAddr::V4(ip)).is_none());
+    }
+
+    /// A driver whose `crun state` reports this test process as the init of every sandbox,
+    /// and whose bind helper is `bind`.
+    fn rebind_fixture(
+        tmp: &Path,
+        meta: &str,
+        status: &str,
+        bind: TestBind,
+    ) -> (CrunDirectDriver, Arc<crate::wire::SandboxTable>) {
+        let state = tmp.join("state");
+        bundle_with_meta(&state, "l-a", meta);
+        let mut cfg = CrunDirectCfg::new(state, tmp.join("rootfs"));
+        let table = Arc::new(crate::wire::SandboxTable::default());
+        cfg.egress_table = Some(table.clone());
+        cfg.own_ns_dir = tmp.to_path_buf();
+        for kind in ["user", "net"] {
+            std::fs::write(tmp.join(kind), "").unwrap();
+        }
+        cfg.crun_bin = tmp.join("crun-fake");
+        let pid = std::process::id();
+        fake_bin(
+            &cfg.crun_bin,
+            &format!(r#"echo '{{"status":"{status}","pid":{pid}}}'"#),
+        );
+        let mut driver = CrunDirectDriver::new(cfg);
+        driver.test_bind = Some(bind);
+        (driver, table)
+    }
+
+    fn counting_bind(calls: Arc<std::sync::atomic::AtomicUsize>, busy: bool) -> TestBind {
+        Arc::new(move |ports: &[u16]| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if busy {
+                return Err(std::io::ErrorKind::AddrInUse.into());
+            }
+            ports
+                .iter()
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+                .collect()
+        })
+    }
+
+    fn egress_entry(table: &crate::wire::SandboxTable) -> bool {
+        (1..=4).any(|h| {
+            let ip = IpAddr::from([127, 10, 0, h]);
+            crate::egress::proxy::PolicyLookup::policy_for(table, ip).is_some()
+        })
+    }
+
+    fn has_guard(driver: &CrunDirectDriver) -> bool {
+        let guards = driver.active_guards.lock().unwrap();
+        guards.get("l-a").is_some_and(|g| g.net_guard.is_some())
+    }
+
+    const ALLOW_META: &str =
+        r#"{"owner":"local","egress":"proxy_allowlist","egress_allow":["example.com"]}"#;
+
+    #[tokio::test]
+    async fn rebind_restores_running_and_paused_allowlist_sandboxes() {
+        for status in ["running", "paused"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let calls = Arc::default();
+            let bind = counting_bind(Arc::clone(&calls), false);
+            let (driver, table) = rebind_fixture(tmp.path(), ALLOW_META, status, bind);
+            driver.rebind_allowlist().await;
+            assert!(has_guard(&driver) && egress_entry(&table), "{status}");
+            driver.rebind_allowlist().await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "already attached");
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_on_a_busy_port_retries_once_and_gives_no_egress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::default();
+        let bind = counting_bind(Arc::clone(&calls), true);
+        let (driver, table) = rebind_fixture(tmp.path(), ALLOW_META, "running", bind);
+        driver.rebind_allowlist().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!has_guard(&driver) && !egress_entry(&table));
+    }
+
+    #[tokio::test]
+    async fn rebind_skips_direct_sandboxes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::default();
+        let bind = counting_bind(Arc::clone(&calls), false);
+        let meta = r#"{"owner":"local","egress":"direct"}"#;
+        let (driver, table) = rebind_fixture(tmp.path(), meta, "running", bind);
+        driver.rebind_allowlist().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!has_guard(&driver) && !egress_entry(&table));
+    }
+
+    #[tokio::test]
+    async fn rebind_refuses_namespaces_that_are_not_the_sandboxes() {
+        let me = |kind: &str| {
+            let m = std::fs::metadata(format!("/proc/self/ns/{kind}")).unwrap();
+            [m.dev(), m.ino()]
+        };
+        let meta = |net_ino: u64| {
+            json!({"owner":"local","egress":"proxy_allowlist",
+                   "userns_id": me("user"), "netns_id": [me("net")[0], net_ino]})
+            .to_string()
+        };
+        for (ino, ok) in [(me("net")[1], true), (me("net")[1] + 1, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let calls = Arc::default();
+            let bind = counting_bind(Arc::clone(&calls), false);
+            let (driver, table) = rebind_fixture(tmp.path(), &meta(ino), "running", bind);
+            driver.rebind_allowlist().await;
+            assert_eq!((has_guard(&driver), egress_entry(&table)), (ok, ok));
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(ok));
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_waits_for_a_lifecycle_operation_on_the_same_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::default();
+        let bind = counting_bind(Arc::clone(&calls), false);
+        let (driver, _) = rebind_fixture(tmp.path(), ALLOW_META, "running", bind);
+        let held = driver.lock_id("l-a").await;
+        let blocked = tokio::time::timeout(Duration::from_millis(300), driver.rebind_one("l-a"));
+        assert!(blocked.await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(held);
+        driver.rebind_one("l-a").await.unwrap();
+        assert!(has_guard(&driver));
+    }
+
+    #[tokio::test]
+    async fn a_failed_allowlist_guard_leaves_the_address_with_its_caller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bind = counting_bind(Arc::default(), false);
+        let (driver, _) = rebind_fixture(tmp.path(), ALLOW_META, "running", bind);
+        let ns = || userns::NsFds {
+            user: std::fs::File::open(tmp.path().join("user")).unwrap().into(),
+            net: Some(std::fs::File::open(tmp.path().join("net")).unwrap().into()),
+        };
+        let ip = driver.loopback_pool.alloc().unwrap();
+        let guard = driver.allowlist_guard("l-a", &[], ip, ns()).await.unwrap();
+        assert!(driver.loopback_pool.is_used(ip));
+        drop(guard);
+        assert!(!driver.loopback_pool.is_used(ip), "a guard that is up owns the lease");
     }
 
     #[tokio::test]
