@@ -11,7 +11,6 @@ use tokio_util::sync::CancellationToken;
 pub enum Mode {
     Cli,
     Mcp,
-    Link,
 }
 
 /// Default `--mcp-addr`.
@@ -29,15 +28,12 @@ pub async fn mcp_stdio(_: &Path) -> Result<()> {
 }
 
 /// Refuse what must not start: a mode missing from this build.
-/// Cheap and side-effect free, so callers run it before anything is joined or locked.
-/// `link` may run alongside `cli`/`mcp`: local creates/removes and periodic polling trigger a live
-/// capacity refresh via `LiveCapacity` + `NodeCore::gv_changed` so the server sees updated headroom.
+/// Cheap and side-effect free, so callers run it before anything is locked.
 pub fn check_modes(modes: &[Mode]) -> Result<()> {
     for m in modes {
         let (name, built) = match m {
             Mode::Cli => ("cli", true),
             Mode::Mcp => ("mcp", cfg!(feature = "front-mcp")),
-            Mode::Link => ("link", cfg!(feature = "front-link")),
         };
         if !built {
             anyhow::bail!("mode {name} not in this build");
@@ -61,9 +57,6 @@ pub(crate) fn fronts(
             Mode::Mcp => v.push(Box::new(crate::front::mcp::McpFront {
                 cfg: crate::front::mcp::McpCfg { bind: mcp_addr },
             })),
-            // shortcut: link code is always compiled; front-link only gates the mode
-            #[cfg(feature = "front-link")]
-            Mode::Link => v.push(Box::new(crate::front::link::Link)),
             #[allow(unreachable_patterns)]
             other => anyhow::bail!(
                 "mode {} not in this build",
@@ -97,18 +90,13 @@ pub async fn serve(
     let mut fronts = fronts(modes, &cfg.state_dir, mcp_addr)?;
     fronts.push(Box::new(crate::front::admin::Admin::new(&cfg.state_dir)));
     check_modes(modes)?;
-    let local = modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp));
     let core = crate::core::NodeCore::start(cfg).await?;
     core.stop_below_floor().await;
-    if local {
-        // register the local counter now so a link Hello already excludes it; shortcut: a corrupt standalone.toml leaves it
-        // unregistered (creates fail closed anyway) and the server then sees the total
-        match core.standalone() {
-            Ok(s) => tracing::info!("{}", s.cfg().summary()),
-            Err(e) => tracing::warn!("standalone config: {e}"),
-        }
-        core.start_if_running().await.map_err(guard_hint)?; // sandboxes already running need the proxy now; link is eager
+    match core.standalone() {
+        Ok(s) => tracing::info!("{}", s.cfg().summary()),
+        Err(e) => tracing::warn!("standalone config: {e}"),
     }
+    core.start_if_running().await.map_err(guard_hint)?; // sandboxes already running need the proxy now
     crate::front::supervise(core, fronts, stop).await
 }
 
@@ -147,67 +135,6 @@ mod tests {
     fn one_frontend_per_mode() {
         assert_eq!(names(&[Mode::Cli]), ["cli"]);
         assert_eq!(names(&[Mode::Mcp]), ["mcp"]);
-        assert_eq!(names(&[Mode::Link]), ["link"]);
-        assert_eq!(
-            names(&[Mode::Cli, Mode::Mcp, Mode::Link]),
-            ["cli", "mcp", "link"]
-        );
-    }
-
-    #[test]
-    fn link_together_with_cli_or_mcp_is_allowed_with_live_capacity_updates() {
-        assert!(check_modes(&[Mode::Cli, Mode::Link]).is_ok());
-        assert!(check_modes(&[Mode::Mcp, Mode::Link]).is_ok());
-        assert!(check_modes(&[Mode::Cli, Mode::Mcp, Mode::Link]).is_ok());
-        assert!(check_modes(&[Mode::Cli, Mode::Mcp]).is_ok() && check_modes(&[Mode::Link]).is_ok());
-    }
-
-    #[test]
-    fn live_capacity_updates_only_on_schedulable_change() {
-        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
-        let live = crate::agent::LiveCapacity::new(notify);
-        let base = ctcommon::NodeCapacity {
-            cpus: 4.0,
-            memory_bytes: 8 * 1024 * 1024 * 1024,
-            disk_bytes: 40 * 1024 * 1024 * 1024,
-            ram_used_pct: Some(25),
-        };
-        live.record(base.clone());
-        assert_eq!(live.version(), 0);
-        assert_eq!(live.current(), Some(base.clone()));
-
-        // ram_used_pct jitter alone does not bump version
-        let jitter = ctcommon::NodeCapacity {
-            ram_used_pct: Some(30),
-            ..base.clone()
-        };
-        assert!(!live.update(jitter));
-        assert_eq!(live.version(), 0);
-
-        // small free-disk fluctuation (< 256 MiB) does not bump version
-        let small_disk = ctcommon::NodeCapacity {
-            disk_bytes: base.disk_bytes - 10 * 1024 * 1024,
-            ..base.clone()
-        };
-        assert!(!live.update(small_disk));
-        assert_eq!(live.version(), 0);
-
-        // large disk drop (>= 256 MiB) triggers live update
-        let big_disk = ctcommon::NodeCapacity {
-            disk_bytes: base.disk_bytes - crate::agent::DISK_CHANGE_THRESHOLD_BYTES,
-            ..base.clone()
-        };
-        assert!(live.update(big_disk.clone()));
-        assert_eq!(live.version(), 1);
-        assert_eq!(live.current(), Some(big_disk.clone()));
-
-        // reducing memory (e.g., local cli/mcp create) triggers live update
-        let reduced = ctcommon::NodeCapacity {
-            memory_bytes: 6 * 1024 * 1024 * 1024,
-            ..big_disk
-        };
-        assert!(live.update(reduced.clone()));
-        assert_eq!(live.version(), 2);
-        assert_eq!(live.current(), Some(reduced));
+        assert_eq!(names(&[Mode::Cli, Mode::Mcp]), ["cli", "mcp"]);
     }
 }

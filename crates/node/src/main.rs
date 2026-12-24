@@ -1,4 +1,4 @@
-//! ctnode: `join --server <url> --token <t> [--name n] [--state dir] [--sock path] [--recipe file]`, then `run`.
+//! ctnode: `serve [--mode cli,mcp] [--state dir] [--sock path] [--recipe file]` (daemon), `sb` (local sandboxes).
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ctnode::{join, monitor::MonitorCfg, recipe::NodeRecipe, serve::Mode};
@@ -23,10 +23,6 @@ struct RunOpts {
     /// podman API socket (inside the node container)
     #[arg(global = true, long, default_value_os_t = ctnode::paths::Paths::current().podman_sock)]
     sock: PathBuf,
-    /// connect here instead of creds.server (loopback only, path /node); identity and proof still use creds.server
-    /// (env CTNODE_DIAL when the flag is absent; read by hand, only in a mode with link)
-    #[arg(global = true, long)]
-    dial: Option<url::Url>,
     /// Node roles (comma-separated: compute,storage,edge; default: all)
     #[arg(global = true, long = "role", value_delimiter = ',')]
     roles: Vec<ctcommon::NodeRole>,
@@ -62,18 +58,6 @@ struct RunOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Join once with a join token (creds saved 0600 in --state), then run.
-    Join {
-        /// node endpoint base, e.g. https://host/node
-        #[arg(long)]
-        server: url::Url,
-        #[arg(long)]
-        token: String,
-        #[arg(long)]
-        name: Option<String>,
-        #[command(flatten)]
-        run: RunOpts,
-    },
     /// HOST, current user: delegate cgroup controllers (one-time sudo if needed). The node container installs gVisor itself.
     Install {
         /// Opt-in hard disk cap: preallocated XFS image of this size (e.g. 50G) loop-mounted with prjquota + root quota helper service.
@@ -151,11 +135,6 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Run with saved creds (= `serve --mode link`).
-    Run {
-        #[command(flatten)]
-        run: RunOpts,
-    },
     /// Local sandboxes: through the daemon socket if one runs; without one only ls|inspect|logs|stats work (one direct op under the state lock).
     #[command(
         after_help = "Exit codes: exec returns the command's own code (124 = timed out); 2 = usage / refused (no daemon); 125 = ctnode tool error."
@@ -168,7 +147,7 @@ enum Cmd {
     },
     /// Daemon: run the frontends chosen by --mode over one shared core.
     Serve {
-        /// cli | mcp | link, comma separated (default cli)
+        /// cli | mcp, comma separated (default cli)
         #[arg(
             long,
             env = "CTNODE_MODE",
@@ -179,15 +158,6 @@ enum Cmd {
         /// mcp only; loopback only
         #[arg(long)]
         mcp_addr: Option<std::net::SocketAddr>,
-        /// link only: join this server first (needs --token); without it the saved creds are used
-        #[arg(long)]
-        link_url: Option<url::Url>,
-        /// link only: join token for --link-url
-        #[arg(long)]
-        token: Option<String>,
-        /// link only: node name for the first join
-        #[arg(long)]
-        name: Option<String>,
         #[command(flatten)]
         run: RunOpts,
     },
@@ -196,80 +166,47 @@ enum Cmd {
     External(Vec<String>),
 }
 
-/// What a daemon invocation (`serve`, `run`, `join`) resolves to.
+/// What a daemon invocation (`serve`) resolves to.
 #[derive(Debug, PartialEq)]
 struct Plan {
     modes: Vec<Mode>,
     mcp_addr: std::net::SocketAddr,
-    join: Option<(url::Url, String)>,
-    name: Option<String>,
 }
 
 fn validate_serve(
     mode: Vec<Mode>,
     mcp_addr: Option<std::net::SocketAddr>,
-    link_url: Option<url::Url>,
-    token: Option<String>,
-    name: Option<String>,
 ) -> Result<Plan> {
     for (i, m) in mode.iter().enumerate() {
         if mode[..i].contains(m) {
             anyhow::bail!("--mode: {m:?} given twice");
         }
     }
-    let (mcp, link) = (mode.contains(&Mode::Mcp), mode.contains(&Mode::Link));
+    let mcp = mode.contains(&Mode::Mcp);
     if mcp_addr.is_some() && !mcp {
         anyhow::bail!("--mcp-addr needs --mode mcp");
     }
-    if (link_url.is_some() || token.is_some() || name.is_some()) && !link {
-        anyhow::bail!("--link-url/--token/--name need --mode link");
-    }
-    ctnode::serve::check_modes(&mode)?; // before any join: a refused combination must not spend the join token
+    ctnode::serve::check_modes(&mode)?;
     let mcp_addr = mcp_addr.unwrap_or_else(|| ctnode::serve::DEFAULT_MCP_ADDR.parse().unwrap());
     if mcp && !mcp_addr.ip().is_loopback() {
         anyhow::bail!("--mcp-addr {mcp_addr}: loopback only");
     }
-    let join = match (link_url, token) {
-        (Some(u), Some(t)) => Some((u, t)),
-        (None, None) => None,
-        _ => anyhow::bail!("--link-url and --token go together"),
-    };
     Ok(Plan {
         modes: mode,
         mcp_addr,
-        join,
-        name,
     })
 }
 
-/// `serve`/`run`/`join` -> Plan + run opts; None for the other subcommands.
+/// `serve` -> Plan + run opts; None for the other subcommands.
 fn plan_of(cmd: Cmd) -> Option<Result<(Plan, RunOpts)>> {
-    Some(match cmd {
+    match cmd {
         Cmd::Serve {
             mode,
             mcp_addr,
-            link_url,
-            token,
-            name,
             run,
-        } => {
-            if run.dial.is_some() && !mode.contains(&Mode::Link) {
-                return Some(Err(anyhow::anyhow!("--dial needs --mode link")));
-            }
-            validate_serve(mode, mcp_addr, link_url, token, name).map(|p| (p, run))
-        }
-        Cmd::Run { run } => {
-            validate_serve(vec![Mode::Link], None, None, None, None).map(|p| (p, run))
-        }
-        Cmd::Join {
-            server,
-            token,
-            name,
-            run,
-        } => validate_serve(vec![Mode::Link], None, Some(server), Some(token), name)
-            .map(|p| (p, run)),
-        _ => return None,
-    })
+        } => Some(validate_serve(mode, mcp_addr).map(|p| (p, run))),
+        _ => None,
+    }
 }
 
 #[derive(Subcommand)]
@@ -329,23 +266,7 @@ enum TokenCmd {
     },
 }
 
-/// Hosted (link only, no local front): the policy comes from the admin/package, not from a local file.
-/// An explicit `--policy` is the operator's own choice and still wins.
-fn policy_hosted(modes: &[Mode], flag: Option<&PathBuf>) -> bool {
-    flag.is_none()
-        && modes.contains(&Mode::Link)
-        && !modes.iter().any(|m| matches!(m, Mode::Cli | Mode::Mcp))
-}
-
-fn load_policy(o: &RunOpts, modes: &[Mode]) -> Result<ctnode::policy_file::Loaded> {
-    if policy_hosted(modes, o.policy.as_ref()) {
-        tracing::info!("policy: hosted (local policy.toml ignored)");
-        return Ok(ctnode::policy_file::Loaded {
-            policy: Default::default(),
-            source: None,
-            warnings: vec![],
-        });
-    }
+fn load_policy(o: &RunOpts) -> Result<ctnode::policy_file::Loaded> {
     let path = o.policy.clone().unwrap_or_else(|| {
         ctnode::policy_file::default_path(&ctnode::paths::Paths::current().config)
     });
@@ -383,12 +304,7 @@ async fn start(
             pol.policy.allow_unsafe
         );
     }
-    // self-host (local cli/mcp fronts): sandbox networks need the INPUT guard (ctmgr-0026); hosted link keeps its behavior.
-    // Intentional: `serve --mode link,cli` (or link,mcp) also turns the guard on for hosted sandboxes (safer, see spec D14)
-    recipe.gateway_guard = plan
-        .modes
-        .iter()
-        .any(|m| matches!(m, Mode::Cli | Mode::Mcp));
+    recipe.gateway_guard = true; // self-host: sandbox networks need the INPUT guard (ctmgr-0026)
     if std::env::var("CTNODE_ALLOW_CRUN").as_deref() == Ok("1") {
         // Only debug / `test-crun` builds honour it; owners use policy allow_unsafe "crun" in release.
         if cfg!(any(debug_assertions, feature = "test-crun")) {
@@ -406,25 +322,11 @@ async fn start(
         // warn, not error: keeps old recipes booting; tenants only run ct-runsc, a verified ext runtime or (allow_unsafe) the literal "crun"
         tracing::warn!("recipe oci_runtime is ignored: tenant sandboxes use ct-runsc, a verified extension runtime, or crun when policy allow_unsafe permits");
     }
-    let dial = match o.dial.clone() {
-        Some(d) => Some(d),
-        None if plan.modes.contains(&Mode::Link) => {
-            join::dial_from_env(std::env::var("CTNODE_DIAL").ok())?
-        }
-        None => None, // no link: CTNODE_DIAL is ignored (not parsed, not logged)
-    };
-    if let Some(d) = &dial {
-        join::check_dial(d)?;
-        tracing::info!(
-            "dialing {} instead of creds.server (identity unchanged)",
-            join::dial_display(d)
-        );
-    }
     let cfg = ctnode::agent::AgentCfg {
         creds,
         recipe,
         sock: o.sock,
-        dial,
+        dial: None, // shortcut: AgentCfg.dial goes with the WS client (Task 2)
         monitor: {
             // CT_MONITOR_INTERVAL_SECS: disk monitor period (default 10s, min 1s)
             let mut m = MonitorCfg::default();
@@ -468,37 +370,16 @@ async fn start(
     ctnode::serve::serve(cfg, &plan.modes, plan.mcp_addr, stop).await
 }
 
-/// Lock first (before `join` writes creds), then creds, then the frontends.
+/// Lock first, then the frontends.
 async fn daemon(plan: Plan, run: RunOpts) -> Result<()> {
-    let link = plan.modes.contains(&Mode::Link);
-    let pol = load_policy(&run, &plan.modes)?; // fail closed, before join writes anything
-    let (_lock, creds) = match (&plan.join, link) {
-        (Some((server, token)), true) => {
-            let name = plan.name.clone().unwrap_or_else(|| {
-                std::fs::read_to_string("/etc/hostname")
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| "node".into())
-            });
-            let (l, c) = join_locked(server, token, &name, &run.state).await?;
-            eprintln!("joined as {}", c.node_id);
-            (l, c)
-        }
-        _ => {
-            let l = ctnode::lock::StateLock::acquire(&run.state)?; // held for the daemon's lifetime
-                                                                   // shortcut: without link the creds are never read; a placeholder fills the slot (AgentCfg.creds is not optional)
-            let c = if link {
-                join::NodeCreds::load(&run.state)?
-            } else {
-                placeholder_creds()
-            };
-            (l, c)
-        }
-    };
+    let pol = load_policy(&run)?; // fail closed, before anything is written
+    let _lock = ctnode::lock::StateLock::acquire(&run.state)?; // held for the daemon's lifetime
     // the state lock is held: nothing else can be using these holders
     if let Some(crun) = ctnode::crun_direct::detect_crun_bin() {
         ctnode::crun_direct::sweep_netns_holders(&run.state.join("crun"), &crun).await;
     }
-    start(run, creds, plan, pol).await
+    // shortcut: AgentCfg.creds is not optional until Task 2; nothing reads this placeholder
+    start(run, placeholder_creds(), plan, pol).await
 }
 
 fn placeholder_creds() -> join::NodeCreds {
@@ -530,7 +411,7 @@ fn main() -> Result<()> {
 async fn amain() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cmd = Cli::parse().cmd;
-    if matches!(cmd, Cmd::Join { .. } | Cmd::Run { .. } | Cmd::Serve { .. }) {
+    if matches!(cmd, Cmd::Serve { .. }) {
         let (plan, run) = plan_of(cmd).expect("daemon cmd").unwrap_or_else(|e| {
             eprintln!("error: {e:#}");
             std::process::exit(2)
@@ -779,7 +660,7 @@ async fn amain() -> Result<()> {
                 std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
             });
             ctnode::paths::Paths::current().fill(&mut recipe);
-            match load_policy(&run, &[Mode::Cli]) {
+            match load_policy(&run) {
                 Ok(l) => {
                     ctnode::policy_file::apply(&l.policy, &mut recipe);
                     print!("{}", ctnode::policy_file::summary(&l));
@@ -972,10 +853,6 @@ async fn amain() -> Result<()> {
             std::process::exit(exit);
         }
         Cmd::Sb { cmd, run } => {
-            if run.dial.is_some() {
-                eprintln!("error: --dial needs --mode link");
-                std::process::exit(2);
-            }
             let mut recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
                 Ok(s) => {
                     toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display()))?
@@ -984,9 +861,9 @@ async fn amain() -> Result<()> {
                 Err(e) => return Err(e.into()),
             };
             ctnode::paths::Paths::current().fill(&mut recipe);
-            ctnode::policy_file::apply(&load_policy(&run, &[Mode::Cli])?.policy, &mut recipe);
+            ctnode::policy_file::apply(&load_policy(&run)?.policy, &mut recipe);
             recipe.gateway_guard = true; // one-shot `sb` is always self-host
-                                         // shortcut: creds are never read by a one-shot (placeholder, as in `daemon` without link); --dial is ignored
+        // shortcut: creds are never read by a one-shot (placeholder, as in `daemon`; Task 2)
             let cfg = ctnode::agent::AgentCfg {
                 creds: placeholder_creds(),
                 recipe,
@@ -1011,7 +888,7 @@ async fn amain() -> Result<()> {
         Cmd::External(args) => {
             std::process::exit(ctnode::ext_host::run_cli_extension(&args));
         }
-        Cmd::Join { .. } | Cmd::Run { .. } | Cmd::Serve { .. } => unreachable!("handled above"),
+        Cmd::Serve { .. } => unreachable!("handled above"),
     }
 }
 
@@ -1186,18 +1063,6 @@ async fn doctor_hard_cap(cfg: &ctnode::disk_quota::DiskQuotaCfg) -> bool {
         Some(dq) => dq.ping().await.is_ok(),
         None => false,
     }
-}
-
-/// Take the state-dir lock BEFORE `join` writes creds.
-async fn join_locked(
-    server: &url::Url,
-    token: &str,
-    name: &str,
-    state: &std::path::Path,
-) -> Result<(ctnode::lock::StateLock, join::NodeCreds)> {
-    let lock = ctnode::lock::StateLock::acquire(state)?;
-    let creds = join::join(server, token, name, state).await?;
-    Ok((lock, creds))
 }
 
 #[cfg(test)]
@@ -1478,16 +1343,6 @@ mod tests {
         assert_eq!(p.podman_sock, PathBuf::from("/s/p.sock"));
     }
 
-    #[test]
-    fn hosted_ignores_local_policy_file() {
-        let flag = PathBuf::from("/x");
-        assert!(policy_hosted(&[Mode::Link], None));
-        assert!(!policy_hosted(&[Mode::Link], Some(&flag)));
-        assert!(!policy_hosted(&[Mode::Link, Mode::Cli], None));
-        assert!(!policy_hosted(&[Mode::Mcp], None));
-        assert!(!policy_hosted(&[], None));
-    }
-
     #[tokio::test]
     async fn doctor_hard_cap_needs_configured_live_helper() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1519,16 +1374,6 @@ mod tests {
         });
         assert!(doctor_hard_cap(&cfg).await);
         assert!(!doctor_hard_cap(&cfg).await);
-    }
-
-    #[tokio::test]
-    async fn join_fails_on_held_lock_before_writing_creds() {
-        let d = tempfile::tempdir().unwrap();
-        let _held = ctnode::lock::StateLock::acquire(d.path()).unwrap();
-        let url: url::Url = "https://127.0.0.1:1".parse().unwrap();
-        let e = join_locked(&url, "t", "n", d.path()).await.unwrap_err();
-        assert!(e.to_string().contains("another ctnode"), "{e}");
-        assert!(!d.path().join("creds.json").exists());
     }
 
     // CTNODE_MODE is process-global: every parse holds this lock, mode_env sets the var under it
@@ -1567,17 +1412,6 @@ mod tests {
                 .port(),
             9
         );
-        let p = plan(&[
-            "serve",
-            "--mode",
-            "link",
-            "--link-url",
-            "https://h/node",
-            "--token",
-            "t",
-        ])
-        .unwrap();
-        assert_eq!(p.join.unwrap().1, "t");
     }
 
     #[test]
@@ -1586,7 +1420,6 @@ mod tests {
             plan(&["serve", "--mcp-addr", "127.0.0.1:9"]).is_err(),
             "mcp-addr without mcp"
         );
-        assert!(plan(&["serve", "--mode", "cli,link", "--mcp-addr", "127.0.0.1:9"]).is_err());
         assert!(plan(&["serve", "--mode", "bogus"]).is_err(), "unknown mode");
         assert!(
             plan(&["serve", "--mode", "cli,cli"]).is_err(),
@@ -1595,62 +1428,6 @@ mod tests {
         assert!(
             plan(&["serve", "--mode", "mcp", "--mcp-addr", "0.0.0.0:7801"]).is_err(),
             "non-loopback"
-        );
-        assert!(
-            plan(&["serve", "--mode", "cli,link"]).is_ok(),
-            "link with cli allowed (live capacity updates)"
-        );
-        assert!(
-            plan(&["serve", "--mode", "mcp,link"]).is_ok(),
-            "link with mcp allowed (live capacity updates)"
-        );
-        assert!(
-            plan(&[
-                "serve",
-                "--mode",
-                "cli",
-                "--dial",
-                "http://127.0.0.1:1/node"
-            ])
-            .is_err(),
-            "dial without link"
-        );
-        assert!(plan(&[
-            "serve",
-            "--mode",
-            "link",
-            "--dial",
-            "http://127.0.0.1:1/node"
-        ])
-        .is_ok());
-        assert!(
-            plan(&["serve", "--mode", "cli", "--token", "t"]).is_err(),
-            "token without link"
-        );
-        assert!(
-            plan(&["serve", "--mode", "link", "--link-url", "https://h/node"]).is_err(),
-            "url without token"
-        );
-    }
-
-    #[test]
-    fn run_and_join_map_to_link() {
-        let p = plan(&["run"]).unwrap();
-        assert_eq!((p.modes, p.join), (vec![Mode::Link], None));
-        let p = plan(&[
-            "join",
-            "--server",
-            "https://h/node",
-            "--token",
-            "t",
-            "--name",
-            "n",
-        ])
-        .unwrap();
-        let (u, t) = p.join.unwrap();
-        assert_eq!(
-            (p.modes, u.as_str(), t.as_str(), p.name.as_deref()),
-            (vec![Mode::Link], "https://h/node", "t", Some("n"))
         );
     }
 
@@ -1702,7 +1479,7 @@ mod tests {
     fn run_opts_topology_and_ext_dir_flags() {
         let cli = Cli::try_parse_from([
             "ctnode",
-            "run",
+            "serve",
             "--topology",
             "sibling",
             "--host-state-dir",
@@ -1716,7 +1493,7 @@ mod tests {
         assert_eq!(run.host_state_dir, Some(PathBuf::from("/host/state")));
         assert_eq!(run.ext_dir, Some(PathBuf::from("/etc/ctnode/ext.d")));
 
-        assert!(Cli::try_parse_from(["ctnode", "run", "--topology", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["ctnode", "serve", "--topology", "bogus"]).is_err());
     }
 
     #[test]

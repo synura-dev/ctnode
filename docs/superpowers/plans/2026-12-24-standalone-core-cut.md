@@ -45,17 +45,17 @@ T7a (docs) song song được từ sau T1       ┤
 `core.rs`, `agent.rs`, `crun_direct/mod.rs`, `main.rs` bị nhiều Task chạm nên T1-T5 tuần tự. Song song: T6a ∥ T6b, T7a ∥ bất kỳ Task code nào.
 
 ## Task 0: Chuẩn bị (main)
-- [ ] Commit plan này trên main (`bash scripts/ops/commit-paths.sh` hoặc git trong repo dự án). Mọi nhánh dưới đây tạo SAU commit đó.
-- [ ] Ghi baseline: `git -C <repo> rev-parse HEAD` vào cột "trước" của Task 8.
+- [x] Commit plan này trên main (`bash scripts/ops/commit-paths.sh` hoặc git trong repo dự án). Mọi nhánh dưới đây tạo SAU commit đó.
+- [x] Ghi baseline: `git -C <repo> rev-parse HEAD` vào cột "trước" của Task 8.
 
 ## Task 1: Gỡ CLI/front `link`, `join`, `run`, `--dial`, feature `front-link`
 - **File**: `crates/node/src/main.rs`, `crates/node/src/serve.rs`, `crates/node/src/front/mod.rs` (chỉ dòng `pub mod link;`), xoá `crates/node/src/front/link.rs`, `crates/node/Cargo.toml` (`[features]`).
-- [ ] main.rs: xoá `Cmd::Join` (:65-75), `Cmd::Run` (:154-158), cờ `--link-url/--token/--name` của `Serve` (:182-190), cờ `--dial`/`CTNODE_DIAL` (:26-27, :256-257, :404-422, :976), `Plan.join`, `join_locked` (:1191-1200), nhánh `Some((server, token))` của `start_daemon` (:471-501) -> chỉ lock + `placeholder_creds()` (tạm, Task 2 xoá), `policy_hosted` (:332-340) và test liên quan; dòng doc đầu file (:1). Help `serve --mode`: `cli | mcp`.
-- [ ] serve.rs: bỏ `Mode::Link`, nhánh `front-link` (:64-66), comment link (:33-34, :104-105); xoá test `link_together_*`, `live_capacity_updates_only_on_schedulable_change` (:158-212), sửa `one_frontend_per_mode`.
-- [ ] Cargo.toml: `default = ["front-mcp", "runtime-podman"]`, xoá `front-link = []`. Grep `front-link` toàn repo (scripts/, `.github/`, docs ngoài superpowers) -> đổi lệnh build gọn thành `--features front-mcp`.
-- [ ] Test main.rs: xoá test join/link/dial (:1258-1300 phần `linked`, :1484-1486, :1525-1531, :1573-1616 nhánh link); giữ test plan cli/mcp.
+- [x] main.rs: xoá `Cmd::Join` (:65-75), `Cmd::Run` (:154-158), cờ `--link-url/--token/--name` của `Serve` (:182-190), cờ `--dial`/`CTNODE_DIAL` (:26-27, :256-257, :404-422, :976), `Plan.join`, `join_locked` (:1191-1200), nhánh `Some((server, token))` của `start_daemon` (:471-501) -> chỉ lock + `placeholder_creds()` (tạm, Task 2 xoá), `policy_hosted` (:332-340) và test liên quan; dòng doc đầu file (:1). Help `serve --mode`: `cli | mcp`.
+- [x] serve.rs: bỏ `Mode::Link`, nhánh `front-link` (:64-66), comment link (:33-34, :104-105); xoá test `link_together_*`, `live_capacity_updates_only_on_schedulable_change` (:158-212), sửa `one_frontend_per_mode`.
+- [x] Cargo.toml: `default = ["front-mcp", "runtime-podman"]`, xoá `front-link = []`. Grep `front-link` toàn repo (scripts/, `.github/`, docs ngoài superpowers) -> đổi lệnh build gọn thành `--features front-mcp`.
+- [x] Test main.rs: xoá test join/link/dial (:1258-1300 phần `linked`, :1484-1486, :1525-1531, :1573-1616 nhánh link); giữ test plan cli/mcp.
 - **Done-when**: 2 build xanh; `cargo test --offline -p ctnode --bin ctnode` pass; `cargo test --offline -p ctnode serve::` pass; `grep -rn "Mode::Link\|front-link\|link_url" crates/` rỗng.
-- [ ] Commit `refactor(node)!: drop link/join/run CLI and front-link feature`.
+- [x] Commit `refactor(node)!: drop link/join/run CLI and front-link feature`.
 
 ## Task 2: Gỡ WS client, outbox, creds, capacity watch
 - **Phụ thuộc**: T1.
