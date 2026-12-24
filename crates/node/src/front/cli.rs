@@ -1505,6 +1505,73 @@ mod tests {
         }
     }
 
+    /// 0.1 + 0.1 + ... must not drift above the limit: 15 x 0.1 cpu fits exactly in 1.5.
+    #[tokio::test]
+    async fn fractional_cpus_add_up_exactly() {
+        let (st, _) = lim(100);
+        let cfg = crate::standalone::StandaloneCfg {
+            total_cpus: 1.5,
+            max_sandboxes: None,
+            ..Default::default()
+        };
+        let be = Arc::new(LimBe(
+            st,
+            Standalone::new(cfg),
+            Default::default(),
+            Default::default(),
+        ));
+        for i in 0..16 {
+            let mut spec = sp(&format!("a{i}"), "alpine", 64);
+            spec.cpus = 0.1;
+            let r = run_local(be.clone(), RpcOp::Create { spec }).await;
+            assert_eq!(r.is_ok(), i < 15, "sandbox {i}: {}", rejected(&r));
+        }
+    }
+
+    /// Limits may sum to `overcommit_ratio` x the usable RAM, not beyond.
+    #[tokio::test]
+    async fn memory_limits_may_be_overcommitted_up_to_the_ratio() {
+        let (st, _) = lim(100);
+        let cfg = crate::standalone::StandaloneCfg {
+            total_memory_bytes: 100 * MIB,
+            max_sandboxes: None,
+            overcommit_ratio: 3.0,
+            ..Default::default()
+        };
+        let be = Arc::new(LimBe(
+            st,
+            Standalone::new(cfg),
+            Default::default(),
+            Default::default(),
+        ));
+        for key in ["a", "b", "c", "d"] {
+            assert!(mk(&be, key).await.is_ok(), "{key}: up to 256 MiB <= 300 MiB");
+        }
+        let Err(LocalErr::Rt(RtError::Rejected(e))) = mk(&be, "e").await else {
+            panic!("320 MiB > 300 MiB must be rejected")
+        };
+        assert!(
+            e.contains("limit 300 MiB") && e.contains("3x overcommit"),
+            "{e}"
+        );
+    }
+
+    /// Declared limits fit, but the real RAM is nearly gone.
+    #[tokio::test]
+    async fn create_is_refused_when_real_memory_is_nearly_exhausted() {
+        let (st, _) = lim(100);
+        let mut sa = Standalone::new(Default::default());
+        Arc::get_mut(&mut sa).unwrap().read = |p| {
+            (p == "/proc/meminfo")
+                .then(|| "MemTotal: 8388608 kB\nMemAvailable: 1024 kB\n".into())
+        };
+        let be = Arc::new(LimBe(st, sa, Default::default(), Default::default()));
+        let Err(LocalErr::Rt(RtError::Rejected(e))) = mk(&be, "a").await else {
+            panic!("must be rejected")
+        };
+        assert!(e.contains("memory nearly exhausted"), "{e}");
+    }
+
     #[tokio::test]
     async fn total_memory_over_node_capacity_is_rejected() {
         let (s, be) = lim(10);
@@ -1985,7 +2052,8 @@ mod tests {
             disk: 100 << 30,
             pids: 32768,
         };
-        let (cfg, _) = crate::standalone::StandaloneCfg::load_with(d.path(), &m).unwrap();
+        let (mut cfg, _) = crate::standalone::StandaloneCfg::load_with(d.path(), &m).unwrap();
+        cfg.overcommit_ratio = 1.0; // this test measures the overhead charge, not the overcommit default
         let st = Arc::new(Store::default());
         *st.1.lock().unwrap() = Some(NodeCapacity {
             cpus: 8.0,

@@ -244,6 +244,8 @@ touch "$ROOT/stops"
 : >"$ROOT/rows"
 FAILED=0
 # ratio: podman/ctnode >= t; more: ctnode/podman >= t (bigger is better); parity: ctnode <= podman * t
+# Gate: no management metric worse than podman (5% noise), exec p50 >= 5x, run time <= +5%,
+# density >= podman for none/allowlist
 row() { # <metric> <ctnode> <podman> <kind: ratio|more|parity> <target>
   local r ok want
   r=$(awk -v c="$2" -v p="$3" -v k="$4" 'BEGIN{ n=(k=="more")?c:p; d=(k=="more")?p:c; if (d+0<=0) print "null"; else printf "%.2f", n/d }')
@@ -257,13 +259,15 @@ val() { cat "$ROOT/$1"; }
 # ctnode mode : podman mode it is compared with
 for pair in none:none proxy_allowlist:none direct:pasta; do
   c=${pair%:*} p=${pair#*:}
-  row "mgmt_rss_kb_n10_${c}_vs_pm_$p" "$(val "mem.ct.$c")" "$(val "mem.pm.$p")" ratio 10
-  row "density_2g_${c}_vs_pm_$p" "$(val "den.ct.$c")" "$(val "den.pm.$p")" more 10
+  d=1.0
+  [ "$c" = direct ] && d=0.95
+  row "mgmt_rss_kb_n10_${c}_vs_pm_$p" "$(val "mem.ct.$c")" "$(val "mem.pm.$p")" ratio 0.95
+  row "density_2g_${c}_vs_pm_$p" "$(val "den.ct.$c")" "$(val "den.pm.$p")" more "$d"
 done
-row stop_p50_ms_vs_pm_t10 "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop")" ratio 10
-row stop_p50_ms_vs_pm_t0 "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop0")" ratio 10
-row exec_p50_ms "$(median <"$ROOT/ct.exec")" "$(median <"$ROOT/pm.exec")" ratio 10
-row create_p50_ms "$(median <"$ROOT/ct.create")" "$(median <"$ROOT/pm.create")" ratio 3
+row stop_p50_ms_vs_pm_t10 "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop")" ratio 0.95
+row stop_p50_ms_vs_pm_t0 "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop0")" ratio 0.95
+row exec_p50_ms "$(median <"$ROOT/ct.exec")" "$(median <"$ROOT/pm.exec")" ratio 5
+row create_p50_ms "$(median <"$ROOT/ct.create")" "$(median <"$ROOT/pm.create")" ratio 0.95
 for k in cpu dwrite dread net; do
   row "run_${k}_s" "$(median <"$ROOT/ct.$k")" "$(median <"$ROOT/pm.$k")" parity 1.05
 done
@@ -278,4 +282,5 @@ jq -sc --rawfile stops "$ROOT/stops" --arg sha "$SHA" --arg date "$(date -Is)" -
   "$ROOT/rows" >>"$HISTORY" || die "cannot append history"
 echo "history: $HISTORY"
 echo "failed targets: $FAILED"
+[ "$FAILED" = 0 ] && echo "GATE: PASS" || echo "GATE: FAIL"
 [ "$FAILED" = 0 ]

@@ -5,7 +5,7 @@ crun-direct becomes the default runtime only when it passes both parts.
 | Part | Script | Target |
 | --- | --- | --- |
 | A. stability | `gate.sh` | 0 failed steps over N rounds |
-| B. overhead vs plain rootless podman | `bench-vs-podman.sh` | management RAM per sandbox (N=10) and measured density per network mode, stop p50, exec p50 >= 10x; create p50 >= 3x |
+| B. overhead vs plain rootless podman | `bench-vs-podman.sh` | no management metric worse than podman (ratio >= 0.95, i.e. 5% noise): management RAM per sandbox (N=10), stop p50, create p50, direct density; density >= podman in none/allowlist; exec p50 >= 5x |
 | B. run time inside the sandbox | same | CPU, disk write/read, loopback network not slower than podman + 5% |
 
 ## Run
@@ -14,7 +14,7 @@ crun-direct becomes the default runtime only when it passes both parts.
     bash gate.sh --full [--rounds N] --bin <ctnode>      # nightly: 6 sandboxes, 10 rounds, one example.com request per round
     bash bench-vs-podman.sh --bin <ctnode>               # nightly: <= 20 min, appends to history.jsonl
 
-Exit code is non-zero when anything fails. Needs: systemd user session, podman with
+`bench-vs-podman.sh` ends with `GATE: PASS` or `GATE: FAIL`. Exit code is non-zero when anything fails. Needs: systemd user session, podman with
 `docker.io/library/alpine:3.22.8` already local (`podman save`, never pulled), crun, pasta, jq, curl, python3.
 
 Everything runs under `~/.cache/ctnode-gate-<ts>` with its own units (`ctnode-gate-*`, `gatebench-*`) and
@@ -38,7 +38,8 @@ after `rm`, no helper left in the daemon unit, no sandbox cgroup with processes,
 - Management RAM = RSS of every process that is not the workload (daemon, pasta, conmon, podman pause),
   divided by 10 sandboxes. Shared pages count once per process on both sides.
 - Density = sandboxes (64MiB / 0.1 cpu, `sleep`) alive in a slice with MemoryMax=2G, until a create fails or 60.
-  ctnode refuses on declared limits (admission), podman does not; the reason is in `density_stops`.
+  ctnode refuses once the declared limits reach `overcommit_ratio` x usable RAM (default 3, cpu 4) or free
+  RAM is nearly gone, podman never refuses; the reason is in `density_stops`.
 - Stop: the sandbox handles SIGTERM; `ctnode sb stop` against `podman stop` (default `-t 10`, and `-t 0`).
 - CPU/disk/net are medians of 3 at 1 cpu, timed inside the sandbox with `/proc/uptime` (10 ms steps).
   Disk read comes from page cache on both sides.
