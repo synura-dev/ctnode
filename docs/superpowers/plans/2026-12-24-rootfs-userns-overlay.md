@@ -137,7 +137,7 @@ g holder PHẢI create+start (chưa start thì `/proc/<pid>/ns/user` Permission 
 - [x] Full suite MỘT lần, nền, log file: `timeout 2700 devbox env CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/cargo/target/$B cargo test --offline --workspace > <scratch>/full.log 2>&1`; 0 failed; trích `test result:`.
 - [ ] IT gom đủ ca (một script, chạy 1 lần): chown/su/adduser; thư mục kiểu postgres (uid 999, 0700) tạo + ghi bởi uid 999; nginx-like bind :80 dưới uid 0 rồi worker uid khác (nếu image có sẵn local); whiteout xoá file lower thật; ca âm: `mount`, `umount /`, ghi secret ro, đọc file host ngoài mount, `unshare -U` lồng (theo quyết định seccomp T2: cho phép) — ghi kết quả từng dòng.
 - [ ] Bảng trước/sau (main trước R1 vs sau R5, cùng script, 1 lõi/1 GiB, n=12): create/stop p50-p90 3 chế độ, RSS/sandbox (không còn fuse-overlayfs), số tiến trình host/sandbox.
-- [ ] `reviewer` Opus bảo mật đọc diff R1..R5: pre_exec async-signal-safe, kiểm path `__userns`, fail closed, không mount host khi rootless, không log nội dung secret.
+- [x] `reviewer` Opus (2026-12-24: Cao=0 TB=0 Thấp=3, đã sửa ở merge 09abec2) bảo mật đọc diff R1..R5: pre_exec async-signal-safe, kiểm path `__userns`, fail closed, không mount host khi rootless, không log nội dung secret.
 - **Done-when**: 0 failed; bảng đủ cột; review 0 mức Cao.
 - [x] Commit `docs(bench): rootfs userns results`.
 
