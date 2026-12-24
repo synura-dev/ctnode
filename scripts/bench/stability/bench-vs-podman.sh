@@ -19,7 +19,7 @@ done
 [ -x "$CTNODE_BIN" ] || usage
 CTNODE_BIN=$(readlink -f "$CTNODE_BIN")
 
-# whole run <= 20 min, low priority (the daemon unit gets Nice=10 too, so both sides run equal)
+# whole run <= 18 min, low priority (the daemon unit gets Nice=10 too, so both sides run equal)
 if [ -z "${BENCH_INNER:-}" ]; then
   BENCH_INNER=1 exec timeout -k 90 "${BENCH_TIMEOUT:-1100}" nice -n 10 ionice -c2 -n7 bash "$0" "${ARGS[@]}"
 fi
@@ -27,18 +27,19 @@ fi
 # shellcheck source=lib.sh
 . "$HERE/lib.sh"
 
-N_LAT=${N_LAT:-10} N_EXEC=${N_EXEC:-30} N_BOX=${N_BOX:-8} N_RUN=${N_RUN:-3}
+N_LAT=${N_LAT:-10} N_EXEC=${N_EXEC:-30} N_RUN=${N_RUN:-3}
+N_MEM=10 N_MAX=${N_MAX:-60} # management RAM is read at N_MEM, density stops at N_MAX
 P="v$$" PM="gatebench-$$"
+# one capped slice per side (no dash: a dash would nest slices)
+CT_SLICE="gbct$$.slice" PM_SLICE="gbpm$$.slice"
 PORT=13428 PUB=14180
 for p in $PORT $((PORT + 1)) $PUB; do
   listening "$p" && { echo "bench: port $p already in use" >&2; exit 2; }
 done
-# $1 = idle program of every sandbox: answers TERM at once, so `stop` times the runtime, not the grace period
+# $1 = idle program of every sandbox: handles TERM at once, so `stop` times the runtime, not a grace period
 IDLE='trap "exit 0" TERM; sleep 100000 & wait'
 
 pm() { timeout 60 podman "$@"; }
-
-pm_scope() { echo "$PM-$1.scope"; }
 
 cleanup() {
   trap - EXIT INT TERM
@@ -57,6 +58,10 @@ cleanup() {
     kill_boxes "$P"
     free_root
   fi
+  for c in "$CT_SLICE" "$PM_SLICE"; do
+    timeout 30 systemctl --user stop "$c" 2>/dev/null
+    timeout 30 systemctl --user revert "$c" >/dev/null 2>&1
+  done
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
@@ -65,7 +70,11 @@ die() { echo "bench: $*" >&2; [ -f "${ROOT:-/nonexistent}/a/daemon.log" ] && tai
 
 mktroot
 node_init a $PORT $((PORT + 1))
-node_start a || die "daemon did not start"
+for s in "$CT_SLICE" "$PM_SLICE"; do
+  timeout 30 systemctl --user set-property --runtime "$s" MemoryMax=2G MemorySwapMax=0 || die "cannot cap $s"
+done
+# the gate unit's CPUQuota=200% is dropped here: admission would count 2 cpus for ctnode while podman sees the host
+node_start a "--slice=$CT_SLICE" -pCPUQuota= || die "daemon did not start"
 mkdir "$ROOT/pmwork"
 
 median() { sort -n | awk '{a[NR]=$1} END{if(!NR) exit 1; print (NR%2) ? a[(NR+1)/2] : (a[NR/2]+a[NR/2+1])/2}'; }
@@ -78,17 +87,20 @@ timed() { # <file> <command...> : append wall ms; any failure aborts the bench
   awk -v a="$t" -v b="${EPOCHREALTIME/[.,]/}" 'BEGIN{printf "%.1f\n", (b-a)/1000}' >>"$f"
 }
 
-pm_run() { # <name> <cpus> <mem> <pids> [podman run args...]
+pm_run() { # <name> <cpus> <mem> <pids> [podman run args...]; scope, conmon and container stay in PM_SLICE
   local n=$1 cpus=$2 mem=$3 pids=$4
   shift 4
-  timeout 60 systemd-run --user --scope -q --unit "$PM-$n" -- \
-    podman run -d --pull=never --name "$PM-$n" --cpus "$cpus" --memory "$mem" --memory-swap "$mem" \
-    --pids-limit "$pids" "$@" "$IMG" sh -c "$IDLE"
+  timeout 60 systemd-run --user --scope -q --slice="$PM_SLICE" --unit "$PM-$n" -- \
+    podman run -d --pull=never --name "$PM-$n" --cgroup-parent "$PM_SLICE" --cpus "$cpus" --memory "$mem" \
+    --memory-swap "$mem" --pids-limit "$pids" "$@" "$IMG" sh -c "$IDLE"
 }
 
-ct_create() { # <name> <cpus> <mem bytes> <egress>
-  rpc a "$(jq -nc --arg k "$1" --arg i "$IMG" --argjson c "$2" --argjson m "$3" --arg e "$4" \
-    '{op:"create",spec:{key:$k,image:$i,cpus:$c,cpu_weight:50,memory_bytes:$m,swap_bytes:0,pids:128,nofile:1024,disk_bytes:1073741824,egress:$e,egress_allow:[],labels:{}}}')"
+ct_create() { # <name> <cpus> <mem bytes> <egress> [disk bytes]
+  local allow='[]'
+  [ "$4" = proxy_allowlist ] && allow='["example.com"]'
+  rpc a "$(jq -nc --arg k "$1" --arg i "$IMG" --argjson c "$2" --argjson m "$3" --arg e "$4" --argjson a "$allow" \
+    --argjson d "${5:-1073741824}" \
+    '{op:"create",spec:{key:$k,image:$i,cpus:$c,cpu_weight:50,memory_bytes:$m,swap_bytes:0,pids:128,nofile:1024,disk_bytes:$d,egress:$e,egress_allow:$a,labels:{}}}')"
 }
 
 echo "load1 before: $(cut -d' ' -f1 /proc/loadavg)"
@@ -96,21 +108,21 @@ LOAD=$(cut -d' ' -f1 /proc/loadavg)
 
 # ---- latency: CLI against CLI, default ctnode limits (512MiB, 0.5 cpu), network = pasta on both ----
 sleep 2
-DAEMON_KB=$(rss_of "$(systemctl --user show -P MainPID "$(unit_of a).service")")
-PAUSE_PID=$(cat "${XDG_RUNTIME_DIR:-/run/user/$UID_N}/libpod/tmp/pause.pid" 2>/dev/null)
-PAUSE_KB=$(rss_of "${PAUSE_PID:-0}")
-for p in $(pgrep -u "$UID_N" -x catatonit); do [ "$p" = "$PAUSE_PID" ] || [ "$PAUSE_KB" != 0 ] || PAUSE_KB=$(rss_of "$p"); done
-
 sb a create "${P}w" --image "$IMG" --egress direct >/dev/null && sb a rm "${P}w" >/dev/null || die "ctnode warm-up"
 pm_run w 0.5 512m 512 >/dev/null && pm rm -f -t 0 "$PM-w" >/dev/null || die "podman warm-up"
+pm_lat() { # <name>
+  pm run -d --pull=never --name "$PM-$1" --cpus 0.5 --memory 512m --memory-swap 512m --pids-limit 512 "$IMG" sh -c "$IDLE"
+}
 for i in $(seq 1 "$N_LAT"); do
   timed "$ROOT/ct.create" sb a create "${P}l$i" --image "$IMG" --egress direct
-  timed "$ROOT/ct.stop" sb a stop "${P}l$i" --timeout 3
+  timed "$ROOT/ct.stop" sb a stop "${P}l$i" # ctnode's default grace period
   sb a rm "${P}l$i" >/dev/null
-  timed "$ROOT/pm.create" pm run -d --pull=never --name "$PM-l$i" --cpus 0.5 --memory 512m --memory-swap 512m \
-    --pids-limit 512 "$IMG" sh -c "$IDLE"
-  timed "$ROOT/pm.stop" pm stop -t 3 "$PM-l$i"
+  timed "$ROOT/pm.create" pm_lat "l$i"
+  timed "$ROOT/pm.stop" pm stop "$PM-l$i" # podman's default, -t 10
   pm rm -f -t 0 "$PM-l$i" >/dev/null
+  pm_lat "k$i" >/dev/null || die "podman run for stop -t 0"
+  timed "$ROOT/pm.stop0" pm stop -t 0 "$PM-k$i"
+  pm rm -f -t 0 "$PM-k$i" >/dev/null
 done
 sb a create "${P}x" --image "$IMG" --egress direct >/dev/null || die "ctnode create for exec"
 pm_run x 0.5 512m 512 >/dev/null || die "podman run for exec"
@@ -122,49 +134,84 @@ done
 sb a rm "${P}x" >/dev/null
 pm rm -f -t 0 "$PM-x" >/dev/null
 
-# ---- memory: N sandboxes of each, helpers = every process that is not the workload ----
-MAIN=$(systemctl --user show -P MainPID "$(unit_of a).service")
-BASE_KB=$(rss_of "$MAIN")
-for i in $(seq 1 "$N_BOX"); do
-  ct_create "${P}m$i" 0.1 67108864 direct >/dev/null || die "ctnode create $i of $N_BOX"
-done
-sleep 4
-CT_HELP=0 CT_CGMEM=0
-for p in $(cg_pids "$(unit_cg a)"); do
-  [ "$p" = "$MAIN" ] || CT_HELP=$((CT_HELP + $(rss_of "$p")))
-done
-for d in $(box_dirs "${P}m"); do
-  CT_CGMEM=$((CT_CGMEM + $(cat "$d/memory.current") / 1024))
-  for p in $(cg_pids "$d"); do
-    case $(comm_of "$p") in sh | sleep) ;; *) CT_HELP=$((CT_HELP + $(rss_of "$p"))) ;; esac
-  done
-done
-GROW=$(($(rss_of "$MAIN") - BASE_KB))
-[ "$GROW" -gt 0 ] || GROW=0
-CT_BOX_KB=$(((CT_HELP + GROW) / N_BOX))
-CT_MEM_KB=$(((CT_CGMEM + CT_HELP + GROW) / N_BOX))
-[ "$(box_dirs "${P}m" | wc -l)" = "$N_BOX" ] || die "ctnode sandbox cgroups not found"
-for i in $(seq 1 "$N_BOX"); do sb a rm "${P}m$i" >/dev/null; done
+# ---- management RAM at N=10 and measured density in a 2GiB slice, one network mode at a time ----
+# Both sides: every process of the slice is management, except the sh/sleep of a sandbox's own cgroup.
+slice_cg() { echo "/sys/fs/cgroup$(systemctl --user show -P ControlGroup "$1")"; }
 
-for i in $(seq 1 "$N_BOX"); do
-  pm_run "m$i" 0.1 64m 128 >/dev/null || die "podman run $i of $N_BOX"
-done
-sleep 4
-PM_HELP=0 PM_CGMEM=0
-for i in $(seq 1 "$N_BOX"); do
-  read -r cpid mpid <<<"$(pm inspect -f '{{.State.ConmonPid}} {{.State.Pid}}' "$PM-m$i")"
-  d="/sys/fs/cgroup$(cut -d: -f3 "/proc/$mpid/cgroup")"
-  PM_CGMEM=$((PM_CGMEM + $(cat "$d/memory.current") / 1024))
-  sc=$(systemctl --user show -P ControlGroup "$(pm_scope "m$i")")
-  extra=""
-  [ -z "$sc" ] || extra=$(cg_pids "/sys/fs/cgroup$sc")
-  for p in $(printf '%s\n' "$cpid" $extra | sort -u); do
-    PM_HELP=$((PM_HELP + $(rss_of "$p")))
+workload_dir() { # <cgroup dir> -> 0 when it is a sandbox/container cgroup
+  case ${1##*/} in
+    l-* ) return 0 ;;
+    libpod-conmon-*) return 1 ;;
+    libpod-*.scope | container) [[ $1 == *libpod-* && $1 != *libpod-conmon-* ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+# sets HELP_KB (management RSS), ALIVE (sandboxes still running) and HELPERS (count per command)
+scan_slice() { # <slice>
+  local f d p c w
+  local -A seen=()
+  HELP_KB=0 ALIVE=0 HELPERS=""
+  for f in $(find "$(slice_cg "$1")" -name cgroup.procs); do
+    d=${f%/cgroup.procs}
+    w=0
+    for p in $(cat "$f" 2>/dev/null); do
+      c=$(comm_of "$p")
+      [ -n "$c" ] || continue # exited between the listing and the read
+      if workload_dir "$d" && { [ "$c" = sh ] || [ "$c" = sleep ]; }; then
+        w=1
+      else
+        HELP_KB=$((HELP_KB + $(rss_of "$p")))
+        seen[$c]=$((${seen[$c]:-0} + 1))
+      fi
+    done
+    ALIVE=$((ALIVE + w))
   done
-done
-PM_BOX_KB=$((PM_HELP / N_BOX))
-PM_MEM_KB=$(((PM_CGMEM + PM_HELP) / N_BOX))
-for i in $(seq 1 "$N_BOX"); do pm rm -f -t 0 "$PM-m$i" >/dev/null; done
+  for c in "${!seen[@]}"; do HELPERS+="$c:${seen[$c]} "; done
+}
+
+density() { # <ct|pm> <mode> ; writes mem.<ct|pm>.<mode> (KB per box) and den.<ct|pm>.<mode> (count)
+  local side=$1 mode=$2 i made=0 why="" slice extra=() t_end=$((SECONDS + 150))
+  [ "$side" = ct ] && slice=$CT_SLICE || slice=$PM_SLICE
+  [ "$mode" != none ] || extra=(--network none)
+  for i in $(seq 1 "$N_MAX"); do
+    [ "$SECONDS" -lt "$t_end" ] || { why="time limit"; break; }
+    if [ "$side" = ct ]; then
+      ct_create "${P}m$i" 0.1 67108864 "$mode" 268435456 >"$ROOT/last.log" 2>&1 || { why=$(tail -c 200 "$ROOT/last.log"); break; }
+    else
+      pm_run "m$i" 0.1 64m 128 "${extra[@]}" >"$ROOT/last.log" 2>&1 || { why=$(tail -c 200 "$ROOT/last.log"); break; }
+    fi
+    made=$i
+    if [ "$i" = "$N_MEM" ]; then
+      sleep 4
+      scan_slice "$slice"
+      [ "$ALIVE" = "$N_MEM" ] || die "$side $mode: $ALIVE of $N_MEM sandboxes found in $slice"
+      if [ "$side" = pm ]; then
+        local pause
+        pause=$(cat "${XDG_RUNTIME_DIR:-/run/user/$UID_N}/libpod/tmp/pause.pid" 2>/dev/null)
+        HELP_KB=$((HELP_KB + $(rss_of "${pause:-0}")))
+        HELPERS+="pause:$(comm_of "${pause:-0}") "
+      fi
+      echo $((HELP_KB / N_MEM)) >"$ROOT/mem.$side.$mode"
+      echo "mgmt $side $mode: ${HELP_KB} kB at N=$N_MEM; $HELPERS"
+    fi
+  done
+  sleep 2
+  scan_slice "$slice"
+  echo "$ALIVE" >"$ROOT/den.$side.$mode"
+  echo "density $side $mode: created $made, alive $ALIVE${why:+; stopped: $why}"
+  [ -z "$why" ] || echo "$side $mode stopped at $made: $why" >>"$ROOT/stops"
+  [ -s "$ROOT/mem.$side.$mode" ] || die "$side $mode: fewer than $N_MEM sandboxes"
+  for i in $(seq 1 $((made + 1))); do
+    if [ "$side" = ct ]; then sb a rm "${P}m$i" >/dev/null 2>&1; else pm rm -f -t 0 "$PM-m$i" >/dev/null 2>&1; fi
+  done
+  sleep 2
+}
+density ct none
+density ct proxy_allowlist
+density ct direct
+density pm none
+density pm pasta
 
 # ---- inside the sandbox: 1 cpu, 512MiB, /work on the same ext4; seconds from /proc/uptime ----
 ct_create "${P}r" 1.0 536870912 none >/dev/null || die "ctnode create for run phase"
@@ -193,37 +240,41 @@ for i in $(seq 1 "$N_RUN"); do
 done
 
 # ---- report ----
+touch "$ROOT/stops"
 : >"$ROOT/rows"
 FAILED=0
-row() { # <metric> <ctnode> <podman> <kind: ratio|parity> <target>
-  local r ok
-  r=$(awk -v c="$2" -v p="$3" 'BEGIN{ if (c+0<=0) print "null"; else printf "%.2f", p/c }')
-  # ratio = podman / ctnode (bigger is better); parity passes when ctnode <= podman * 1.05
-  ok=$(awk -v c="$2" -v p="$3" -v k="$4" -v t="$5" 'BEGIN{ if (c+0<=0) print "false"; else if (k=="ratio") print (p/c>=t) ? "true":"false"; else print (c<=p*t) ? "true":"false" }')
+# ratio: podman/ctnode >= t; more: ctnode/podman >= t (bigger is better); parity: ctnode <= podman * t
+row() { # <metric> <ctnode> <podman> <kind: ratio|more|parity> <target>
+  local r ok want
+  r=$(awk -v c="$2" -v p="$3" -v k="$4" 'BEGIN{ n=(k=="more")?c:p; d=(k=="more")?p:c; if (d+0<=0) print "null"; else printf "%.2f", n/d }')
+  ok=$(awk -v c="$2" -v p="$3" -v k="$4" -v t="$5" 'BEGIN{ if (c+0<=0 || p+0<=0) print "false"; else if (k=="ratio") print (p/c>=t) ? "true":"false"; else if (k=="more") print (c/p>=t) ? "true":"false"; else print (c<=p*t) ? "true":"false" }')
   [ "$ok" = true ] || FAILED=$((FAILED + 1))
-  jq -nc --arg m "$1" --argjson c "$2" --argjson p "$3" --argjson r "$r" --argjson ok "$ok" \
-    --arg t "$([ "$4" = ratio ] && echo ">=${5}x" || echo "<=+5%")" \
+  [ "$4" = parity ] && want="<=+5%" || want=">=${5}x"
+  jq -nc --arg m "$1" --argjson c "$2" --argjson p "$3" --argjson r "$r" --argjson ok "$ok" --arg t "$want" \
     '{metric:$m,ctnode:$c,podman:$p,ratio:$r,target:$t,pass:$ok}' >>"$ROOT/rows"
 }
-row helpers_rss_kb_per_box "$CT_BOX_KB" "$PM_BOX_KB" ratio 10
-row daemon_rss_kb "$DAEMON_KB" "$PAUSE_KB" ratio 10
-row stop_p50_ms "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop")" ratio 10
+val() { cat "$ROOT/$1"; }
+# ctnode mode : podman mode it is compared with
+for pair in none:none proxy_allowlist:none direct:pasta; do
+  c=${pair%:*} p=${pair#*:}
+  row "mgmt_rss_kb_n10_${c}_vs_pm_$p" "$(val "mem.ct.$c")" "$(val "mem.pm.$p")" ratio 10
+  row "density_2g_${c}_vs_pm_$p" "$(val "den.ct.$c")" "$(val "den.pm.$p")" more 10
+done
+row stop_p50_ms_vs_pm_t10 "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop")" ratio 10
+row stop_p50_ms_vs_pm_t0 "$(median <"$ROOT/ct.stop")" "$(median <"$ROOT/pm.stop0")" ratio 10
 row exec_p50_ms "$(median <"$ROOT/ct.exec")" "$(median <"$ROOT/pm.exec")" ratio 10
-# estimate: (sandbox cgroup memory.current + helper RSS) per box; density = 2GiB / that
-row mem_per_box_kb_density_est "$CT_MEM_KB" "$PM_MEM_KB" ratio 10
 row create_p50_ms "$(median <"$ROOT/ct.create")" "$(median <"$ROOT/pm.create")" ratio 3
 for k in cpu dwrite dread net; do
   row "run_${k}_s" "$(median <"$ROOT/ct.$k")" "$(median <"$ROOT/pm.$k")" parity 1.05
 done
 
-printf '\n%-28s %10s %10s %7s %8s %s\n' metric ctnode podman ratio target pass
+printf '\n%-44s %10s %10s %7s %8s %s\n' metric ctnode podman ratio target pass
 jq -r '[.metric,.ctnode,.podman,(.ratio|tostring),.target,(if .pass then "yes" else "NO" end)]|@tsv' "$ROOT/rows" |
-  while IFS=$'\t' read -r m c p r t ok; do printf '%-28s %10s %10s %7s %8s %s\n' "$m" "$c" "$p" "$r" "$t" "$ok"; done
-echo "density in 2GiB (estimate): ctnode $((2097152 / CT_MEM_KB)), podman $((2097152 / PM_MEM_KB))"
+  while IFS=$'\t' read -r m c p r t ok; do printf '%-44s %10s %10s %7s %8s %s\n' "$m" "$c" "$p" "$r" "$t" "$ok"; done
 
 SHA=$(git -c safe.directory='*' -C "$HERE" rev-parse --short HEAD)
-jq -sc --arg sha "$SHA" --arg date "$(date -Is)" --arg bin "$("$CTNODE_BIN" --version)" --argjson load "$LOAD" \
-  '{sha:$sha,date:$date,bin:$bin,load1:$load,metrics:(map({(.metric):{ctnode,podman,ratio,pass}})|add)}' \
+jq -sc --rawfile stops "$ROOT/stops" --arg sha "$SHA" --arg date "$(date -Is)" --arg bin "$("$CTNODE_BIN" --version)" --argjson load "$LOAD" \
+  '{sha:$sha,date:$date,bin:$bin,load1:$load,density_stops:($stops|split("\n")|map(select(.!=""))),metrics:(map({(.metric):{ctnode,podman,ratio,pass}})|add)}' \
   "$ROOT/rows" >>"$HISTORY" || die "cannot append history"
 echo "history: $HISTORY"
 echo "failed targets: $FAILED"
