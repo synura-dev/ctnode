@@ -10,7 +10,8 @@
 
 use serde_json::{json, Map, Value};
 
-/// Effective only inside the sandbox's user namespace (`CapEff` 0x800405fb).
+/// Granted only when the sandbox has its own user namespace (`CapEff` 0x800405fb), so they never
+/// apply to the host; `build_oci_spec` gives none otherwise.
 pub const DEFAULT_CAPS: [&str; 11] = [
     "CAP_CHOWN",
     "CAP_DAC_OVERRIDE",
@@ -121,6 +122,31 @@ mod tests {
             ] {
                 assert_eq!(actions(&p, name), ["SCMP_ACT_ALLOW"], "{arch}: {name}");
             }
+        }
+    }
+
+    #[test]
+    fn filtered_profile_keeps_argument_filters_and_refusals() {
+        for arch in ["x86_64", "aarch64"] {
+            let p = oci_profile(&DEFAULT_CAPS, arch).unwrap();
+            let rules = |name: &str| -> Vec<Value> {
+                p["syscalls"].as_array().unwrap().iter().filter(|r| strings(r, "names").any(|n| n == name)).cloned().collect()
+            };
+            for name in ["personality", "socket"] {
+                let found = rules(name);
+                assert!(!found.is_empty(), "{arch}: {name}");
+                for r in found {
+                    assert!(r["args"].as_array().is_some_and(|a| !a.is_empty()), "{arch}: {name} lost args: {r}");
+                }
+            }
+            let denied: Vec<Value> = rules("socket").into_iter().filter(|r| r["action"] == "SCMP_ACT_ERRNO").collect();
+            assert_eq!(denied.len(), 1, "{arch}");
+            assert_eq!(denied[0]["errnoRet"], 22, "{arch}");
+            for name in ["userfaultfd", "vmsplice", "swapon", "iopl", "ioperm", "kcmp", "quotactl", "syscall"] {
+                assert_eq!(actions(&p, name), ["SCMP_ACT_ERRNO"], "{arch}: {name}");
+            }
+            // both rules are in the podman file
+            assert_eq!(actions(&p, "setns"), ["SCMP_ACT_ALLOW", "SCMP_ACT_ERRNO"], "{arch}: setns");
         }
     }
 

@@ -392,7 +392,7 @@ pub fn doctor_lines() -> Vec<String> {
     });
     lines.push(uidmap::detect_id_map_plan().doctor_line());
     lines.push(disk_cap_line(detect_upper_mode_from_env()));
-    lines.push(seccomp_line(detect_crun_bin().as_deref()));
+    lines.push(seccomp_line(detect_crun_bin().as_deref(), Duration::from_secs(3)));
     lines
 }
 
@@ -611,6 +611,12 @@ pub fn build_oci_spec(
             linux.insert("gidMappings".into(), plan.oci_gid_mappings_json());
         }
     }
+    // Without a user namespace a capability is a real host capability on every bind mount: grant none.
+    let caps: &[&str] = if namespaces.iter().any(|n| n["type"] == "user") {
+        &seccomp::DEFAULT_CAPS
+    } else {
+        &[]
+    };
     linux.insert("namespaces".into(), Value::Array(namespaces));
 
     let period: u64 = 100_000;
@@ -814,10 +820,10 @@ pub fn build_oci_spec(
             "noNewPrivileges": true,
             "rlimits": rlimits,
             "capabilities": {
-                "bounding": seccomp::DEFAULT_CAPS,
-                "effective": seccomp::DEFAULT_CAPS,
+                "bounding": caps,
+                "effective": caps,
                 "inheritable": [],
-                "permitted": seccomp::DEFAULT_CAPS,
+                "permitted": caps,
                 "ambient": []
             }
         },
@@ -840,11 +846,38 @@ fn disk_reserve_ok(total: u64, avail: u64) -> bool {
     avail >= disk_reserve(total)
 }
 
-fn seccomp_line(crun: Option<&Path>) -> String {
-    let ok = crun
-        .and_then(|bin| std::process::Command::new(bin).arg("--version").output().ok())
-        .is_some_and(|o| seccomp::crun_has_seccomp(&String::from_utf8_lossy(&o.stdout)));
-    if ok {
+/// `<bin> --version`, killed after `limit`; None when it cannot be run or does not succeed in time.
+fn version_within(bin: &Path, limit: Duration) -> Option<String> {
+    let mut child = std::process::Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    Some(out)
+}
+
+fn seccomp_line(crun: Option<&Path>, limit: Duration) -> String {
+    let version = crun.map(|bin| version_within(bin, limit));
+    if version == Some(None) {
+        return "seccomp: unknown (crun --version failed or timed out)".to_string();
+    }
+    if version.flatten().is_some_and(|v| seccomp::crun_has_seccomp(&v)) {
         "seccomp: ok (podman default profile and capabilities; no-new-privileges: su/sudo from a non-root user cannot gain root)".to_string()
     } else {
         "seccomp: unavailable (crun built without seccomp; crun sandboxes are refused)".to_string()
@@ -1716,6 +1749,12 @@ impl Runtime for CrunDirectDriver {
         validate_name(&spec.key)?;
         if !crate::standalone::is_local_key(&spec.key) {
             return Err(RtError::Rejected("sandbox key must start with l-".into()));
+        }
+        // shortcut: a rootful daemon is refused instead of mapping the sandbox to a sub-uid range.
+        if !self.cfg.rootless {
+            return Err(RtError::Rejected(
+                "crun-direct: refused as root (no user namespace for the sandbox); run ctnode as a normal user".into(),
+            ));
         }
         // before anything is written (image pull, bundle, rootfs)
         let Some((total, avail)) = (self.cfg.host_disk)(&self.cfg.state_root) else {
@@ -3384,6 +3423,44 @@ mod tests {
         let err = CrunDirectDriver::new(cfg).create(&sample_spec()).await.unwrap_err();
         assert!(matches!(err, RtError::Unavailable(ref m) if m == "crun built without seccomp"), "{err:?}");
         assert!(!tmp.path().join("crun/bundles/l-sb-crun-1").exists());
+    }
+
+    #[test]
+    fn caps_need_a_user_namespace() {
+        let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), false, None, None, &[]).unwrap();
+        let ns = oci["linux"]["namespaces"].as_array().unwrap();
+        assert!(!ns.iter().any(|n| n["type"] == "user"));
+        for set in ["bounding", "effective", "permitted", "inheritable", "ambient"] {
+            assert_eq!(oci["process"]["capabilities"][set], json!([]), "{set}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_refuses_rootful_without_user_namespace() {
+        fn roomy(_: &Path) -> Option<(u64, u64)> {
+            Some((100 << 30, 50 << 30))
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs_dir = tmp.path().join("rootfs");
+        std::fs::create_dir_all(rootfs_dir.join("alpine")).unwrap();
+        let mut cfg = CrunDirectCfg::new(tmp.path().join("crun"), rootfs_dir);
+        cfg.rootless = false;
+        cfg.crun_bin = PathBuf::from("/bin/false");
+        cfg.host_disk = roomy;
+        let err = CrunDirectDriver::new(cfg).create(&sample_spec()).await.unwrap_err();
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("user namespace")), "{err:?}");
+        assert!(!tmp.path().join("crun/bundles").exists());
+    }
+
+    #[test]
+    fn doctor_seccomp_probe_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("crun-fake");
+        fake_bin(&bin, "exec sleep 20");
+        let start = std::time::Instant::now();
+        let line = seccomp_line(Some(&bin), Duration::from_millis(200));
+        assert!(line.starts_with("seccomp: unknown"), "{line}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
