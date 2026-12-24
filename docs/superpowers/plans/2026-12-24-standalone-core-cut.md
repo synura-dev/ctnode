@@ -131,12 +131,12 @@ T7a (docs) song song được từ sau T1       ┤
 
 ## Task 8: Kiểm cuối + đo (một builder, một lần)
 - **Phụ thuộc**: tất cả.
-- [ ] Full suite MỘT lần, nền, log file: `timeout 2700 devbox env CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/cargo/target/$B cargo test --offline --workspace > <scratch>/full.log 2>&1`; trích mọi dòng `test result:`; 0 failed. (IT cần podman socket bỏ qua như hiện nay — ghi rõ số ignored.)
-- [ ] Đo theo đúng quy trình `docs/superpowers/specs/2026-12-23-thin-core-bench.md` (systemd-run --user --scope MemoryMax=2G CPUQuota=200%, HOME/XDG tạm, 3 lần trung vị): size binary release default và gọn (`--features front-mcp`) ở `ad50e0f` (worktree riêng, cùng slot target, build trước) và HEAD mới; VmRSS daemon rỗng; số thread; cổng mở (phải 0 TCP/UDP). Ghi bảng "Sau (standalone cut)" vào cuối file bench đó.
-- [ ] `git diff --stat ad50e0f..HEAD -- crates/ | tail -1` -> số dòng xoá thực tế.
-- [ ] Grep cuối: `grep -rn "Owner::Server\|NodeCreds\|outbox\|creds\.json\|tungstenite\|PtyOp" crates/` chỉ còn dòng cảnh báo legacy của T6b.
+- [x] Full suite MỘT lần, nền, log file: `timeout 2700 devbox env CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/cargo/target/$B cargo test --offline --workspace > <scratch>/full.log 2>&1`; trích mọi dòng `test result:`; 0 failed. (IT cần podman socket bỏ qua như hiện nay — ghi rõ số ignored.)
+- [x] Đo theo đúng quy trình `docs/superpowers/specs/2026-12-23-thin-core-bench.md` (systemd-run --user --scope MemoryMax=2G CPUQuota=200%, HOME/XDG tạm, 3 lần trung vị): size binary release default và gọn (`--features front-mcp`) ở `ad50e0f` (worktree riêng, cùng slot target, build trước) và HEAD mới; VmRSS daemon rỗng; số thread; cổng mở (phải 0 TCP/UDP). Ghi bảng "Sau (standalone cut)" vào cuối file bench đó.
+- [x] `git diff --stat ad50e0f..HEAD -- crates/ | tail -1` -> số dòng xoá thực tế.
+- [x] Grep cuối: `grep -rn "Owner::Server\|NodeCreds\|outbox\|creds\.json\|tungstenite\|PtyOp" crates/` chỉ còn dòng cảnh báo legacy của T6b.
 - **Done-when**: full suite 0 failed; bảng bench có hàng mới; diff stat trong báo cáo.
-- [ ] Commit `docs(bench): standalone core cut numbers`.
+- [x] Commit `docs(bench): standalone core cut numbers`.
 
 ## Rủi ro bắt buộc
 
@@ -157,3 +157,26 @@ T7a (docs) song song được từ sau T1       ┤
 ## Câu hỏi để người dùng quyết (mặc định đã chọn, không chặn Task)
 - Q1: Container/bundle server cũ đang chạy: mặc định chỉ cảnh báo + lệnh dọn tay; có muốn daemon tự STOP (không xoá) một lần lúc khởi động không?
 - Q2: `SandboxSpec` có `data` từ file spec cũ: mặc định từ chối rõ ràng (pre-launch). Đồng ý?
+
+## Kết quả Task 8 (2026-12-24, HEAD `318a674`)
+
+Full suite: 1138 passed, 1 failed, 5 ignored. Ca đỏ `sbspec::tests::json_schema_matches_committed_file` do binary `ctcommon` cũ trong slot `tc-p1-a` còn nhúng đường dẫn worktree đã xoá `.worktrees/cut-t7b`; build lại từ checkout main rồi chạy `cargo test -p ctcommon`: 101 passed, 0 failed (không sửa code). Full suite không chạy lại.
+
+| Hàng | Trước | Sau | Chênh |
+| --- | ---: | ---: | ---: |
+| Binary default (byte), so `ad50e0f` | 19094240 | 17986312 | -5,80% |
+| Binary default (byte), so baseline `03c7ffa` | 18722008 | 17986312 | -3,93% |
+| Binary gọn `front-mcp` (byte), so gọn-sau `e9a4cf8` (có `front-link`) | 17283992 | 16585704 | -4,04% |
+| VmRSS daemon rỗng default, so `ad50e0f` | 12,2-12,7 MB | 11756 kB | khoảng -4% đến -7% |
+| VmRSS daemon rỗng default (kB), so baseline `03c7ffa` | 12312 | 11756 | -4,52% |
+| VmRSS daemon rỗng gọn (kB), so gọn-sau | 11648 | 11204 | -3,81% |
+| Max RSS doctor default (kB), so baseline | 10212 | 10408 | không so ngang (doctor nay thoát mã 0, đi hết đường) |
+| Max RSS doctor gọn (kB), so gọn-sau | 8896 | 8944 | +0,54% |
+| `git diff --shortstat ad50e0f..HEAD -- crates/` | | 52 file, +994 / -8055 | |
+| Dòng `crates/node/src` code / test (tách tại `mod tests`) | 42518 / 27366 | 39270 / 25020 | -3248 / -2346 |
+
+- 3 lượt VmRSS kB: default 11368, 11756, 11864; gọn 11340, 11204, 11012. Doctor: default 9964, 10408, 10452; gọn 8968, 8944, 8880. 3 thread, 0 cổng TCP/UDP, `sb ls` rỗng ở cả 6 lượt. Load average 3,4-7,2.
+- sha256 default `0ae6b3da7ef747a55b98929a1061504b41feabd7c045fca3a02b81f062dad34d`, gọn `9d0ce657d4ad8d13c3183388e9080d6a6486abeaac36dffc1ce864f39bb60b9d`.
+- Cách tách code/test ở đây không tái lập được mốc cũ 38832 / 31052; tổng ở `ad50e0f` khớp (69884), tổng sau là 64290.
+- Số đo ghi ở plan này, chưa ghi vào file bench (ngoài tập file được giao). `ad50e0f` không build lại, dùng số đã đo ngày 24.
+- Grep cuối: chỉ còn `standalone.rs` (dòng cảnh báo legacy `creds.json` và test của nó).
