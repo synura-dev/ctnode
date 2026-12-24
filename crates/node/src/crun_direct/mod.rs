@@ -759,7 +759,8 @@ pub fn build_oci_spec(
                 }
             }
         }
-        if ns.egress_mode != net::CrunEgressMode::None {
+        // policy None has no network but still a node-owned hosts file (localhost only)
+        if ns.egress_mode != net::CrunEgressMode::None || spec.egress == EgressPolicy::None {
             if let Some(ref hosts_path) = ns.etc_hosts_path {
                 mounts.push(json!({
                     "destination": "/etc/hosts",
@@ -1092,6 +1093,7 @@ fn bundle_meta(spec: &SandboxSpec) -> Value {
     let egress = match spec.egress {
         EgressPolicy::Direct => "direct",
         EgressPolicy::ProxyAllowlist => "proxy_allowlist",
+        EgressPolicy::None => "none",
     };
     let meta = json!({
         "key": spec.key,
@@ -1105,6 +1107,20 @@ fn bundle_meta(spec: &SandboxSpec) -> Value {
         "secrets": spec.secrets,
     });
     meta
+}
+
+/// The egress policy recorded in `meta.json`. Old bundles record none (allowlist); a value this
+/// ctnode does not know is an error, never a looser or different network.
+fn meta_egress(meta: &Value) -> RtResult<EgressPolicy> {
+    let Some(v) = meta.get("egress") else {
+        return Ok(EgressPolicy::ProxyAllowlist);
+    };
+    match v.as_str() {
+        Some("proxy_allowlist") => Ok(EgressPolicy::ProxyAllowlist),
+        Some("direct") => Ok(EgressPolicy::Direct),
+        Some("none") => Ok(EgressPolicy::None),
+        Some(_) | None => Err(RtError::Rejected(format!("crun-direct: unknown egress {v} in meta.json"))),
+    }
 }
 
 /// Rootfs layout whose mount is made inside the sandbox's user namespace.
@@ -1841,7 +1857,8 @@ impl CrunDirectDriver {
         let _lifecycle = self.lock_id(id).await;
         let meta = read_meta(&self.bundle_dir(id));
         let attached = |g: &ActiveSandboxGuards| g.net_guard.is_some();
-        if meta.get("egress").and_then(Value::as_str) == Some("direct")
+        // only an allowlist sandbox has listeners to bind
+        if meta_egress(&meta)? != EgressPolicy::ProxyAllowlist
             || self.cfg.egress_override.is_some_and(|m| m != net::CrunEgressMode::ProxyAllowlist)
             || self.active_guards.lock().unwrap().get(id).is_some_and(attached)
         {
@@ -2347,7 +2364,8 @@ impl Runtime for CrunDirectDriver {
             )
         });
 
-        let etc_hosts_path = if egress_mode != net::CrunEgressMode::None {
+        let isolated = spec.egress == EgressPolicy::None;
+        let etc_hosts_path = if egress_mode != net::CrunEgressMode::None || isolated {
             let etc_dir = bundle.join("etc");
             if let Err(e) = std::fs::create_dir_all(&etc_dir) {
                 rollback_create(self, net_guard, bundle).await;
@@ -2355,13 +2373,12 @@ impl Runtime for CrunDirectDriver {
             }
             let hosts_path = etc_dir.join("hosts");
             let hostname = sanitize_hostname(&spec.key);
-            let hosts_content = if egress_mode == net::CrunEgressMode::ProxyAllowlist {
-                format!(
-                    "127.0.0.1 localhost\n::1 localhost\n127.0.0.1 ctcache\n127.0.1.1 {hostname}\n"
-                )
-            } else {
-                format!("127.0.0.1 localhost\n::1 localhost\n127.0.1.1 {hostname}\n")
+            let extra = match egress_mode {
+                net::CrunEgressMode::ProxyAllowlist => format!("127.0.0.1 ctcache\n127.0.1.1 {hostname}\n"),
+                net::CrunEgressMode::Direct => format!("127.0.1.1 {hostname}\n"),
+                net::CrunEgressMode::None => String::new(),
             };
+            let hosts_content = format!("127.0.0.1 localhost\n::1 localhost\n{extra}");
             if let Err(e) = std::fs::write(&hosts_path, hosts_content) {
                 rollback_create(self, net_guard, bundle).await;
                 return Err(RtError::Other(format!("write bundle etc/hosts: {e}")));
@@ -2567,6 +2584,7 @@ impl Runtime for CrunDirectDriver {
         }
         let meta = read_meta(&bundle);
         // checked before the stop: a sandbox that cannot come back is left running
+        let egress_policy = meta_egress(&meta)?;
         // no layout field = layout 1, mounted on the host by an older ctnode
         let legacy = self.cfg.rootless && meta.get("rootfs_layout").is_none();
         let mut legacy_layers = Vec::new();
@@ -2594,10 +2612,6 @@ impl Runtime for CrunDirectDriver {
                 .map_err(migrate_failed)?;
         }
 
-        let egress_policy = match meta.get("egress").and_then(Value::as_str) {
-            Some("direct") => EgressPolicy::Direct,
-            _ => EgressPolicy::ProxyAllowlist,
-        };
         let egress_allow = meta_strings(&meta, "egress_allow");
         let egress_mode = net::resolve_egress_mode(
             egress_policy,
@@ -4385,6 +4399,81 @@ wait"#,
         assert!(!log.contains("create"), "{log}");
         let pasta = std::fs::read_to_string(tmp.path().join("pasta-fake.pid")).unwrap();
         assert!(!Path::new("/proc").join(pasta.trim()).exists(), "pasta left running");
+    }
+
+    /// A bundle with this meta egress and a driver whose `crun`/`pasta` only log their calls.
+    fn egress_meta_driver(tmp: &Path, egress: &str) -> CrunDirectDriver {
+        let state = tmp.join("state");
+        let meta = format!(r#"{{"owner":"local","egress":{egress}}}"#);
+        let bundle = bundle_with_meta(&state, "l-a", &meta);
+        std::fs::write(bundle.join("config.json"), r#"{"linux":{"namespaces":[]}}"#).unwrap();
+        let mut cfg = CrunDirectCfg::new(state, tmp.join("rootfs"));
+        cfg.rootless = false;
+        cfg.crun_bin = tmp.join("crun-fake");
+        cfg.pasta_bin = Some(tmp.join("pasta-fake"));
+        let pid = std::process::id();
+        fake_bin(
+            &cfg.crun_bin,
+            &format!(
+                r#"echo "$@" >> "$0.log"
+case "$3" in state) echo '{{"pid":{pid}}}';; esac"#
+            ),
+        );
+        fake_bin(cfg.pasta_bin.as_deref().unwrap(), r#"echo "$@" >> "$0.log""#);
+        CrunDirectDriver::new(cfg)
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_egress_none_without_holder_or_pasta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drv = egress_meta_driver(tmp.path(), r#""none""#);
+        // rootful stops at the "as root" refusal, after the network would have been set up
+        let err = drv.restart("l-a").await.unwrap_err();
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("as root")), "{err:?}");
+        assert_eq!(drv.loopback_pool.allocated_count(), 0);
+        assert!(!tmp.path().join("pasta-fake.log").exists(), "pasta ran");
+        let log = std::fs::read_to_string(tmp.path().join("crun-fake.log")).unwrap();
+        assert!(!log.contains("netns"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn restart_refuses_an_unknown_egress_and_leaves_the_sandbox_running() {
+        for egress in [r#""open""#, "7"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let drv = egress_meta_driver(tmp.path(), egress);
+            let err = drv.restart("l-a").await.unwrap_err().to_string();
+            assert!(err.contains("unknown egress"), "{err}");
+            assert!(!tmp.path().join("crun-fake.log").exists(), "crun ran");
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_gives_no_listener_to_egress_none_or_unknown() {
+        for egress in [r#""none""#, r#""open""#] {
+            let tmp = tempfile::tempdir().unwrap();
+            let drv = egress_meta_driver(tmp.path(), egress);
+            let res = drv.rebind_one("l-a").await;
+            assert_eq!(res.is_ok(), egress.contains("none"), "{egress}: {res:?}");
+            assert!(!tmp.path().join("crun-fake.log").exists(), "crun ran for {egress}");
+        }
+    }
+
+    #[test]
+    fn oci_spec_of_egress_none_has_only_a_localhost_hosts_file() {
+        let mut spec = sample_spec();
+        spec.egress = serde_json::from_str(r#""none""#).expect("none is a policy");
+        let ns = CrunDirectNetSpec {
+            egress_mode: net::CrunEgressMode::None,
+            proxy_port: 3128,
+            pkg_cache: None,
+            etc_hosts_path: Some(PathBuf::from("/tmp/bundle/etc/hosts")),
+            netns_path: None,
+            userns_path: None,
+        };
+        let oci = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, Some(&ns), &[]).unwrap();
+        let dests: Vec<&str> = oci["mounts"].as_array().unwrap().iter().filter_map(|m| m["destination"].as_str()).collect();
+        assert!(dests.contains(&"/etc/hosts") && !dests.contains(&"/etc/resolv.conf"), "{dests:?}");
+        assert!(!oci["process"]["env"].to_string().contains("PROXY"));
     }
 
     #[tokio::test]

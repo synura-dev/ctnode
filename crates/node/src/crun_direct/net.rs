@@ -52,12 +52,11 @@ pub fn resolve_egress_mode(
     pasta_bin: Option<&Path>,
     override_mode: Option<CrunEgressMode>,
 ) -> RtResult<CrunEgressMode> {
-    let mode = match override_mode {
-        Some(m) => m,
-        None => match policy {
-            EgressPolicy::Direct => CrunEgressMode::Direct,
-            EgressPolicy::ProxyAllowlist => CrunEgressMode::ProxyAllowlist,
-        },
+    // an override never gives a network to a sandbox that asked for none
+    let mode = match policy {
+        EgressPolicy::None => CrunEgressMode::None,
+        EgressPolicy::Direct => override_mode.unwrap_or(CrunEgressMode::Direct),
+        EgressPolicy::ProxyAllowlist => override_mode.unwrap_or(CrunEgressMode::ProxyAllowlist),
     };
     if mode == CrunEgressMode::Direct && pasta_bin.is_none() {
         return Err(RtError::Unavailable(
@@ -720,6 +719,14 @@ mod tests {
         pool.release(last);
         let reused = pool.alloc().expect("released slot should be reused");
         assert_eq!(reused, last);
+    }
+
+    #[test]
+    fn egress_none_needs_no_pasta_and_no_override_opens_it() {
+        let wide = Some(CrunEgressMode::Direct);
+        for o in [None, wide] {
+            assert_eq!(resolve_egress_mode(EgressPolicy::None, None, o).unwrap(), CrunEgressMode::None);
+        }
     }
 
     #[test]

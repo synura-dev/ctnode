@@ -125,7 +125,14 @@ pub fn create_spec_with(
         mounts.push(ro_bind("/opt/toolchains", &host_d.to_string_lossy()));
     }
     let mut env = serde_json::Map::new();
-    let cache = r.pkg_cache.enabled && r.proxy_host.is_some();
+    if s.egress == EgressPolicy::None {
+        // `--network=none`: only `lo`, no proxy, no cache
+        out["netns"] = json!({"nsmode": "none"});
+        if let Some(o) = out.as_object_mut() {
+            o.remove("networks");
+        }
+    }
+    let cache = r.pkg_cache.enabled && r.proxy_host.is_some() && s.egress != EgressPolicy::None;
     if s.egress == EgressPolicy::ProxyAllowlist {
         if let Some(h) = &r.proxy_host {
             let u = format!("http://{h}:{}", r.proxy_port);
