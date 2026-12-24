@@ -6,7 +6,7 @@
 //! allow-list; root is not special); at most `MAX_CONNS` connections; a connection idle for `IDLE` is closed. The
 //! stale-socket cleanup never follows a symlink and never removes a non-socket. It assumes the daemon already holds the
 //! `ctnode.lock` flock (task 8), so a socket found at startup is never a live peer's.
-//! Limits bookkeeping: every result goes through `Backend::after` (the link's `NodeHooks::after`), so created `l-*`
+//! Limits bookkeeping: every result goes through `Backend::after` (`NodeHooks::after`), so created `l-*`
 //! sandboxes enter the LimitStore (disk quota/monitor) and removed ones are cleaned.
 //! Keys: the local namespace is `l-*`. A key given without the `l-` prefix gets it added (create/find), so `ctnode`
 //! users write plain names; a key that already has `l-` is left alone. Container ids are never touched.
@@ -318,19 +318,11 @@ impl Backend for NodeCore {
         self.ensure_for(op).await
     }
     async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
-        // same `NodeHooks::after` as the link. Built here without `hooks()`: that would start the proxy/gvisor on a
-        // remove; `after` only reads `rt` + `limits` (pk/gv unused).
+        // built here: a remove must not start the proxy/gvisor; `after` only reads `rt` + `limits`.
         let h = NodeHooks {
-            guards: self.guards.clone(),
             rt: self.active_runtime_for(Owner::Local),
             limits: self.limits.clone(),
             pk: None,
-            gv: Default::default(),
-            gv_changed: self.gv_changed.clone(),
-            roles: self.cfg.roles.clone(),
-            tier: self.cfg.tier,
-            topology: self.cfg.topology,
-            ext_features: self.ext_features.clone(),
         };
         h.after(op, res).await
     }

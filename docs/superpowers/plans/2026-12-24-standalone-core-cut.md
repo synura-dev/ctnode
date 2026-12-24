@@ -60,15 +60,15 @@ T7a (docs) song song được từ sau T1       ┤
 ## Task 2: Gỡ WS client, outbox, creds, capacity watch
 - **Phụ thuộc**: T1.
 - **File**: `crates/node/src/agent.rs`, `crates/node/src/core.rs`, xoá `crates/node/src/join.rs`, `crates/node/src/updater.rs`, `crates/node/src/lib.rs`, `crates/node/src/main.rs` (`placeholder_creds`), `crates/node/src/front/{mod.rs,admin.rs,cli.rs,mcp.rs}` (chỉ literal `AgentCfg` / `NodeHooks`), `crates/node/src/telemetry.rs` (test literal :154), xoá `crates/node/tests/it_agent.rs`, `crates/node/Cargo.toml` (deps D12).
-- [ ] agent.rs: xoá :192-641 (LiveCapacity, watch_capacity, EventQueue/Outbox, Backoff, hex_decode, verify_proof, ws_url, dial_target, wire_text, Ws, send_msg, session*, session_idle, run_loop*), :935-951 (`run`, `req_id`) và test của chúng. Giữ `dispatch`, `Hooks` (chỉ `local` + `after`), `NoHooks`, `NodeHooks`, `bring_up`, pkgcache*, `with_recipe`, `start_disk_quota`, `gate_direct` (grep: còn ai gọi thì giữ).
-- [ ] `AgentCfg`: xoá `creds`, `dial`, `roles`, `tier` (D10). Thêm `#[cfg(test)] pub(crate) fn AgentCfg::test(state_dir)` để thay ~15 literal test (core.rs ×10, admin.rs ×3, front/mod.rs :201, telemetry.rs :154) — giảm lặp, Task sau dùng chung.
-- [ ] NodeHooks: bỏ `gv`, `gv_changed`, `roles`, `tier`, `topology`, `ext_features` + `features()/changed()`; `after` Remove: diff limits với list của chính handle (giờ là toàn bộ sandbox local) — xoá comment shortcut :738-739.
-- [ ] core.rs: bỏ `outbox`, `gv_changed` (:138-139 và mọi chỗ truyền), `eager()` (:870-877), `hooks()` (:879-895), `report_node_events` chỉ còn `sink.emit` (D6), `creds.node_id` (:265-267, :291-293). Nếu `GvState.gv` chỉ còn để làm tag Hello: giữ probe (`gvisor()` vẫn chạy trước create) nhưng bỏ vector tag; builder ghi rõ chọn gì.
-- [ ] join.rs xoá; `check_scheme` + `server_name` chuyển vào `updater.rs` (private, giữ test của chúng nếu có trong join.rs).
-- [ ] Deps: grep rồi xoá `tokio-tungstenite`, `hmac` khỏi `crates/node/Cargo.toml` nếu hết người dùng (workspace `Cargo.toml` giữ nguyên nếu ctcommon còn dùng).
-- [ ] TDD (giữ hành vi): test có sẵn `local_events_never_reach_the_outbox` (core.rs:2359) đổi thành `node_events_go_to_the_usage_log` (sink nhận đủ event, kể cả `l-`); test limits sau create/remove ở cli.rs vẫn xanh.
+- [x] agent.rs: xoá :192-641 (LiveCapacity, watch_capacity, EventQueue/Outbox, Backoff, hex_decode, verify_proof, ws_url, dial_target, wire_text, Ws, send_msg, session*, session_idle, run_loop*), :935-951 (`run`, `req_id`) và test của chúng. Giữ `dispatch`, `Hooks` (chỉ `local` + `after`), `NoHooks`, `NodeHooks`, `bring_up`, pkgcache*, `with_recipe`, `start_disk_quota`, `gate_direct` (grep: còn ai gọi thì giữ).
+- [x] `AgentCfg`: xoá `creds`, `dial`, `roles`, `tier` (D10). Thêm `#[cfg(test)] pub(crate) fn AgentCfg::test(state_dir)` để thay ~15 literal test (core.rs ×10, admin.rs ×3, front/mod.rs :201, telemetry.rs :154) — giảm lặp, Task sau dùng chung.
+- [x] NodeHooks: bỏ `gv`, `gv_changed`, `roles`, `tier`, `topology`, `ext_features` + `features()/changed()`; `after` Remove: diff limits với list của chính handle (giờ là toàn bộ sandbox local) — xoá comment shortcut :738-739.
+- [x] core.rs: bỏ `outbox`, `gv_changed` (:138-139 và mọi chỗ truyền), `eager()` (:870-877), `hooks()` (:879-895), `report_node_events` chỉ còn `sink.emit` (D6), `creds.node_id` (:265-267, :291-293). Nếu `GvState.gv` chỉ còn để làm tag Hello: giữ probe (`gvisor()` vẫn chạy trước create) nhưng bỏ vector tag; builder ghi rõ chọn gì.
+- [x] join.rs xoá; `check_scheme` + `server_name` chuyển vào `updater.rs` (private, giữ test của chúng nếu có trong join.rs).
+- [x] Deps: grep rồi xoá `tokio-tungstenite`, `hmac` khỏi `crates/node/Cargo.toml` nếu hết người dùng (workspace `Cargo.toml` giữ nguyên nếu ctcommon còn dùng).
+- [x] TDD (giữ hành vi): test có sẵn `local_events_never_reach_the_outbox` (core.rs:2359) đổi thành `node_events_go_to_the_usage_log` (sink nhận đủ event, kể cả `l-`); test limits sau create/remove ở cli.rs vẫn xanh.
 - **Done-when**: 2 build + `--no-run` xanh; `cargo test --offline -p ctnode agent::` , `core::`, `front::`, `updater::` pass; `grep -rn "NodeCreds\|outbox\|Outbox\|LiveCapacity\|tungstenite\|verify_proof" crates/node` rỗng.
-- [ ] Commit `refactor(node)!: drop WS agent, creds, outbox and live capacity`.
+- [x] Commit `refactor(node)!: drop WS agent, creds, outbox and live capacity`.
 
 ## Task 3: Gỡ PTY (D1)
 - **Phụ thuộc**: T2.

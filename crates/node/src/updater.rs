@@ -167,9 +167,39 @@ pub fn apply_verified_update(
     })
 }
 
+fn is_loopback(u: &Url) -> bool {
+    match u.host() {
+        Some(url::Host::Ipv4(a)) => a.is_loopback(),
+        Some(url::Host::Ipv6(a)) => a.is_loopback(),
+        Some(url::Host::Domain(d)) => d == "localhost",
+        None => false,
+    }
+}
+
+/// https only, except for loopback hosts (tests / tunnel).
+fn check_scheme(url: &Url) -> Result<()> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback(url) => Ok(()),
+        s => Err(anyhow!(
+            "refusing to fetch over {s}: https required (http only for loopback)"
+        )),
+    }
+}
+
+/// TLS server name: DNS name or IP literal (bracketed IPv6 hosts included).
+fn server_name(u: &Url) -> Result<rustls::pki_types::ServerName<'static>> {
+    use rustls::pki_types::ServerName;
+    Ok(match u.host().ok_or_else(|| anyhow!("no host"))? {
+        url::Host::Domain(d) => ServerName::try_from(d.to_string())?,
+        url::Host::Ipv4(a) => ServerName::IpAddress(std::net::IpAddr::V4(a).into()),
+        url::Host::Ipv6(a) => ServerName::IpAddress(std::net::IpAddr::V6(a).into()),
+    })
+}
+
 async fn fetch_url(url_str: &str, max_bytes: usize) -> Result<Vec<u8>> {
     let url = Url::parse(url_str).with_context(|| format!("invalid URL: {url_str}"))?;
-    crate::join::check_scheme(&url)?;
+    check_scheme(&url)?;
 
     let host = url
         .host_str()
@@ -215,7 +245,7 @@ async fn fetch_url(url_str: &str, max_bytes: usize) -> Result<Vec<u8>> {
             .with_root_certificates(roots)
             .with_no_client_auth();
             let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
-                .connect(crate::join::server_name(&url)?, tcp)
+                .connect(server_name(&url)?, tcp)
                 .await
                 .context("TLS handshake")?;
             let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
@@ -284,6 +314,25 @@ RUQBAgMEBQYHCB93WU2c46thr8w4fNq66iAs47sOqyWrWoB8vJ7Cs33sRGTS0PuW4AJjzZIsaN5RWrp+
 trusted comment: test-unit
 QiUZB4w+XhGWH2MEwZf6CCkdFAJJt3jBeaYfmfQ87On4bTkDcj6ucyVHoOqp4yj+YNBBiNT6d6mBo0sgMQcJBg==
 ";
+
+    #[test]
+    fn server_name_handles_ipv6_and_dns() {
+        assert!(matches!(
+            server_name(&"https://[::1]:8443/x".parse().unwrap()).unwrap(),
+            rustls::pki_types::ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            server_name(&"https://h.example/x".parse().unwrap()).unwrap(),
+            rustls::pki_types::ServerName::DnsName(_)
+        ));
+    }
+
+    #[test]
+    fn scheme_is_https_except_loopback() {
+        let ok = |u: &str| check_scheme(&u.parse().unwrap()).is_ok();
+        assert!(ok("https://example.com/x") && ok("http://127.0.0.1:1/x") && ok("http://localhost/x"));
+        assert!(!ok("http://example.com/x") && !ok("ftp://localhost/x"));
+    }
 
     fn has_tmp_files(dir: &Path) -> bool {
         std::fs::read_dir(dir)

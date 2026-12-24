@@ -1,7 +1,7 @@
 //! ctnode: `serve [--mode cli,mcp] [--state dir] [--sock path] [--recipe file]` (daemon), `sb` (local sandboxes).
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use ctnode::{join, monitor::MonitorCfg, recipe::NodeRecipe, serve::Mode};
+use ctnode::{monitor::MonitorCfg, recipe::NodeRecipe, serve::Mode};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -23,12 +23,6 @@ struct RunOpts {
     /// podman API socket (inside the node container)
     #[arg(global = true, long, default_value_os_t = ctnode::paths::Paths::current().podman_sock)]
     sock: PathBuf,
-    /// Node roles (comma-separated: compute,storage,edge; default: all)
-    #[arg(global = true, long = "role", value_delimiter = ',')]
-    roles: Vec<ctcommon::NodeRole>,
-    /// Node capacity tier: burst | dedicated
-    #[arg(global = true, long = "tier", default_value_t = ctcommon::NodeTier::Burst)]
-    tier: ctcommon::NodeTier,
     /// Sandbox runtime driver: crun-direct (default) | crun | podman | runsc-direct
     #[arg(
         global = true,
@@ -279,7 +273,6 @@ fn load_policy(o: &RunOpts) -> Result<ctnode::policy_file::Loaded> {
 
 async fn start(
     o: RunOpts,
-    creds: join::NodeCreds,
     plan: Plan,
     pol: ctnode::policy_file::Loaded,
 ) -> Result<()> {
@@ -323,10 +316,8 @@ async fn start(
         tracing::warn!("recipe oci_runtime is ignored: tenant sandboxes use ct-runsc, a verified extension runtime, or crun when policy allow_unsafe permits");
     }
     let cfg = ctnode::agent::AgentCfg {
-        creds,
         recipe,
         sock: o.sock,
-        dial: None, // shortcut: AgentCfg.dial goes with the WS client (Task 2)
         monitor: {
             // CT_MONITOR_INTERVAL_SECS: disk monitor period (default 10s, min 1s)
             let mut m = MonitorCfg::default();
@@ -348,8 +339,6 @@ async fn start(
             m
         },
         state_dir: o.state,
-        roles: o.roles,
-        tier: o.tier,
         driver: o.driver,
         topology: o.topology,
         host_state_dir: o.host_state_dir,
@@ -378,17 +367,7 @@ async fn daemon(plan: Plan, run: RunOpts) -> Result<()> {
     if let Some(crun) = ctnode::crun_direct::detect_crun_bin() {
         ctnode::crun_direct::sweep_netns_holders(&run.state.join("crun"), &crun).await;
     }
-    // shortcut: AgentCfg.creds is not optional until Task 2; nothing reads this placeholder
-    start(run, placeholder_creds(), plan, pol).await
-}
-
-fn placeholder_creds() -> join::NodeCreds {
-    join::NodeCreds {
-        server: "http://127.0.0.1:1/node".parse().unwrap(),
-        node_id: String::new(),
-        node_token: String::new(),
-        server_secret: String::new(),
-    }
+    start(run, plan, pol).await
 }
 
 fn main() -> Result<()> {
@@ -863,16 +842,11 @@ async fn amain() -> Result<()> {
             ctnode::paths::Paths::current().fill(&mut recipe);
             ctnode::policy_file::apply(&load_policy(&run)?.policy, &mut recipe);
             recipe.gateway_guard = true; // one-shot `sb` is always self-host
-        // shortcut: creds are never read by a one-shot (placeholder, as in `daemon`; Task 2)
             let cfg = ctnode::agent::AgentCfg {
-                creds: placeholder_creds(),
                 recipe,
                 sock: run.sock,
-                dial: None,
                 monitor: MonitorCfg::default(),
                 state_dir: run.state,
-                roles: run.roles,
-                tier: run.tier,
                 driver: run.driver,
                 topology: run.topology,
                 host_state_dir: run.host_state_dir,

@@ -1,14 +1,11 @@
-//! Node agent: WS client (two-way auth), RPC dispatch onto a `Runtime`, monitor + egress wiring.
+//! RPC dispatch onto a `Runtime`, after-op bookkeeping, egress and package cache wiring.
 use crate::egress::proxy::{SystemResolver, TcpConnector};
-use crate::join::NodeCreds;
-use crate::guards::NodeGuards;
 #[cfg(feature = "runtime-podman")]
 use crate::local::LocalPodman;
 use crate::monitor::{LimitStore, MonitorCfg};
 use crate::pkgcache::{
     metrics::Metrics, serve_bound, server::ServerCfg, store::Store, upstream::UpstreamCfg,
 };
-use crate::pty_table::{PtyBackend, PtyTable};
 use crate::recipe::NodeRecipe;
 use crate::spec::{aptroot_cfg_dir, aptroot_cfg_files, pkgcache_cfg_dir, pkgcache_cfg_files};
 #[cfg(test)]
@@ -16,38 +13,21 @@ use crate::wire::Applier;
 use crate::wire::SandboxTable;
 #[cfg(feature = "runtime-podman")]
 use crate::wire::{self, Egress};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ctcommon::proto::{
-    decode, encode, node_proof_msg, normalize_server_url, NodeEvent, NodeMsg, ProtoError, RpcOk,
-    RpcOp, ServerMsg, MAX_FRAME, PROTO_VERSION,
-};
-use ctcommon::{EgressPolicy, NodeCapacity, RtError, Runtime};
-use futures_util::{SinkExt, StreamExt};
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
-use std::collections::VecDeque;
+use ctcommon::proto::{RpcOk, RpcOp};
+use ctcommon::{EgressPolicy, RtError, Runtime};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
+#[cfg(any(test, feature = "runtime-podman"))]
 use std::time::Duration;
-use tokio::sync::{mpsc, Notify};
-use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest, protocol::WebSocketConfig, Message,
-};
 
 pub struct AgentCfg {
-    pub creds: NodeCreds,
     pub recipe: NodeRecipe,
     pub sock: PathBuf,
     pub monitor: MonitorCfg,
     /// limits.json lives here
     pub state_dir: PathBuf,
-    /// loopback connect target (validated by `join::check_dial`); identity/proof still use creds.server
-    pub dial: Option<url::Url>,
-    /// Node roles advertised in Hello.features (empty = all roles)
-    pub roles: Vec<ctcommon::NodeRole>,
-    /// Node capacity tier advertised in Hello.features
-    pub tier: ctcommon::NodeTier,
     /// Sandbox runtime driver (default: podman)
     pub driver: crate::driver::DriverKind,
     /// Node container topology (default: nested)
@@ -58,6 +38,29 @@ pub struct AgentCfg {
     pub ext_dir: Option<PathBuf>,
     /// Minisign pubkeys (base64) the node owner trusts for extension binaries; never read from manifests
     pub ext_trusted_keys: Vec<String>,
+}
+
+#[cfg(test)]
+impl AgentCfg {
+    /// Podman, nested, default recipe, monitor effectively idle; override with struct update syntax.
+    pub(crate) fn test(state_dir: &std::path::Path) -> AgentCfg {
+        AgentCfg {
+            recipe: Default::default(),
+            sock: state_dir.join("no.sock"),
+            monitor: MonitorCfg {
+                interval: Duration::from_secs(3600),
+                disk_fails_stop: 3,
+                measure_fails_stop: 6,
+                cpu_hot_secs: 0,
+            },
+            state_dir: state_dir.to_path_buf(),
+            driver: crate::driver::DriverKind::Podman,
+            topology: crate::recipe::Topology::Nested,
+            host_state_dir: None,
+            ext_dir: None,
+            ext_trusted_keys: vec![],
+        }
+    }
 }
 
 pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {
@@ -177,466 +180,9 @@ pub trait Hooks: Send + Sync {
     async fn local(&self, _op: &RpcOp) -> Option<Result<RpcOk, RtError>> {
         None
     }
-    /// Extra Hello capability tags.
-    fn features(&self) -> Vec<String> {
-        vec![]
-    }
-    /// Resolves when the Hello features changed (a late gVisor PASS): the session ends so the next Hello carries them.
-    async fn changed(&self) {
-        std::future::pending::<()>().await
-    }
 }
 pub struct NoHooks;
 impl Hooks for NoHooks {}
-
-/// Minimum disk delta required before `LiveCapacity::update` triggers a reconnect.
-/// When hard disk quotas are unavailable (`quota_ready=false`), advertised disk tracks free host
-/// space which fluctuates continuously; ignoring deltas below 256 MiB avoids reconnect churn.
-pub const DISK_CHANGE_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Tracks the last advertised `NodeCapacity` and notifies waiters when schedulable capacity changes
-/// (used so `--mode link` re-advertises headroom cleanly after local `cli`/`mcp` creates or removes).
-#[derive(Clone)]
-pub struct LiveCapacity {
-    last: Arc<Mutex<Option<NodeCapacity>>>,
-    version: Arc<std::sync::atomic::AtomicU64>,
-    changed: Arc<Notify>,
-}
-
-impl LiveCapacity {
-    pub fn new(changed: Arc<Notify>) -> Self {
-        Self {
-            last: Arc::new(Mutex::new(None)),
-            version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            changed,
-        }
-    }
-
-    /// Record the initial capacity without incrementing version or notifying waiters.
-    pub fn record(&self, cap: NodeCapacity) {
-        *self.last.lock().unwrap() = Some(cap);
-    }
-
-    /// Update the live capacity snapshot. Returns `true` and notifies active waiters only when
-    /// `cpus`, `memory_bytes` changed or `disk_bytes` shifted by at least
-    /// `DISK_CHANGE_THRESHOLD_BYTES` (ignoring volatile `ram_used_pct` and small free-disk jitter).
-    /// Uses `notify_waiters()` so updates during an active reconnect never leave a stale permit.
-    pub fn update(&self, cap: NodeCapacity) -> bool {
-        let mut g = self.last.lock().unwrap();
-        let changed = match g.as_ref() {
-            None => true,
-            Some(prev) => !capacity_eq(prev, &cap),
-        };
-        if changed {
-            *g = Some(cap);
-            drop(g);
-            self.version
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-            self.changed.notify_waiters();
-        }
-        changed
-    }
-
-    pub fn current(&self) -> Option<NodeCapacity> {
-        self.last.lock().unwrap().clone()
-    }
-
-    pub fn version(&self) -> u64 {
-        self.version.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub fn changed(&self) -> Arc<Notify> {
-        self.changed.clone()
-    }
-}
-
-/// Compare schedulable capacity fields, ignoring volatile `ram_used_pct` jitter and small
-/// free-disk fluctuations (< `DISK_CHANGE_THRESHOLD_BYTES`).
-pub fn capacity_eq(a: &NodeCapacity, b: &NodeCapacity) -> bool {
-    a.cpus.to_bits() == b.cpus.to_bits()
-        && a.memory_bytes == b.memory_bytes
-        && a.disk_bytes.abs_diff(b.disk_bytes) < DISK_CHANGE_THRESHOLD_BYTES
-}
-
-/// Periodically polls `rt.capacity()` and notifies `live` whenever schedulable capacity shifts.
-pub async fn watch_capacity(
-    rt: Arc<dyn Runtime>,
-    live: LiveCapacity,
-    interval: Duration,
-    stop: tokio_util::sync::CancellationToken,
-) {
-    if live.current().is_none() {
-        if let Ok(cap) = rt.capacity().await {
-            live.record(cap);
-        }
-    }
-    let mut tick = tokio::time::interval(interval);
-    // first tick fires immediately; skip it because we just seeded (or Hello reads initial capacity on connect)
-    tick.tick().await;
-    loop {
-        tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = tick.tick() => {
-                if let Ok(cap) = rt.capacity().await {
-                    if live.update(cap) {
-                        tracing::debug!(version = live.version(), "live capacity changed; scheduling link refresh");
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Events from the monitor, kept across reconnects (bounded, drop-oldest) and flushed by the live session.
-#[derive(Default)]
-pub struct EventQueue {
-    q: Mutex<VecDeque<NodeEvent>>,
-    notify: Notify,
-}
-pub type Outbox = Arc<EventQueue>;
-const EVENT_CAP: usize = 256;
-const MAX_INFLIGHT: usize = 32;
-
-impl EventQueue {
-    pub fn push(&self, ev: NodeEvent) {
-        let mut q = self.q.lock().unwrap();
-        if q.len() >= EVENT_CAP {
-            q.pop_front();
-            tracing::warn!("event queue full: dropped the oldest event");
-        }
-        q.push_back(ev);
-        drop(q);
-        self.notify.notify_one();
-    }
-    pub fn peek(&self) -> Option<NodeEvent> {
-        self.q.lock().unwrap().front().cloned()
-    }
-    pub fn pop(&self) {
-        self.q.lock().unwrap().pop_front();
-    }
-    pub fn drain(&self) -> Vec<NodeEvent> {
-        self.q.lock().unwrap().drain(..).collect()
-    }
-    pub fn len(&self) -> usize {
-        self.q.lock().unwrap().len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Backoff {
-    pub min: Duration,
-    pub max: Duration,
-}
-impl Default for Backoff {
-    fn default() -> Self {
-        Self {
-            min: Duration::from_secs(1),
-            max: Duration::from_secs(60),
-        }
-    }
-}
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) || !s.is_ascii() {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
-
-/// Constant-time check of the server's HMAC proof. `server_url` = normalized `creds.server` (the identity), not the `--dial` URL.
-pub fn verify_proof(
-    secret: &str,
-    server_url: &str,
-    node_id: &str,
-    nonce: &str,
-    proof_hex: &str,
-) -> bool {
-    let Some(want) = hex_decode(proof_hex) else {
-        return false;
-    };
-    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()) else {
-        return false;
-    };
-    mac.update(node_proof_msg(server_url, node_id, nonce).as_bytes());
-    mac.verify_slice(&want).is_ok()
-}
-
-fn ws_url(server: &url::Url) -> Result<String> {
-    let mut u = server.clone();
-    u.set_scheme(if matches!(server.scheme(), "https" | "wss") {
-        "wss"
-    } else {
-        "ws"
-    })
-    .map_err(|_| anyhow!("scheme"))?;
-    let p = format!("{}/ws", u.path().trim_end_matches('/'));
-    u.set_path(&p);
-    Ok(u.to_string())
-}
-
-/// (url to connect to, normalized identity URL for the HMAC proof). The proof ALWAYS binds to creds.server;
-/// `dial` (loopback only, see `join::check_dial`) changes only where the socket goes.
-pub fn dial_target(server: &url::Url, dial: Option<&url::Url>) -> Result<(String, String)> {
-    let ident = ws_url(server)?;
-    let server_norm = normalize_server_url(&ident).map_err(|e| anyhow!(e))?;
-    let connect = match dial {
-        Some(d) => {
-            crate::join::check_dial(d)?;
-            ws_url(d)?
-        }
-        None => ident,
-    };
-    Ok((connect, server_norm))
-}
-
-fn wire_text(m: &NodeMsg) -> Option<String> {
-    match encode(m) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            // never send > MAX_FRAME: answer with a small error instead
-            let NodeMsg::Resp { id, .. } = m else {
-                return None;
-            };
-            let msg = if matches!(e, ProtoError::TooLarge { .. }) {
-                "response too large"
-            } else {
-                "response not encodable"
-            };
-            encode(&NodeMsg::Resp {
-                id: *id,
-                result: Err(RtError::Other(msg.into())),
-            })
-            .ok()
-        }
-    }
-}
-
-type Ws =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn send_msg(ws: &mut Ws, m: &NodeMsg) -> Result<()> {
-    if let Some(s) = wire_text(m) {
-        ws.send(Message::text(s)).await?;
-    }
-    Ok(())
-}
-
-/// One connection: connect, authenticate both ways, serve RPC until the socket closes.
-/// At most `MAX_INFLIGHT` requests are read ahead: the read loop owns a permit BEFORE it spawns.
-/// Returns Ok(true) if the session authenticated (used to reset the backoff).
-pub async fn session(
-    creds: &NodeCreds,
-    rt: Arc<dyn Runtime>,
-    hooks: Arc<dyn Hooks>,
-    outbox: &Outbox,
-) -> Result<bool> {
-    session_with(creds, rt, hooks, outbox, None, None).await
-}
-
-/// `pty`: when set, the node advertises "pty1" and serves PTY sessions; all die with this connection.
-pub async fn session_with(
-    creds: &NodeCreds,
-    rt: Arc<dyn Runtime>,
-    hooks: Arc<dyn Hooks>,
-    outbox: &Outbox,
-    pty: Option<Arc<dyn PtyBackend>>,
-    dial: Option<&url::Url>,
-) -> Result<bool> {
-    let (connect, server_norm) = dial_target(&creds.server, dial)?;
-    let mut req = connect.into_client_request()?;
-    req.headers_mut().insert(
-        "Authorization",
-        format!("Bearer {}", creds.node_token).parse()?,
-    );
-    let cfg = WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME))
-        .max_frame_size(Some(MAX_FRAME));
-    let (mut ws, _) = tokio::time::timeout(
-        Duration::from_secs(20),
-        tokio_tungstenite::connect_async_with_config(req, Some(cfg), false),
-    )
-    .await
-    .context("ws connect timeout")??;
-    let nonce: String = (0..16)
-        .map(|_| format!("{:02x}", rand::random::<u8>()))
-        .collect();
-    let cap = rt.capacity().await.unwrap_or(NodeCapacity {
-        cpus: 0.0,
-        memory_bytes: 0,
-        disk_bytes: 0,
-        ram_used_pct: None,
-    });
-    let hello = NodeMsg::Hello {
-        node_id: creds.node_id.clone(),
-        version: PROTO_VERSION,
-        nonce: nonce.clone(),
-        capacity: cap,
-        features: {
-            let mut f = if pty.is_some() {
-                vec!["pty1".to_string()]
-            } else {
-                vec![]
-            };
-            for tag in hooks.features() {
-                if !f.contains(&tag) {
-                    f.push(tag);
-                }
-            }
-            f
-        },
-    };
-    send_msg(&mut ws, &hello).await?;
-    // server proof (constant-time) before anything else is accepted
-    let proof = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(t))) => return Ok(decode::<ServerMsg>(t.as_str()).ok()),
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                Some(Ok(_)) | None => return Ok(None),
-                Some(Err(e)) => return Err(anyhow::Error::from(e)),
-            }
-        }
-    })
-    .await
-    .context("proof timeout")??;
-    let ok = matches!(&proof, Some(ServerMsg::Proof { hmac }) if verify_proof(&creds.server_secret, &server_norm, &creds.node_id, &nonce, hmac));
-    if !ok {
-        if let Err(e) = send_msg(&mut ws, &NodeMsg::Auth { ok: false }).await {
-            tracing::debug!("auth(false) not delivered: {e}");
-        }
-        if let Err(e) = ws.close(None).await {
-            tracing::debug!("close: {e}");
-        }
-        bail!("server proof rejected");
-    }
-    send_msg(&mut ws, &NodeMsg::Auth { ok: true }).await?;
-
-    let (tx, mut rx) = mpsc::channel::<NodeMsg>(64);
-    // dropped when this fn returns (any path): kills every PTY session of this connection
-    let ptys = pty.map(|b| PtyTable::new(b, tx.clone()));
-    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT));
-    let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
-    // late gVisor PASS: reconnect (fresh Hello) only once this session is idle; re-checked every 30s while busy
-    let mut reconnect = false;
-    let mut tick = tokio::time::interval(Duration::from_secs(30));
-    loop {
-        // peek, send, pop: an event survives a failed send
-        while let Some(ev) = outbox.peek() {
-            send_msg(&mut ws, &NodeMsg::Event { ev }).await?;
-            outbox.pop();
-        }
-        let inflight = MAX_INFLIGHT - sem.available_permits() - usize::from(permit.is_some());
-        if reconnect && session_idle(inflight, rx.len(), ptys.as_ref().map_or(0, |t| t.len())) {
-            if let Err(e) = ws.close(None).await {
-                tracing::debug!("close: {e}");
-            }
-            return Ok(true);
-        }
-        if permit.is_none() {
-            // shortcut: while all MAX_INFLIGHT RPC slots are busy, PTY frames wait too (the socket is not read); fine for 32 slots, revisit if RPCs get long
-            // no free slot: stop reading requests, keep draining replies/events
-            tokio::select! {
-                p = sem.clone().acquire_owned() => permit = Some(p?),
-                Some(m) = rx.recv() => send_msg(&mut ws, &m).await?,
-                _ = outbox.notify.notified() => {}
-                _ = hooks.changed(), if !reconnect => reconnect = true,
-                _ = tick.tick(), if reconnect => {}
-            }
-            continue;
-        }
-        tokio::select! {
-            Some(m) = rx.recv() => send_msg(&mut ws, &m).await?,
-            _ = outbox.notify.notified() => {}
-            _ = hooks.changed(), if !reconnect => reconnect = true,
-            _ = tick.tick(), if reconnect => {}
-            m = ws.next() => match m {
-                Some(Ok(Message::Text(t))) => match decode::<ServerMsg>(t.as_str()) {
-                    Ok(ServerMsg::Req { id, op }) => {
-                        let p = permit.take().expect("permit held");
-                        let (rt, hooks, tx) = (rt.clone(), hooks.clone(), tx.clone());
-                        tokio::spawn(async move {
-                            let res = match hooks.local(&op).await {
-                                Some(r) => r,
-                                None => hooks.after(&op, dispatch(&*rt, op.clone()).await).await,
-                            };
-                            if tx.send(NodeMsg::Resp { id, result: res }).await.is_err() {
-                                tracing::debug!("session gone before reply {id}");
-                            }
-                            drop(p);
-                        });
-                    }
-                    Ok(ServerMsg::Ping { n }) => send_msg(&mut ws, &NodeMsg::Pong { n }).await?,
-                    Ok(ServerMsg::Pty { sid, op }) => match &ptys {
-                        Some(t) => t.handle(sid, op).await,
-                        None => bail!("unexpected frame from server"),
-                    },
-                    Ok(ServerMsg::Proof { .. }) => bail!("unexpected frame from server"),
-                    // A message this build cannot decode (newer server, e.g. an unknown RpcOp): answer the
-                    // request by id when readable, else warn and skip. The session stays up (forward-compat).
-                    Err(_) => match req_id(t.as_str()) {
-                        Some(id) => send_msg(&mut ws, &NodeMsg::Resp { id, result: Err(RtError::Rejected("unsupported_op".into())) }).await?,
-                        None => tracing::warn!("undecodable frame from server ignored"),
-                    },
-                },
-                Some(Ok(Message::Close(_))) | None => return Ok(true),
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(_)) => bail!("binary frame from server"),
-                Some(Err(e)) => return Err(e.into()),
-            }
-        }
-    }
-}
-
-/// A session may be cut for a feature re-advertise only with no RPC in flight, no queued reply and no PTY.
-pub fn session_idle(inflight: usize, queued_replies: usize, ptys: usize) -> bool {
-    inflight == 0 && queued_replies == 0 && ptys == 0
-}
-
-/// Reconnects forever with exponential backoff (reset after an authenticated session).
-pub async fn run_loop(
-    creds: NodeCreds,
-    rt: Arc<dyn Runtime>,
-    hooks: Arc<dyn Hooks>,
-    outbox: Outbox,
-    bo: Backoff,
-) {
-    run_loop_with(creds, rt, hooks, outbox, bo, None, None).await
-}
-
-pub async fn run_loop_with(
-    creds: NodeCreds,
-    rt: Arc<dyn Runtime>,
-    hooks: Arc<dyn Hooks>,
-    outbox: Outbox,
-    bo: Backoff,
-    pty: Option<Arc<dyn PtyBackend>>,
-    dial: Option<url::Url>,
-) {
-    let mut delay = bo.min;
-    loop {
-        match session_with(
-            &creds,
-            rt.clone(),
-            hooks.clone(),
-            &outbox,
-            pty.clone(),
-            dial.as_ref(),
-        )
-        .await
-        {
-            Ok(_) => delay = bo.min,
-            Err(e) => tracing::warn!("session ended: {e:#}"),
-        }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(bo.max);
-    }
-}
 
 /// Direct egress needs the node-side filter: only an applier command that worked enables it.
 pub fn gate_direct(recipe: &mut NodeRecipe, applied: bool) {
@@ -651,10 +197,10 @@ pub(crate) fn with_recipe(mut lp: LocalPodman, recipe: &NodeRecipe) -> Arc<Local
 }
 
 /// Hard disk cap bring-up (no-op when `[disk_quota]` is off): ping the helper until it answers prjquota=true, then mark the
-/// feature ready (`disk-hard` in the next Hello, forced by `changed`) and re-apply the cap to existing containers that have no
+/// quota ready and re-apply the cap to existing containers that have no
 /// confirmed record. Until then (or if a re-apply fails) those keys stay under the soft monitor.
 #[cfg(feature = "runtime-podman")]
-pub(crate) fn start_disk_quota(lp: Arc<LocalPodman>, changed: Arc<tokio::sync::Notify>) {
+pub(crate) fn start_disk_quota(lp: Arc<LocalPodman>) {
     let Some(dq) = crate::disk_quota::DiskQuota::from_cfg(&lp.recipe.disk_quota) else {
         return;
     };
@@ -668,59 +214,20 @@ pub(crate) fn start_disk_quota(lp: Arc<LocalPodman>, changed: Arc<tokio::sync::N
         }
         lp.quota_state().set_ready(true);
         lp.reapply_disk_quota().await;
-        changed.notify_one();
     });
 }
 
 /// Per-sandbox limits bookkeeping (egress state lives in `Egress`, driven by LocalPodman).
 pub(crate) struct NodeHooks {
-    pub(crate) guards: NodeGuards,
     /// Runtime of the active driver, already owner-scoped by the caller; there is no unscoped fallback.
     pub(crate) rt: Arc<dyn Runtime>,
     pub(crate) limits: Arc<LimitStore>,
     pub(crate) pk: Option<Arc<PkgCacheHandle>>,
-    /// gVisor probe tags (`gvisor` or `gvisor-err:<code>`); replaced by a late PASS.
-    pub(crate) gv: Arc<RwLock<Vec<String>>>,
-    /// Signalled when `gv` changes after startup.
-    pub(crate) gv_changed: Arc<tokio::sync::Notify>,
-    pub(crate) roles: Vec<ctcommon::NodeRole>,
-    pub(crate) tier: ctcommon::NodeTier,
-    pub(crate) topology: crate::recipe::Topology,
-    pub(crate) ext_features: Vec<String>,
 }
 #[async_trait::async_trait]
 impl Hooks for NodeHooks {
     async fn local(&self, op: &RpcOp) -> Option<Result<RpcOk, RtError>> {
         local_pkgcache(self.pk.as_deref(), op)
-    }
-    fn features(&self) -> Vec<String> {
-        let mut f = pkgcache_features(self.pk.as_deref());
-        if self.guards.staging().is_some() {
-            f.push("xfer1".to_string());
-        }
-        f.extend(self.gv.read().unwrap().clone());
-        // only after a ping answered prjquota=true (see `start_disk_quota`)
-        if self.guards.quota_state().is_ready() {
-            f.push("disk-hard".to_string());
-        }
-        for tag in ctcommon::capability_tags(&self.roles, self.tier) {
-            if !f.contains(&tag) {
-                f.push(tag);
-            }
-        }
-        let topo_tag = self.topology.feature_tag().to_string();
-        if !f.contains(&topo_tag) {
-            f.push(topo_tag);
-        }
-        for tag in &self.ext_features {
-            if tag.starts_with("ext:") && !f.contains(tag) {
-                f.push(tag.clone());
-            }
-        }
-        f
-    }
-    async fn changed(&self) {
-        self.gv_changed.notified().await
     }
     async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
         match (op, &res) {
@@ -730,27 +237,16 @@ impl Hooks for NodeHooks {
                     spec.disk_bytes,
                     spec.egress == EgressPolicy::ProxyAllowlist,
                 );
-                if spec.key.starts_with("l-") {
-                    self.gv_changed.notify_waiters();
-                }
             }
-            (RpcOp::Remove { id, .. }, Ok(_)) => {
-                // shortcut: `rt` is the server-owner list, so limits of local sandboxes (crun, Podman server view)
-                // are dropped here too; predates the owner filter. Fix: diff against an unscoped list.
-                match self.rt.list().await {
-                    Ok(l) => {
-                        let live: Vec<_> = l.iter().map(|s| s.key.clone()).collect();
-                        for k in self.limits.snapshot().keys().filter(|k| !live.contains(k)) {
-                            self.limits.remove(k);
-                        }
-                        // Only notify on local removals (do not diff shared `limits` against a server-scoped list).
-                        if id.starts_with("l-") {
-                            self.gv_changed.notify_waiters();
-                        }
+            (RpcOp::Remove { .. }, Ok(_)) => match self.rt.list().await {
+                Ok(l) => {
+                    let live: Vec<_> = l.iter().map(|s| s.key.clone()).collect();
+                    for k in self.limits.snapshot().keys().filter(|k| !live.contains(k)) {
+                        self.limits.remove(k);
                     }
-                    Err(e) => tracing::warn!("limits cleanup after remove: {e}"),
                 }
-            }
+                Err(e) => tracing::warn!("limits cleanup after remove: {e}"),
+            },
             _ => {}
         }
         res
@@ -769,7 +265,7 @@ pub async fn bring_up(egress: &Egress, lp: &LocalPodman) -> Result<Vec<wire::Fou
 
 /// Running package cache: bound address, its store/metrics, and the listener task.
 pub struct PkgCacheHandle {
-    /// Server override, memory only (the server re-sends after every Hello); false => pass-through (no store).
+    /// Runtime override, memory only; false => pass-through (no store).
     pub enabled: Arc<std::sync::atomic::AtomicBool>,
     pub addr: std::net::SocketAddr,
     pub store: Arc<Store>,
@@ -907,15 +403,6 @@ async fn start_pkgcache_with_bind(
     }
 }
 
-/// Hello tag: only when the cache is actually running.
-pub fn pkgcache_features(h: Option<&PkgCacheHandle>) -> Vec<String> {
-    if h.is_some() {
-        vec!["pkgcache1".into()]
-    } else {
-        vec![]
-    }
-}
-
 /// PkgCacheStats/PkgCacheSet; None when the cache is not running (or the op is not a cache op).
 pub fn local_pkgcache(h: Option<&PkgCacheHandle>, op: &RpcOp) -> Option<Result<RpcOk, RtError>> {
     match (op, h) {
@@ -931,33 +418,11 @@ pub fn local_pkgcache(h: Option<&PkgCacheHandle>, op: &RpcOp) -> Option<Result<R
     }
 }
 
-/// Request id of a `{"t":"req","id":N,..}` frame whose `op` this build cannot decode.
-fn req_id(t: &str) -> Option<u64> {
-    let v: serde_json::Value = serde_json::from_str(t).ok()?;
-    if v["t"] != "req" {
-        return None;
-    }
-    v["id"].as_u64()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ctcommon::{ExecOut, ExecReq, SandboxInfo, SandboxSpec, SandboxState};
-
-    #[test]
-    fn dial_changes_target_not_identity() {
-        let server: url::Url = "https://sandbox.example.com/node".parse().unwrap();
-        let dial: url::Url = "http://127.0.0.1:8080/node".parse().unwrap();
-        let (c0, id0) = dial_target(&server, None).unwrap();
-        let (c1, id1) = dial_target(&server, Some(&dial)).unwrap();
-        assert_eq!(c0, "wss://sandbox.example.com/node/ws");
-        assert_eq!(c1, "ws://127.0.0.1:8080/node/ws");
-        assert_eq!(id0, id1, "proof identity must stay bound to creds.server");
-        assert!(id1.contains("sandbox.example.com"));
-        let bad: url::Url = "http://10.0.0.1/node".parse().unwrap();
-        assert!(dial_target(&server, Some(&bad)).is_err());
-    }
+    use ctcommon::{ExecOut, ExecReq, NodeCapacity, SandboxInfo, SandboxSpec, SandboxState};
+    use std::sync::Mutex;
 
     /// Records the op name; every call answers with a fixed value.
     struct Fake(Mutex<Vec<&'static str>>);
@@ -1151,36 +616,15 @@ mod tests {
         assert!(matches!(dispatch(&f, bad).await, Err(RtError::Rejected(_))));
     }
 
-    fn test_guards() -> NodeGuards {
-        NodeGuards::new(Arc::new(crate::monitor::WorkMeter::new(
-            "/nonexistent".into(),
-            Duration::from_secs(10),
-        )))
-    }
-
     #[tokio::test]
-    async fn hooks_run_on_guards_and_any_runtime() {
+    async fn hooks_remove_drops_dead_limits() {
         let d = tempfile::tempdir().unwrap();
-        let qs = Arc::new(crate::disk_quota::QuotaState::open(d.path().join("q.json")));
         let rt = Arc::new(Fake(Default::default()));
         let hooks = NodeHooks {
-            guards: test_guards()
-                .with_staging(d.path().join("xfer"))
-                .with_quota_state(qs.clone()),
             rt: rt.clone(),
             limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
             pk: None,
-            gv: Default::default(),
-            gv_changed: Default::default(),
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            topology: crate::recipe::Topology::Nested,
-            ext_features: vec![],
         };
-        let has = |t: &str| hooks.features().iter().any(|f| f == t);
-        assert!(has("xfer1") && !has("disk-hard"));
-        qs.set_ready(true);
-        assert!(has("disk-hard"));
         hooks.limits.set("gone", 1, false);
         let rm = RpcOp::Remove {
             id: "c1".into(),
@@ -1189,33 +633,6 @@ mod tests {
         hooks.after(&rm, Ok(RpcOk::Unit {})).await.unwrap();
         assert_eq!(*rt.0.lock().unwrap(), ["list"]);
         assert!(!hooks.limits.snapshot().contains_key("gone"));
-    }
-
-    #[cfg(feature = "runtime-podman")]
-    #[tokio::test]
-    async fn hello_features_xfer1_only_with_staging() {
-        let d = tempfile::tempdir().unwrap();
-        let mk = |lp: LocalPodman| NodeHooks {
-            guards: lp.guards().clone(),
-            rt: Arc::new(Fake(Default::default())),
-            limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
-            pk: None,
-            gv: Arc::new(RwLock::new(vec![])),
-            gv_changed: Default::default(),
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            topology: crate::recipe::Topology::Nested,
-            ext_features: vec![],
-        };
-        assert!(!mk(LocalPodman::new("/x".into(), NodeRecipe::default()))
-            .features()
-            .iter()
-            .any(|f| f == "xfer1"));
-        let lp = LocalPodman::new("/x".into(), NodeRecipe::default())
-            .with_staging(d.path().join("xfer"));
-        let f = mk(lp).features();
-        assert!(f.iter().any(|t| t == "xfer1"));
-        assert!(f.iter().any(|t| t == "role:compute") && f.iter().any(|t| t == "tier:burst"));
     }
 
     fn spec() -> SandboxSpec {
@@ -1442,7 +859,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pkgcache_rpc_stats_keys_set_override_and_hello_tag() {
+    async fn pkgcache_rpc_stats_keys_and_set_override() {
         let d = tempfile::tempdir().unwrap();
         let table = Arc::new(SandboxTable::default());
         table.set("k", EgressPolicy::ProxyAllowlist, &[]);
@@ -1455,8 +872,6 @@ mod tests {
         )
         .await
         .expect("handle");
-        assert_eq!(pkgcache_features(Some(&h)), vec!["pkgcache1".to_string()]);
-        assert!(pkgcache_features(None).is_empty());
         let Some(Ok(RpcOk::Json { v })) = local_pkgcache(Some(&h), &RpcOp::PkgCacheStats {}) else {
             panic!()
         };
@@ -1531,14 +946,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reconnect_only_when_session_idle() {
-        assert!(session_idle(0, 0, 0));
-        assert!(!session_idle(1, 0, 0), "rpc in flight");
-        assert!(!session_idle(0, 1, 0), "reply queued");
-        assert!(!session_idle(0, 0, 1), "pty open");
-    }
-
     #[cfg(feature = "runtime-podman")]
     #[tokio::test]
     async fn late_probe_pass_opens_the_create_gate() {
@@ -1558,46 +965,6 @@ mod tests {
         assert!(crate::spec::check_create(&s, &lp.effective_recipe()).is_ok());
     }
 
-    #[cfg(feature = "runtime-podman")]
-    #[tokio::test]
-    async fn hello_features_keep_pkgcache_and_add_gvisor_tags() {
-        use crate::gvisor::fakes::{C, V};
-        let d = tempfile::tempdir().unwrap();
-        let hp = Arc::new(RwLock::new(vec![]));
-        let h = start_pkgcache(
-            &pk_recipe(true, 0, d.path()),
-            Arc::new(SandboxTable::default()),
-            hp,
-        )
-        .await
-        .map(Arc::new);
-        for (ok, want) in [(true, "gvisor"), (false, "gvisor-err:hash")] {
-            let mut r = NodeRecipe::default();
-            let gv = crate::gvisor::startup(&mut r, Arc::new(V(ok)), &C).await;
-            let lp = with_recipe(LocalPodman::new("/x".into(), NodeRecipe::default()), &r);
-            let hooks = NodeHooks {
-                guards: lp.guards().clone(),
-                rt: Arc::new(Fake(Default::default())),
-                limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
-                pk: h.clone(),
-                gv: Arc::new(RwLock::new(gv)),
-                gv_changed: Default::default(),
-                roles: vec![],
-                tier: ctcommon::NodeTier::Burst,
-                topology: crate::recipe::Topology::Nested,
-                ext_features: vec![],
-            };
-            let f = hooks.features();
-            assert_eq!(&f[..2], &["pkgcache1".to_string(), want.to_string()]);
-            // the recipe LocalPodman uses for check_create carries the gate (fails if with_recipe stops assigning)
-            let mut s = spec();
-            s.egress = EgressPolicy::ProxyAllowlist;
-            assert_eq!(lp.recipe.gvisor_ready, ok);
-            assert_eq!(crate::spec::check_create(&s, &lp.recipe).is_ok(), ok);
-        }
-        h.unwrap().serve.abort();
-    }
-
     #[test]
     fn direct_egress_refused_without_applier() {
         let mut r = NodeRecipe {
@@ -1611,49 +978,6 @@ mod tests {
         assert!(crate::spec::check_create(&s, &r).is_err());
         gate_direct(&mut r, true);
         assert!(r.direct_egress_ready);
-    }
-
-    #[test]
-    fn proof_check_and_ws_url() {
-        use hmac::Mac;
-        let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(b"sec").unwrap();
-        m.update(node_proof_msg("wss://h/node/ws", "n", "x").as_bytes());
-        let hex: String = m
-            .finalize()
-            .into_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert!(verify_proof("sec", "wss://h/node/ws", "n", "x", &hex));
-        assert!(
-            !verify_proof("sec", "wss://evil/node/ws", "n", "x", &hex),
-            "proof is bound to the dialed server"
-        );
-        assert!(!verify_proof("sec", "wss://h/node/ws", "n", "y", &hex));
-        assert!(!verify_proof("other", "wss://h/node/ws", "n", "x", &hex));
-        assert!(!verify_proof("sec", "wss://h/node/ws", "n", "x", "zz"));
-        assert_eq!(
-            ws_url(&"https://h/node".parse().unwrap()).unwrap(),
-            "wss://h/node/ws"
-        );
-        assert_eq!(
-            ws_url(&"http://127.0.0.1:9/n/".parse().unwrap()).unwrap(),
-            "ws://127.0.0.1:9/n/ws"
-        );
-    }
-
-    #[test]
-    fn event_queue_bounded_drop_oldest() {
-        let q = EventQueue::default();
-        for i in 0..(EVENT_CAP + 5) {
-            q.push(NodeEvent::Stopped {
-                key: format!("k{i}"),
-            });
-        }
-        assert_eq!(q.len(), EVENT_CAP);
-        let d = q.drain();
-        assert_eq!(d[0], NodeEvent::Stopped { key: "k5".into() });
-        assert!(q.is_empty());
     }
 
     struct CountApply(Mutex<usize>);
@@ -1679,254 +1003,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn event_stays_queued_until_popped() {
-        let q = EventQueue::default();
-        q.push(NodeEvent::Stopped { key: "a".into() });
-        assert_eq!(q.peek(), Some(NodeEvent::Stopped { key: "a".into() }));
-        assert_eq!(q.len(), 1, "peek (a failed send) must not lose the event");
-        q.pop();
-        assert!(q.is_empty());
-    }
-
-    #[test]
-    fn oversize_reply_becomes_small_error() {
-        let big = NodeMsg::Resp {
-            id: 5,
-            result: Ok(RpcOk::Bytes {
-                data: vec![0; MAX_FRAME],
-            }),
-        };
-        let s = wire_text(&big).unwrap();
-        assert!(s.len() < 200 && s.contains("response too large"), "{s}");
-        assert!(wire_text(&NodeMsg::Pong { n: 1 }).is_some());
-    }
-
-    #[test]
-    fn hooks_features_advertise_topology_and_extensions() {
-        let d = tempfile::tempdir().unwrap();
-        let hooks = NodeHooks {
-            guards: test_guards(),
-            rt: Arc::new(Fake(Default::default())),
-            limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
-            pk: None,
-            gv: Arc::new(RwLock::new(vec!["gvisor".into()])),
-            gv_changed: Default::default(),
-            roles: vec![ctcommon::NodeRole::Compute],
-            tier: ctcommon::NodeTier::Dedicated,
-            topology: crate::recipe::Topology::Sibling,
-            ext_features: vec![
-                "ext:gpu-helper".into(),
-                "gvisor".into(),
-                "disk-hard".into(),
-                "tier:dedicated".into(),
-                "role:gpu".into(),
-            ],
-        };
-        let f = hooks.features();
-        assert!(f.contains(&"topology:sibling".to_string()), "{f:?}");
-        assert!(f.contains(&"ext:gpu-helper".to_string()), "{f:?}");
-        assert!(
-            !f.contains(&"role:gpu".to_string()),
-            "non-ext: feature must be filtered: {f:?}"
-        );
-        assert!(
-            !f.contains(&"disk-hard".to_string()),
-            "non-ext: feature must be filtered: {f:?}"
-        );
-        assert!(f.contains(&"gvisor".to_string()), "{f:?}");
-    }
-
-    #[tokio::test]
-    async fn live_capacity_watcher_and_local_hooks_notify_on_change() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        struct DynamicCapRt(Arc<AtomicU64>);
-        #[async_trait::async_trait]
-        impl Runtime for DynamicCapRt {
-            async fn create(&self, _: &SandboxSpec) -> Result<String, RtError> {
-                unimplemented!()
-            }
-            async fn start(&self, _: &str) -> Result<(), RtError> {
-                unimplemented!()
-            }
-            async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> {
-                unimplemented!()
-            }
-            async fn restart(&self, _: &str) -> Result<(), RtError> {
-                unimplemented!()
-            }
-            async fn remove(&self, _: &str, _: bool) -> Result<(), RtError> {
-                unimplemented!()
-            }
-            async fn find(&self, _: &str) -> Result<Option<String>, RtError> {
-                unimplemented!()
-            }
-            async fn list(&self) -> Result<Vec<SandboxState>, RtError> {
-                Ok(vec![])
-            }
-            async fn inspect(&self, _: &str) -> Result<SandboxInfo, RtError> {
-                unimplemented!()
-            }
-            async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> {
-                unimplemented!()
-            }
-            async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> {
-                unimplemented!()
-            }
-            async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> {
-                unimplemented!()
-            }
-            async fn exec(&self, _: &str, _: ExecReq) -> Result<ExecOut, RtError> {
-                unimplemented!()
-            }
-            async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> {
-                unimplemented!()
-            }
-            async fn capacity(&self) -> Result<NodeCapacity, RtError> {
-                Ok(NodeCapacity {
-                    cpus: 4.0,
-                    memory_bytes: self.0.load(Ordering::Relaxed),
-                    disk_bytes: 20_000,
-                    ram_used_pct: Some(10),
-                })
-            }
-        }
-
-        let mem = Arc::new(AtomicU64::new(8_000));
-        let rt: Arc<dyn Runtime> = Arc::new(DynamicCapRt(mem.clone()));
-        let notify = Arc::new(Notify::new());
-        let live = LiveCapacity::new(notify.clone());
-        let stop = tokio_util::sync::CancellationToken::new();
-        let task = tokio::spawn(watch_capacity(
-            rt.clone(),
-            live.clone(),
-            Duration::from_millis(15),
-            stop.clone(),
-        ));
-
-        // Wait for initial seed, then register waiter before changing capacity
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(live.version(), 0);
-        let wait_cap = notify.notified();
-        tokio::pin!(wait_cap);
-        wait_cap.as_mut().enable();
-        mem.store(6_000, Ordering::Relaxed);
-        tokio::time::timeout(Duration::from_secs(1), wait_cap)
-            .await
-            .expect("watch_capacity must notify on capacity drop");
-        assert_eq!(live.version(), 1);
-        assert_eq!(live.current().unwrap().memory_bytes, 6_000);
-        stop.cancel();
-        let _ = task.await;
-
-        // NodeHooks::after notifies on local (l-*) create/remove, not server create/remove
-        let d = tempfile::tempdir().unwrap();
-        let gv_changed = Arc::new(Notify::new());
-        let hooks = NodeHooks {
-            guards: test_guards(),
-            rt,
-            limits: Arc::new(LimitStore::open(d.path().join("l.json"))),
-            pk: None,
-            gv: Default::default(),
-            gv_changed: gv_changed.clone(),
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            topology: crate::recipe::Topology::Nested,
-            ext_features: vec![],
-        };
-        let mk_spec = |key: &str| SandboxSpec {
-            key: key.into(),
-            image: "img".into(),
-            cpus: 1.0,
-            cpu_weight: 100,
-            memory_bytes: 1_000,
-            swap_bytes: 0,
-            pids: 64,
-            nofile: 1024,
-            disk_bytes: 1_000,
-            egress: EgressPolicy::Direct,
-            egress_allow: vec![],
-            labels: Default::default(),
-            data: None,
-            cpuset_cpus: None,
-            io_weight: None,
-            nice: None,
-            gui: None,
-            gpu: None,
-            secrets: vec![],
-        };
-        let wait_srv = gv_changed.notified();
-        tokio::pin!(wait_srv);
-        wait_srv.as_mut().enable();
-        hooks
-            .after(
-                &RpcOp::Create {
-                    spec: mk_spec("srv-1"),
-                },
-                Ok(RpcOk::Id { id: "c1".into() }),
-            )
-            .await
-            .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), wait_srv)
-                .await
-                .is_err(),
-            "server create must not trigger local capacity reconnect"
-        );
-        let wait_local_create = gv_changed.notified();
-        tokio::pin!(wait_local_create);
-        wait_local_create.as_mut().enable();
-        hooks
-            .after(
-                &RpcOp::Create {
-                    spec: mk_spec("l-one"),
-                },
-                Ok(RpcOk::Id { id: "c2".into() }),
-            )
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), wait_local_create)
-            .await
-            .expect("local create must notify gv_changed");
-
-        // Server remove when shared `limits` holds `l-one` and server-scoped `rt.list()` is empty
-        // must NOT trigger a false-positive local capacity reconnect.
-        let wait_srv_rm = gv_changed.notified();
-        tokio::pin!(wait_srv_rm);
-        wait_srv_rm.as_mut().enable();
-        hooks
-            .after(
-                &RpcOp::Remove {
-                    id: "srv-c1".into(),
-                    purge_work: false,
-                },
-                Ok(RpcOk::Unit {}),
-            )
-            .await
-            .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), wait_srv_rm)
-                .await
-                .is_err(),
-            "server remove must not trigger false-positive local capacity reconnect"
-        );
-
-        let wait_local_rm = gv_changed.notified();
-        tokio::pin!(wait_local_rm);
-        wait_local_rm.as_mut().enable();
-        hooks
-            .after(
-                &RpcOp::Remove {
-                    id: "l-one".into(),
-                    purge_work: false,
-                },
-                Ok(RpcOk::Unit {}),
-            )
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), wait_local_rm)
-            .await
-            .expect("local remove must notify gv_changed");
-    }
 }

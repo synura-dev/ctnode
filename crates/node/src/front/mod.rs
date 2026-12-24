@@ -197,26 +197,7 @@ mod tests {
     #[tokio::test]
     async fn event_emitted_right_before_shutdown_is_on_disk() {
         let d = tempfile::tempdir().unwrap();
-        let cfg = crate::agent::AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "https://s.example/node".parse().unwrap(),
-                node_id: "n".into(),
-                node_token: "t".into(),
-                server_secret: "s".into(),
-            },
-            recipe: Default::default(),
-            sock: d.path().join("no.sock"),
-            monitor: crate::monitor::MonitorCfg::default(),
-            state_dir: d.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::Burst,
-            driver: crate::driver::DriverKind::Podman,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = crate::agent::AgentCfg { monitor: crate::monitor::MonitorCfg::default(), ..crate::agent::AgentCfg::test(d.path()) };
         let core = NodeCore::start(cfg).await.unwrap();
         assert!(core.events.get().is_none(), "discarded until the daemon opens the log");
         supervise(core, vec![Box::new(LastWords)], CancellationToken::new())

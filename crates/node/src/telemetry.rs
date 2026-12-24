@@ -98,7 +98,7 @@ impl TelemetryHub {
 mod tests {
     use super::*;
     use crate::agent::AgentCfg;
-    use crate::core::{Boot, GvState, NetState};
+    use crate::core::{Boot, NetState};
     #[cfg(feature = "runtime-podman")]
     use crate::local::LocalPodman;
     use crate::monitor::LimitStore;
@@ -109,11 +109,7 @@ mod tests {
         async fn net(&self) -> anyhow::Result<NetState> {
             Ok(NetState { pk: None })
         }
-        async fn gvisor(&self) -> GvState {
-            GvState {
-                gv: Arc::new(std::sync::RwLock::new(vec![])),
-            }
-        }
+        async fn gvisor(&self) {}
         fn monitor(&self) {}
         fn xfer(&self) {}
         async fn has_running(&self) -> anyhow::Result<bool> {
@@ -150,34 +146,13 @@ mod tests {
     #[tokio::test]
     async fn refresher_updates_snapshot_and_stops_cleanly() {
         let td = tempfile::tempdir().unwrap();
-        let cfg = AgentCfg {
-            creds: crate::join::NodeCreds {
-                server: "http://127.0.0.1:1".parse().unwrap(),
-                node_id: "test-node".into(),
-                node_token: "test-token".into(),
-                server_secret: "test-secret".into(),
-            },
-            recipe: crate::recipe::NodeRecipe::default(),
-            sock: td.path().join("podman.sock"),
-            monitor: crate::monitor::MonitorCfg::default(),
-            state_dir: td.path().to_path_buf(),
-            dial: None,
-            roles: vec![],
-            tier: ctcommon::NodeTier::default(),
-            driver: crate::driver::DriverKind::Podman,
-            topology: crate::recipe::Topology::Nested,
-            host_state_dir: None,
-            ext_dir: None,
-            ext_trusted_keys: vec![],
-        };
+        let cfg = AgentCfg { sock: td.path().join("podman.sock"), monitor: crate::monitor::MonitorCfg::default(), ..AgentCfg::test(td.path()) };
         let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
         let limits = Arc::new(LimitStore::open(td.path().join("limits.json")));
         let core = NodeCore::assemble(
             cfg,
             lp,
             limits,
-            Default::default(),
-            Default::default(),
             Arc::new(NoopBoot),
         );
 
