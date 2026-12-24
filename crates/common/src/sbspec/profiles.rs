@@ -26,7 +26,6 @@ fn profile(
         default_resources,
         max_resources,
         allow_ports,
-        allow_public_bind: false,
         egress,
         runtime_prefs: runtime_prefs.iter().map(|s| s.to_string()).collect(),
         min_isolation,

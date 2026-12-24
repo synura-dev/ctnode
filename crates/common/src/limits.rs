@@ -485,7 +485,8 @@ impl std::str::FromStr for PortMap {
 }
 
 /// Daemon-side rules for the published ports of one sandbox.
-pub fn validate_ports(ports: &[PortMap], allow_public_bind: bool) -> Result<(), String> {
+/// Policy: ports are only published on loopback; a public bind is always refused.
+pub fn validate_ports(ports: &[PortMap]) -> Result<(), String> {
     if ports.len() > MAX_PORTS {
         return Err(format!("too many ports (max {MAX_PORTS})"));
     }
@@ -499,8 +500,8 @@ pub fn validate_ports(ports: &[PortMap], allow_public_bind: bool) -> Result<(), 
         if ports[..i].iter().any(|q| q.host == p.host) {
             return Err(format!("host port {} published twice", p.host));
         }
-        if !allow_public_bind && !p.bind.is_loopback() {
-            return Err(format!("bind {} is not allowed (loopback only)", p.bind));
+        if !p.bind.is_loopback() {
+            return Err("public bind is not supported; use 127.0.0.1".into());
         }
     }
     Ok(())
@@ -704,31 +705,34 @@ mod tests {
 
     #[test]
     fn ports_privileged_or_zero_rejected() {
-        assert!(validate_ports(&[pm(1024, "127.0.0.1")], false).is_ok());
-        assert!(validate_ports(&[pm(1023, "127.0.0.1")], false).is_err());
+        assert!(validate_ports(&[pm(1024, "127.0.0.1")]).is_ok());
+        assert!(validate_ports(&[pm(1023, "127.0.0.1")]).is_err());
         let zero = PortMap { container: 0, ..pm(2000, "127.0.0.1") };
-        assert!(validate_ports(&[zero], false).is_err());
+        assert!(validate_ports(&[zero]).is_err());
     }
 
     #[test]
     fn ports_duplicate_host_rejected() {
-        assert!(validate_ports(&[pm(2000, "127.0.0.1"), pm(2000, "::1")], false).is_err());
+        assert!(validate_ports(&[pm(2000, "127.0.0.1"), pm(2000, "::1")]).is_err());
     }
 
     #[test]
     fn ports_more_than_16_rejected() {
         let v: Vec<PortMap> = (0..17).map(|i| pm(2000 + i, "127.0.0.1")).collect();
-        assert!(validate_ports(&v[..16], false).is_ok());
-        assert!(validate_ports(&v, false).is_err());
+        assert!(validate_ports(&v[..16]).is_ok());
+        assert!(validate_ports(&v).is_err());
     }
 
     #[test]
-    fn ports_public_bind_needs_allow() {
+    fn ports_public_bind_rejected() {
         for b in ["0.0.0.0", "::", "192.168.1.2"] {
-            assert!(validate_ports(&[pm(2000, b)], false).is_err(), "{b}");
-            assert!(validate_ports(&[pm(2000, b)], true).is_ok(), "{b}");
+            assert_eq!(
+                validate_ports(&[pm(2000, b)]).unwrap_err(),
+                "public bind is not supported; use 127.0.0.1",
+                "{b}"
+            );
         }
-        assert!(validate_ports(&[pm(2000, "::1")], false).is_ok());
+        assert!(validate_ports(&[pm(2000, "::1")]).is_ok());
     }
 
     #[test]

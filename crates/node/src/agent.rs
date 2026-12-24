@@ -67,9 +67,7 @@ pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {
     Ok(match op {
         RpcOp::Create { spec } => {
             if !spec.ports.is_empty() {
-                // shortcut: the wire carries no profile and no built-in one sets
-                // `allow_public_bind`, so every non-loopback bind is refused here
-                ctcommon::validate_ports(&spec.ports, false).map_err(RtError::Rejected)?;
+                ctcommon::validate_ports(&spec.ports).map_err(RtError::Rejected)?;
                 if !rt.supports("ports") {
                     return Err(RtError::Rejected(format!(
                         "ports not supported yet by driver {}",

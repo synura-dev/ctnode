@@ -68,7 +68,7 @@ pub enum SbCmd {
         /// GPU device id (must be allowed by the node policy).
         #[arg(long, requires = "gpu")]
         gpu_device: Option<String>,
-        /// Publish a TCP port, HOST:SB (loopback) or BIND:HOST:SB. HOST >= 1024, at most 16.
+        /// Publish a TCP port, HOST:SB or BIND:HOST:SB (loopback BIND only). HOST >= 1024, at most 16.
         #[arg(short = 'p', long = "publish")]
         publish: Vec<ctcommon::PortMap>,
         /// Optional runtime override for this sandbox (e.g. podman, crun, runsc-direct).
