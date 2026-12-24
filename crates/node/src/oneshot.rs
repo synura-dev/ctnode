@@ -15,6 +15,7 @@ use ctcommon::proto::{RpcOk, RpcOp, XFER_CHUNK};
 use ctcommon::{EgressPolicy, ExecReq, SandboxSpec};
 use serde_json::Value;
 use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -57,6 +58,12 @@ pub enum SbCmd {
         name: String,
         #[arg(long, default_value_t = 10)]
         timeout: u64,
+    },
+    /// Interactive shell on a PTY (the image's login shell, or ARGV after `--`); exits with its code. Needs a daemon.
+    Shell {
+        name: String,
+        #[arg(last = true)]
+        argv: Vec<String>,
     },
     /// Needs a daemon (`ctnode serve`).
     Create {
@@ -128,6 +135,7 @@ impl SbCmd {
             SbCmd::Inspect { name }
             | SbCmd::Logs { name, .. }
             | SbCmd::Exec { name, .. }
+            | SbCmd::Shell { name, .. }
             | SbCmd::Stats { name }
             | SbCmd::Rm { name }
             | SbCmd::Stop { name, .. }
@@ -400,9 +408,32 @@ async fn cp(w: &mut Wire, src: &str, dst: &str) -> Result<Outcome> {
     Ok(done?.unwrap_or_default())
 }
 
+/// `sb shell`: the connection itself becomes the shell session (daemon only).
+async fn shell(w: &mut Wire, name: &str, argv: &[String]) -> Result<Outcome> {
+    let id = match w.id_of(name).await? {
+        Ok(id) => id,
+        Err(o) => return Ok(o),
+    };
+    let Wire::Sock(s) = w else {
+        return Ok(refuse_hint());
+    };
+    let input = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let output = std::io::stdout().as_fd().try_clone_to_owned()?;
+    Ok(match crate::front::tty::session(s.get_mut(), id, argv.to_vec(), input, output).await? {
+        Ok(code) => Outcome {
+            code,
+            ..Default::default()
+        },
+        Err(e) => err_out(&e),
+    })
+}
+
 async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
     if let SbCmd::Cp { src, dst } = cmd {
         return cp(w, src, dst).await;
+    }
+    if let SbCmd::Shell { name, argv } = cmd {
+        return shell(w, name, argv).await;
     }
     // create has no id yet; everything else resolves the name first
     let op = match cmd {
@@ -517,7 +548,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                     }
                     RpcOp::Update { id, patch }
                 }
-                SbCmd::Ls | SbCmd::Cp { .. } | SbCmd::Create { .. } => unreachable!(),
+                SbCmd::Ls | SbCmd::Cp { .. } | SbCmd::Create { .. } | SbCmd::Shell { .. } => unreachable!(),
             }
         }
     };
