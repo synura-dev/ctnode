@@ -62,25 +62,33 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 
 ## Spike S1: Kiểm khả thi trên host thật (chỉ báo cáo, không merge code)
 - **File**: chỉ scratchpad của builder. <= 20 phút.
-- [ ] a. `crun --version` có `+SECCOMP` và `+CAP`; `pasta --version`.
-- [ ] b. `/usr/share/containers/seccomp.json` (containers-common) có trên máy không; nếu có: ghi sha256, kích thước, số syscall. KHÔNG tải nếu thiếu.
-- [ ] c. Container crun-direct netns mới (không pasta): `ip link`/`cat /proc/net/dev` trong sandbox -> `lo` UP chưa (crun có tự bật lo không).
-- [ ] d. Sau `crun start`: tiến trình con (python3 `os.setns` + `socket.send_fds`, hoặc C nhỏ) setns userns rồi netns theo `/proc/<init>/ns/{user,net}`, bind `127.0.0.1:<port>`, gửi fd qua socketpair; cha (netns host) accept được kết nối từ `crun exec <id> wget -O- 127.0.0.1:<port>`. Chạy trên host có `kernel.apparmor_restrict_unprivileged_userns=1` (ghi giá trị sysctl).
-- [ ] e. pasta attach trực tiếp vào init container SAU `crun start` (`--userns /proc/<pid>/ns/user --netns /proc/<pid>/ns/net`, args như `build_pasta_args_attach`) -> Direct ra mạng được không; thời gian.
-- [ ] f. `pasta --help`/`man pasta` local: cờ giảm RAM (kích thước buffer, số flow) — nếu có, đo RSS với/không cờ.
-- [ ] g. `crun exec` có thừa kế `capabilities` + `seccomp` của config không: sửa tay config.json bundle tạm với 1 cap + seccomp nhỏ (chặn `mkdir` bằng ERRNO) -> `crun exec` `grep Cap /proc/self/status` và `mkdir /tmp/x`.
-- [ ] h. busybox `sh -c "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait \$!; done"` làm PID 1: `crun kill TERM` -> thoát trong bao lâu; con `sleep` có bị giết theo pidns không.
+- [x] a. `crun --version` có `+SECCOMP` và `+CAP`; `pasta --version`.
+- [x] b. `/usr/share/containers/seccomp.json` (containers-common) có trên máy không; nếu có: ghi sha256, kích thước, số syscall. KHÔNG tải nếu thiếu.
+- [x] c. Container crun-direct netns mới (không pasta): `ip link`/`cat /proc/net/dev` trong sandbox -> `lo` UP chưa (crun có tự bật lo không).
+- [x] d. Sau `crun start`: tiến trình con (python3 `os.setns` + `socket.send_fds`, hoặc C nhỏ) setns userns rồi netns theo `/proc/<init>/ns/{user,net}`, bind `127.0.0.1:<port>`, gửi fd qua socketpair; cha (netns host) accept được kết nối từ `crun exec <id> wget -O- 127.0.0.1:<port>`. Chạy trên host có `kernel.apparmor_restrict_unprivileged_userns=1` (ghi giá trị sysctl).
+- [x] e. pasta attach trực tiếp vào init container SAU `crun start` (`--userns /proc/<pid>/ns/user --netns /proc/<pid>/ns/net`, args như `build_pasta_args_attach`) -> Direct ra mạng được không; thời gian.
+- [x] f. `pasta --help`/`man pasta` local: cờ giảm RAM (kích thước buffer, số flow) — nếu có, đo RSS với/không cờ.
+- [x] g. `crun exec` có thừa kế `capabilities` + `seccomp` của config không: sửa tay config.json bundle tạm với 1 cap + seccomp nhỏ (chặn `mkdir` bằng ERRNO) -> `crun exec` `grep Cap /proc/self/status` và `mkdir /tmp/x`.
+- [x] h. busybox `sh -c "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait \$!; done"` làm PID 1: `crun kill TERM` -> thoát trong bao lâu; con `sleep` có bị giết theo pidns không.
 - **Done-when**: báo cáo 8 dòng a-h có/không + số đo. Kết quả quyết định: b=không -> T2 dùng phương án B; d=không -> T3b đổi sang "giữ pasta splice nhưng bỏ holder" (chỉ T3a); e=không -> bỏ T3a; g=không -> T2 phải truyền `--process` cho exec.
+
+**Kết quả S1**:
+- G1 PASS: `/usr/share/containers/seccomp.json` 17525 B, sha256 `886ae167646b7e5db381ecf7c31e6de720a8e8da15cf3202fe1f67f424af2b75`. G2 PASS: crun 1.21 `+SECCOMP`. G3 PASS: `lo` UP. G4 PASS: setns + SCM_RIGHTS.
+- G5 PASS: pasta attach sau start (pid file 24-30 ms). S1-h: TERM dừng trong 12 ms.
+- G6 một phần: exec thừa kế caps + seccomp nhưng `NoNewPrivs=0` -> cần `crun exec --no-new-privs`.
+- seccomp podman cho phép `unshare`/`mount`/`keyctl`/`ptrace`: người dùng chọn GIỮ y podman để chạy lồng được -> bất biến của T2 phải sửa theo.
+- pasta không có cờ giảm RAM (bỏ ứng viên 7).
 
 ## Task 1: Stop tức thì
 - **Phụ thuộc**: S1-h.
 - **File**: `crates/node/src/crun_direct/mod.rs` (chuỗi init trong hàm dựng OCI spec, hàm `stop`), test trong cùng file.
-- [ ] Test đỏ (unit, thuần): hằng `INIT_ARGS` phải chứa `& wait` và không chứa `sleep 60; done` foreground; test IT ghi lại thời gian stop.
-- [ ] Đổi init: `trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done` (đưa thành `const INIT_SCRIPT`). Thức dậy 1 lần/giờ thay vì 1 phút (giúp T6 bỏ qua đo khi rảnh).
-- [ ] `stop`: poll đầu tiên sau 20 ms, rồi 100 ms (giữ trần `min(timeout,10)` + KILL như cũ). Không đổi ngữ nghĩa: TERM chỉ tới init như podman.
-- [ ] Sandbox cũ đang chạy vẫn dùng init cũ cho tới restart (không tự restart).
+- [x] Test đỏ (unit, thuần): hằng `INIT_ARGS` phải chứa `& wait` và không chứa `sleep 60; done` foreground; test IT ghi lại thời gian stop.
+- [x] Đổi init: `trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done` (đưa thành `const INIT_SCRIPT`). Thức dậy 1 lần/giờ thay vì 1 phút (giúp T6 bỏ qua đo khi rảnh).
+- [x] `stop`: poll đầu tiên sau 20 ms, rồi 100 ms (giữ trần `min(timeout,10)` + KILL như cũ). Không đổi ngữ nghĩa: TERM chỉ tới init như podman.
+- [x] Sandbox cũ đang chạy vẫn dùng init cũ cho tới restart (không tự restart).
 - **Done-when**: `cargo test --offline -p ctnode crun_direct::` pass; IT host: stop p50 <= 300 ms (trước ~3077), n=12, bằng `scripts/bench/small-hw`.
-- [ ] Commit `perf(crun): stop returns as soon as init handles TERM`.
+- [x] Commit `perf(crun): stop returns as soon as init handles TERM`.
+- Đo T1 (debug, 1 lõi/1 GiB, n=10, script tạm vì T0 chưa làm): stop p50/p95 Direct 3059/3096 -> 49/162 ms; Allowlist 3050/3078 -> 37/144 ms.
 
 ## Task 2: Caps podman rootless + seccomp mặc định (cùng một commit)
 - **Phụ thuộc**: T1, S1-a/b/g. Review bảo mật Opus.

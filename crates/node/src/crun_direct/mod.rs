@@ -178,6 +178,9 @@ fn find_binary(env_var: &str, fallbacks: &[&str], name: &str) -> Option<PathBuf>
 /// `crun start` returns before the container init has execve'd; until then it is non-dumpable.
 const INIT_EXEC_WAIT: Duration = Duration::from_secs(2);
 const INIT_EXEC_POLL: Duration = Duration::from_millis(5);
+/// PID 1 of a sandbox. A shell defers a trap until its foreground command ends, so the sleep runs in
+/// the background and TERM interrupts `wait`.
+const INIT_SCRIPT: &str = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done";
 
 fn is_same_file(open: &std::fs::File, other: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
@@ -799,7 +802,7 @@ pub fn build_oci_spec(
         "process": {
             "terminal": false,
             "user": { "uid": 0, "gid": 0 },
-            "args": ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 60; done"],
+            "args": ["/bin/sh", "-c", INIT_SCRIPT],
             "env": env,
             "cwd": "/work",
             "noNewPrivileges": true,
@@ -2019,7 +2022,11 @@ impl Runtime for CrunDirectDriver {
         let mut stopped = false;
         if wait_secs > 0 {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+            // init exits within milliseconds of TERM: look soon, then back off
+            let mut poll = Duration::from_millis(20);
             while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(poll).await;
+                poll = Duration::from_millis(100);
                 if let Ok(Some(st)) = self.state_json(id).await {
                     if st.get("status").and_then(Value::as_str) != Some("running") {
                         stopped = true;
@@ -2029,7 +2036,6 @@ impl Runtime for CrunDirectDriver {
                     stopped = true;
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
         if !stopped {
@@ -2608,6 +2614,13 @@ mod tests {
         } else {
             Ok(())
         }
+    }
+
+    #[test]
+    fn init_script_handles_term_while_sleeping() {
+        assert!(INIT_SCRIPT.starts_with("trap 'exit 0' TERM INT;"), "{INIT_SCRIPT}");
+        assert!(INIT_SCRIPT.contains("& wait $!"), "{INIT_SCRIPT}");
+        assert!(!INIT_SCRIPT.contains("sleep 60; done"), "{INIT_SCRIPT}");
     }
 
     #[tokio::test]
