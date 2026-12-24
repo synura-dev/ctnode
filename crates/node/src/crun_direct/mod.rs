@@ -1175,6 +1175,74 @@ fn exec_args(root: &Path, id: &str, req: &ExecReq) -> Vec<std::ffi::OsString> {
     args
 }
 
+/// Login shell of the sandbox user from `/etc/passwd`, else `/bin/sh`.
+const LOGIN_SHELL: &str = r#"u=$(id -u); while IFS=: read -r _ _ i _ _ _ s; do [ "$i" = "$u" ] && break; s=; done </etc/passwd; case $s in ''|*/nologin|*/false) s=/bin/sh;; esac; [ -x "$s" ] || s=/bin/sh; exec "$s" -l"#;
+
+impl CrunDirectDriver {
+    /// `crun exec --tty` (same flags as [`exec_args`]): the PTY master and the crun process, whose
+    /// exit code is the shell's. A frozen sandbox is thawed first.
+    pub(crate) async fn exec_tty(
+        &self,
+        id: &str,
+        argv: Vec<String>,
+        term: &str,
+        (rows, cols): (u16, u16),
+    ) -> RtResult<(std::os::fd::OwnedFd, tokio::process::Child)> {
+        self.check(id)?;
+        let state = self.state_json(id).await?.ok_or(RtError::NotFound)?;
+        match state.get("status").and_then(Value::as_str) {
+            Some("running") => {}
+            Some("paused") => self.thaw_sandbox(id).await?,
+            _ => return Err(RtError::Rejected("crun-direct: sandbox is not running".into())),
+        }
+        let term_ok = |b: u8| b.is_ascii_alphanumeric() || b"-_+.".contains(&b);
+        let term = if !term.is_empty() && term.len() <= 64 && term.bytes().all(term_ok) {
+            term
+        } else {
+            "xterm"
+        };
+        // `crun exec --env` replaces the whole environment: pass the sandbox's own (PATH, proxy) again
+        let config = std::fs::read(self.bundle_dir(id).join("config.json"));
+        let config: Value = config
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or_else(|| RtError::Other("crun-direct: shell: unreadable config.json".into()))?;
+        let mut env: Vec<(String, String)> = config["process"]["env"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str()?.split_once('='))
+            .filter(|(k, _)| *k != "TERM")
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        env.push(("TERM".into(), term.into()));
+        let req = ExecReq {
+            argv: if argv.is_empty() {
+                vec!["/bin/sh".into(), "-c".into(), LOGIN_SHELL.into()]
+            } else {
+                argv
+            },
+            workdir: None,
+            env,
+            timeout_secs: 0,
+            cap: 0,
+        };
+        // [--root, <root>, exec] --tty --console-socket <sock> [--no-new-privs, .., id, argv..]
+        let mut args = exec_args(&self.crun_root(), id, &req);
+        let tail = args.split_off(3);
+        let mut cmd = Command::new(&self.cfg.crun_bin);
+        cmd.args(args).arg("--tty");
+        let fail = |e: std::io::Error| RtError::Other(format!("crun-direct: shell: {e}"));
+        let dir = self.cfg.state_root.join("tty");
+        let (master, child) =
+            crate::front::fdpass::spawn_with_console(cmd, &tail, &dir, self.cfg.cmd_timeout)
+                .await
+                .map_err(fail)?;
+        crate::front::fdpass::set_size(&master, rows, cols).map_err(fail)?;
+        Ok((master, child))
+    }
+}
+
 /// A crun built without seccomp would start the sandbox unfiltered: refuse (fail closed).
 async fn require_seccomp(cfg: &CrunDirectCfg) -> RtResult<()> {
     let out = crun_output(cfg, &["--version"], cfg.cmd_timeout).await?;

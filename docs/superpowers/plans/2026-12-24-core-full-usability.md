@@ -153,11 +153,11 @@ Phase 2: P1 snapshot/fork, P2 CRIU, P3 logs -f, P4 build Containerfile (ext)
 ## Task C1: `RpcOp::Shell` qua daemon, PTY trong sandbox [SEC]
 
 - **File**: `crates/common/src/proto.rs` (op mới), `crates/node/src/crun_direct/mod.rs` (`exec_tty`), `crates/node/src/front/cli.rs` (nâng cấp kết nối), module mới `crates/node/src/front/fdpass.rs` (sendmsg/recvmsg SCM_RIGHTS bằng `libc`, không thêm crate).
-- [ ] Test đỏ: `Shell{id, argv (mặc định login shell của image, rơi về /bin/sh), rows, cols, term}`; thiếu id hoặc id lạ trả lỗi; sandbox đang freeze thì thaw trước.
-- [ ] Daemon tạo socket console 0600 trong thư mục bundle (0700), chạy `crun exec --tty --console-socket <sock> --no-new-privs ...` (giữ nguyên cap/seccomp/user của `exec_args`), nhận master fd, đặt cỡ ban đầu, chuyển fd cho client qua chính kết nối CLI (đã kiểm peer uid ở `cli.rs:352`), xoá file socket console. Daemon không đứng giữa luồng dữ liệu; chờ crun exit rồi gửi `{"exit":code}`.
-- [ ] Kết nối Shell thoát khỏi IDLE timeout từng dòng (`cli.rs:457-477`) nhưng vẫn chiếm 1 slot MAX_CONNS; tối đa 8 shell đồng thời mỗi sandbox.
-- [ ] MCP: KHÔNG thêm (request/response không hợp với PTY); exec hiện có là đủ (Q4).
-- [ ] Commit.
+- [x] Test đỏ: `Shell{id, argv (mặc định login shell của image, rơi về /bin/sh), rows, cols, term}`; thiếu id hoặc id lạ trả lỗi; sandbox đang freeze thì thaw trước.
+- [x] Daemon tạo socket console 0600 trong thư mục bundle (0700), chạy `crun exec --tty --console-socket <sock> --no-new-privs ...` (giữ nguyên cap/seccomp/user của `exec_args`), nhận master fd, đặt cỡ ban đầu, chuyển fd cho client qua chính kết nối CLI (đã kiểm peer uid ở `cli.rs:352`), xoá file socket console. Daemon không đứng giữa luồng dữ liệu; chờ crun exit rồi gửi `{"exit":code}`.
+- [x] Kết nối Shell thoát khỏi IDLE timeout từng dòng (`cli.rs:457-477`) nhưng vẫn chiếm 1 slot MAX_CONNS; tối đa 8 shell đồng thời mỗi sandbox.
+- [x] MCP: KHÔNG thêm (request/response không hợp với PTY); exec hiện có là đủ (Q4).
+- [x] Commit.
 - **Done-when**: unit `fdpass::tests` (truyền fd qua socketpair) và `cli::tests::shell_*` xanh (peer uid khác bị từ chối, idle không cắt shell); IT host bằng client test nhận fd, ghi `echo hi\n` và đọc lại thấy `hi`.
 
 ## Task C2: `ctnode sb shell` phía client: raw tty, resize, thoát sạch [SEC]
