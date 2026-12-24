@@ -1088,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn unjoined_crun_node_only_warns_on_a_failed_gvisor_probe() {
+    fn crun_node_only_warns_on_a_failed_gvisor_probe() {
         use ctcommon::isolation::IsolationLevel as L;
         use ctnode::driver::DriverKind::*;
         for code in [1, 2] {

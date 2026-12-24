@@ -87,7 +87,7 @@ pub fn create_spec_with(
         "volumes": volumes,
         "resource_limits": resources(s),
         "r_limits": [{"type": "nofile", "hard": s.nofile, "soft": s.nofile}],
-        "restart_policy": "no", // idle/TTL is server-driven
+        "restart_policy": "no", // the node decides restarts, not Podman
     });
     if !r.userns.is_empty() {
         let (mode, val) = r.userns.split_once(':').unwrap_or((r.userns.as_str(), ""));

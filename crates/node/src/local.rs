@@ -38,8 +38,8 @@ impl Drop for BusyGuard {
     }
 }
 
-/// Cap for the /work ownership walk. MUST stay below the server's `CREATE_TIMEOUT` (nodehub/remote.rs, 600 s) minus a
-/// margin for image pull/network/start: once the server gives up, a still-running shift would race its retry.
+/// Cap for the /work ownership walk. MUST stay below `CREATE_BUDGET_SECS` minus a
+/// margin for image pull/network/start: once the caller gives up, a still-running shift would race its retry.
 const SHIFT_TIMEOUT: Duration = Duration::from_secs(420);
 
 /// tmp (fsynced) + rename + dir fsync: a crash leaves the old marker or the new one, never half a line or a lost rename.
@@ -71,13 +71,13 @@ pub struct LocalPodman {
     gpu_inv: Arc<dyn crate::gpu::GpuInventory>,
 }
 
-/// `set` must finish (or time out) before the create-time /work shift limit, which is below the server's create timeout.
-/// The whole create (/work shift + all `set` calls) must end before the server's create timeout (crates/server
-/// nodehub/remote.rs CREATE_TIMEOUT = 600 s), with a margin for podman create/start.
-const SERVER_CREATE_TIMEOUT_SECS: u64 = 600;
+/// `set` must finish (or time out) before the create-time /work shift limit, which is below the create budget.
+/// The whole create (/work shift + all `set` calls) must end within this budget, with a margin for podman
+/// create/start.
+const CREATE_BUDGET_SECS: u64 = 600;
 const _: () = assert!(
     SHIFT_TIMEOUT.as_secs() + crate::disk_quota::CREATE_TOTAL_TIMEOUT.as_secs() + 20
-        < SERVER_CREATE_TIMEOUT_SECS
+        < CREATE_BUDGET_SECS
 );
 
 /// `isolation_below_floor` keeps its code as prefix; when the gVisor probe failed the reason and the next step are appended.

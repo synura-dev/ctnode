@@ -11,8 +11,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// One `set` walks the whole tree (and may queue behind another walk): above the helper's walk limit (70 s) so the helper's
 /// own error wins.
 pub const SET_TIMEOUT: Duration = Duration::from_secs(75);
-/// All `set` calls of one create together (shared deadline). local.rs asserts SHIFT_TIMEOUT + this < the server's create
-/// timeout (crates/server nodehub/remote.rs CREATE_TIMEOUT = 600 s).
+/// All `set` calls of one create together (shared deadline). local.rs asserts SHIFT_TIMEOUT + this < its create
+/// time budget (600 s).
 pub const CREATE_TOTAL_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Recipe `[disk_quota]`. `socket` unset = feature off (soft WorkMeter only).
@@ -230,8 +230,8 @@ pub fn rel_path(root: &Path, path: &Path) -> Result<String, String> {
 /// Share of the quota filesystem kept back from placement (XFS metadata, shared image layers, the helper's own files).
 pub const DISK_RESERVE_PCT: u64 = 5;
 
-/// Disk capacity for `NodeCapacity.disk_bytes`. The server places with `allocated_on(sum of sandbox limits) + new <= cap`
-/// (crates/server ct/ops.rs `allocated_on`), so it subtracts allocations itself: with hard quotas active advertise the fs
+/// Disk capacity for `NodeCapacity.disk_bytes`. A placer checks `sum of sandbox limits + new <= cap`,
+/// so it subtracts allocations itself: with hard quotas active advertise the fs
 /// TOTAL minus a reserve minus the image store (layers share the fs but sit outside every project quota), never free
 /// space (that would subtract the same sandboxes twice). prjquota limits are caps, they do NOT reserve space.
 /// Not ready, or `images_bytes` unknown (None): today's free space, which fails safe.

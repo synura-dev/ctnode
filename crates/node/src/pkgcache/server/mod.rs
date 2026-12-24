@@ -65,7 +65,7 @@ pub struct ServerCfg {
     /// Client không đọc/ghi quá lâu thì bỏ (giải phóng body upstream + permit); spec §120 = 300s.
     pub client_idle: Duration,
     pub log_sink: Option<LogSink>,
-    /// Công tắc ghi đè từ server (RPC PkgCacheSet): false => pass-through (spec Q3): vẫn route/rewrite/kiểm hash nhưng không đọc/ghi kho.
+    /// Công tắc ghi đè (RPC PkgCacheSet): false => pass-through (spec Q3): vẫn route/rewrite/kiểm hash nhưng không đọc/ghi kho.
     pub enabled: Arc<std::sync::atomic::AtomicBool>,
     /// Đồng hồ (giây unix); tiêm được để test TTL.
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,

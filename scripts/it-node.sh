@@ -9,7 +9,6 @@
 # Node uses netns=bridge (it-node.containers.conf) because host AppArmor `pasta` profile
 # confines nested pasta (Ubuntu 26.04).
 # log_driver=k8s-file because the node has no journald. After changing the conf run `down && up`.
-# v1 server IT (it_ct, it_mcp, server it_podman pasta) fails in the node until P1 T6.
 # scripts/cargo.sh uses it automatically when CTNODE_IT_NODE=1 and CTNODE_IT_SOCKET is unset.
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/legacy-env.sh"

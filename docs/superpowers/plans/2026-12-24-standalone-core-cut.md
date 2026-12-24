@@ -124,10 +124,10 @@ T7a (docs) song song được từ sau T1       ┤
 ## Task 7b: Quét sót + dead code
 - **Phụ thuộc**: T6a, T6b merge.
 - **File**: chỉ những file grep ra.
-- [ ] `grep -rniE "Owner::Server|\bjoin(ed)?\b.*server|\bws\b|websocket|outbox|creds|hello|link" crates/ --include=*.rs` -> mỗi kết quả: xoá nếu chỉ phục vụ server, giữ nếu nghĩa khác (`Path::join`, `link` symlink, `hello` test) — liệt kê quyết định trong báo cáo.
-- [ ] `cargo build` cả 2 cấu hình với `RUSTFLAGS=-Dwarnings`? Không (có thể vỡ vì cảnh báo cũ); thay bằng: đếm warning trước/sau, không được tăng; `#[allow(dead_code)]` mới thêm = 0.
+- [x] `grep -rniE "Owner::Server|\bjoin(ed)?\b.*server|\bws\b|websocket|outbox|creds|hello|link" crates/ --include=*.rs` -> mỗi kết quả: xoá nếu chỉ phục vụ server, giữ nếu nghĩa khác (`Path::join`, `link` symlink, `hello` test) — liệt kê quyết định trong báo cáo.
+- [x] `cargo build` cả 2 cấu hình với `RUSTFLAGS=-Dwarnings`? Không (có thể vỡ vì cảnh báo cũ); thay bằng: đếm warning trước/sau, không được tăng; `#[allow(dead_code)]` mới thêm = 0.
 - **Done-when**: 2 build + `--no-run` xanh; danh sách grep đã xử lý.
-- [ ] Commit `chore(node): sweep leftovers of the server link`.
+- [x] Commit `chore(node): sweep leftovers of the server link`.
 
 ## Task 8: Kiểm cuối + đo (một builder, một lần)
 - **Phụ thuộc**: tất cả.
