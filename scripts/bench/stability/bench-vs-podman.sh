@@ -214,9 +214,9 @@ density pm none
 density pm pasta
 
 # ---- inside the sandbox: 1 cpu, 512MiB, /work on the same ext4; seconds from /proc/uptime ----
-ct_create "${P}r" 1.0 536870912 none 2147483648 >/dev/null || die "ctnode create for run phase"
+ct_create "${P}r" 1.0 536870912 none >/dev/null || die "ctnode create for run phase"
 pm_run r 1.0 512m 128 --network none -v "$ROOT/pmwork:/work" >/dev/null || die "podman run for run phase"
-wrap() { echo "read a _ </proc/uptime; { $1; } >/dev/null 2>&1 || exit 1; read b _ </proc/uptime; echo \"\$a \$b\""; }
+wrap() { echo "read a _ </proc/uptime; { $1; } >/dev/null 2>/tmp/bench.err || { e=\$?; tail -n 3 /tmp/bench.err; echo status \$e; exit 1; }; read b _ </proc/uptime; echo \"\$a \$b\""; }
 run_one() { # <out file> <ct|pm> <script>
   local out
   if [ "$2" = ct ]; then
@@ -227,9 +227,8 @@ run_one() { # <out file> <ct|pm> <script>
   awk '{printf "%.2f\n", $2-$1}' <<<"$out" >>"$1"
 }
 W_cpu=$(wrap 'dd if=/dev/zero bs=1M count=512 | sha256sum')
-# 1 GiB so that the 10 ms step of /proc/uptime is ~1%; removing the previous file is outside the timed part
-W_dwrite="rm -f /work/big.bin; sync; $(wrap 'dd if=/dev/zero of=/work/big.bin bs=1M count=1024 conv=fsync')"
-df -P "$ROOT" | awk 'NR==2{exit !(($3+2621440)*100 < 80*($3+$4))}' || die "not enough disk: the 1 GiB files would pass 80% use"
+# 384 MiB: long enough for the 10 ms step of /proc/uptime, below the 512 MiB limit so dirty pages cannot OOM-kill dd
+W_dwrite="rm -f /work/big.bin; sync; $(wrap 'dd if=/dev/zero of=/work/big.bin bs=1M count=384 conv=fsync')"
 run_one /dev/null ct "$(wrap 'dd if=/dev/zero of=/work/bench.bin bs=1M count=256 conv=fsync')" # input of dread
 run_one /dev/null pm "$(wrap 'dd if=/dev/zero of=/work/bench.bin bs=1M count=256 conv=fsync')"
 W_dread=$(wrap 'for i in 1 2 3 4 5 6 7 8; do dd if=/work/bench.bin of=/dev/null bs=1M; done')

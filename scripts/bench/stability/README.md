@@ -42,7 +42,7 @@ after `rm`, no helper left in the daemon unit, no sandbox cgroup with processes,
   RAM is nearly gone, podman never refuses; the reason is in `density_stops`.
 - Stop: the sandbox handles SIGTERM; `ctnode sb stop` against `podman stop` (default `-t 10`, and `-t 0`).
 - CPU/disk/net are medians of 5 at 1 cpu, timed inside the sandbox with `/proc/uptime` (10 ms steps).
-  Disk write is 1 GiB + fsync (about 1% per step).
+  Disk write is 384 MiB + fsync (below the 512 MiB limit; 1 GiB got dd OOM-killed on both runtimes).
   Disk read comes from page cache on both sides.
 - Run on an idle machine; `load1` is stored in the history line.
 
