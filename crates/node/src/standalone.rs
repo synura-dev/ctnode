@@ -801,7 +801,9 @@ impl Standalone {
                     if let Some(x) = lp {
                         p = x;
                     }
-                    match lm.or_else(|| i.limits["memory"].as_u64().filter(|x| *x > 0)) {
+                    // crun-direct has no labels: its meta.json records `memory_bytes` and `cpus`
+                    let memory = || i.limits["memory"].as_u64().or(i.limits["memory_bytes"].as_u64());
+                    match lm.or_else(|| memory().filter(|x| *x > 0)) {
                         Some(x) => m = x,
                         None => invalid.push("memory limit".into()),
                     }
@@ -811,7 +813,7 @@ impl Standalone {
                             i.limits["cpu_period"].as_f64(),
                         ) {
                             (Some(q), Some(p)) if q > 0.0 && p > 0.0 => Some(q / p),
-                            _ => None,
+                            _ => i.limits["cpus"].as_f64().filter(|c| *c > 0.0),
                         }
                     }) {
                         Some(x) => c = x,
