@@ -41,14 +41,10 @@ pub fn total_used(rw: u64, work: Option<u64>) -> u64 {
 /// (cpu + io idle). Any failure (spawn, timeout, exit != 0 such as permission denied, empty output)
 /// is an Err carrying status + stderr: a partial total is never returned.
 pub async fn du_bytes(p: &std::path::Path, timeout: Duration) -> Result<u64, String> {
-    let o = tokio::time::timeout(
-        timeout,
-        tokio::process::Command::new("nice")
-            .args(["-n19", "ionice", "-c3", "du", "-sB1"])
-            .arg(p)
-            .kill_on_drop(true)
-            .output(),
-    )
+    let mut cmd = tokio::process::Command::new("du");
+    cmd.arg("-sB1").arg(p).kill_on_drop(true);
+    background(&mut cmd);
+    let o = tokio::time::timeout(timeout, cmd.output())
     .await
     .map_err(|_| format!("du {} timed out after {timeout:?}", p.display()))?
     .map_err(|e| format!("du {}: {e}", p.display()))?;
@@ -68,6 +64,32 @@ pub async fn du_bytes(p: &std::path::Path, timeout: Duration) -> Result<u64, Str
         .ok_or_else(|| format!("du {}: empty output", p.display()))
 }
 
+/// `usage_usec` of `<cgroup>/cpu.stat`.
+pub fn usage_usec(cgroup: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(cgroup.join("cpu.stat"))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("usage_usec "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// cpu nice 19 and io class idle, set in the child itself (no `nice` / `ionice` processes; `du` behind
+/// `nsenter` inherits both). Best effort: a refusal leaves the child at normal priority.
+fn background(cmd: &mut tokio::process::Command) {
+    // SAFETY: the closure makes only async-signal-safe system calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            // IOPRIO_WHO_PROCESS, this process, IOPRIO_CLASS_IDLE
+            #[cfg(target_os = "linux")]
+            libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
+            Ok(())
+        });
+    }
+}
+
 /// The `total` line of `du -c`.
 fn parse_du_total(stdout: &str) -> Option<u64> {
     let (n, label) = stdout.lines().last()?.split_once('\t')?;
@@ -77,28 +99,16 @@ fn parse_du_total(stdout: &str) -> Option<u64> {
     n.parse().ok()
 }
 
-fn on_path(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
-}
-
 /// One `du -c` over `paths` (no shell; `--` ends the options), behind the command `prefix` (empty =
-/// plain). niced when `nice` / `ionice` exist.
+/// plain), in the background (see `background`).
 async fn du_run(paths: &[&PathBuf], prefix: &[OsString]) -> std::io::Result<Output> {
     let mut argv: Vec<&OsStr> = prefix.iter().map(OsString::as_os_str).collect();
-    for wrap in [["nice", "-n19"], ["ionice", "-c3"]] {
-        if on_path(wrap[0]) {
-            argv.extend(wrap.map(OsStr::new));
-        }
-    }
     argv.extend(["du", "-sB1", "-c", "-x", "-P", "--"].map(OsStr::new));
     argv.extend(paths.iter().map(|p| p.as_os_str()));
-    tokio::process::Command::new(argv[0])
-        .args(&argv[1..])
-        .env("LC_ALL", "C")
-        .kill_on_drop(true)
-        .output()
-        .await
+    let mut cmd = tokio::process::Command::new(argv[0]);
+    cmd.args(&argv[1..]).env("LC_ALL", "C").kill_on_drop(true);
+    background(&mut cmd);
+    cmd.output().await
 }
 
 /// The first "Permission denied" line of du's stderr.
@@ -171,6 +181,20 @@ pub type AccessFn = Arc<
     dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<DuAccess, String>> + Send>> + Send + Sync,
 >;
 
+/// CPU time (us) used so far by the cgroup of a key; None = unknown (the key is then measured).
+///
+/// A key whose reading has not moved since its last good measurement keeps that value (no `du`): a
+/// sandbox cannot write without running. `write` and `mmap` page faults are charged to its cgroup,
+/// `fuse-overlayfs` (outside it) only serves calls the sandbox made, and delayed allocation is already
+/// in `st_blocks`. The reading is taken before `du`, so writes during `du` are seen by the next pass.
+/// Writes the daemon makes itself cost the sandbox nothing: they must call `bump`.
+///
+/// What can slip past: bytes that reach the measured dirs later than the CPU that caused them (FUSE
+/// writeback, async I/O completing in kernel threads), a process migrated out of the cgroup, or a
+/// write too small to move the microsecond counter. All of it is bounded by `max_age` of `with_idle`:
+/// a value that old is measured again whatever the reading says.
+pub type IdleFn = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
+
 #[derive(Default)]
 struct MeterState {
     last: HashMap<String, (u64, Instant)>,
@@ -179,6 +203,10 @@ struct MeterState {
     inflight: HashSet<String>,
     errs: HashMap<String, u32>,
     alerted: HashSet<String>,
+    /// `IdleFn` reading taken before the last good measurement
+    cpu: HashMap<String, u64>,
+    /// bumped since the last measurement started
+    dirty: HashSet<String>,
 }
 
 /// Clears the key's in-flight mark when a measurement ends, also when the future is cancelled.
@@ -197,6 +225,8 @@ pub struct WorkMeter {
     access: Option<AccessFn>,
     ttl: Duration,
     timeout: Duration,
+    /// Set by `with_idle`: the reader and the oldest a skipped value may get.
+    idle: Option<(IdleFn, Duration)>,
     st: Mutex<MeterState>,
 }
 impl WorkMeter {
@@ -223,12 +253,17 @@ impl WorkMeter {
             access: None,
             ttl,
             timeout,
+            idle: None,
             st: Default::default(),
         }
     }
     /// Ask `access` how to measure each key of `Dirs`.
     pub fn with_access(mut self, access: AccessFn) -> Self {
         self.access = Some(access);
+        self
+    }
+    pub fn with_idle(mut self, usage: IdleFn, max_age: Duration) -> Self {
+        self.idle = Some((usage, max_age));
         self
     }
     fn st(&self) -> std::sync::MutexGuard<'_, MeterState> {
@@ -266,6 +301,24 @@ impl WorkMeter {
                 .ok_or_else(|| "measurement already running".into());
         }
         let _guard = Inflight(self, key.to_string()); // declared before `s`: `s` is released first on drop
+        let sample = self.idle.as_ref().and_then(|(f, _)| f(key));
+        {
+            let mut s = self.st();
+            if let Some((_, max_age)) = &self.idle {
+                let same = sample.is_some()
+                    && s.cpu.get(key) == sample.as_ref()
+                    && !s.dirty.contains(key)
+                    && !s.errs.contains_key(key);
+                if let Some((v, t)) = s.last.get(key) {
+                    if same && t.elapsed() < *max_age {
+                        return Ok(*v);
+                    }
+                }
+            }
+            // kept only by a measurement that completes: a failed or cancelled one is not skipped next time
+            s.cpu.remove(key);
+            s.dirty.remove(key);
+        }
         let r = match &self.paths {
             MeterPaths::PodmanVolume(dir) => {
                 let p = dir.join(crate::net::names(key).1).join("_data");
@@ -301,6 +354,9 @@ impl WorkMeter {
         match r {
             Ok(v) => {
                 s.last.insert(key.to_string(), (v, Instant::now()));
+                if let Some(u) = sample {
+                    s.cpu.insert(key.to_string(), u);
+                }
                 s.errs.remove(key);
                 s.alerted.remove(key);
                 Ok(v)
@@ -317,11 +373,18 @@ impl WorkMeter {
             }
         }
     }
-    /// Adds bytes just written through the API to the cached size (corrected by the next measurement).
+    /// Adds bytes just written through the API to the cached size (corrected by the next measurement),
+    /// which is then not skipped as idle. `bytes` = 0 only asks for that measurement.
     pub fn bump(&self, key: &str, bytes: u64) {
-        if let Some(l) = self.st().last.get_mut(key) {
+        let mut s = self.st();
+        s.dirty.insert(key.to_string());
+        if let Some(l) = s.last.get_mut(key) {
             l.0 = l.0.saturating_add(bytes);
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self, key: &str) -> bool {
+        self.st().dirty.contains(key)
     }
     /// Consecutive failed measurements of a key.
     pub fn fail_count(&self, key: &str) -> u32 {
@@ -346,6 +409,8 @@ impl WorkMeter {
         s.attempt.remove(key);
         s.errs.remove(key);
         s.alerted.remove(key);
+        s.cpu.remove(key);
+        s.dirty.remove(key);
     }
     /// Forget sandboxes that are gone.
     pub fn retain(&self, keys: &HashSet<String>) {
@@ -354,6 +419,8 @@ impl WorkMeter {
         s.attempt.retain(|k, _| keys.contains(k));
         s.errs.retain(|k, _| keys.contains(k));
         s.alerted.retain(|k| keys.contains(k));
+        s.cpu.retain(|k, _| keys.contains(k));
+        s.dirty.retain(|k| keys.contains(k));
     }
     #[cfg(test)]
     fn seed(&self, key: &str, v: u64) {
@@ -948,6 +1015,89 @@ mod tests {
         *state.lock().unwrap() = None;
         assert_eq!(m.work("k2").await, Err("no state".into()));
         assert_eq!(m.fail_count("k2"), 1);
+    }
+
+    /// A meter over one dir whose CPU reading is `cpu`.
+    fn idle_meter(dir: PathBuf, cpu: &Arc<Mutex<Option<u64>>>, max_age: Duration) -> WorkMeter {
+        let cpu = cpu.clone();
+        WorkMeter::with_paths(MeterPaths::Dirs(Arc::new(move |_| vec![dir.clone()])), T)
+            .with_idle(Arc::new(move |_| *cpu.lock().unwrap()), max_age)
+    }
+
+    fn grow(d: &std::path::Path, name: &str) {
+        std::fs::write(d.join(name), vec![7u8; 100_000]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_idle_key_is_not_measured_again() {
+        let d = tempfile::tempdir().unwrap();
+        let cpu = Arc::new(Mutex::new(Some(5)));
+        let m = idle_meter(d.path().into(), &cpu, Duration::from_secs(60));
+        grow(d.path(), "a");
+        let n = m.measure("k1").await.unwrap();
+        grow(d.path(), "b");
+        assert_eq!(m.measure("k1").await, Ok(n), "same cpu time: no du");
+    }
+
+    #[tokio::test]
+    async fn a_key_is_measured_after_cpu_a_bump_old_age_or_an_unreadable_cpu() {
+        let d = tempfile::tempdir().unwrap();
+        let cpu = Arc::new(Mutex::new(Some(5)));
+        let m = idle_meter(d.path().into(), &cpu, Duration::from_millis(500));
+        let mut n = m.measure("k1").await.unwrap();
+        let mut expect_more = |name: &'static str, v: u64| {
+            assert!(v > n, "{name}: {v} <= {n}");
+            n = v;
+        };
+        grow(d.path(), "cpu");
+        *cpu.lock().unwrap() = Some(6);
+        expect_more("cpu changed", m.measure("k1").await.unwrap());
+        grow(d.path(), "bump");
+        m.bump("k1", 0);
+        expect_more("bump", m.measure("k1").await.unwrap());
+        grow(d.path(), "age");
+        std::thread::sleep(Duration::from_millis(600));
+        expect_more("older than max_age", m.measure("k1").await.unwrap());
+        grow(d.path(), "unreadable");
+        *cpu.lock().unwrap() = None;
+        expect_more("cpu unreadable", m.measure("k1").await.unwrap());
+        // no sample from that run: the next readable one measures
+        grow(d.path(), "again");
+        *cpu.lock().unwrap() = Some(6);
+        expect_more("no previous sample", m.measure("k1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_measurement_is_never_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        grow(d.path(), "f");
+        let cpu = Arc::new(Mutex::new(Some(5)));
+        let m = idle_meter(d.path().join("f").join("x"), &cpu, Duration::from_secs(60));
+        assert!(m.measure("k1").await.is_err());
+        assert!(m.measure("k1").await.is_err());
+        assert_eq!(m.fail_count("k1"), 2);
+    }
+
+    #[tokio::test]
+    async fn du_runs_niced_without_wrapper_processes() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = d.path().join("enter");
+        fake_enter(&fake, "cut -d' ' -f19 /proc/$$/stat > \"$0.nice\"");
+        let pre = [fake.into_os_string()];
+        du_run(&[&d.path().to_path_buf()], &pre).await.unwrap();
+        let read = |f: &str| std::fs::read_to_string(d.path().join(f)).unwrap();
+        assert_eq!(read("enter.nice").trim(), "19");
+        assert!(read("enter.args").starts_with("du -sB1 "), "{}", read("enter.args"));
+    }
+
+    #[test]
+    fn cpu_usage_comes_from_cpu_stat_or_is_unknown() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(usage_usec(d.path()), None);
+        std::fs::write(d.path().join("cpu.stat"), "usage_usec 42\nuser_usec 40\n").unwrap();
+        assert_eq!(usage_usec(d.path()), Some(42));
+        std::fs::write(d.path().join("cpu.stat"), "usage_usec x\n").unwrap();
+        assert_eq!(usage_usec(d.path()), None);
     }
 
     #[test]

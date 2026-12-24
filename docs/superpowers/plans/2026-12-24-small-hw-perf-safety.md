@@ -148,13 +148,13 @@ T0 -> S1 (spike, không merge code) -> T1 -> T2 -> T3a -> T3b -> T4 -> T5 ┐
 ## Task 6: Monitor đĩa rẻ hơn
 - **Phụ thuộc**: T1 (init thức 1 lần/giờ). Song song T2-T5 (khác hàm; xung đột text -> rebase).
 - **File**: `crates/node/src/monitor.rs` (`du_run`, `WorkMeter::measure`, struct state), `crates/node/src/crun_direct/mod.rs` (chỉ `disk_meter`, `du_access`), test.
-- [ ] Bỏ 2 tiến trình bọc `nice`/`ionice`: đặt `setpriority(PRIO_PROCESS,0,19)` + `ioprio_set(IOPRIO_CLASS_IDLE)` (libc `syscall`) trong `pre_exec` của lệnh `nsenter`/`du`. Mỗi lần đo 2 exec thay vì 4.
-- [ ] Bỏ qua đo khi rảnh: `IdleFn(key) -> Option<u64>` trả `usage_usec` từ `<cgroup>/cpu.stat`. Bỏ qua `du` (giữ cache) khi: lần đo trước thành công, `usage_usec` không đổi, không có `bump` (API ghi) từ lần đo trước, và tuổi cache < `6 × interval`. Đọc cpu.stat lỗi -> đo như cũ (fail closed). `console.log` do sandbox ghi đều tốn CPU trong cgroup -> bị bắt.
-- [ ] Phân tích lách (ghi vào doc comment, có test): ghi qua `mmap` -> page fault tính CPU vào cgroup; writeback trễ không đổi `st_blocks` đã cấp phát (delalloc được tính trong `stat`); tiến trình ngoài cgroup ghi vào upper (fuse-overlayfs là tiến trình host): chỉ phục vụ syscall của sandbox -> sandbox vẫn tốn CPU. Rủi ro còn lại: ghi rất nhỏ trong < 1 µs CPU — chặn bằng trần tuổi 6×interval.
-- [ ] Không thêm khoảng đo thích ứng theo quota (overshoot = tốc độ ghi × khoảng; không đáng rủi ro).
-- [ ] TDD: meter giả với IdleFn trả cùng giá trị -> lần 2 không chạy `du` (đỏ trên code cũ); giá trị đổi -> chạy; IdleFn lỗi -> chạy; quá 6×interval -> chạy; test cũ `crun_monitor_stops_over_cap*` (core.rs) vẫn xanh.
+- [x] Bỏ 2 tiến trình bọc `nice`/`ionice`: đặt `setpriority(PRIO_PROCESS,0,19)` + `ioprio_set(IOPRIO_CLASS_IDLE)` (libc `syscall`) trong `pre_exec` của lệnh `nsenter`/`du`. Mỗi lần đo 2 exec thay vì 4.
+- [x] Bỏ qua đo khi rảnh: `IdleFn(key) -> Option<u64>` trả `usage_usec` từ `<cgroup>/cpu.stat`. Bỏ qua `du` (giữ cache) khi: lần đo trước thành công, `usage_usec` không đổi, không có `bump` (API ghi) từ lần đo trước, và tuổi cache < `6 × interval`. Đọc cpu.stat lỗi -> đo như cũ (fail closed). `console.log` do sandbox ghi đều tốn CPU trong cgroup -> bị bắt.
+- [x] Phân tích lách (ghi vào doc comment, có test): ghi qua `mmap` -> page fault tính CPU vào cgroup; writeback trễ không đổi `st_blocks` đã cấp phát (delalloc được tính trong `stat`); tiến trình ngoài cgroup ghi vào upper (fuse-overlayfs là tiến trình host): chỉ phục vụ syscall của sandbox -> sandbox vẫn tốn CPU. Rủi ro còn lại: ghi rất nhỏ trong < 1 µs CPU — chặn bằng trần tuổi 6×interval.
+- [x] Không thêm khoảng đo thích ứng theo quota (overshoot = tốc độ ghi × khoảng; không đáng rủi ro).
+- [x] TDD: meter giả với IdleFn trả cùng giá trị -> lần 2 không chạy `du` (đỏ trên code cũ); giá trị đổi -> chạy; IdleFn lỗi -> chạy; quá 6×interval -> chạy; test cũ `crun_monitor_stops_over_cap*` (core.rs) vẫn xanh.
 - **Done-when**: `cargo test --offline -p ctnode monitor::` + `core::crun_monitor` pass; IT CPU nền 60 s N=8 × 20k file <= 2% (trước 8,5%), N=8 rỗng <= 1% (trước 2,9%).
-- [ ] Commit `perf(monitor): skip du for idle sandboxes, no nice/ionice wrappers`.
+- [x] Commit `perf(monitor): skip du for idle sandboxes, no nice/ionice wrappers`.
 
 ## Task 7: exec Allowlist (điều tra, sửa nếu nhỏ)
 - **Phụ thuộc**: T3b (holder + pasta có thể là nguyên nhân). Đo lại trước; Allowlist exec <= 1,5× Direct thì đóng Task, chỉ ghi số.
