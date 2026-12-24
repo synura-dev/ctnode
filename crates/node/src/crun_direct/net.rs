@@ -9,7 +9,7 @@ use crate::wire::SandboxTable;
 use ctcommon::limits::{EgressPolicy, PortMap};
 use ctcommon::runtime::{RtError, RtResult};
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -443,8 +443,27 @@ async fn stop_pasta(rec: &PastaRecord, bin: &Path) -> bool {
     killed
 }
 
-/// Runs between fork and exec: `pasta` outlives the daemon, and its log cannot fill the disk.
-fn detach() -> std::io::Result<()> {
+/// Cgroup for every `pasta`, next to the daemon's unit: `KillMode=control-group` kills the whole
+/// unit cgroup and `setsid` does not leave it. `own` is `/proc/self/cgroup`.
+fn pasta_cgroup(fs_root: &Path, own: &str) -> Option<PathBuf> {
+    let rel = Path::new(own.lines().find_map(|l| l.strip_prefix("0::/"))?);
+    let unit = |p: &&Path| p.extension().is_some_and(|e| e == "service" || e == "scope");
+    let inside = rel.ancestors().find(unit).unwrap_or(rel);
+    Some(fs_root.join(inside.parent()?).join("ctnode-net"))
+}
+
+/// `cgroup.procs` of [`pasta_cgroup`], opened before the fork.
+fn open_pasta_cgroup(fs_root: &Path, own: &str) -> std::io::Result<File> {
+    let dir = pasta_cgroup(fs_root, own).ok_or(std::io::ErrorKind::Unsupported)?;
+    match std::fs::create_dir(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => std::fs::OpenOptions::new().write(true).open(dir.join("cgroup.procs")),
+    }
+}
+
+/// Runs between fork and exec: `pasta` outlives the daemon (and the cgroup behind `procs`), and
+/// its log cannot fill the disk.
+fn detach(procs: Option<RawFd>) -> std::io::Result<()> {
     let cap = libc::rlimit {
         rlim_cur: PASTA_LOG_CAP,
         rlim_max: PASTA_LOG_CAP,
@@ -452,6 +471,10 @@ fn detach() -> std::io::Result<()> {
     // SAFETY: async-signal-safe calls on valid arguments.
     unsafe {
         libc::setsid();
+        // "0" is the writer; the parent checks where the child ended up
+        if let Some(fd) = procs {
+            libc::write(fd, b"0".as_ptr().cast(), 1);
+        }
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
         libc::setrlimit(libc::RLIMIT_FSIZE, &cap);
     }
@@ -492,8 +515,11 @@ impl PastaHandle {
             .stdin(Stdio::null())
             .stdout(out.try_clone().map_err(fail)?)
             .stderr(out);
-        // SAFETY: `detach` only makes async-signal-safe calls.
-        unsafe { cmd.pre_exec(detach) };
+        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let cgroup = open_pasta_cgroup(Path::new("/sys/fs/cgroup"), &own);
+        let procs = cgroup.as_ref().ok().map(AsRawFd::as_raw_fd);
+        // SAFETY: `detach` only makes async-signal-safe calls; `cgroup` is open until the spawn.
+        unsafe { cmd.pre_exec(move || detach(procs)) };
         let mut this = Self {
             child: cmd.spawn().map_err(fail)?,
             pid_file,
@@ -502,6 +528,12 @@ impl PastaHandle {
             pinned: None,
             keep: false,
         };
+        // `spawn` returns after `detach` ran
+        let at = this.child.id().map(|p| std::fs::read_to_string(format!("/proc/{p}/cgroup")));
+        if !matches!(at, Some(Ok(ref c)) if c.trim_end().ends_with("/ctnode-net")) {
+            let error = cgroup.err();
+            tracing::warn!(?error, "crun-direct: pasta stays in the daemon's cgroup: stopping the daemon's service ends the sandbox network");
+        }
         // recorded at once for a daemon that dies now, and again once it has re-executed
         this.record(pasta_bin)?;
         let deadline = Instant::now() + ready_timeout;
@@ -1018,6 +1050,29 @@ mod tests {
         }
         assert_eq!(rec.exe, bin);
         assert!(ok && !stale);
+    }
+
+    #[test]
+    fn pasta_leaves_the_daemon_unit_cgroup() {
+        let at = |own| pasta_cgroup(Path::new("/cg"), own);
+        let app = Some(PathBuf::from("/cg/u.slice/app.slice/ctnode-net"));
+        assert_eq!(at("0::/u.slice/app.slice/d.service\n"), app);
+        assert_eq!(at("0::/u.slice/app.slice/d.service/runtime\n"), app);
+        assert_eq!(at("0::/u.slice/app.slice/x.scope\n"), app);
+        assert_eq!(at("0::/a/b\n"), Some("/cg/a/ctnode-net".into()));
+        assert_eq!(at("1:name=systemd:/x\n"), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("app.slice/ctnode-net");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.procs"), "").unwrap();
+        let file = open_pasta_cgroup(tmp.path(), "0::/app.slice/d.service\n").unwrap();
+        let fd = file.as_raw_fd();
+        let mut cmd = std::process::Command::new("/bin/true");
+        // SAFETY: as in `launch`.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || detach(Some(fd))) };
+        assert!(cmd.status().unwrap().success());
+        assert_eq!(std::fs::read(dir.join("cgroup.procs")).unwrap(), b"0");
     }
 
     #[tokio::test]
