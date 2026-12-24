@@ -286,6 +286,8 @@ pub fn detect_host_public() -> Vec<IpAddr> {
 
 #[derive(Default)]
 struct St {
+    /// Proxy port not held by this process: render the ruleset without its accept.
+    proxy_closed: bool,
     pkgcache_port: Option<u16>,
     subnets: BTreeMap<String, (IpAddr, u8, Option<String>)>,
     /// networks added in this process (gateway IP for `Gate::verify`)
@@ -387,17 +389,27 @@ impl Egress {
         {
             bail!("gateway-guard: sandbox network bridge unknown (missing ct.bridge label and network inspect found no network_interface; recreate the sandbox)");
         }
-        let text = ruleset(
+        let mut text = ruleset(
             &self.recipe,
             &self.host_public.read().unwrap().clone(),
             &subnets,
             st.pkgcache_port,
         );
+        if st.proxy_closed {
+            let accept = format!(" tcp dport {} accept", self.recipe.proxy_port);
+            text = text.split_inclusive('\n').filter(|l| !l.trim_end().ends_with(&accept)).collect();
+        }
         if force || st.last != text {
             a.apply(&text).await?;
             st.last = text;
         }
         Ok(())
+    }
+
+    /// Accept rules for the proxy port, only while this process listens on it.
+    #[cfg(any(test, feature = "runtime-podman"))]
+    pub async fn set_proxy_open(&self, open: bool) {
+        self.st.lock().await.proxy_closed = !open;
     }
 
     /// The package cache listener we own. Unset = no accept rule: whoever else holds that port gets nothing.

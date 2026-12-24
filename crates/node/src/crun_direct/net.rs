@@ -452,12 +452,55 @@ fn pasta_cgroup(fs_root: &Path, own: &str) -> Option<PathBuf> {
     Some(fs_root.join(inside.parent()?).join("ctnode-net"))
 }
 
-/// `cgroup.procs` of [`pasta_cgroup`], opened before the fork.
+/// `cgroup.procs` of [`pasta_cgroup`], opened before the fork; a cgroup made here is capped
+/// (best effort: a controller that is not enabled has no such file).
 fn open_pasta_cgroup(fs_root: &Path, own: &str) -> std::io::Result<File> {
     let dir = pasta_cgroup(fs_root, own).ok_or(std::io::ErrorKind::Unsupported)?;
     match std::fs::create_dir(&dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
-        _ => std::fs::OpenOptions::new().write(true).open(dir.join("cgroup.procs")),
+        Ok(()) => {
+            let _ = std::fs::write(dir.join("pids.max"), "4096");
+            let _ = std::fs::write(dir.join("memory.max"), "512M");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::OpenOptions::new().write(true).open(dir.join("cgroup.procs"))
+}
+
+/// Held from opening the cgroup to the fork, so it is not removed in between.
+static PASTA_CGROUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `rmdir`: the kernel refuses while any process is in the cgroup.
+fn remove_pasta_cgroup(fs_root: &Path, own: &str) {
+    let _held = PASTA_CGROUP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(dir) = pasta_cgroup(fs_root, own) {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Best effort, after a sandbox is gone.
+pub(crate) fn remove_own_pasta_cgroup() {
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    remove_pasta_cgroup(Path::new("/sys/fs/cgroup"), &own);
+}
+
+/// Why `pid` stays outside `ctnode-net`, after trying to move it there; a process that is gone is no news.
+fn pasta_cgroup_warning(
+    proc_cgroup: std::io::Result<String>,
+    procs: Result<&File, &std::io::Error>,
+    pid: u32,
+) -> Option<String> {
+    match proc_cgroup {
+        Ok(c) if c.trim_end().ends_with("/ctnode-net") => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        _ => {}
+    }
+    match procs {
+        Ok(mut f) => match std::io::Write::write_all(&mut f, pid.to_string().as_bytes()) {
+            Err(e) if e.raw_os_error() != Some(libc::ESRCH) => Some(format!("write cgroup.procs: {e}")),
+            _ => None,
+        },
+        Err(e) => Some(format!("open cgroup.procs: {e}")),
     }
 }
 
@@ -516,24 +559,22 @@ impl PastaHandle {
             .stdout(out.try_clone().map_err(fail)?)
             .stderr(out);
         let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        let cgroup = open_pasta_cgroup(Path::new("/sys/fs/cgroup"), &own);
-        let procs = cgroup.as_ref().ok().map(AsRawFd::as_raw_fd);
-        // SAFETY: `detach` only makes async-signal-safe calls; `cgroup` is open until the spawn.
-        unsafe { cmd.pre_exec(move || detach(procs)) };
+        let (child, cgroup) = {
+            let _held = PASTA_CGROUP.lock().unwrap_or_else(|e| e.into_inner());
+            let cgroup = open_pasta_cgroup(Path::new("/sys/fs/cgroup"), &own);
+            let procs = cgroup.as_ref().ok().map(AsRawFd::as_raw_fd);
+            // SAFETY: `detach` only makes async-signal-safe calls; `cgroup` is open until the spawn.
+            unsafe { cmd.pre_exec(move || detach(procs)) };
+            (cmd.spawn().map_err(fail)?, cgroup)
+        };
         let mut this = Self {
-            child: cmd.spawn().map_err(fail)?,
+            child,
             pid_file,
             pasta_pid: None,
             holder_pid: None,
             pinned: None,
             keep: false,
         };
-        // `spawn` returns after `detach` ran
-        let at = this.child.id().map(|p| std::fs::read_to_string(format!("/proc/{p}/cgroup")));
-        if !matches!(at, Some(Ok(ref c)) if c.trim_end().ends_with("/ctnode-net")) {
-            let error = cgroup.err();
-            tracing::warn!(?error, "crun-direct: pasta stays in the daemon's cgroup: stopping the daemon's service ends the sandbox network");
-        }
         // recorded at once for a daemon that dies now, and again once it has re-executed
         this.record(pasta_bin)?;
         let deadline = Instant::now() + ready_timeout;
@@ -553,6 +594,13 @@ impl PastaHandle {
                 )));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // `detach` cannot report: look at the real `pasta` and, in holder mode, the child it forked
+        for pid in [this.pasta_pid.or(this.child.id()), this.holder_pid].into_iter().flatten() {
+            let at = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
+            if let Some(why) = pasta_cgroup_warning(at, cgroup.as_ref(), pid) {
+                tracing::warn!(pid, %why, "crun-direct: pasta stays in the daemon's cgroup: stopping the daemon's service ends the sandbox network");
+            }
         }
         this.record(pasta_bin)?;
         Ok(this)
@@ -1073,6 +1121,42 @@ mod tests {
         unsafe { std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || detach(Some(fd))) };
         assert!(cmd.status().unwrap().success());
         assert_eq!(std::fs::read(dir.join("cgroup.procs")).unwrap(), b"0");
+    }
+
+    /// `ctnode-net` is capped when made and removed once empty.
+    #[test]
+    fn pasta_cgroup_is_capped_and_removed_when_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("app.slice")).unwrap();
+        let dir = tmp.path().join("app.slice/ctnode-net");
+        let own = "0::/app.slice/d.service\n";
+        let _ = open_pasta_cgroup(tmp.path(), own); // a plain directory has no `cgroup.procs`
+        assert_eq!(std::fs::read_to_string(dir.join("pids.max")).unwrap(), "4096");
+        assert_eq!(std::fs::read_to_string(dir.join("memory.max")).unwrap(), "512M");
+        remove_pasta_cgroup(tmp.path(), own);
+        assert!(dir.exists(), "not empty: kept");
+        std::fs::remove_file(dir.join("pids.max")).unwrap();
+        std::fs::remove_file(dir.join("memory.max")).unwrap();
+        remove_pasta_cgroup(tmp.path(), own);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn pasta_cgroup_warning_tells_a_failed_move_from_a_gone_process() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let writable = std::fs::OpenOptions::new().write(true).open(tmp.path()).unwrap();
+        let readonly = File::open(tmp.path()).unwrap();
+        let err = |kind| Err(std::io::Error::from(kind));
+        let outside = || Ok("0::/app.slice/d.service\n".to_string());
+        let inside = Ok("0::/app.slice/ctnode-net\n".to_string());
+        assert_eq!(pasta_cgroup_warning(inside, Ok(&readonly), 7), None);
+        let gone = err(std::io::ErrorKind::NotFound);
+        assert_eq!(pasta_cgroup_warning(gone, Ok(&readonly), 7), None);
+        assert_eq!(pasta_cgroup_warning(outside(), Ok(&writable), 7), None);
+        assert_eq!(std::fs::read(tmp.path()).unwrap(), b"7");
+        assert!(pasta_cgroup_warning(outside(), Ok(&readonly), 7).is_some());
+        let unopened = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(pasta_cgroup_warning(outside(), Err(&unopened), 7).is_some());
     }
 
     #[tokio::test]

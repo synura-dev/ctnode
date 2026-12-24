@@ -95,8 +95,13 @@ pub async fn serve(
         Ok(s) => tracing::info!("{}", s.cfg().summary()),
         Err(e) => tracing::warn!("standalone config: {e}"),
     }
-    core.start_if_running().await.map_err(guard_hint)?; // sandboxes already running need the proxy now
-    crate::front::supervise(core, fronts, stop).await
+    let run = async {
+        core.start_if_running().await.map_err(guard_hint)?; // sandboxes already running need the proxy now
+        crate::front::supervise(core.clone(), fronts, stop).await
+    };
+    let ran = run.await;
+    core.close_ports().await;
+    ran
 }
 
 #[cfg(test)]

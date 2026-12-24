@@ -22,6 +22,9 @@ Pre-alpha: only the latest commit on `main` is supported.
 ## Ports the node does not own
 
 The node opens `proxy_port` and the package cache port to sandbox subnets in nft table `inet ctnode`.
-The cache port is opened only after the node bound it. If another process holds `proxy_port`, the daemon
-exits and the rules already applied stay: that process receives traffic from running Allowlist sandboxes.
-Stop those sandboxes or free the port.
+A port is opened only after the node bound it: at start the rules are applied without it first, and a
+controlled stop (SIGTERM, SIGINT) takes it back before the daemon exits. A daemon that dies suddenly
+(crash, SIGKILL, OOM kill) leaves the accept rules in place: until the next start,
+any local process that binds those ports receives the traffic of running Allowlist sandboxes. The next
+start closes them as soon as it brings the network up. Stop those sandboxes, or delete the table
+(`nft delete table inet ctnode`), if the node is not coming back.
