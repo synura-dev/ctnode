@@ -1104,6 +1104,22 @@ fn bundle_meta(spec: &SandboxSpec) -> Value {
     meta
 }
 
+/// What admission charges after a daemon restart. Raise only: a restarted sandbox gets the limits
+/// of its `config.json` again, which `crun update` does not rewrite.
+fn raise_meta_limits(bundle: &Path, patch: &ResourceUpdate) -> RtResult<()> {
+    let mut meta = read_meta(bundle);
+    if let Some(c) = patch.cpus.filter(|c| meta["cpus"].as_f64().is_some_and(|old| *c > old)) {
+        meta["cpus"] = json!(c);
+    }
+    if let Some(m) = patch.memory_bytes.filter(|m| meta["memory_bytes"].as_u64().is_some_and(|old| *m > old)) {
+        meta["memory_bytes"] = json!(m);
+    }
+    let tmp = bundle.join("meta.json.tmp");
+    std::fs::write(&tmp, meta.to_string())
+        .and_then(|()| std::fs::rename(&tmp, bundle.join("meta.json")))
+        .map_err(|e| RtError::Other(format!("write meta.json: {e}")))
+}
+
 /// Published ports recorded in `meta.json`, held to the same rules as at create.
 fn meta_ports(meta: &Value) -> RtResult<Vec<ctcommon::PortMap>> {
     let Some(v) = meta.get("ports") else {
@@ -2343,6 +2359,8 @@ impl Runtime for CrunDirectDriver {
         }
         let payload = serde_json::to_vec(&Value::Object(resources))
             .map_err(|e| RtError::Other(format!("serialize crun update resources: {e}")))?;
+        // recorded first: a failed update only over-charges
+        raise_meta_limits(&self.bundle_dir(id), &patch)?;
         let out = self
             .run_crun_with_stdin(&["update", "--resources", "-", id], &payload, self.cfg.cmd_timeout)
             .await?;
@@ -3770,6 +3788,46 @@ mod tests {
             runtime_dir: tmp.path().join("run"),
         });
         (tmp, CrunDirectDriver::new(cfg))
+    }
+
+    /// After a daemon restart admission charges what `meta.json` granted, not the ceiling.
+    #[tokio::test]
+    async fn restart_admission_charges_the_limits_in_meta() {
+        let (tmp, d) = owner_fixture();
+        let bundles = tmp.path().join("crun/bundles");
+        for id in ["l-a", "l-old"] {
+            std::fs::remove_dir_all(bundles.join(id)).unwrap();
+        }
+        let mut spec = sample_spec();
+        spec.cpus = 0.5;
+        spec.memory_bytes = 512 << 20;
+        for id in ["l-b1", "l-b2", "l-b3"] {
+            std::fs::create_dir_all(bundles.join(id)).unwrap();
+            std::fs::write(bundles.join(id).join("meta.json"), bundle_meta(&spec).to_string()).unwrap();
+        }
+        let sa = crate::standalone::Standalone::new(crate::standalone::StandaloneCfg {
+            max_cpus: 1000.0,
+            max_memory_bytes: 1 << 50,
+            max_disk_bytes: 1 << 30,
+            total_cpus: 2.0,
+            total_memory_bytes: 4 << 30,
+            ..Default::default()
+        });
+        spec.key = "l-new".into();
+        sa.reserve(&d, &spec).await.map(drop).expect("3 x 0.5 cpu leave room for a 4th");
+    }
+
+    /// `update` raises what a later daemon charges; lowering does not (`config.json` keeps the old limit).
+    #[test]
+    fn update_only_raises_the_recorded_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("meta.json"), r#"{"cpus":1.0,"memory_bytes":100}"#).unwrap();
+        let patch = |cpus, memory_bytes| ResourceUpdate { cpus, memory_bytes, ..Default::default() };
+        raise_meta_limits(tmp.path(), &patch(Some(0.5), Some(200))).unwrap();
+        let meta = read_meta(tmp.path());
+        assert_eq!((meta["cpus"].as_f64(), meta["memory_bytes"].as_u64()), (Some(1.0), Some(200)));
+        raise_meta_limits(tmp.path(), &patch(Some(2.0), None)).unwrap();
+        assert_eq!(read_meta(tmp.path())["cpus"].as_f64(), Some(2.0));
     }
 
     /// Preservation (standalone cut T5): `l-` sandboxes already on disk stay listed and usable, and local crun
