@@ -490,11 +490,9 @@ impl Egress {
                     .and_then(|x| x.as_str())
                     .map(str::to_string)
             };
-            let policy = match l("ct.egress").as_deref() {
-                Some("direct") => EgressPolicy::Direct,
-                Some("none") => EgressPolicy::None,
+            let policy = match l("ct.egress").as_deref().and_then(EgressPolicy::parse) {
                 // unknown or missing label = the stricter-than-direct proxy allowlist
-                Some(_) | None => EgressPolicy::ProxyAllowlist,
+                p => p.unwrap_or(EgressPolicy::ProxyAllowlist),
             };
             let allow: Vec<String> = l("ct.allow")
                 .map(|a| {

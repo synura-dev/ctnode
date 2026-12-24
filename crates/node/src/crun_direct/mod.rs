@@ -1090,11 +1090,6 @@ fn read_meta(bundle: &Path) -> Value {
 
 /// Contents of `meta.json`: what recreate, inspect and the disk limits read back.
 fn bundle_meta(spec: &SandboxSpec) -> Value {
-    let egress = match spec.egress {
-        EgressPolicy::Direct => "direct",
-        EgressPolicy::ProxyAllowlist => "proxy_allowlist",
-        EgressPolicy::None => "none",
-    };
     let meta = json!({
         "key": spec.key,
         "image": spec.image,
@@ -1102,7 +1097,7 @@ fn bundle_meta(spec: &SandboxSpec) -> Value {
         "memory_bytes": spec.memory_bytes,
         "disk_bytes": spec.disk_bytes,
         "pids": spec.pids,
-        "egress": egress,
+        "egress": spec.egress.as_str(),
         "egress_allow": spec.egress_allow,
         "secrets": spec.secrets,
     });
@@ -1115,12 +1110,9 @@ fn meta_egress(meta: &Value) -> RtResult<EgressPolicy> {
     let Some(v) = meta.get("egress") else {
         return Ok(EgressPolicy::ProxyAllowlist);
     };
-    match v.as_str() {
-        Some("proxy_allowlist") => Ok(EgressPolicy::ProxyAllowlist),
-        Some("direct") => Ok(EgressPolicy::Direct),
-        Some("none") => Ok(EgressPolicy::None),
-        Some(_) | None => Err(RtError::Rejected(format!("crun-direct: unknown egress {v} in meta.json"))),
-    }
+    v.as_str()
+        .and_then(EgressPolicy::parse)
+        .ok_or_else(|| RtError::Rejected(format!("crun-direct: unknown egress {v} in meta.json")))
 }
 
 /// Rootfs layout whose mount is made inside the sandbox's user namespace.
@@ -2203,7 +2195,7 @@ impl CrunDirectDriver {
             .filter(|id| self.check(id).is_ok())
             .map(|id| {
                 let meta = read_meta(&self.bundle_dir(&id));
-                let proxy = meta.get("egress").and_then(Value::as_str) != Some("direct");
+                let proxy = !matches!(meta_egress(&meta), Ok(EgressPolicy::Direct));
                 let limit = (disk_ceiling(&meta, "disk_bytes"), proxy);
                 (id, limit)
             })
@@ -2273,7 +2265,7 @@ impl Runtime for CrunDirectDriver {
     }
 
     fn supports(&self, feature: &str) -> bool {
-        feature == "xfer1"
+        matches!(feature, "xfer1" | "egress_none")
     }
 
     async fn pause(&self, id: &str) -> RtResult<()> {
@@ -4777,7 +4769,7 @@ case "$3" in state) echo '{"status":"stopped"}';; esac"#,
 
         let cfg = CrunDirectCfg::new(state_root, tmp.path().join("rootfs"));
         let driver = CrunDirectDriver::new(cfg);
-        assert!(driver.supports("xfer1"));
+        assert!(driver.supports("xfer1") && driver.supports("egress_none"));
 
         driver.xfer_put_open("x1", 1024).await.unwrap();
         driver.xfer_put_chunk("x1", 0, b"hello ".to_vec()).await.unwrap();

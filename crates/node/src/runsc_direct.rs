@@ -403,6 +403,11 @@ impl Runtime for RunscDirectDriver {
         true
     }
 
+    /// Every runsc sandbox runs with `--network=none`.
+    fn supports(&self, feature: &str) -> bool {
+        feature == "egress_none"
+    }
+
     async fn create(&self, spec: &SandboxSpec) -> RtResult<String> {
         validate_name(&spec.key)?;
         if !crate::standalone::is_local_key(&spec.key) {

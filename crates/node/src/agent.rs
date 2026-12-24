@@ -66,6 +66,12 @@ impl AgentCfg {
 pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {
     Ok(match op {
         RpcOp::Create { spec } => {
+            if spec.egress == ctcommon::EgressPolicy::None && !rt.supports("egress_none") {
+                return Err(RtError::Rejected(format!(
+                    "egress none not supported by driver {}",
+                    rt.driver_name()
+                )));
+            }
             if !spec.ports.is_empty() {
                 ctcommon::validate_ports(&spec.ports).map_err(RtError::Rejected)?;
                 if !rt.supports("ports") {
@@ -995,13 +1001,13 @@ mod tests {
         );
     }
 
-    /// A driver that does (`true`) or does not publish ports.
+    /// A driver that does (`true`) or does not declare the optional capabilities.
     struct PortRt(bool);
 
     #[async_trait::async_trait]
     impl Runtime for PortRt {
         fn supports(&self, f: &str) -> bool {
-            self.0 && f == "ports"
+            self.0 && (f == "ports" || f == "egress_none")
         }
         async fn create(&self, s: &ctcommon::SandboxSpec) -> Result<String, RtError> {
             Ok(s.key.clone())
@@ -1051,6 +1057,18 @@ mod tests {
         let mut s = spec();
         s.ports = ports.iter().map(|p| p.parse().unwrap()).collect();
         dispatch(&PortRt(supports), RpcOp::Create { spec: s }).await
+    }
+
+    #[tokio::test]
+    async fn create_egress_none_refused_by_driver_without_support() {
+        let mut s = spec();
+        s.egress = ctcommon::EgressPolicy::None;
+        let e = dispatch(&PortRt(false), RpcOp::Create { spec: s.clone() }).await.unwrap_err();
+        assert!(
+            matches!(&e, RtError::Rejected(m) if m == "egress none not supported by driver PortRt"),
+            "{e:?}"
+        );
+        assert!(dispatch(&PortRt(true), RpcOp::Create { spec: s }).await.is_ok());
     }
 
     #[tokio::test]
