@@ -79,7 +79,7 @@ impl PolicyLookup for SandboxTable {
         // per-sandbox list only; Direct or unknown = empty (deny all through the proxy)
         let allow = match g.by_key.get(&key) {
             Some((EgressPolicy::ProxyAllowlist, a)) => a.clone(),
-            _ => Arc::new(Allowlist::default()),
+            Some((EgressPolicy::Direct | EgressPolicy::None, _)) | None => Arc::new(Allowlist::default()),
         };
         Some(SourcePolicy { key, allow })
     }
@@ -490,11 +490,11 @@ impl Egress {
                     .and_then(|x| x.as_str())
                     .map(str::to_string)
             };
-            let direct = l("ct.egress").as_deref() == Some("direct");
-            let policy = if direct {
-                EgressPolicy::Direct
-            } else {
-                EgressPolicy::ProxyAllowlist
+            let policy = match l("ct.egress").as_deref() {
+                Some("direct") => EgressPolicy::Direct,
+                Some("none") => EgressPolicy::None,
+                // unknown or missing label = the stricter-than-direct proxy allowlist
+                Some(_) | None => EgressPolicy::ProxyAllowlist,
             };
             let allow: Vec<String> = l("ct.allow")
                 .map(|a| {
@@ -530,7 +530,7 @@ impl Egress {
             found.push(Found {
                 key,
                 disk_bytes: l("ct.disk").and_then(|d| d.parse().ok()),
-                free: !direct,
+                free: policy == EgressPolicy::ProxyAllowlist,
             });
         }
         self.push(&mut st, true).await?;
