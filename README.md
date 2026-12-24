@@ -8,9 +8,11 @@
 
 > **Status:** pre-alpha. Interfaces and on-disk formats may change without notice.
 
+ctnode is a standalone node that serves the machine's owner: you drive it locally through the CLI, MCP and the admin socket. Control from a server will be a separate extension later (not available yet).
+
 ## Why ctnode?
 
-- **Fail-closed isolation:** Runs untrusted agent workloads in gVisor (`runsc`) sandboxes under rootless Podman. The default `crun-direct` driver runs your local sandboxes with crun (no gVisor) and refuses server-created ones (`isolation_below_floor`) unless the owner policy sets `allow_unsafe = ["crun"]`; the `podman` and `runsc-direct` drivers run sandboxes under gVisor and refuse to create them when it is not ready.
+- **Fail-closed isolation:** Runs untrusted agent workloads in gVisor (`runsc`) sandboxes under rootless Podman. The default `crun-direct` driver runs your sandboxes with crun (no gVisor); the `podman` and `runsc-direct` drivers run sandboxes under gVisor and refuse to create them when it is not ready.
 - **Zero-port MCP integration:** `ctnode mcp stdio` forwards MCP tool calls over a local Unix socket (`podman exec -i ctnode ctnode mcp stdio`) — no open TCP ports, no tokens required on the host.
 - **Network & resource guardrails:** Built-in nftables egress allowlist, package cache, and per-sandbox CPU/RAM/PID/disk limits (default: 512 MiB RAM, 0.5 CPU, 512 pids, no swap, 2 GiB soft disk).
 - **Signed native extensions (`ext v1`):** Extend the node with isolated, minisign-verified processes over Unix domain sockets without bloating the core binary.
@@ -69,9 +71,9 @@ podman run -d --name ctnode --init --privileged --device /dev/fuse \
 
 **4. Verify & run your first sandbox:**
 ```bash
-podman exec ctnode ctnode doctor                                     # default driver: local sandboxes: crun (no gVisor)
+podman exec ctnode ctnode doctor                                     # default driver: crun (no gVisor)
 podman exec ctnode ctnode sb create demo
-podman exec ctnode ctnode sb exec demo -- sh -c 'uname -r'            # local default is crun-direct: the host kernel
+podman exec ctnode ctnode sb exec demo -- sh -c 'uname -r'            # default is crun-direct: the host kernel
 podman exec ctnode ctnode sb ls
 podman exec ctnode ctnode sb rm demo
 ```
@@ -110,7 +112,7 @@ Exposed MCP tools: `node_info`, `sandbox_create`, `sandbox_list`, `sandbox_exec`
 
 | Layer | Mechanism |
 | --- | --- |
-| **Runtime floor** | Server sandboxes need gVisor (fail closed); local ones run on crun by default |
+| **Runtime** | Sandboxes run on crun by default; the `podman` and `runsc-direct` drivers use gVisor (fail closed) |
 | **Network** | nftables egress allowlist + local package cache |
 | **Resource caps** | Per-sandbox RAM (512 MiB), CPU (0.5), PIDs (512), no swap, disk cap (2 GiB soft; hard XFS via `ctnode install --disk-quota`). On crun the soft disk cap enforced only while daemon runs: sandboxes left running after it stops are not measured until it starts again |
 | **Extensions (`ext v1`)** | `minisign`-verified manifests & binaries (`--ext-trusted-key` / `CTNODE_EXT_TRUSTED_KEYS`), `O_NOFOLLOW`, `RLIMIT_AS`/`RLIMIT_CPU`, `peer_cred` (`uid`+`pid`) on every UDS connection |
@@ -152,7 +154,6 @@ podman build -t ctnode-node -f Containerfile.node .
 - Linux x86_64 only (no aarch64, Windows, or macOS native builds yet).
 - Running `ctnode` directly on a rootless host is not supported yet; run inside the nested Podman container above.
 - `sb exec` runs argv directly without a shell; wrap pipes/redirects with `sh -c '...'`.
-- `link` mode (`ctnode serve --mode link`) cannot be combined with `cli`/`mcp` yet.
 - Planned (not yet implemented): Sandbox spec v1 + `plan`, HTTP OpenAPI + Python/TS SDKs, `ctnode init`.
 
 ## License

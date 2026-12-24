@@ -1,7 +1,5 @@
 #!/bin/sh
-# Node container entrypoint: podman API socket inside, then `ctnode join|run`, or standalone `serve` (default without args and creds).
-# Creds persist in the volume (/var/lib/containers/ctnode): once joined, restarts use them and ignore the token.
-# The token may come from env CTNODE_TOKEN instead of argv.
+# Node container entrypoint: podman API socket inside, then standalone `ctnode serve` (default without args).
 set -eu
 STATE=/var/lib/containers/ctnode
 SOCK=/run/podman/podman.sock
@@ -70,20 +68,10 @@ sibling)
   exit 2
   ;;
 esac
-# No args: `run` if already joined (creds), else standalone `serve`. CTNODE_STATE (set in the image) lets
-# `podman exec <ct> ctnode sb ls` find STATE without flags.
-if [ "$#" -eq 0 ]; then
-  if [ -s "$STATE/creds.json" ]; then set -- run; else echo "node: no creds, starting standalone serve" >&2; set -- serve; fi
-fi
+# No args: `serve`. CTNODE_STATE (set in the image) lets `podman exec <ct> ctnode sb ls` find STATE without flags.
+if [ "$#" -eq 0 ]; then set -- serve; fi
 cmd="$1"; shift
-if [ "$cmd" = join ] && [ -s "$STATE/creds.json" ]; then cmd=run; set --; fi
 case "$cmd" in
-join)
-  if [ -n "${CTNODE_TOKEN:-}" ]; then
-    case " $* " in *" --token "*) ;; *) set -- "$@" --token "$CTNODE_TOKEN" ;; esac
-  fi
-  exec ctnode join --state "$STATE" --sock "$SOCK" "$@" ;;
 serve) exec ctnode serve --state "$STATE" --sock "$SOCK" "$@" ;;
-run) exec ctnode run --state "$STATE" --sock "$SOCK" "$@" ;;
 *) exec "$cmd" "$@" ;;
 esac
