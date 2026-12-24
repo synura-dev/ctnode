@@ -271,16 +271,35 @@ fn load_policy(o: &RunOpts) -> Result<ctnode::policy_file::Loaded> {
     )?)
 }
 
+/// A missing recipe file means the defaults.
+fn read_recipe(path: &std::path::Path) -> Result<NodeRecipe> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NodeRecipe::default()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn agent_cfg(o: RunOpts, recipe: NodeRecipe, monitor: MonitorCfg) -> ctnode::agent::AgentCfg {
+    ctnode::agent::AgentCfg {
+        recipe,
+        monitor,
+        sock: o.sock,
+        state_dir: o.state,
+        driver: o.driver,
+        topology: o.topology,
+        host_state_dir: o.host_state_dir,
+        ext_dir: o.ext_dir,
+        ext_trusted_keys: o.ext_trusted_keys,
+    }
+}
+
 async fn start(
     o: RunOpts,
     plan: Plan,
     pol: ctnode::policy_file::Loaded,
 ) -> Result<()> {
-    let mut recipe: NodeRecipe = match std::fs::read_to_string(&o.recipe) {
-        Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", o.recipe.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NodeRecipe::default(),
-        Err(e) => return Err(e.into()),
-    };
+    let mut recipe = read_recipe(&o.recipe)?;
     ctnode::paths::Paths::current().fill(&mut recipe);
     recipe
         .validate()
@@ -315,10 +334,7 @@ async fn start(
         // warn, not error: keeps old recipes booting; tenants only run ct-runsc, a verified ext runtime or (allow_unsafe) the literal "crun"
         tracing::warn!("recipe oci_runtime is ignored: tenant sandboxes use ct-runsc, a verified extension runtime, or crun when policy allow_unsafe permits");
     }
-    let cfg = ctnode::agent::AgentCfg {
-        recipe,
-        sock: o.sock,
-        monitor: {
+    let monitor = {
             // CT_MONITOR_INTERVAL_SECS: disk monitor period (default 10s, min 1s)
             let mut m = MonitorCfg::default();
             if let Ok(v) = std::env::var("CT_MONITOR_INTERVAL_SECS") {
@@ -337,14 +353,8 @@ async fn start(
                 m.measure_fails_stop = n.max(1);
             }
             m
-        },
-        state_dir: o.state,
-        driver: o.driver,
-        topology: o.topology,
-        host_state_dir: o.host_state_dir,
-        ext_dir: o.ext_dir,
-        ext_trusted_keys: o.ext_trusted_keys,
     };
+    let cfg = agent_cfg(o, recipe, monitor);
     let stop = tokio_util::sync::CancellationToken::new();
     let s2 = stop.clone();
     tokio::spawn(async move {
@@ -359,12 +369,47 @@ async fn start(
     ctnode::serve::serve(cfg, &plan.modes, plan.mcp_addr, stop).await
 }
 
-fn init_log() { // stderr, WARN+; `RUST_LOG=info|debug` (bare level) for more
-    let level = std::env::var("RUST_LOG").ok().and_then(|v| v.parse().ok());
-    tracing_subscriber::fmt()
-        .with_max_level(level.unwrap_or(tracing::Level::WARN))
-        .with_writer(std::io::stderr)
-        .init();
+
+/// Daemon events on stderr (no tracing-subscriber: binary budget, no spans); WARN+, `RUST_LOG=info|debug|trace` for more. Non-ct* crates stop at WARN (their debug can carry argv/env).
+struct Stderr(tracing::Level);
+struct Line(String);
+
+impl tracing::field::Visit for Line {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        let key = Some(f.name()).filter(|n| *n != "message");
+        self.0 += &key.map_or(format!(" {v:?}"), |k| format!(" {k}={v:?}"));
+    }
+}
+
+impl tracing::Subscriber for Stderr {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        let l = *m.level();
+        m.is_event() && l <= self.0 && (l <= tracing::Level::WARN || m.target().starts_with("ct"))
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let m = e.metadata();
+        let mut line = Line(format!("{:>5} {}:", m.level().as_str(), m.target()));
+        e.record(&mut line);
+        let line = line.0.replace(char::is_control, " "); // one line, no terminal escapes
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), (line + "\n").as_bytes());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn init_log() {
+    let level = match std::env::var("RUST_LOG").as_deref() {
+        Ok("info") => tracing::Level::INFO,
+        Ok("debug") => tracing::Level::DEBUG,
+        Ok("trace") => tracing::Level::TRACE,
+        _ => tracing::Level::WARN,
+    };
+    let _ = tracing::subscriber::set_global_default(Stderr(level));
 }
 
 /// Lock first, then the frontends.
@@ -463,15 +508,13 @@ async fn amain() -> Result<()> {
             dry_run,
         } => {
             use ctnode::install as i;
+            let hostmem = |dry| {
+                let roots = ctnode::hostmem::Roots::real();
+                ctnode::hostmem::install(mem, &roots, &zram_size, dry, &i::SudoRunner)
+            };
             if dry_run {
                 i::check_host(i::in_container())?;
-                ctnode::hostmem::install(
-                    mem,
-                    &ctnode::hostmem::Roots::real(),
-                    &zram_size,
-                    true,
-                    &i::SudoRunner,
-                )?;
+                hostmem(true)?;
                 return Ok(());
             }
             let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -483,15 +526,9 @@ async fn amain() -> Result<()> {
             eprintln!("cgroup delegation: {d:?}");
             if let Some(sz) = disk_quota {
                 let mut o = i::DiskOpts::new(i::parse_size(&sz)?, uid, gid);
-                if let Some(v) = disk_image {
-                    o.image = v
-                }
-                if let Some(v) = disk_mount {
-                    o.mountpoint = v
-                }
-                if let Some(v) = disk_subdir {
-                    o.subdir = v
-                }
+                o.image = disk_image.unwrap_or(o.image);
+                o.mountpoint = disk_mount.unwrap_or(o.mountpoint);
+                o.subdir = disk_subdir.unwrap_or(o.subdir);
                 i::prepare_disk(&mut o, i::in_container())?;
                 i::install_disk(
                     &o,
@@ -502,13 +539,7 @@ async fn amain() -> Result<()> {
                 )?;
                 eprintln!("disk quota: node storage root {} (socket {}); podman storage is NOT moved here", o.root().display(), o.socket.display());
             }
-            ctnode::hostmem::install(
-                mem,
-                &ctnode::hostmem::Roots::real(),
-                &zram_size,
-                false,
-                &i::SudoRunner,
-            )?;
+            hostmem(false)?;
             eprintln!("{}", i::NEXT_STEP);
             Ok(())
         }
@@ -644,38 +675,19 @@ async fn amain() -> Result<()> {
                 eprintln!("{w}");
             }
             // exit 2 = the doctor itself could not run (unreadable/invalid recipe); 1 = not ready
-            let mut recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
-                Ok(s) => {
-                    toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display()))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NodeRecipe::default()),
-                Err(e) => {
-                    Err(anyhow::Error::from(e).context(format!("read {}", run.recipe.display())))
-                }
-            }
-            .unwrap_or_else(|e| {
-                eprintln!("doctor: {e:#}");
-                std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
-            });
+            let mut recipe = read_recipe(&run.recipe).unwrap_or_else(doctor_failed);
             ctnode::paths::Paths::current().fill(&mut recipe);
-            match load_policy(&run) {
-                Ok(l) => {
-                    ctnode::policy_file::apply(&l.policy, &mut recipe);
-                    print!("{}", ctnode::policy_file::summary(&l));
-                    for w in &l.warnings {
-                        println!("warning: {w}");
-                    }
-                    if !l.policy.allow_unsafe.is_empty() {
-                        println!(
-                            "warning: allow_unsafe={:?}: sandboxes may run below gVisor",
-                            l.policy.allow_unsafe
-                        );
-                    }
-                }
-                Err(e) => {
-                    eprintln!("doctor: {e:#}");
-                    std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
-                }
+            let l = load_policy(&run).unwrap_or_else(doctor_failed);
+            ctnode::policy_file::apply(&l.policy, &mut recipe);
+            print!("{}", ctnode::policy_file::summary(&l));
+            for w in &l.warnings {
+                println!("warning: {w}");
+            }
+            if !l.policy.allow_unsafe.is_empty() {
+                println!(
+                    "warning: allow_unsafe={:?}: sandboxes may run below gVisor",
+                    l.policy.allow_unsafe
+                );
             }
             #[cfg(feature = "runtime-podman")]
             let view = std::sync::Arc::new(ctnode::gvisor::probe::HostView::new(
@@ -694,8 +706,7 @@ async fn amain() -> Result<()> {
                 println!("gvisor: not ready ({p})");
                 let failed = ctnode::gvisor::probe::DOCTOR_FAILED_EXIT;
                 if probe_exit(failed, run.driver) != 0 {
-                    let (txt, _) = print_doctor_paths(&run, &recipe);
-                    print!("{txt}");
+                    print!("{}", print_doctor_paths(&run, &recipe).0);
                     std::process::exit(failed)
                 }
             }
@@ -853,27 +864,11 @@ async fn amain() -> Result<()> {
             std::process::exit(exit);
         }
         Cmd::Sb { cmd, run } => {
-            let mut recipe: NodeRecipe = match std::fs::read_to_string(&run.recipe) {
-                Ok(s) => {
-                    toml::from_str(&s).with_context(|| format!("parse {}", run.recipe.display()))?
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => NodeRecipe::default(),
-                Err(e) => return Err(e.into()),
-            };
+            let mut recipe = read_recipe(&run.recipe)?;
             ctnode::paths::Paths::current().fill(&mut recipe);
             ctnode::policy_file::apply(&load_policy(&run)?.policy, &mut recipe);
             recipe.gateway_guard = true; // one-shot `sb` is always self-host
-            let cfg = ctnode::agent::AgentCfg {
-                recipe,
-                sock: run.sock,
-                monitor: MonitorCfg::default(),
-                state_dir: run.state,
-                driver: run.driver,
-                topology: run.topology,
-                host_state_dir: run.host_state_dir,
-                ext_dir: run.ext_dir,
-                ext_trusted_keys: run.ext_trusted_keys,
-            };
+            let cfg = agent_cfg(run, recipe, MonitorCfg::default());
             let code = ctnode::oneshot::run(cfg, cmd).await.unwrap_or_else(|e| {
                 eprintln!("error: {e:#}");
                 ctnode::oneshot::TOOL_ERR
@@ -885,6 +880,11 @@ async fn amain() -> Result<()> {
         }
         Cmd::Serve { .. } => unreachable!("handled above"),
     }
+}
+
+fn doctor_failed<T>(e: anyhow::Error) -> T {
+    eprintln!("doctor: {e:#}");
+    std::process::exit(ctnode::gvisor::probe::DOCTOR_FAILED_EXIT)
 }
 
 /// Runtime table of `ctnode doctor`: what is present, not whether it isolates (that is the probe's job).
