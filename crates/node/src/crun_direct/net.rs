@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::process::{Child, Command};
 use tokio::sync::Semaphore;
@@ -104,11 +103,6 @@ impl LoopbackPool {
     /// Allocate the next available unique IPv4 address.
     pub fn alloc(&self) -> RtResult<Ipv4Addr> {
         let mut g = self.state.lock().unwrap();
-        if g.used.len() as u32 >= POOL_CAPACITY {
-            return Err(RtError::Unavailable(
-                "crun-direct: loopback IP pool exhausted".into(),
-            ));
-        }
         for _ in 0..POOL_CAPACITY {
             let idx = g.cursor;
             g.cursor = (g.cursor + 1) % POOL_CAPACITY;
@@ -166,45 +160,11 @@ pub fn build_pasta_args_attach(
     Ok(args)
 }
 
-/// Build CLI arguments for `pasta` in `Direct` mode (`--config-net`) attaching to an existing PID.
-pub fn build_pasta_args_direct(pid_file: &Path, container_pid: u32) -> Vec<String> {
-    vec![
-        "--foreground".into(),
-        "--quiet".into(),
-        "--config-net".into(),
-        "--no-map-gw".into(),
-        "-T".into(),
-        "none".into(),
-        "-t".into(),
-        "none".into(),
-        "-u".into(),
-        "none".into(),
-        "-U".into(),
-        "none".into(),
-        "--pid".into(),
-        pid_file.to_string_lossy().into_owned(),
-        container_pid.to_string(),
-    ]
-}
-
 /// Build CLI arguments for `pasta` in `Direct` mode (`--config-net`) spawning a namespace holder.
 pub fn build_pasta_args_direct_holder(pid_file: &Path) -> Vec<String> {
-    let mut args = vec![
-        "--foreground".into(),
-        "--quiet".into(),
-        "--config-net".into(),
-        "--no-map-gw".into(),
-        "-T".into(),
-        "none".into(),
-        "-t".into(),
-        "none".into(),
-        "-u".into(),
-        "none".into(),
-        "-U".into(),
-        "none".into(),
-        "--pid".into(),
-        pid_file.to_string_lossy().into_owned(),
-    ];
+    let flags = "--foreground --quiet --config-net --no-map-gw -T none -t none -u none -U none --pid";
+    let mut args: Vec<String> = flags.split(' ').map(String::from).collect();
+    args.push(pid_file.to_string_lossy().into_owned());
     args.extend(PASTA_HOLDER_CMD.iter().map(|s| (*s).to_string()));
     args
 }
@@ -231,8 +191,6 @@ pub fn check_ports_free(ports: &[PortMap]) -> RtResult<()> {
 /// with its source IP bound to `sandbox_ip` (`127.10.x.y`).
 pub struct LoopbackForwarder {
     local_addr: SocketAddr,
-    sandbox_ip: Ipv4Addr,
-    upstream_port: u16,
     cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
 }
@@ -344,8 +302,6 @@ impl LoopbackForwarder {
 
         Ok(Self {
             local_addr,
-            sandbox_ip,
-            upstream_port,
             cancel,
             task: Some(task),
         })
@@ -353,14 +309,6 @@ impl LoopbackForwarder {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
-    }
-
-    pub fn sandbox_ip(&self) -> Ipv4Addr {
-        self.sandbox_ip
-    }
-
-    pub fn upstream_port(&self) -> u16 {
-        self.upstream_port
     }
 
     /// Cancel all active connections and stop the accept loop cleanly.
@@ -385,8 +333,11 @@ fn fd_path(f: &File) -> PathBuf {
     PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()))
 }
 
-/// Manages a running `pasta` child process (and optional namespace holder child)
-/// with `kill_on_drop(true)` and clean teardown.
+/// Bytes `pasta` may write to any file, its `<bundle>/pasta.log` included.
+const PASTA_LOG_CAP: libc::rlim_t = 64 * 1024;
+
+/// A `pasta` child in a session of its own (and its namespace holder). Dropping it stops it unless
+/// `keep_running` was called: a sandbox that came up keeps its network when the daemon goes.
 pub struct PastaHandle {
     child: Child,
     pid_file: PathBuf,
@@ -394,6 +345,117 @@ pub struct PastaHandle {
     holder_pid: Option<u32>,
     /// Open `(user, net)` namespaces `pasta` was attached to (attach mode).
     pinned: Option<(File, File)>,
+    keep: bool,
+}
+
+/// Who `pasta` is, kept in `<bundle>/pasta.json`; never its command line.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PastaRecord {
+    pub pid: u32,
+    pub starttime: u64,
+    pub comm: String,
+    pub exe: PathBuf,
+}
+
+/// `comm`, parent and start time (field 22) of `pid`, readable for any process.
+fn proc_stat(pid: u32) -> Option<(String, u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // the command name (field 2) may hold spaces and parentheses
+    let (head, tail) = stat.rsplit_once(')')?;
+    let mut fields = tail.split_whitespace();
+    let ppid = fields.nth(1)?.parse().ok()?;
+    let starttime = fields.nth(17)?.parse().ok()?;
+    Some((head.split_once('(')?.1.into(), ppid, starttime))
+}
+
+/// `pasta` makes itself non-dumpable, so its `exe` link is usually closed to the daemon: the
+/// record then names the binary that was run.
+fn identify(pid: u32, pasta_bin: &Path) -> Option<PastaRecord> {
+    let (comm, _, starttime) = proc_stat(pid)?;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).or_else(|_| pasta_bin.canonicalize());
+    Some(PastaRecord {
+        pid,
+        starttime,
+        comm,
+        exe: exe.ok()?,
+    })
+}
+
+/// Whether the recorded process is still that `pasta_bin` process, not a reuse of its pid:
+/// same start time and name, and the same `exe` wherever the kernel lets us read it.
+pub fn verify_identity(rec: &PastaRecord, pasta_bin: &Path) -> bool {
+    let Ok(bin) = pasta_bin.canonicalize() else {
+        return false;
+    };
+    // the distribution's `pasta` re-executes an AVX2 sibling
+    let mut avx2 = bin.clone().into_os_string();
+    avx2.push(".avx2");
+    // a record written before that re-exec names the process without the suffix
+    let same_process = proc_stat(rec.pid).is_some_and(|(comm, _, starttime)| {
+        starttime == rec.starttime
+            && (comm == rec.comm || comm == format!("{}.avx2", rec.comm))
+    });
+    (rec.exe == bin || rec.exe.as_os_str() == avx2)
+        && same_process
+        && std::fs::read_link(format!("/proc/{}/exe", rec.pid)).map_or_else(
+            |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+            |now| now == rec.exe,
+        )
+}
+
+/// Stop the `pasta` recorded for `bundle` (an earlier daemon's), if that very process still runs.
+/// The record stays unless that process is gone or was killed.
+pub async fn kill_recorded(bundle: &Path, pasta_bin: Option<&Path>) {
+    let file = bundle.join("pasta.json");
+    let Ok(raw) = std::fs::read(&file) else {
+        return;
+    };
+    let stopped = match (serde_json::from_slice::<PastaRecord>(&raw), pasta_bin) {
+        (Ok(rec), Some(bin)) => stop_pasta(&rec, bin).await,
+        _ => false,
+    };
+    if stopped {
+        let _ = std::fs::remove_file(file);
+    } else {
+        tracing::warn!(record = %file.display(), "crun-direct: pasta not stopped, record kept");
+    }
+}
+
+async fn stop_pasta(rec: &PastaRecord, bin: &Path) -> bool {
+    // the pidfd pins the process whose identity is checked
+    let pidfd = match super::pidfd_open(rec.pid.into()) {
+        Ok(fd) => fd,
+        Err(e) => return e.raw_os_error() == Some(libc::ESRCH),
+    };
+    let fd = pidfd.as_raw_fd();
+    // SAFETY: a plain syscall on a descriptor we own; no siginfo.
+    let killed = verify_identity(rec, bin)
+        && unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd, libc::SIGKILL, 0, 0) } == 0;
+    if killed {
+        // its published ports are free again only once it is gone
+        for _ in 0..100 {
+            if super::pidfd_exited(&pidfd) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    killed
+}
+
+/// Runs between fork and exec: `pasta` outlives the daemon, and its log cannot fill the disk.
+fn detach() -> std::io::Result<()> {
+    let cap = libc::rlimit {
+        rlim_cur: PASTA_LOG_CAP,
+        rlim_max: PASTA_LOG_CAP,
+    };
+    // SAFETY: async-signal-safe calls on valid arguments.
+    unsafe {
+        libc::setsid();
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        libc::setrlimit(libc::RLIMIT_FSIZE, &cap);
+    }
+    Ok(())
 }
 
 fn read_first_child_pid(parent_pid: u32) -> Option<u32> {
@@ -402,21 +464,8 @@ fn read_first_child_pid(parent_pid: u32) -> Option<u32> {
     raw.split_whitespace().next()?.parse::<u32>().ok()
 }
 
-fn read_ppid(pid: u32) -> Option<u32> {
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("PPid:") {
-            return rest.trim().parse::<u32>().ok();
-        }
-    }
-    None
-}
-
 fn kill_holder_if_owned(hpid: u32, expected_ppid: Option<u32>) {
-    let Some(ppid) = expected_ppid else {
-        return;
-    };
-    if read_ppid(hpid) != Some(ppid) {
+    if expected_ppid.is_none() || proc_stat(hpid).map(|s| s.1) != expected_ppid {
         return;
     }
     unsafe {
@@ -425,6 +474,65 @@ fn kill_holder_if_owned(hpid: u32, expected_ppid: Option<u32>) {
 }
 
 impl PastaHandle {
+    /// Start `pasta`, writing to `<bundle>/pasta.log`, record who it is, poll until `ready`.
+    /// Every early return (or a cancelled caller) drops the handle and so stops `pasta`.
+    async fn launch(
+        pasta_bin: &Path,
+        args: &[String],
+        pid_file: PathBuf,
+        ready_timeout: Duration,
+        mut ready: impl FnMut(&mut Self) -> bool,
+    ) -> RtResult<Self> {
+        let _ = std::fs::remove_file(&pid_file);
+        let log = pid_file.with_extension("log");
+        let fail = |e| RtError::Unavailable(format!("crun-direct: spawn pasta: {e}"));
+        let out = File::create(&log).map_err(fail)?;
+        let mut cmd = Command::new(pasta_bin);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().map_err(fail)?)
+            .stderr(out);
+        // SAFETY: `detach` only makes async-signal-safe calls.
+        unsafe { cmd.pre_exec(detach) };
+        let mut this = Self {
+            child: cmd.spawn().map_err(fail)?,
+            pid_file,
+            pasta_pid: None,
+            holder_pid: None,
+            pinned: None,
+            keep: false,
+        };
+        // recorded at once for a daemon that dies now, and again once it has re-executed
+        this.record(pasta_bin)?;
+        let deadline = Instant::now() + ready_timeout;
+        while !ready(&mut this) {
+            if let Ok(Some(status)) = this.child.try_wait() {
+                let msg = std::fs::read_to_string(&log).unwrap_or_default();
+                return Err(RtError::Other(format!(
+                    "crun-direct: pasta exited early ({status}): {}",
+                    msg.trim()
+                )));
+            }
+            if Instant::now() >= deadline {
+                this.shutdown().await;
+                return Err(RtError::Other(format!(
+                    "crun-direct: pasta not ready within {}ms",
+                    ready_timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        this.record(pasta_bin)?;
+        Ok(this)
+    }
+
+    fn record(&self, pasta_bin: &Path) -> RtResult<()> {
+        let rec = self.child.id().and_then(|pid| identify(pid, pasta_bin));
+        rec.and_then(|r| serde_json::to_vec(&r).ok())
+            .and_then(|r| std::fs::write(self.pid_file.with_extension("json"), r).ok())
+            .ok_or_else(|| RtError::Other("crun-direct: cannot record pasta identity".into()))
+    }
+
     /// Spawn `pasta` with the given arguments and wait until `pid_file` is written (or timeout).
     pub async fn spawn(
         pasta_bin: &Path,
@@ -432,51 +540,10 @@ impl PastaHandle {
         pid_file: PathBuf,
         ready_timeout: Duration,
     ) -> RtResult<Self> {
-        let _ = std::fs::remove_file(&pid_file);
-        let mut cmd = Command::new(pasta_bin);
-        cmd.kill_on_drop(true)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| RtError::Unavailable(format!("crun-direct: spawn pasta: {e}")))?;
-
-        let deadline = Instant::now() + ready_timeout;
-        loop {
-            if let Ok(meta) = std::fs::metadata(&pid_file) {
-                if meta.len() > 0 {
-                    return Ok(Self {
-                        child,
-                        pid_file,
-                        pasta_pid: None,
-                        holder_pid: None,
-                        pinned: None,
-                    });
-                }
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                let mut err_buf = Vec::new();
-                if let Some(mut stderr) = child.stderr.take() {
-                    let _ = stderr.read_to_end(&mut err_buf).await;
-                }
-                let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
-                return Err(RtError::Other(format!(
-                    "crun-direct: pasta exited early ({status}): {msg}"
-                )));
-            }
-            if Instant::now() >= deadline {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                let _ = std::fs::remove_file(&pid_file);
-                return Err(RtError::Other(format!(
-                    "crun-direct: pasta did not write pid file within {}ms",
-                    ready_timeout.as_millis()
-                )));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        Self::launch(pasta_bin, args, pid_file, ready_timeout, |h| {
+            std::fs::metadata(&h.pid_file).is_ok_and(|m| m.len() > 0)
+        })
+        .await
     }
 
     /// Spawn `pasta` in holder mode (creating a new user+network namespace) and wait until
@@ -487,59 +554,22 @@ impl PastaHandle {
         pid_file: PathBuf,
         ready_timeout: Duration,
     ) -> RtResult<Self> {
-        let _ = std::fs::remove_file(&pid_file);
-        let mut cmd = Command::new(pasta_bin);
-        cmd.kill_on_drop(true)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| RtError::Unavailable(format!("crun-direct: spawn pasta: {e}")))?;
-
-        let deadline = Instant::now() + ready_timeout;
-        loop {
-            if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
-                if let Ok(pasta_pid) = raw_pid.trim().parse::<u32>() {
-                    if let Some(hpid) = read_first_child_pid(pasta_pid) {
-                        let net_ns = PathBuf::from(format!("/proc/{hpid}/ns/net"));
-                        let user_ns = PathBuf::from(format!("/proc/{hpid}/ns/user"));
-                        if std::fs::metadata(&net_ns).is_ok()
-                            && std::fs::metadata(&user_ns).is_ok()
-                        {
-                            return Ok(Self {
-                                child,
-                                pid_file,
-                                pasta_pid: Some(pasta_pid),
-                                holder_pid: Some(hpid),
-                                pinned: None,
-                            });
-                        }
-                    }
-                }
+        Self::launch(pasta_bin, args, pid_file, ready_timeout, |h| {
+            let raw = std::fs::read_to_string(&h.pid_file).unwrap_or_default();
+            let pasta = raw.trim().parse::<u32>().ok();
+            let Some((pasta, holder)) = pasta.and_then(|p| Some((p, read_first_child_pid(p)?)))
+            else {
+                return false;
+            };
+            let up = ["net", "user"]
+                .iter()
+                .all(|ns| std::fs::metadata(format!("/proc/{holder}/ns/{ns}")).is_ok());
+            if up {
+                (h.pasta_pid, h.holder_pid) = (Some(pasta), Some(holder));
             }
-            if let Ok(Some(status)) = child.try_wait() {
-                let mut err_buf = Vec::new();
-                if let Some(mut stderr) = child.stderr.take() {
-                    let _ = stderr.read_to_end(&mut err_buf).await;
-                }
-                let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
-                return Err(RtError::Other(format!(
-                    "crun-direct: pasta exited early ({status}): {msg}"
-                )));
-            }
-            if Instant::now() >= deadline {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                let _ = std::fs::remove_file(&pid_file);
-                return Err(RtError::Other(format!(
-                    "crun-direct: pasta holder did not become ready within {}ms",
-                    ready_timeout.as_millis()
-                )));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+            up
+        })
+        .await
     }
 
     /// Keep the attached `(user, net)` namespaces open for as long as this handle lives.
@@ -560,24 +590,28 @@ impl PastaHandle {
         ))
     }
 
-    /// Terminate `pasta` (and its holder process, if any) and remove its pid file.
-    pub async fn shutdown(&mut self) {
+    fn kill(&mut self) {
         if let Some(hpid) = self.holder_pid.take() {
             kill_holder_if_owned(hpid, self.pasta_pid);
         }
+        // not reaped by anyone else while we hold `child`, so this cannot hit a reused pid
         let _ = self.child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         let _ = std::fs::remove_file(&self.pid_file);
+        let _ = std::fs::remove_file(self.pid_file.with_extension("json"));
+    }
+
+    /// Terminate `pasta` (and its holder process, if any) and remove its pid files.
+    pub async fn shutdown(&mut self) {
+        self.kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
     }
 }
 
 impl Drop for PastaHandle {
     fn drop(&mut self) {
-        if let Some(hpid) = self.holder_pid.take() {
-            kill_holder_if_owned(hpid, self.pasta_pid);
+        if !self.keep {
+            self.kill();
         }
-        let _ = self.child.start_kill();
-        let _ = std::fs::remove_file(&self.pid_file);
     }
 }
 
@@ -621,13 +655,16 @@ impl SandboxNetGuard {
         self.pinned = Some((user_ns, net_ns));
     }
 
+    /// The sandbox is up: from here only an explicit stop ends its `pasta`, never a drop.
+    pub fn keep_running(&mut self) {
+        if let Some(pasta) = &mut self.pasta {
+            pasta.keep = true;
+        }
+    }
+
     /// Make this guard the owner of its loopback lease: dropping it releases the address.
     pub fn own_ip(&mut self, pool: Arc<LoopbackPool>) {
         self.pool = Some(pool);
-    }
-
-    pub fn sandbox_ip(&self) -> Option<Ipv4Addr> {
-        self.sandbox_ip
     }
 
     pub fn add_forwarder(&mut self, forwarder: LoopbackForwarder) {
@@ -775,34 +812,9 @@ mod tests {
     }
 
     #[test]
-    fn build_pasta_args_direct_format() {
-        let args = build_pasta_args_direct(Path::new("/tmp/bundle/pasta.pid"), 4242);
-        assert_eq!(
-            args,
-            vec![
-                "--foreground",
-                "--quiet",
-                "--config-net",
-                "--no-map-gw",
-                "-T",
-                "none",
-                "-t",
-                "none",
-                "-u",
-                "none",
-                "-U",
-                "none",
-                "--pid",
-                "/tmp/bundle/pasta.pid",
-                "4242",
-            ]
-        );
-    }
-
-    #[test]
     fn build_pasta_args_attach_rejects_non_holder_args() {
         let attach = |a: &[String]| build_pasta_args_attach(a, Path::new("/u"), Path::new("/n"));
-        assert!(attach(&build_pasta_args_direct(Path::new("/p"), 4242)).is_err());
+        assert!(attach(&["--pid".to_string(), "4242".to_string()]).is_err());
         assert!(attach(&[]).is_err());
         let args = attach(&build_pasta_args_direct_holder(Path::new("/p"))).unwrap();
         assert!(!args.contains(&"--".to_string()), "{args:?}");
@@ -903,5 +915,147 @@ mod tests {
         assert!(s.contains("-T none -t 127.0.0.1/18080:8080 -t ::1/19000:90 -u none"), "{s}");
         let attach = build_pasta_args_attach(&args, Path::new("/u"), Path::new("/n")).unwrap();
         assert!(attach.join(" ").contains("-t 127.0.0.1/18080:8080"), "{attach:?}");
+    }
+
+    async fn gone(pid: u32) -> bool {
+        for _ in 0..100 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+            if stat.map_or(true, |s| s.contains(") Z ")) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn pasta_identity_needs_the_same_binary_and_start_time() {
+        // `sleep` stands in for pasta: a real binary, so `/proc/<pid>/exe` names it
+        let bin = Path::new("/usr/bin/sleep");
+        let mut child = Command::new(bin).arg("30").kill_on_drop(true).spawn().unwrap();
+        let pid = child.id().unwrap();
+        let rec = identify(pid, bin).unwrap();
+        assert!(verify_identity(&rec, bin));
+        assert!(!verify_identity(&rec, Path::new("/bin/sh")), "other binary");
+        let older = PastaRecord { starttime: rec.starttime + 1, ..rec.clone() };
+        assert!(!verify_identity(&older, bin), "other start time");
+        let absent = PastaRecord { pid: i32::MAX as u32, ..rec.clone() };
+        assert!(!verify_identity(&absent, bin), "no such pid");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("pasta.json");
+        std::fs::write(&file, serde_json::to_vec(&older).unwrap()).unwrap();
+        kill_recorded(tmp.path(), Some(bin)).await;
+        assert!(child.try_wait().unwrap().is_none(), "a reused pid was killed");
+        assert!(file.exists(), "record of a process that was not stopped is kept");
+        let reaped = PastaRecord { pid: i32::MAX as u32, ..rec.clone() };
+        std::fs::write(&file, serde_json::to_vec(&reaped).unwrap()).unwrap();
+        kill_recorded(tmp.path(), Some(bin)).await;
+        assert!(!file.exists(), "no such process");
+        std::fs::write(&file, serde_json::to_vec(&rec).unwrap()).unwrap();
+        kill_recorded(tmp.path(), Some(bin)).await;
+        assert!(gone(pid).await && !file.exists());
+        let _ = child.wait().await;
+    }
+
+    /// `pasta` a symlink to `passt`, which re-executes `passt.avx2`: the name is not "pasta".
+    #[tokio::test]
+    async fn pasta_identity_through_a_symlink_to_another_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bin, avx2) = (tmp.path().join("pasta"), tmp.path().join("passt.avx2"));
+        for link in [&bin, &avx2] {
+            std::os::unix::fs::symlink("/usr/bin/sleep", link).unwrap();
+        }
+        let mut cmd = Command::new(&avx2);
+        let mut child = cmd.arg0("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        let rec = identify(child.id().unwrap(), &bin).unwrap();
+        assert!(verify_identity(&rec, &bin));
+        child.kill().await.unwrap();
+    }
+
+    /// A daemon that dies while `pasta` is still starting must find its record.
+    #[tokio::test]
+    async fn pasta_identity_is_recorded_before_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut recorded = false;
+        let args = ["30".to_string()];
+        let pid_file = tmp.path().join("pasta.pid");
+        let ready = DEFAULT_PASTA_READY_TIMEOUT;
+        PastaHandle::launch(Path::new("/usr/bin/sleep"), &args, pid_file, ready, |h| {
+            recorded = h.pid_file.with_extension("json").exists();
+            true
+        })
+        .await
+        .unwrap();
+        assert!(recorded);
+    }
+
+    /// Like `pasta`, a non-dumpable process: nobody unprivileged can read its `exe` link.
+    #[tokio::test]
+    async fn pasta_identity_of_a_process_whose_exe_is_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().canonicalize().unwrap().join("pasta");
+        std::fs::write(&bin, b"").unwrap();
+        // SAFETY: the forked child only makes async-signal-safe calls.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                libc::prctl(libc::PR_SET_NAME, c"pasta".as_ptr());
+                libc::prctl(libc::PR_SET_DUMPABLE, 0);
+                libc::sleep(30);
+                libc::_exit(0);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let rec = identify(pid as u32, &bin).unwrap();
+        let ok = verify_identity(&rec, &bin);
+        let older = PastaRecord { starttime: rec.starttime + 1, ..rec.clone() };
+        let stale = verify_identity(&older, &bin);
+        // SAFETY: our own child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert_eq!(rec.exe, bin);
+        assert!(ok && !stale);
+    }
+
+    #[tokio::test]
+    async fn pasta_identity_recorded_and_the_process_detached_until_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pasta.pid");
+        let script = r#"head -c 200000 /dev/zero >&2; echo $$ > "$1"; exec sleep 30"#;
+        let args: Vec<String> = ["-c", script, "x", pid_file.to_str().unwrap()]
+            .map(String::from)
+            .to_vec();
+        let spawn = || {
+            let ready = DEFAULT_PASTA_READY_TIMEOUT;
+            PastaHandle::spawn(Path::new("/bin/sh"), &args, pid_file.clone(), ready)
+        };
+
+        let pasta = spawn().await.unwrap();
+        let pid = pasta.child.id().unwrap();
+        // SAFETY: a plain syscall.
+        assert_eq!(unsafe { libc::getsid(pid as libc::pid_t) }, pid as libc::pid_t);
+        let log = tmp.path().join("pasta.log");
+        assert_eq!(std::fs::read_link(format!("/proc/{pid}/fd/2")).unwrap(), log);
+        assert!(std::fs::metadata(&log).unwrap().len() <= PASTA_LOG_CAP);
+        let rec: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("pasta.json")).unwrap()).unwrap();
+        let keys: Vec<&String> = rec.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["comm", "exe", "pid", "starttime"]);
+        drop(pasta); // never committed to a sandbox
+        assert!(gone(pid).await, "uncommitted pasta left running");
+
+        let pasta = spawn().await.unwrap();
+        let pid = pasta.child.id().unwrap();
+        let mut guard = SandboxNetGuard::new("l-a".into(), Some(pasta), Vec::new(), None, None, None);
+        guard.keep_running();
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!gone(pid).await, "drop stopped a running sandbox's pasta");
+        assert!(tmp.path().join("pasta.json").exists());
+        // SAFETY: our own child, not reaped yet.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
     }
 }

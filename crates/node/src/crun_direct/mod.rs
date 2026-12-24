@@ -958,12 +958,11 @@ fn record_ns_ids(meta: &mut Value, net_guard: Option<&net::NetGuard>) {
     }
 }
 
-fn pidfd_open(pid: u64) -> RtResult<std::os::fd::OwnedFd> {
+fn pidfd_open(pid: u64) -> std::io::Result<std::os::fd::OwnedFd> {
     // SAFETY: a plain syscall; the descriptor it returns is owned by nobody else.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
     if fd < 0 {
-        let e = std::io::Error::last_os_error();
-        return Err(RtError::Other(format!("crun-direct: pidfd_open {pid}: {e}")));
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `fd` is a fresh, valid descriptor.
     Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd as std::os::fd::RawFd) })
@@ -1589,9 +1588,18 @@ impl CrunDirectDriver {
         } else if let Some(ref table) = self.cfg.egress_table {
             table.forget(id);
         }
+        // a daemon that did not start this `pasta` has no handle on it
+        net::kill_recorded(&self.bundle_dir(id), self.cfg.pasta_bin.as_deref()).await;
         // what it wrote last is counted by the next read
         self.disk_meter.expire(id);
         Ok(())
+    }
+
+    /// Holds the loopback IP lease and egress table entry so that any failure or cancellation
+    /// before the network is attached releases the IP and forgets the sandbox.
+    fn early_guard(&self, id: &str, ip: Option<std::net::Ipv4Addr>) -> Option<net::NetGuard> {
+        let (pool, table) = (self.loopback_pool.clone(), self.cfg.egress_table.clone());
+        ip.map(|ip| net::NetGuard::new(id.into(), None, Vec::new(), Some(ip), Some(pool), table))
     }
 
     /// Namespaces `crun create` runs in: those pinned for `pasta`, else a user namespace from a
@@ -1956,7 +1964,8 @@ impl CrunDirectDriver {
         };
         // the pid may be reused at any time: hold it, ask `crun` (which checks the start time)
         // again, and require it to be alive after its namespaces are open
-        let pidfd = pidfd_open(pid)?;
+        let pidfd = pidfd_open(pid)
+            .map_err(|e| RtError::Other(format!("crun-direct: pidfd_open {pid}: {e}")))?;
         if self.init_pid(id).await? != Some(pid) {
             return Err(RtError::Other("init changed while rebinding".into()));
         }
@@ -2349,7 +2358,10 @@ impl Runtime for CrunDirectDriver {
         if !crate::standalone::is_local_key(&spec.key) {
             return Err(RtError::Rejected("sandbox key must start with l-".into()));
         }
-        if !spec.ports.is_empty() && spec.egress != EgressPolicy::Direct {
+        ctcommon::validate_ports(&spec.ports).map_err(RtError::Rejected)?;
+        let (pasta, wide) = (self.cfg.pasta_bin.as_deref(), self.cfg.egress_override);
+        let egress_mode = net::resolve_egress_mode(spec.egress, pasta, wide)?;
+        if !spec.ports.is_empty() && egress_mode != net::CrunEgressMode::Direct {
             return Err(RtError::Rejected(
                 "crun-direct: ports need direct egress (allowlist/none not supported yet)".into(),
             ));
@@ -2402,18 +2414,6 @@ impl Runtime for CrunDirectDriver {
             return Err(RtError::Other(format!("create bundle workdir: {e}")));
         }
 
-        let egress_mode = match net::resolve_egress_mode(
-            spec.egress,
-            self.cfg.pasta_bin.as_deref(),
-            self.cfg.egress_override,
-        ) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = self.remove_tree(&bundle).await;
-                return Err(e);
-            }
-        };
-
         let upper_mode = match self.cfg.upper_mode {
             storage::UpperMode::RamEphemeral { max_bytes } => storage::UpperMode::RamEphemeral {
                 max_bytes: ram_upper_cap(max_bytes, spec.disk_bytes, spec.memory_bytes),
@@ -2443,18 +2443,7 @@ impl Runtime for CrunDirectDriver {
         } else {
             None
         };
-        // Early guard holds the loopback IP lease and egress_table so any failure or cancellation
-        // before attach_network releases the IP and forgets the sandbox from SandboxTable.
-        let mut net_guard = sandbox_ip.map(|ip| {
-            net::NetGuard::new(
-                id.clone(),
-                None,
-                Vec::new(),
-                Some(ip),
-                Some(self.loopback_pool.clone()),
-                self.cfg.egress_table.clone(),
-            )
-        });
+        let mut net_guard = self.early_guard(&id, sandbox_ip);
 
         let isolated = spec.egress == EgressPolicy::None;
         let etc_hosts_path = if egress_mode != net::CrunEgressMode::None || isolated {
@@ -2606,31 +2595,20 @@ impl Runtime for CrunDirectDriver {
                 return Err(e);
             }
         };
-        let create_status = self
-            .run_crun_create(&bundle, &id, Some((ns, overlay)))
-            .await;
-        match create_status {
-            Ok(st) if st.success() => {}
-            Ok(_) => {
-                let _ = self
-                    .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
-                    .await;
+        let up = async {
+            let status = self
+                .run_crun_create(&bundle, &id, Some((ns, overlay)))
+                .await?;
+            if !status.success() {
                 let msg = ops::tail_log_bytes(&bundle.join("console.log"), Some(20))
                     .map(|b| String::from_utf8_lossy(&b).trim().to_string())
                     .unwrap_or_default();
-                rollback_create(self, net_guard, bundle).await;
                 return Err(RtError::Other(format!("crun create failed: {msg}")));
             }
-            Err(e) => {
-                let _ = self
-                    .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
-                    .await;
-                rollback_create(self, net_guard, bundle).await;
-                return Err(e);
-            }
+            self.start_created(&id).await
         }
-
-        if let Err(e) = self.start_created(&id).await {
+        .await;
+        if let Err(e) = up {
             let _ = self
                 .run_crun(&["delete", "--force", &id], self.cfg.cmd_timeout)
                 .await;
@@ -2638,6 +2616,7 @@ impl Runtime for CrunDirectDriver {
             return Err(e);
         }
 
+        net_guard.iter_mut().for_each(net::NetGuard::keep_running);
         self.active_guards.lock().unwrap().insert(
             id.clone(),
             ActiveSandboxGuards {
@@ -2678,6 +2657,7 @@ impl Runtime for CrunDirectDriver {
         let meta = read_meta(&bundle);
         // checked before the stop: a sandbox that cannot come back is left running
         let egress_policy = meta_egress(&meta)?;
+        let ports = meta_ports(&meta)?;
         // no layout field = layout 1, mounted on the host by an older ctnode
         let legacy = self.cfg.rootless && meta.get("rootfs_layout").is_none();
         let mut legacy_layers = Vec::new();
@@ -2706,7 +2686,6 @@ impl Runtime for CrunDirectDriver {
         }
 
         let egress_allow = meta_strings(&meta, "egress_allow");
-        let ports = meta_ports(&meta)?;
         let egress_mode = net::resolve_egress_mode(
             egress_policy,
             self.cfg.pasta_bin.as_deref(),
@@ -2718,16 +2697,7 @@ impl Runtime for CrunDirectDriver {
         } else {
             None
         };
-        let mut net_guard = sandbox_ip.map(|ip| {
-            net::NetGuard::new(
-                id.to_string(),
-                None,
-                Vec::new(),
-                Some(ip),
-                Some(self.loopback_pool.clone()),
-                self.cfg.egress_table.clone(),
-            )
-        });
+        let mut net_guard = self.early_guard(id, sandbox_ip);
 
         let secret_names = meta_strings(&meta, "secrets");
         if !secret_names.is_empty() {
@@ -2736,107 +2706,75 @@ impl Runtime for CrunDirectDriver {
                 .map_err(|e| RtError::Rejected(format!("crun-direct: ensure secrets: {e:?}")))?;
         }
 
-        if egress_mode != net::CrunEgressMode::None {
-            let id_map = self.cfg.rootless.then(uidmap::detect_id_map_plan);
-            match self
-                .start_network_holder(
-                    id,
-                    &egress_allow,
-                    &ports,
-                    &bundle,
-                    egress_mode,
-                    sandbox_ip,
-                    id_map.as_ref(),
-                )
-                .await
-            {
-                Ok(attached) => {
-                    if let Some(mut early) = net_guard.take() {
-                        early.disarm();
-                    }
-                    net_guard = attached;
+        let created = async {
+            if egress_mode != net::CrunEgressMode::None {
+                let id_map = self.cfg.rootless.then(uidmap::detect_id_map_plan);
+                let attached = self
+                    .start_network_holder(
+                        id,
+                        &egress_allow,
+                        &ports,
+                        &bundle,
+                        egress_mode,
+                        sandbox_ip,
+                        id_map.as_ref(),
+                    )
+                    .await?;
+                if let Some(mut early) = net_guard.take() {
+                    early.disarm();
                 }
-                Err(e) => {
-                    if let Some(mut ng) = net_guard {
-                        ng.shutdown().await;
-                    }
-                    return Err(e);
-                }
+                net_guard = attached;
             }
-        }
-        let netns = net_guard
-            .as_ref()
-            .and_then(net::NetGuard::ns_paths)
-            .map(|(net, _)| net);
-        let mut now = read_meta(&bundle); // the migration may have rewritten it
-        record_ns_ids(&mut now, net_guard.as_ref());
-        if let Err(e) = rewrite_namespaces(&bundle, netns.as_deref(), self.cfg.rootless).and_then(|()| {
+            let netns = net_guard
+                .as_ref()
+                .and_then(net::NetGuard::ns_paths)
+                .map(|(net, _)| net);
+            let mut now = read_meta(&bundle); // the migration may have rewritten it
+            record_ns_ids(&mut now, net_guard.as_ref());
+            rewrite_namespaces(&bundle, netns.as_deref(), self.cfg.rootless)?;
             std::fs::write(bundle.join("meta.json"), now.to_string())
-                .map_err(|e| RtError::Other(format!("write meta.json: {e}")))
-        }) {
-            if let Some(mut ng) = net_guard {
-                ng.shutdown().await;
-            }
-            return Err(e);
-        }
+                .map_err(|e| RtError::Other(format!("write meta.json: {e}")))?;
 
-        let mut layer_lock = None;
-        let prepared = match rootfs {
-            Some((lowerdirs, upper_mode)) => async {
-                let failed = |e| RtError::Other(format!("crun-direct: mount rootfs: {e}"));
-                let overlay = storage::OverlayPlan::new(&bundle, &lowerdirs, upper_mode)
-                    .map_err(failed)?;
-                layer_lock =
-                    Some(storage::LayerUseLock::acquire_shared(&lowerdirs).map_err(failed)?);
-                let ns = self.sandbox_ns(id, &bundle, net_guard.as_ref()).await?;
-                Ok::<_, RtError>(Some((ns, overlay)))
-            }
-            .await,
-            // only rootful gets here; `crun` without the overlay would start on an empty rootfs
-            None => Err(RtError::Rejected(
-                "crun-direct: restart refused as root (no user namespace for the sandbox); run ctnode as a normal user".into(),
-            )),
-        };
-        let prepared = match prepared {
-            Ok(v) => v,
-            Err(e) => {
-                if let Some(mut ng) = net_guard {
-                    ng.shutdown().await;
-                }
-                return Err(e);
-            }
-        };
-
-        let create_status = self.run_crun_create(&bundle, id, prepared).await;
-        match create_status {
-            Ok(st) if st.success() => {}
-            Ok(_) => {
-                if let Some(mut ng) = net_guard {
-                    ng.shutdown().await;
-                }
+            // only rootful has none; `crun` without the overlay would start on an empty rootfs
+            let Some((lowerdirs, upper_mode)) = rootfs else {
+                return Err(RtError::Rejected(
+                    "crun-direct: restart refused as root (no user namespace for the sandbox); run ctnode as a normal user".into(),
+                ));
+            };
+            let failed = |e| RtError::Other(format!("crun-direct: mount rootfs: {e}"));
+            let overlay =
+                storage::OverlayPlan::new(&bundle, &lowerdirs, upper_mode).map_err(failed)?;
+            let layer_lock = storage::LayerUseLock::acquire_shared(&lowerdirs).map_err(failed)?;
+            let ns = self.sandbox_ns(id, &bundle, net_guard.as_ref()).await?;
+            let status = self
+                .run_crun_create(&bundle, id, Some((ns, overlay)))
+                .await?;
+            if !status.success() {
                 let msg = ops::tail_log_bytes(&bundle.join("console.log"), Some(20))
                     .map(|b| String::from_utf8_lossy(&b).trim().to_string())
                     .unwrap_or_default();
                 return Err(RtError::Other(format!("crun recreate failed: {msg}")));
             }
+            if let Err(e) = self.start_created(id).await {
+                let _ = self
+                    .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
+                    .await;
+                return Err(e);
+            }
+            Ok::<_, RtError>(layer_lock)
+        }
+        .await;
+        let layer_lock = match created {
+            Ok(lock) => Some(lock),
             Err(e) => {
                 if let Some(mut ng) = net_guard {
                     ng.shutdown().await;
                 }
                 return Err(e);
             }
-        }
+        };
 
-        if let Err(e) = self.start_created(id).await {
-            let _ = self
-                .run_crun(&["delete", "--force", id], self.cfg.cmd_timeout)
-                .await;
-            if let Some(mut ng) = net_guard {
-                ng.shutdown().await;
-            }
-            return Err(e);
-        }
-
+        net_guard.iter_mut().for_each(net::NetGuard::keep_running);
         self.active_guards.lock().unwrap().insert(
             id.to_string(),
             ActiveSandboxGuards {
@@ -2870,6 +2808,7 @@ impl Runtime for CrunDirectDriver {
         } else if let Some(ref table) = self.cfg.egress_table {
             table.forget(id);
         }
+        net::kill_recorded(&bundle, self.cfg.pasta_bin.as_deref()).await;
         // only bundles of an older ctnode have mounts on the host
         let bundle_for_unmount = bundle.clone();
         tokio::task::spawn_blocking(move || storage::unmount_and_cleanup(&bundle_for_unmount))
@@ -2883,7 +2822,7 @@ impl Runtime for CrunDirectDriver {
                     .await
                     .map_err(|e| RtError::Other(format!("remove bundle: {e}")))?;
             } else {
-                for file in ["config.json", "meta.json", "console.log", "console.log.1"] {
+                for file in ["config.json", "meta.json", "console.log", "console.log.1", "pasta.log"] {
                     let p = bundle.join(file);
                     if p.exists() {
                         let _ = std::fs::remove_file(&p);
@@ -4890,5 +4829,55 @@ case "$3" in state) echo '{"status":"stopped"}';; esac"#,
             .to_string();
         assert!(err.contains(&format!("host port {port} unavailable")), "{err}");
         assert!(!tmp.path().join("pasta-fake.log").exists(), "pasta ran");
+    }
+
+    #[tokio::test]
+    async fn restart_with_bad_ports_leaves_the_sandbox_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drv = egress_meta_driver(tmp.path(), r#""direct","ports":7"#);
+        let err = drv.restart("l-a").await.unwrap_err().to_string();
+        assert!(err.contains("bad ports"), "{err}");
+        assert!(!tmp.path().join("crun-fake.log").exists(), "crun ran");
+    }
+
+    #[tokio::test]
+    async fn create_checks_ports_against_the_real_egress_mode_and_their_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut drv = egress_meta_driver(tmp.path(), r#""direct""#);
+        let mut spec = sample_spec();
+        spec.egress = EgressPolicy::Direct;
+        spec.ports = vec!["18080:80".parse().unwrap()];
+        spec.ports[0].host = 80;
+        let err = drv.create(&spec).await.unwrap_err().to_string();
+        assert!(err.contains("must be >= 1024"), "{err}");
+        spec.ports[0].host = 18080;
+        drv.cfg.egress_override = Some(net::CrunEgressMode::None);
+        let err = drv.create(&spec).await.unwrap_err().to_string();
+        assert!(err.contains("ports need direct egress"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stop_and_remove_end_the_pasta_an_earlier_daemon_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut drv = egress_meta_driver(tmp.path(), r#""direct""#);
+        drv.cfg.pasta_bin = Some("/usr/bin/sleep".into());
+        let record = drv.bundle_dir("l-a").join("pasta.json");
+        for remove in [false, true] {
+            let mut child = std::process::Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+            let starttime = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap();
+            let exe = std::fs::canonicalize("/usr/bin/sleep").unwrap();
+            let rec = format!(r#"{{"pid":{},"starttime":{starttime},"comm":"sleep","exe":{exe:?}}}"#, child.id());
+            std::fs::write(&record, rec).unwrap();
+            if remove {
+                drv.remove("l-a", false).await.unwrap();
+            } else {
+                drv.stop("l-a", 1).await.unwrap();
+            }
+            let status = child.try_wait().unwrap();
+            let _ = child.kill();
+            assert!(status.is_some(), "pasta left running (remove: {remove})");
+            assert!(!record.exists());
+        }
     }
 }
