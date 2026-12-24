@@ -1356,7 +1356,7 @@ fn c_path(path: &Path) -> Result<CString> {
 }
 
 /// Marks a directory as hiding everything below it in lower layers.
-fn set_opaque(dir: &Path) -> Result<()> {
+pub(crate) fn set_opaque(dir: &Path) -> Result<()> {
     let p = c_path(dir)?;
     // SAFETY: NUL-terminated strings and a one byte value, all alive for the call.
     let rc = unsafe {

@@ -125,12 +125,12 @@ g holder PHẢI create+start (chưa start thì `/proc/<pid>/ns/user` Permission 
 ## Task R5: Đo đĩa sandbox đã dừng + migrate bundle cũ
 - **Phụ thuộc**: R4, perf T6 merged (cùng `du_run` pre_exec). Review bảo mật Opus.
 - **File**: `crates/node/src/monitor.rs` (`DuAccess` thêm biến thể `InUserns(Arc<OwnedFd>)`, `du_run` pre_exec setns), `crates/node/src/crun_direct/mod.rs` (`du_access` nhánh stopped -> `MaintUserns`; `restart` nhánh layout 1), `crates/node/src/main.rs` + `userns.rs` (op `wh-migrate`), test.
-- [ ] `du_access` stopped: `DuAccess::InUserns(maint.user)`; lỗi lấy MaintUserns -> Err (không đo từ host rồi báo thiếu).
-- [ ] `wh-migrate --root <state_root> <bundle>` (trong MaintUserns): nội dung theo R-S/f — `.wh.X` -> chardev 0/0 `X`, `.wh..wh..opq` -> xattr; idempotent; chỉ trong `<bundle>/upper`.
-- [ ] Restart bundle layout 1: gỡ mount host cũ nếu còn (`unmount_and_cleanup`) -> `wh-migrate` -> layers: resolve `meta.image` qua `get_cached` (v2, unpack lại từ blob) -> ghi meta `rootfs_layout: 2` + `layers` -> đường R3. Lỗi bất kỳ -> `RtError::Other("sandbox created by older ctnode: rootfs migrate failed: <lỗi>; recreate it")`, bundle giữ nguyên (không xoá dữ liệu người dùng). Sandbox layout 1 đang chạy lúc nâng cấp: không đụng tới khi người dùng restart/remove.
-- [ ] TDD: test thuần nhận dạng layout từ meta (thiếu trường = 1); IT: bundle cũ copy từ `thin-t10/home` -> restart chạy, file đã xoá trước nâng cấp vẫn không hiện; du sandbox dừng có thư mục 0700 sub-uid ra số > 0 (đỏ trên code cũ: Err/0).
+- [x] `du_access` stopped: `DuAccess::InUserns(maint.user)`; lỗi lấy MaintUserns -> Err (không đo từ host rồi báo thiếu).
+- [x] `wh-migrate --root <state_root> <bundle>` (trong MaintUserns): nội dung theo R-S/f — `.wh.X` -> chardev 0/0 `X`, `.wh..wh..opq` -> xattr; idempotent; chỉ trong `<bundle>/upper`.
+- [x] Restart bundle layout 1: gỡ mount host cũ nếu còn (`unmount_and_cleanup`) -> `wh-migrate` -> layers: resolve `meta.image` qua `get_cached` (v2, unpack lại từ blob) -> ghi meta `rootfs_layout: 2` + `layers` -> đường R3. Lỗi bất kỳ -> `RtError::Other("sandbox created by older ctnode: rootfs migrate failed: <lỗi>; recreate it")`, bundle giữ nguyên (không xoá dữ liệu người dùng). Sandbox layout 1 đang chạy lúc nâng cấp: không đụng tới khi người dùng restart/remove.
+- [x] TDD: test thuần nhận dạng layout từ meta (thiếu trường = 1); IT: bundle cũ copy từ `thin-t10/home` -> restart chạy, file đã xoá trước nâng cấp vẫn không hiện; du sandbox dừng có thư mục 0700 sub-uid ra số > 0 (đỏ trên code cũ: Err/0).
 - **Done-when**: `cargo test --offline -p ctnode monitor::` + `crun_direct::` pass; IT 2 dòng trên ok.
-- [ ] Commit `feat(crun): measure stopped sandboxes and migrate old bundles in userns`.
+- [x] Commit `feat(crun): measure stopped sandboxes and migrate old bundles in userns`.
 
 ## Task R6: Kiểm cuối + số đo + review bảo mật
 - **Phụ thuộc**: R1-R5.

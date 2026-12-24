@@ -1,5 +1,7 @@
 //! Node monitor: measures each running sandbox's writable layer + /work volume and stops (and
 //! reports) sandboxes that stay over `disk_bytes` for `disk_fails_stop` consecutive ticks.
+use crate::crun_direct::userns::setns_pre_exec;
+use std::os::fd::{AsRawFd, OwnedFd};
 use ctcommon::proto::NodeEvent;
 use ctcommon::Runtime;
 use std::collections::{HashMap, HashSet};
@@ -102,12 +104,26 @@ fn parse_du_total(stdout: &str) -> Option<u64> {
 /// One `du -c` over `paths` (no shell; `--` ends the options), behind the command `prefix` (empty =
 /// plain), in the background (see `background`).
 async fn du_run(paths: &[&PathBuf], prefix: &[OsString]) -> std::io::Result<Output> {
+    du_run_in(paths, prefix, None).await
+}
+
+/// `du_run` that first joins the user namespace `userns`.
+async fn du_run_in(
+    paths: &[&PathBuf],
+    prefix: &[OsString],
+    userns: Option<&Arc<OwnedFd>>,
+) -> std::io::Result<Output> {
     let mut argv: Vec<&OsStr> = prefix.iter().map(OsString::as_os_str).collect();
     argv.extend(["du", "-sB1", "-c", "-x", "-P", "--"].map(OsStr::new));
     argv.extend(paths.iter().map(|p| p.as_os_str()));
     let mut cmd = tokio::process::Command::new(argv[0]);
     cmd.args(&argv[1..]).env("LC_ALL", "C").kill_on_drop(true);
     background(&mut cmd);
+    if let Some(fd) = userns {
+        let mut join = setns_pre_exec(fd.as_raw_fd(), None);
+        // SAFETY: the hook only calls `setns`; `userns` outlives the spawn.
+        unsafe { cmd.pre_exec(move || join()) };
+    }
     cmd.output().await
 }
 
@@ -128,6 +144,15 @@ pub async fn du_bytes_multi(
     timeout: Duration,
     enter: Option<&[OsString]>,
 ) -> Result<u64, String> {
+    du_bytes_in(paths, timeout, enter, None).await
+}
+
+async fn du_bytes_in(
+    paths: &[PathBuf],
+    timeout: Duration,
+    enter: Option<&[OsString]>,
+    userns: Option<&Arc<OwnedFd>>,
+) -> Result<u64, String> {
     // only NotFound is skipped: a path we may not stat must reach du and fail there
     let paths: Vec<&PathBuf> = paths
         .iter()
@@ -139,7 +164,7 @@ pub async fn du_bytes_multi(
         return Ok(0);
     };
     let run = async {
-        let o = du_run(&paths, &[]).await?;
+        let o = du_run_in(&paths, &[], userns).await?;
         match enter {
             Some(pre) if !o.status.success() && denied(&o.stderr).is_some() => {
                 du_run(&paths, pre).await
@@ -172,6 +197,8 @@ pub enum MeterPaths {
 pub enum DuAccess {
     /// Running: `du`, run once more behind this command prefix on "Permission denied".
     Run(Vec<OsString>),
+    /// Stopped: `du` inside this user namespace, which reads what its sub-uids own.
+    InUserns(Arc<OwnedFd>),
     /// Not running, so it cannot grow: no `du`. The last measured value stands, else `ceiling`.
     Stopped { ceiling: u64 },
 }
@@ -207,6 +234,10 @@ struct MeterState {
     cpu: HashMap<String, u64>,
     /// bumped since the last measurement started
     dirty: HashSet<String>,
+    /// last good measurement was taken stopped: nothing can have written since
+    stopped: HashSet<String>,
+    /// the cached value must not be served as fresh
+    expired: HashSet<String>,
 }
 
 /// Clears the key's in-flight mark when a measurement ends, also when the future is cancelled.
@@ -276,7 +307,7 @@ impl WorkMeter {
             let s = self.st();
             let last = s.last.get(key);
             if let Some((v, t)) = last {
-                if t.elapsed() <= self.ttl {
+                if t.elapsed() <= self.ttl && !s.expired.contains(key) {
                     return Ok(*v);
                 }
             }
@@ -302,6 +333,7 @@ impl WorkMeter {
         }
         let _guard = Inflight(self, key.to_string()); // declared before `s`: `s` is released first on drop
         let sample = self.idle.as_ref().and_then(|(f, _)| f(key));
+        let settled;
         {
             let mut s = self.st();
             if let Some((_, max_age)) = &self.idle {
@@ -317,8 +349,13 @@ impl WorkMeter {
             }
             // kept only by a measurement that completes: a failed or cancelled one is not skipped next time
             s.cpu.remove(key);
+            settled = s.stopped.remove(key)
+                && !s.dirty.contains(key)
+                && !s.errs.contains_key(key);
             s.dirty.remove(key);
+            s.expired.remove(key);
         }
+        let mut in_userns = false;
         let r = match &self.paths {
             MeterPaths::PodmanVolume(dir) => {
                 let p = dir.join(crate::net::names(key).1).join("_data");
@@ -335,6 +372,19 @@ impl WorkMeter {
                     Ok(DuAccess::Run(pre)) => {
                         let enter = (!pre.is_empty()).then_some(pre.as_slice());
                         du_bytes_multi(&dirs(key), self.timeout, enter).await
+                    }
+                    Ok(DuAccess::InUserns(userns)) => {
+                        in_userns = true;
+                        if let Some((_, max_age)) = &self.idle {
+                            let mut s = self.st();
+                            if let Some((v, t)) = s.last.get(key).copied() {
+                                if settled && t.elapsed() < *max_age {
+                                    s.stopped.insert(key.to_string());
+                                    return Ok(v);
+                                }
+                            }
+                        }
+                        du_bytes_in(&dirs(key), self.timeout, None, Some(&userns)).await
                     }
                     Ok(DuAccess::Stopped { ceiling }) => {
                         let mut s = self.st();
@@ -356,6 +406,9 @@ impl WorkMeter {
                 s.last.insert(key.to_string(), (v, Instant::now()));
                 if let Some(u) = sample {
                     s.cpu.insert(key.to_string(), u);
+                }
+                if in_userns {
+                    s.stopped.insert(key.to_string());
                 }
                 s.errs.remove(key);
                 s.alerted.remove(key);
@@ -381,6 +434,14 @@ impl WorkMeter {
         if let Some(l) = s.last.get_mut(key) {
             l.0 = l.0.saturating_add(bytes);
         }
+    }
+    /// The sandbox changed state: the next read measures again (the value stays as fallback).
+    pub fn expire(&self, key: &str) {
+        let mut s = self.st();
+        s.attempt.remove(key);
+        s.cpu.remove(key);
+        s.stopped.remove(key);
+        s.expired.insert(key.to_string());
     }
     #[cfg(test)]
     pub(crate) fn is_dirty(&self, key: &str) -> bool {
@@ -411,6 +472,8 @@ impl WorkMeter {
         s.alerted.remove(key);
         s.cpu.remove(key);
         s.dirty.remove(key);
+        s.stopped.remove(key);
+        s.expired.remove(key);
     }
     /// Forget sandboxes that are gone.
     pub fn retain(&self, keys: &HashSet<String>) {
@@ -421,6 +484,8 @@ impl WorkMeter {
         s.alerted.retain(|k| keys.contains(k));
         s.cpu.retain(|k, _| keys.contains(k));
         s.dirty.retain(|k| keys.contains(k));
+        s.stopped.retain(|k| keys.contains(k));
+        s.expired.retain(|k| keys.contains(k));
     }
     #[cfg(test)]
     fn seed(&self, key: &str, v: u64) {
@@ -782,6 +847,21 @@ mod tests {
             1,
             "no second du, no double-counted failure"
         );
+    }
+
+    #[tokio::test]
+    async fn expire_measures_again_within_ttl() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        let m = WorkMeter::with_paths(
+            MeterPaths::Dirs(Arc::new(move |_| vec![dir.clone()])),
+            Duration::from_secs(60),
+        );
+        let before = m.work("k1").await.unwrap();
+        std::fs::write(d.path().join("big"), vec![1u8; 1 << 20]).unwrap();
+        assert_eq!(m.work("k1").await, Ok(before), "cached");
+        m.expire("k1");
+        assert!(m.work("k1").await.unwrap() >= before + (1 << 20));
     }
 
     #[tokio::test]

@@ -1,10 +1,11 @@
 //! User namespaces made by `crun` (one made by ctnode itself is stripped of its capabilities by
 //! AppArmor) and the hidden `ctnode __userns <op>` helper that runs inside them.
-use super::image_store::{unpack_archive_into, IdLimits};
+use super::image_store::{set_opaque, unpack_archive_into, IdLimits};
 use super::{uidmap, CrunDirectDriver};
 use ctcommon::runtime::{RtError, RtResult};
-use std::ffi::OsString;
+use std::ffi::{CString, OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -100,9 +101,22 @@ impl CrunDirectDriver {
                 return Err(denied);
             }
         };
+        self.run_helper(ns, "rm", path).await
+    }
+
+    /// Rewrite the fuse-overlayfs markers in `bundle/upper` the way kernel overlayfs reads them.
+    pub(crate) async fn migrate_whiteouts(&self, bundle: &Path) -> RtResult<()> {
+        let ns = self.maint.get(self).await?;
+        self.run_helper(ns, "wh-migrate", bundle)
+            .await
+            .map_err(|e| RtError::Other(e.to_string()))
+    }
+
+    /// `ctnode __userns <op> --root <state_root> <path>` inside `ns`.
+    async fn run_helper(&self, ns: &NsFds, op: &str, path: &Path) -> io::Result<()> {
         let mut cmd = Command::new(&self.cfg.helper_bin);
         cmd.kill_on_drop(true)
-            .args(["__userns", "rm", "--root"])
+            .args(["__userns", op, "--root"])
             .arg(&self.cfg.state_root)
             .arg(path)
             .env_remove(LAYERS_ENV)
@@ -114,12 +128,12 @@ impl CrunDirectDriver {
         unsafe { cmd.pre_exec(setns_pre_exec(ns.user.as_raw_fd(), None)) };
         let out = tokio::time::timeout(HELPER_TIMEOUT, cmd.output())
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "__userns rm timed out"))??;
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("__userns {op} timed out")))??;
         if out.status.success() {
             Ok(())
         } else {
             Err(io::Error::other(format!(
-                "__userns rm ({}): {}",
+                "__userns {op} ({}): {}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             )))
@@ -129,8 +143,12 @@ impl CrunDirectDriver {
 
 /// `(state_root, path)` of `rm --root <state_root> <path>`.
 fn parse_rm(args: &[OsString]) -> Option<(PathBuf, PathBuf)> {
+    parse_root_path("rm", args)
+}
+
+fn parse_root_path(want: &str, args: &[OsString]) -> Option<(PathBuf, PathBuf)> {
     match args {
-        [op, flag, root, path] if op == "rm" && flag == "--root" => {
+        [op, flag, root, path] if op == want && flag == "--root" => {
             Some((root.into(), path.into()))
         }
         _ => None,
@@ -210,6 +228,117 @@ fn check_rm_path(state_root: &Path, layers: &Path, path: &Path) -> Result<PathBu
     Ok(real)
 }
 
+/// The `upper` of a `bundles/l-*` of `state_root`, the only tree `wh-migrate` touches.
+fn check_migrate_path(state_root: &Path, bundle: &Path) -> Result<PathBuf, &'static str> {
+    let real = check_rm_path(state_root, Path::new(""), bundle)?;
+    let bundles =
+        std::fs::canonicalize(state_root.join("bundles")).map_err(|_| "cannot resolve bundles")?;
+    if real.parent() != Some(bundles.as_path()) {
+        return Err("not a bundle");
+    }
+    let upper = real.join("upper");
+    let meta = std::fs::symlink_metadata(&upper).map_err(|_| "cannot stat upper")?;
+    if !meta.is_dir() {
+        return Err("upper is not a directory");
+    }
+    Ok(upper)
+}
+
+fn c_path(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)
+}
+
+fn fuse_opaque(dir: &Path) -> io::Result<bool> {
+    let p = c_path(dir)?;
+    let mut value = [0u8; 2];
+    // SAFETY: NUL-terminated strings and a buffer of the length given.
+    let n = unsafe {
+        libc::lgetxattr(
+            p.as_ptr(),
+            c"user.fuseoverlayfs.opaque".as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    if n >= 0 {
+        return Ok(value[..n as usize] == *b"y");
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENODATA) | Some(libc::ERANGE) => Ok(false),
+        _ => Err(e),
+    }
+}
+
+/// What one directory of an old upper needs.
+#[derive(Default)]
+struct DirFix {
+    dir: PathBuf,
+    opaque: bool,
+    /// opaque marker entries, removed once the xattr is set
+    markers: Vec<PathBuf>,
+    /// `.wh.X` entries
+    whiteouts: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Symlinks are never followed.
+fn scan_upper(dir: &Path, fixes: &mut Vec<DirFix>) -> io::Result<()> {
+    let mut fix = DirFix {
+        dir: dir.to_path_buf(),
+        opaque: fuse_opaque(dir)?,
+        ..DirFix::default()
+    };
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let (path, name) = (entry.path(), entry.file_name());
+        if entry.file_type()?.is_dir() {
+            scan_upper(&path, fixes)?;
+        } else if name == ".wh..wh..opq" || name == ".wh..opq" {
+            fix.opaque = true;
+            fix.markers.push(path);
+        } else if let Some(victim) = name.as_bytes().strip_prefix(b".wh.") {
+            if !matches!(victim, b"" | b"." | b"..") && !victim.starts_with(b".wh.") {
+                let victim = dir.join(OsStr::from_bytes(victim));
+                fix.whiteouts.push((path, victim));
+            }
+        }
+    }
+    if fix.opaque || !fix.whiteouts.is_empty() {
+        fixes.push(fix);
+    }
+    Ok(())
+}
+
+/// fuse-overlayfs markers -> kernel overlayfs ones; its 0/0 char whiteouts already match. The
+/// whole tree is read before anything changes, and a second run finds nothing left to do.
+fn migrate_upper(upper: &Path) -> io::Result<()> {
+    let mut fixes = Vec::new();
+    scan_upper(upper, &mut fixes)?;
+    for fix in fixes {
+        if fix.opaque {
+            set_opaque(&fix.dir).map_err(|e| io::Error::other(format!("{:#}", e.root_cause())))?;
+            for marker in &fix.markers {
+                std::fs::remove_file(marker)?;
+            }
+        }
+        for (marker, victim) in fix.whiteouts {
+            match std::fs::symlink_metadata(&victim) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let p = c_path(&victim)?;
+                    // SAFETY: NUL-terminated path; a 0/0 char device needs no privilege.
+                    if unsafe { libc::mknod(p.as_ptr(), libc::S_IFCHR, 0) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            std::fs::remove_file(marker)?;
+        }
+    }
+    Ok(())
+}
+
 /// Entry point of `ctnode __userns ...`. Exit 0 done, 1 operation failed, 2 refused.
 pub fn helper_main(args: &[OsString]) -> i32 {
     // unset: an empty path resolves to nothing, so the layer store is off limits
@@ -220,7 +349,10 @@ pub fn helper_main(args: &[OsString]) -> i32 {
     if let Some((blob, media, dest, max)) = parse_unpack(args) {
         return helper_unpack(&layers, &blob, &media, &dest, max);
     }
-    eprintln!("__userns: usage: rm --root <state_root> <path> | unpack --blob <p> --media <t> --dest <d> --max <n>");
+    if let Some((root, bundle)) = parse_root_path("wh-migrate", args) {
+        return helper_wh_migrate(&root, &bundle);
+    }
+    eprintln!("__userns: usage: rm --root <state_root> <path> | unpack --blob <p> --media <t> --dest <d> --max <n> | wh-migrate --root <state_root> <bundle>");
     2
 }
 
@@ -236,6 +368,24 @@ fn helper_rm(root: &Path, layers: &Path, path: &Path) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("__userns rm: {e}");
+            1
+        }
+    }
+}
+
+fn helper_wh_migrate(root: &Path, bundle: &Path) -> i32 {
+    let upper = match check_migrate_path(root, bundle) {
+        Ok(u) => u,
+        Err(why) => {
+            eprintln!("__userns wh-migrate: refused: {why}");
+            return 2;
+        }
+    };
+    match migrate_upper(&upper) {
+        Ok(()) => 0,
+        // no file names: the upper is the user's data
+        Err(e) => {
+            eprintln!("__userns wh-migrate: {e}");
             1
         }
     }
@@ -274,6 +424,109 @@ mod tests {
 
     fn os(a: &[&str]) -> Vec<OsString> {
         a.iter().map(OsString::from).collect()
+    }
+
+    /// devbox `/tmp` is overlayfs, which refuses `mknod`.
+    fn beside_binary() -> tempfile::TempDir {
+        let exe = std::env::current_exe().unwrap();
+        tempfile::tempdir_in(exe.parent().unwrap()).unwrap()
+    }
+
+    fn xattr(dir: &Path, name: &std::ffi::CStr) -> Option<Vec<u8>> {
+        let p = c_path(dir).unwrap();
+        let mut v = [0u8; 8];
+        // SAFETY: NUL-terminated strings and a buffer of the length given.
+        let n = unsafe {
+            libc::lgetxattr(p.as_ptr(), name.as_ptr(), v.as_mut_ptr().cast(), v.len())
+        };
+        (n >= 0).then(|| v[..n as usize].to_vec())
+    }
+
+    fn set_fuse_opaque(dir: &Path) {
+        let p = c_path(dir).unwrap();
+        // SAFETY: NUL-terminated strings and a one byte value.
+        let rc = unsafe {
+            libc::lsetxattr(
+                p.as_ptr(),
+                c"user.fuseoverlayfs.opaque".as_ptr(),
+                b"y".as_ptr().cast(),
+                1,
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    }
+
+    fn is_whiteout(p: &Path) -> bool {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        std::fs::symlink_metadata(p)
+            .is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == 0)
+    }
+
+    #[test]
+    fn old_fuse_upper_is_rewritten_for_kernel_overlayfs() {
+        const OPQ: &std::ffi::CStr = c"user.overlay.opaque";
+        let tmp = beside_binary();
+        let upper = tmp.path().join("upper");
+        for d in ["x/attr", "x/marker", "plain"] {
+            std::fs::create_dir_all(upper.join(d)).unwrap();
+        }
+        set_fuse_opaque(&upper.join("x/attr"));
+        for f in ["x/attr/.wh..wh..opq", "x/marker/.wh..opq", "x/.wh.gone", "plain/keep"] {
+            std::fs::write(upper.join(f), "").unwrap();
+        }
+        symlink("/", upper.join("plain/root")).unwrap();
+        for _ in 0..2 {
+            migrate_upper(&upper).unwrap();
+            for d in ["x/attr", "x/marker"] {
+                assert_eq!(xattr(&upper.join(d), OPQ).as_deref(), Some(&b"y"[..]), "{d}");
+                assert_eq!(std::fs::read_dir(upper.join(d)).unwrap().count(), 0, "{d}");
+            }
+            assert!(is_whiteout(&upper.join("x/gone")));
+            assert!(!upper.join("x/.wh.gone").exists());
+            assert_eq!(xattr(&upper.join("plain"), OPQ), None);
+            assert!(upper.join("plain/keep").is_file());
+        }
+    }
+
+    #[test]
+    fn migrate_changes_nothing_when_the_upper_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads everything
+        }
+        let tmp = beside_binary();
+        let upper = tmp.path().join("upper");
+        std::fs::create_dir_all(upper.join("a")).unwrap();
+        std::fs::create_dir_all(upper.join("locked")).unwrap();
+        std::fs::write(upper.join("a/.wh.b"), "").unwrap();
+        std::fs::write(upper.join(".wh..wh..opq"), "").unwrap();
+        let mode = |m| {
+            std::fs::set_permissions(upper.join("locked"), std::fs::Permissions::from_mode(m))
+        };
+        mode(0).unwrap();
+        let err = migrate_upper(&upper);
+        mode(0o700).unwrap();
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(upper.join("a/.wh.b").is_file() && upper.join(".wh..wh..opq").is_file());
+        assert_eq!(xattr(&upper, c"user.overlay.opaque"), None);
+    }
+
+    #[test]
+    fn migrate_is_limited_to_the_upper_of_a_local_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        for d in ["bundles/l-a/upper/l-b/upper", "bundles/other/upper", "bundles/l-link"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        symlink("/", base.join("bundles/l-link/upper")).unwrap();
+        assert_eq!(
+            check_migrate_path(&base, &base.join("bundles/l-a")),
+            Ok(base.join("bundles/l-a/upper"))
+        );
+        for bad in ["bundles/other", "bundles/l-link", "bundles/l-a/upper/l-b", "bundles"] {
+            assert!(check_migrate_path(&base, &base.join(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]
