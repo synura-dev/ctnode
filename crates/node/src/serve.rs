@@ -91,7 +91,6 @@ pub async fn serve(
     fronts.push(Box::new(crate::front::admin::Admin::new(&cfg.state_dir)));
     check_modes(modes)?;
     let core = crate::core::NodeCore::start(cfg).await?;
-    core.stop_below_floor().await;
     match core.standalone() {
         Ok(s) => tracing::info!("{}", s.cfg().summary()),
         Err(e) => tracing::warn!("standalone config: {e}"),

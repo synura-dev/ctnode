@@ -1,6 +1,6 @@
 //! Standalone limits for owner=Local sandboxes (cli + mcp): `<state>/standalone.toml`, image allowlist, per-sandbox
 //! ceilings and a reservation counter shared by both frontends (one chokepoint: `front::cli::run_local`).
-//! Missing file = defaults; a corrupt file is an error (fail closed). Owner=Server is never touched.
+//! Missing file = defaults; a corrupt file is an error (fail closed). Non-`l-` sandboxes are never touched.
 //! shortcut: sandboxes that already existed when the counter initialised are charged at the per-sandbox ceilings
 //! (their real size is not read back): conservative, never lets the node be over-committed.
 use ctcommon::{RtError, Runtime, SandboxSpec};
@@ -487,6 +487,13 @@ pub(crate) fn fill_auto_caps(r: &mut ctcommon::sbspec::Resources, m: &Machine) {
         .get_or_insert_with(|| format!("{}MiB", a.per_sandbox_disk_mb));
 }
 
+/// Key prefix of every sandbox this core creates; anything else on disk or in Podman is not ours.
+pub(crate) const LOCAL_PREFIX: &str = "l-";
+
+pub(crate) fn is_local_key(key: &str) -> bool {
+    key.starts_with(LOCAL_PREFIX)
+}
+
 /// One name rule for every local frontend: optional `l-`, then a non-empty valid name; returns the `l-` key.
 pub(crate) fn local_key(name: &str) -> Option<String> {
     let rest = name.strip_prefix("l-").unwrap_or(name);
@@ -802,19 +809,6 @@ impl Standalone {
         })
     }
 
-    /// cpus/memory/disk held by owner=Local sandboxes (committed + in-flight reservations). `total` seeds the counter on first use.
-    pub(crate) async fn used(&self, rt: &dyn Runtime) -> Result<(f64, u64, u64), RtError> {
-        self.init.get_or_try_init(|| self.seed(rt)).await?;
-        let g = self.st.lock().unwrap();
-        Ok(g.map.values().fold((0.0, 0u64, 0u64), |a, e| {
-            (
-                a.0 + e.cpus,
-                a.1.saturating_add(e.mem),
-                a.2.saturating_add(e.disk),
-            )
-        }))
-    }
-
     /// After a remove (even of an id that no longer exists): forget committed entries whose sandbox is gone
     /// (in-flight reservations stay; a recount overtaken by a commit is skipped, the next one fixes it).
     pub(crate) async fn resync(&self, rt: &dyn Runtime) {
@@ -832,19 +826,6 @@ impl Standalone {
             }
             Err(e) => tracing::warn!("standalone resync after remove: {e}"),
         }
-    }
-}
-
-/// What the server may place on: total minus the local share, never below zero.
-pub(crate) fn advertised(
-    total: ctcommon::NodeCapacity,
-    used: (f64, u64, u64),
-) -> ctcommon::NodeCapacity {
-    ctcommon::NodeCapacity {
-        cpus: (total.cpus - used.0).max(0.0),
-        memory_bytes: total.memory_bytes.saturating_sub(used.1),
-        disk_bytes: total.disk_bytes.saturating_sub(used.2),
-        ram_used_pct: total.ram_used_pct,
     }
 }
 

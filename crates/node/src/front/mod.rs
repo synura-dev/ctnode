@@ -11,37 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-// shortcut: Local is unused until the cli/mcp frontends land (core/front are crate-private now)
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Owner {
-    Local,
-    Server,
-}
-
-impl Owner {
-    /// Value of the `ct.owner` label.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Owner::Local => "local",
-            Owner::Server => "server",
-        }
-    }
-    /// Owner from a `ct.owner` label value; missing or unknown = server (containers from before the label).
-    pub fn of(label: Option<&str>) -> Owner {
-        if label == Some("local") {
-            Owner::Local
-        } else {
-            Owner::Server
-        }
-    }
-}
-
 #[async_trait::async_trait]
 pub trait Frontend: Send + Sync {
     fn name(&self) -> &'static str;
-    #[allow(dead_code)]
-    fn owner(&self) -> Owner;
     /// Runs until `stop` or error. Only touches the node through `core`.
     async fn run(
         self: Box<Self>,
@@ -176,9 +148,6 @@ mod tests {
     impl Frontend for LastWords {
         fn name(&self) -> &'static str {
             "last-words"
-        }
-        fn owner(&self) -> Owner {
-            Owner::Local
         }
         async fn run(
             self: Box<Self>,

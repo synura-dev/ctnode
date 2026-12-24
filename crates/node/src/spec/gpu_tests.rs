@@ -53,7 +53,7 @@ fn gpu_none_unchanged_even_when_off() {
         ..NodeRecipe::default()
     };
     assert!(check_create(&spec("l-a", None), &r).is_ok());
-    assert!(check_create(&spec("u1-a", None), &r).is_ok());
+    assert!(check_create(&spec("l-a", None), &r).is_ok());
 }
 
 #[test]

@@ -19,7 +19,7 @@ fn gui_rejected_on_gvisor_fail_closed() {
         "unexpected err: {err}"
     );
 
-    // Server-owned sandbox (non l-*) rejected even on crun
+    // A non-local (non l-*) key is rejected even on crun
     let mut server_s = s.clone();
     server_s.key = "u1-gui".into();
     assert!(check_create(&server_s, &ready())
@@ -124,7 +124,7 @@ use super::*;
 fn sp(egress: EgressPolicy) -> SandboxSpec {
     // via serde so the test is independent of SandboxSpec's optional fields
     serde_json::from_value(
-        json!({"key": "u1-a", "image": "alpine", "cpus": 0.5, "cpu_weight": 50,
+        json!({"key": "l-a", "image": "alpine", "cpus": 0.5, "cpu_weight": 50,
         "memory_bytes": 536870912u64, "swap_bytes": 1073741824u64, "pids": 512, "nofile": 4096,
         "disk_bytes": 2147483648u64, "egress": egress, "labels": {}}),
     )
@@ -223,8 +223,8 @@ fn spec_hardening() {
     let s = create_spec(
         &sp(EgressPolicy::Direct),
         &NodeRecipe::default(),
-        "ctn-u1-a",
-        "ctv-u1-a",
+        "ctn-l-a",
+        "ctv-l-a",
     );
     assert_eq!(s["cap_drop"], json!(["ALL"]));
     assert_eq!(s["no_new_privileges"], json!(true));
@@ -233,7 +233,7 @@ fn spec_hardening() {
     assert_eq!(s["restart_policy"], json!("no"));
     assert_eq!(
         s["volumes"],
-        json!([{"Name": "ctv-u1-a", "Dest": "/work", "Options": ["rw"]}])
+        json!([{"Name": "ctv-l-a", "Dest": "/work", "Options": ["rw"]}])
     );
     assert_eq!(
         s["mounts"].as_array().unwrap().len(),
@@ -244,7 +244,7 @@ fn spec_hardening() {
         assert!(s.get(k).is_none(), "{k}");
     }
     assert_eq!(s["netns"]["nsmode"], json!("bridge"));
-    assert_eq!(s["networks"], json!({"ctn-u1-a": {}}));
+    assert_eq!(s["networks"], json!({"ctn-l-a": {}}));
     assert_eq!(s["labels"]["ct.managed"], json!("true"));
 }
 
@@ -331,7 +331,7 @@ fn spec_swap_and_weight() {
     assert_eq!(s["resource_limits"]["memory"]["limit"], json!(512u64 << 20));
     assert_eq!(
         s["resource_limits"]["memory"]["swap"],
-        json!((512u64 << 20) + (1u64 << 30))
+        json!(512u64 << 20)
     );
     let mut z = sp(EgressPolicy::Direct);
     z.swap_bytes = 0;
@@ -447,11 +447,11 @@ fn spec_pkg_cache_mounts_merge_ro() {
     assert_eq!(find("/opt/toolchains")["source"], json!("/tc"));
     assert_eq!(
         find("/etc/ctcache")["source"],
-        json!("/var/lib/containers/ctnode/sandbox-etc/u1-a/ctcache")
+        json!("/var/lib/containers/ctnode/sandbox-etc/l-a/ctcache")
     );
     assert_eq!(
         find("/.cargo/config.toml")["source"],
-        json!("/var/lib/containers/ctnode/sandbox-etc/u1-a/ctcache/cargo.toml")
+        json!("/var/lib/containers/ctnode/sandbox-etc/l-a/ctcache/cargo.toml")
     );
     assert_eq!(m.len(), 4, "3 ro binds + /tmp tmpfs");
     for x in m.iter().filter(|x| x["destination"] != json!("/tmp")) {
@@ -566,7 +566,7 @@ fn spec_cache_on_apt_route_off_uses_aptroot_no_proxy() {
         m["source"],
         json!(tmp
             .path()
-            .join("sandbox-etc/u1-a/ctaptroot")
+            .join("sandbox-etc/l-a/ctaptroot")
             .to_string_lossy())
     );
     assert!(!std::fs::read_to_string(cfg.join("apt.conf"))
@@ -600,7 +600,7 @@ fn spec_cache_off_still_sets_apt_sandbox_user() {
             m["source"],
             json!(tmp
                 .path()
-                .join("sandbox-etc/u1-a/ctaptroot")
+                .join("sandbox-etc/l-a/ctaptroot")
                 .to_string_lossy())
         );
     }
@@ -953,7 +953,7 @@ fn etc_hosts_follows_spec_hostadd() {
     r.proxy_host = Some("10.89.0.1".into());
     let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
     let ha: Vec<String> = serde_json::from_value(s["hostadd"].clone()).unwrap();
-    assert!(etc_files("u1-a", &ha, EgressPolicy::ProxyAllowlist)[0]
+    assert!(etc_files("l-a", &ha, EgressPolicy::ProxyAllowlist)[0]
         .2
         .lines()
         .any(|l| l == "10.89.0.1 ctcache"));
@@ -964,17 +964,17 @@ fn etc_hosts_follows_spec_hostadd() {
         "v",
     );
     assert!(off.get("hostadd").is_none());
-    assert!(!etc_files("u1-a", &[], EgressPolicy::ProxyAllowlist)[0]
+    assert!(!etc_files("l-a", &[], EgressPolicy::ProxyAllowlist)[0]
         .2
         .contains("ctcache"));
     let bad = etc_files(
-        "u1-a",
+        "l-a",
         &["ctcache:".into(), "noip".into(), ":1.2.3.4".into()],
         EgressPolicy::ProxyAllowlist,
     );
     assert_eq!(
         bad[0].2,
-        etc_files("u1-a", &[], EgressPolicy::ProxyAllowlist)[0].2,
+        etc_files("l-a", &[], EgressPolicy::ProxyAllowlist)[0].2,
         "malformed hostadd adds no line"
     );
 }
@@ -988,12 +988,12 @@ fn all_bind_sources_are_in_per_sandbox_dir() {
     let cfg = tmp.path().join("aptroot-cfg");
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::write(cfg.join("apt.conf"), aptroot_cfg_files().1).unwrap();
-    let ed = etc_dir(&r, "u1-a");
+    let ed = etc_dir(&r, "l-a");
     for routes in [vec!["npm", "apt", "crates"], vec!["npm"]] {
         r.pkg_cache.routes = routes.into_iter().map(String::from).collect();
         let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
         let mut ms: Vec<Value> = s["mounts"].as_array().unwrap().clone();
-        ms.extend(etc_mounts(&ed, "u1-a"));
+        ms.extend(etc_mounts(&ed, "l-a"));
         for m in ms {
             let (dest, src) = (
                 m["destination"].as_str().unwrap(),
@@ -1041,7 +1041,7 @@ fn every_spec_bind_source_exists_after_write_cfgs() {
         }
         for routes in [vec!["npm", "apt", "crates"], vec!["npm", "crates"]] {
             r.pkg_cache.routes = routes.iter().map(|x| x.to_string()).collect();
-            let ed = etc_dir(&r, "u1-a");
+            let ed = etc_dir(&r, "l-a");
             let s = create_spec(&sp(EgressPolicy::ProxyAllowlist), &r, "n", "v");
             // real create: fail closed when the cache is on and the agent's cfg is missing; otherwise sources exist
             let real = write_cfgs(&r, &etc_dir(&r, "real"), false);
@@ -1096,7 +1096,7 @@ fn copied_cfg_files_are_0644_whatever_the_source_mode() {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
-    let ed = etc_dir(&r, "u1-a");
+    let ed = etc_dir(&r, "l-a");
     write_cfgs(&r, &ed, false).unwrap();
     for sub in ["ctcache", "ctaptroot"] {
         let mut n = 0;
@@ -1124,8 +1124,8 @@ fn write_cfgs_and_etc_populate_the_sources() {
     for (n, b) in pkgcache_cfg_files(3129) {
         std::fs::write(shared.join(n), b).unwrap();
     }
-    let ed = etc_dir(&r, "u1-a");
-    write_etc(&ed, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
+    let ed = etc_dir(&r, "l-a");
+    write_etc(&ed, "l-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
     write_cfgs(&r, &ed, false).unwrap();
     assert_eq!(
         std::fs::read_to_string(ed.join("ctcache/cargo.toml")).unwrap(),
@@ -1157,12 +1157,12 @@ fn per_sandbox_dirs_are_0755_regardless_of_umask() {
     let shared = pkgcache_cfg_dir(&r);
     std::fs::create_dir_all(&shared).unwrap();
     std::fs::write(shared.join("apt.conf"), "x").unwrap();
-    let ed = etc_dir(&r, "u1-a");
+    let ed = etc_dir(&r, "l-a");
     // restrictive dirs already there (as a 077-umask create would leave them) must be widened
     std::fs::create_dir_all(ed.join("ctcache")).unwrap();
     std::fs::set_permissions(&ed, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::set_permissions(ed.join("ctcache"), std::fs::Permissions::from_mode(0o700)).unwrap();
-    write_etc(&ed, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
+    write_etc(&ed, "l-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
     write_cfgs(&r, &ed, false).unwrap();
     for d in [ed.clone(), ed.join("ctcache")] {
         assert_eq!(
@@ -1191,11 +1191,11 @@ fn write_etc_sets_0644_even_on_unchanged_content() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path().join("k");
-    write_etc(&d, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
+    write_etc(&d, "l-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
     for n in ["hosts", "hostname", "resolv.conf", DMI_EMPTY] {
         std::fs::set_permissions(d.join(n), std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    write_etc(&d, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
+    write_etc(&d, "l-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
     for n in ["hosts", "hostname", "resolv.conf", DMI_EMPTY] {
         let m = std::fs::metadata(d.join(n)).unwrap().permissions().mode() & 0o777;
         assert_eq!(m, 0o644, "{n}");
@@ -1208,7 +1208,7 @@ fn write_cfgs_generate_sets_0644_on_existing_files() {
     let tmp = tempfile::tempdir().unwrap();
     let mut r = cached();
     r.pkg_cache.dir = tmp.path().join("pkgcache").to_string_lossy().into();
-    let ed = etc_dir(&r, "u1-a");
+    let ed = etc_dir(&r, "l-a");
     let c = ed.join("ctcache");
     std::fs::create_dir_all(&c).unwrap();
     let f = c.join("cargo.toml");
@@ -1239,20 +1239,20 @@ fn write_etc_atomic_idempotent() {
         .join(format!("ctetc-{}", std::process::id()))
         .join("k");
     let _ = std::fs::remove_dir_all(&d);
-    write_etc(&d, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
+    write_etc(&d, "l-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
     let hosts = d.join("hosts");
     assert!(std::fs::read_to_string(&hosts)
         .unwrap()
-        .contains("127.0.1.1 a"));
+        .contains("127.0.1.1 l-a"));
     let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&hosts).unwrap());
-    write_etc(&d, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
+    write_etc(&d, "l-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
     assert_eq!(
         ino,
         std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&hosts).unwrap()),
         "unchanged file not rewritten"
     );
     std::fs::write(&hosts, "tampered").unwrap();
-    write_etc(&d, "u1-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
+    write_etc(&d, "l-a", &[], EgressPolicy::ProxyAllowlist).unwrap();
     assert!(
         std::fs::read_to_string(&hosts)
             .unwrap()
@@ -1273,6 +1273,7 @@ fn write_etc_atomic_idempotent() {
 fn spec_hostname_is_sandbox_name() {
     let r = NodeRecipe::default();
     let mut x = sp(EgressPolicy::Direct);
+    x.key = "u1-a".into(); // naming only, no create gate here
     let s = create_spec(&x, &r, "n", "v");
     assert_eq!(s["hostname"], json!("a"));
     assert_eq!(s["utsns"], json!({"nsmode": "private"}));
@@ -1376,11 +1377,11 @@ fn sibling_spec_and_extension_hooks_apply() {
     );
     assert_eq!(
         find("/etc/ctcache")["source"],
-        json!("/host/ctnode/sandbox-etc/u1-a/ctcache")
+        json!("/host/ctnode/sandbox-etc/l-a/ctcache")
     );
     assert_eq!(
         find("/.cargo/config.toml")["source"],
-        json!("/host/ctnode/sandbox-etc/u1-a/ctcache/cargo.toml")
+        json!("/host/ctnode/sandbox-etc/l-a/ctcache/cargo.toml")
     );
     assert_eq!(
         find("/opt/ext/data")["source"],
@@ -1390,9 +1391,9 @@ fn sibling_spec_and_extension_hooks_apply() {
 
     let em = etc_mounts_for_recipe(
         &r,
-        std::path::Path::new("/var/lib/containers/ctnode/sandbox-etc/u1-a"),
-        "u1-a",
+        std::path::Path::new("/var/lib/containers/ctnode/sandbox-etc/l-a"),
+        "l-a",
     );
     assert!(em.iter().any(|m| m["destination"] == "/etc/hosts"
-        && m["source"] == "/host/ctnode/sandbox-etc/u1-a/hosts"));
+        && m["source"] == "/host/ctnode/sandbox-etc/l-a/hosts"));
 }

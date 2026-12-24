@@ -7,7 +7,6 @@ use super::health::{self, HealthCfg, HealthProbe};
 use super::log::{self, LogCfg};
 use super::{from_node_event, EventKind, EventSink, NoopSink, UsageEvent};
 use crate::front::cli::{run_local, Backend, LocalErr, TELEMETRY_NS};
-use crate::front::Owner;
 use crate::monitor::{self, MonitorCfg};
 use ctcommon::proto::{RpcOk, RpcOp};
 use ctcommon::{ExecOut, ExecReq, RtError, Runtime, SandboxSpec};
@@ -170,7 +169,7 @@ impl Backend for Be {
     async fn ensure(&self, _: &RpcOp) -> anyhow::Result<()> {
         Ok(())
     }
-    fn rt(&self, _: Owner) -> Arc<dyn Runtime> {
+    fn rt(&self) -> Arc<dyn Runtime> {
         self.rt.clone()
     }
     async fn after(&self, _: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {

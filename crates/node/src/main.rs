@@ -671,7 +671,7 @@ async fn amain() -> Result<()> {
             if let Some(p) = ctnode::gvisor::probe::installed_runtime_problem() {
                 println!("gvisor: not ready ({p})");
                 let failed = ctnode::gvisor::probe::DOCTOR_FAILED_EXIT;
-                if probe_exit(failed, run.driver, is_linked(&run.state)) != 0 {
+                if probe_exit(failed, run.driver) != 0 {
                     let (txt, _) = print_doctor_paths(&run, &recipe);
                     print!("{txt}");
                     std::process::exit(failed)
@@ -805,7 +805,7 @@ async fn amain() -> Result<()> {
                 eprintln!("doctor: driver podman not built (enable feature runtime-podman)");
             }
             let built = cfg!(feature = "runtime-podman");
-            let probe_code = probe_exit(code, run.driver, is_linked(&run.state));
+            let probe_code = probe_exit(code, run.driver);
             if probe_code != code {
                 println!("warning: gVisor probe failed; ignored: crun-direct, node not joined");
             }
@@ -824,7 +824,6 @@ async fn amain() -> Result<()> {
                 run.driver,
                 runsc.is_some(),
                 verified,
-                is_linked(&run.state),
             );
             if let Some(why) = why {
                 println!("{why}");
@@ -935,22 +934,17 @@ fn doctor_exit(
     }
 }
 
-/// crun-direct on a node not yet joined runs local sandboxes without gVisor: a failed gVisor probe only warns.
-fn probe_exit(code: i32, driver: ctnode::driver::DriverKind, linked: bool) -> i32 {
-    if driver == ctnode::driver::DriverKind::CrunDirect && !linked {
+/// crun-direct runs local sandboxes without gVisor: a failed gVisor probe only warns.
+fn probe_exit(code: i32, driver: ctnode::driver::DriverKind) -> i32 {
+    if driver == ctnode::driver::DriverKind::CrunDirect {
         0
     } else {
         code
     }
 }
 
-/// Joined = the creds file is there, readable or not.
-fn is_linked(state: &std::path::Path) -> bool {
-    state.join("creds.json").try_exists().unwrap_or(true)
-}
-
 /// The policy floor needs a verified runtime: exit 0 becomes 1, with a line saying why.
-/// crun-direct runs local sandboxes anyway and refuses server ones, so it only fails a `linked` (joined) node.
+/// crun-direct runs local sandboxes anyway: it only warns.
 fn doctor_floor(
     exit: i32,
     min: ctcommon::isolation::IsolationLevel,
@@ -958,7 +952,6 @@ fn doctor_floor(
     driver: ctnode::driver::DriverKind,
     runsc: bool,
     verified: Option<ctcommon::isolation::IsolationLevel>,
-    linked: bool,
 ) -> (i32, Option<String>) {
     use ctcommon::isolation::IsolationLevel as L;
     use ctnode::driver::DriverKind;
@@ -969,10 +962,8 @@ fn doctor_floor(
         if allow_unsafe_crun || min == L::None {
             return (exit, None);
         }
-        let why = format!(
-            "doctor: local sandboxes: crun (no gVisor); server sandboxes: need gVisor (policy min_isolation={level}), refused on crun-direct (use --driver runsc-direct or podman, or allow_unsafe = [\"crun\"])"
-        );
-        return (if linked && exit == 0 { 1 } else { exit }, Some(why));
+        let why = "doctor: local sandboxes: crun (no gVisor)".to_string();
+        return (exit, Some(why));
     }
     let met = min < L::Gvisor
         || verified.is_some_and(|v| v >= min)
@@ -1098,20 +1089,11 @@ mod tests {
         use ctcommon::isolation::IsolationLevel as L;
         use ctnode::driver::DriverKind::*;
         for code in [1, 2] {
-            let exit = doctor_exit(probe_exit(code, CrunDirect, false), false, CrunDirect, true, true, false);
-            assert_eq!(doctor_floor(exit, L::Gvisor, false, CrunDirect, false, None, false).0, 0);
-            assert_eq!(probe_exit(code, CrunDirect, true), code);
-            assert_eq!(probe_exit(code, Podman, false), code);
-            assert_eq!(probe_exit(code, RunscDirect, false), code);
+            let exit = doctor_exit(probe_exit(code, CrunDirect), false, CrunDirect, true, true, false);
+            assert_eq!(doctor_floor(exit, L::Gvisor, false, CrunDirect, false, None).0, 0);
+            assert_eq!(probe_exit(code, Podman), code);
+            assert_eq!(probe_exit(code, RunscDirect), code);
         }
-    }
-
-    #[test]
-    fn unreadable_or_broken_creds_still_count_as_linked() {
-        let d = tempfile::tempdir().unwrap();
-        assert!(!is_linked(d.path()));
-        std::fs::write(d.path().join("creds.json"), "not json").unwrap();
-        assert!(is_linked(d.path()));
     }
 
     #[test]
@@ -1119,30 +1101,24 @@ mod tests {
         use ctcommon::isolation::IsolationLevel as L;
         use ctnode::driver::DriverKind::*;
         let gv = Some(L::Gvisor);
-        // (exit, min_isolation, allow_unsafe crun, driver, runsc found, verified, linked)
-        // crun-direct, joined: server sandboxes are refused, whatever is installed or verified
+        // (exit, min_isolation, allow_unsafe crun, driver, runsc found, verified)
+        // crun-direct: local sandboxes work, so only say what the node does
         for (runsc, verified) in [(false, None), (true, None), (true, gv)] {
-            let (code, why) = doctor_floor(0, L::Gvisor, false, CrunDirect, runsc, verified, true);
-            assert_eq!(code, 1);
-            assert!(why.unwrap().contains("min_isolation"));
+            let (code, why) = doctor_floor(0, L::Gvisor, false, CrunDirect, runsc, verified);
+            assert_eq!(code, 0);
+            assert_eq!(why.unwrap(), "doctor: local sandboxes: crun (no gVisor)");
         }
-        // not joined: local crun works, so only say what the node does
-        let (code, why) = doctor_floor(0, L::Gvisor, false, CrunDirect, false, None, false);
-        assert_eq!(code, 0);
-        let why = why.unwrap();
-        assert!(why.contains("local sandboxes: crun (no gVisor)"), "{why}");
-        assert!(why.contains("server sandboxes: need gVisor"), "{why}");
-        // podman: a verified runtime is needed, linked or not
-        assert_eq!(doctor_floor(0, L::Gvisor, false, Podman, true, None, false).0, 1);
+        // podman: a verified runtime is needed
+        assert_eq!(doctor_floor(0, L::Gvisor, false, Podman, true, None).0, 1);
         let weak = Some(L::UsernsContainer);
-        assert_eq!(doctor_floor(0, L::Gvisor, false, Podman, true, weak, false).0, 1);
-        assert_eq!(doctor_floor(0, L::Gvisor, false, Podman, false, gv, false), (0, None));
-        assert_eq!(doctor_floor(0, L::Microvm, false, Podman, true, gv, false).0, 1);
-        assert_eq!(doctor_floor(0, L::Gvisor, false, RunscDirect, true, None, true), (0, None));
-        assert_eq!(doctor_floor(0, L::Gvisor, false, RunscDirect, false, None, false).0, 1);
-        assert_eq!(doctor_floor(0, L::Gvisor, true, CrunDirect, false, None, true), (0, None));
-        assert_eq!(doctor_floor(0, L::None, false, CrunDirect, false, None, true), (0, None));
-        assert_eq!(doctor_floor(2, L::Gvisor, false, CrunDirect, false, None, true).0, 2);
+        assert_eq!(doctor_floor(0, L::Gvisor, false, Podman, true, weak).0, 1);
+        assert_eq!(doctor_floor(0, L::Gvisor, false, Podman, false, gv), (0, None));
+        assert_eq!(doctor_floor(0, L::Microvm, false, Podman, true, gv).0, 1);
+        assert_eq!(doctor_floor(0, L::Gvisor, false, RunscDirect, true, None), (0, None));
+        assert_eq!(doctor_floor(0, L::Gvisor, false, RunscDirect, false, None).0, 1);
+        assert_eq!(doctor_floor(0, L::Gvisor, true, CrunDirect, false, None), (0, None));
+        assert_eq!(doctor_floor(0, L::None, false, CrunDirect, false, None), (0, None));
+        assert_eq!(doctor_floor(2, L::Gvisor, false, CrunDirect, false, None).0, 2);
     }
 
     #[test]
@@ -1160,7 +1136,7 @@ mod tests {
         };
         let exit = |rt: &ctnode::runtime_ext::RegisteredRuntime| {
             let v = ctnode::usable_ext_level(&recipe, std::slice::from_ref(rt));
-            doctor_floor(0, L::Gvisor, false, Podman, false, v, false).0
+            doctor_floor(0, L::Gvisor, false, Podman, false, v).0
         };
         assert_eq!(exit(&rt), 0);
         rt.args = vec!["--platform=kvm".into()];

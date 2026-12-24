@@ -90,13 +90,13 @@ T7a (docs) song song được từ sau T1       ┤
 ## Task 5: Gỡ `Owner`, scope, sàn gVisor của server (D2, D3, D7)
 - **Phụ thuộc**: T4.
 - **File**: `crates/node/src/front/{mod.rs,cli.rs,mcp.rs,admin.rs}`, `crates/node/src/core.rs`, `crates/node/src/driver.rs`, `crates/node/src/local.rs` (:825-835, :1498-1510), `crates/node/src/crun_direct/mod.rs` (:1100-1155 `owner`/`key_owner`/`legacy_local_without_owner`, :1362, :1374-1385, :2981, `scoped_to`, `refuse_server`, `BELOW_FLOOR` nhánh server), `crates/node/src/runsc_direct.rs` (scope), `crates/node/src/standalone.rs` (:839), `crates/node/src/events/health.rs`, `crates/node/tests/it_local.rs`, `crates/node/tests/it_guard.rs` (phần server/link).
-- [ ] Thêm hằng duy nhất `pub(crate) const LOCAL_PREFIX: &str = "l-"` + `fn is_local_key(&str) -> bool` (ở `spec/mod.rs` hoặc `standalone.rs`, nơi `local_key` sống); mọi `list/find/inspect` của LocalPodman/crun/runsc lọc theo nó (thay lọc owner). Không ghi nhãn `ct.owner`/meta `owner` nữa; đọc thì bỏ qua.
-- [ ] core.rs: `build_driver_registry` bỏ tham số `owner`; bỏ `active_runtime_for`, `runtime(owner)`, `boot_runtime` (handle giờ đã thấy mọi sandbox local), `stop_below_floor`, `crun_refuses_server`; `serve.rs:102` bỏ gọi `stop_below_floor`. Test dùng `Owner::Server` (core.rs ~40 chỗ: ext runtime, kvm, registry) chuyển sang handle local với key `l-*` — KHÔNG xoá test ext/kvm/gpu.
-- [ ] crun-direct: bỏ `refuse_server`; luật crun cho local giữ y hệt hiện nay (nếu local đang cần `allow_unsafe=["crun"]` thì vẫn cần; nếu không thì vẫn không) — viết test khoá hành vi TRƯỚC khi sửa (đỏ-xanh không cần, đây là test bảo toàn).
-- [ ] Frontend trait: xoá `owner()`; enum `Owner` xoá.
-- [ ] TDD bảo toàn (viết trước khi sửa, chạy xanh trên code cũ): (1) sandbox `l-x` tạo bằng cli thấy trong `list`; (2) bundle crun `u1-old` trên đĩa không hiện trong `list` và `remove("u1-old")` trả NotFound (không đụng đĩa); (3) GPU/GUI/swap vẫn bị từ chối cho key không `l-` và chấp nhận cho `l-` như cũ.
+- [x] Thêm hằng duy nhất `pub(crate) const LOCAL_PREFIX: &str = "l-"` + `fn is_local_key(&str) -> bool` (ở `spec/mod.rs` hoặc `standalone.rs`, nơi `local_key` sống); mọi `list/find/inspect` của LocalPodman/crun/runsc lọc theo nó (thay lọc owner). Không ghi nhãn `ct.owner`/meta `owner` nữa; đọc thì bỏ qua.
+- [x] core.rs: `build_driver_registry` bỏ tham số `owner`; bỏ `active_runtime_for`, `runtime(owner)`, `boot_runtime` (handle giờ đã thấy mọi sandbox local), `stop_below_floor`, `crun_refuses_server`; `serve.rs:102` bỏ gọi `stop_below_floor`. Test dùng `Owner::Server` (core.rs ~40 chỗ: ext runtime, kvm, registry) chuyển sang handle local với key `l-*` — KHÔNG xoá test ext/kvm/gpu.
+- [x] crun-direct: bỏ `refuse_server`; luật crun cho local giữ y hệt hiện nay (nếu local đang cần `allow_unsafe=["crun"]` thì vẫn cần; nếu không thì vẫn không) — viết test khoá hành vi TRƯỚC khi sửa (đỏ-xanh không cần, đây là test bảo toàn).
+- [x] Frontend trait: xoá `owner()`; enum `Owner` xoá.
+- [x] TDD bảo toàn (viết trước khi sửa, chạy xanh trên code cũ): (1) sandbox `l-x` tạo bằng cli thấy trong `list`; (2) bundle crun `u1-old` trên đĩa không hiện trong `list` và `remove("u1-old")` trả NotFound (không đụng đĩa); (3) GPU/GUI/swap vẫn bị từ chối cho key không `l-` và chấp nhận cho `l-` như cũ.
 - **Done-when**: 2 build + `--no-run` xanh; `cargo test --offline -p ctnode core:: crun_direct:: front:: local::` pass (filter từng cái); `grep -rn "Owner::\|scoped_to\|active_runtime_for\|refuse_server\|stop_below_floor" crates/node` rỗng.
-- [ ] Commit `refactor(node)!: single local owner, drop server isolation floor`.
+- [x] Commit `refactor(node)!: single local owner, drop server isolation floor`.
 
 ## Task 6a: `crates/common` — xoá proto link (song song với 6b)
 - **Phụ thuộc**: T5.

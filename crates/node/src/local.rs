@@ -58,15 +58,14 @@ fn write_marker(p: &std::path::Path, m: &crate::workshift::Mark) -> std::io::Res
 
 /// Podman-backed `Runtime`. Every id argument must belong to a managed container (label),
 /// otherwise the answer is `NotFound` (no oracle for foreign containers).
+#[derive(Clone)]
 pub struct LocalPodman {
     pub sock: PathBuf,
     pub recipe: NodeRecipe,
     podman: Podman,
     gate: Option<Arc<dyn Gate>>,
     busy: BusySet,
-    /// None = sees every managed container (node internals); Some = only that owner's (`core.runtime(owner)`).
-    owner: Option<crate::front::Owner>,
-    /// Safety state (gvisor/egress gates, quota, staging, local use, /work meter) shared with every scoped handle.
+    /// Safety state (gvisor/egress gates, quota, staging, /work meter) shared with every handle.
     guards: NodeGuards,
     /// VRAM source for GPU admission (nvidia-smi on a real node).
     gpu_inv: Arc<dyn crate::gpu::GpuInventory>,
@@ -130,7 +129,6 @@ impl LocalPodman {
             podman,
             gate: None,
             busy: Default::default(),
-            owner: None,
             guards: NodeGuards::new(work),
             gpu_inv: Arc::new(crate::gpu::inventory::NvidiaSmi::default()),
         }
@@ -142,47 +140,19 @@ impl LocalPodman {
         self
     }
 
-    #[cfg(test)]
-    /// Enables the xfer1 ops, staging files under `dir`.
-    /// An unusable dir leaves transfer off (fail closed, no `xfer1`).
-    pub(crate) fn with_staging(mut self, dir: PathBuf) -> Self {
-        self.guards = self.guards.with_staging(dir);
-        self
-    }
-
     pub fn staging(&self) -> Option<&Arc<crate::xfer::staging::FsStaging>> {
         self.guards.staging()
     }
 
-    /// Handle over the same podman/gate/quota/busy state that only sees containers of `owner`
-    /// (label `ct.owner`, absent = server); anything else answers NotFound.
-    pub(crate) fn scoped(&self, owner: crate::front::Owner) -> LocalPodman {
-        LocalPodman {
-            sock: self.sock.clone(),
-            recipe: self.recipe.clone(),
-            podman: self.podman.clone(),
-            gate: self.gate.clone(),
-            busy: self.busy.clone(),
-            owner: Some(owner),
-            guards: self.guards.clone(),
-            gpu_inv: self.gpu_inv.clone(),
-        }
-    }
-
-    /// Same as `scoped(owner)` (preserving all guards: gate, quota, work, staging, local_use, busy, gv, direct_egress)
-    /// with a replaced `NodeRecipe` (e.g. pinned to one verified extension runtime).
-    pub(crate) fn scoped_with_recipe(
-        &self,
-        owner: crate::front::Owner,
-        recipe: NodeRecipe,
-    ) -> LocalPodman {
-        let mut lp = self.scoped(owner);
+    /// Same podman and guards with a replaced `NodeRecipe` (e.g. pinned to one verified extension runtime).
+    pub(crate) fn with_recipe(&self, recipe: NodeRecipe) -> LocalPodman {
+        let mut lp = self.clone();
         lp.recipe = recipe;
         lp
     }
 
-    /// `scoped = false`: any owner counts (a key is one namespace across owners).
-    async fn find_by(&self, key: &str, scoped: bool) -> RtResult<Option<String>> {
+    /// `own = false`: any key counts (`ct.key` is one namespace, also against foreign containers).
+    async fn find_by(&self, key: &str, own: bool) -> RtResult<Option<String>> {
         let l = self
             .podman
             .list(
@@ -197,15 +167,9 @@ impl LocalPodman {
         Ok(l.into_iter()
             .find(|c| {
                 c.labels.get("ct.key").is_none_or(|k| k == key)
-                    && (!scoped || self.owns(c.labels.get("ct.owner").map(String::as_str)))
+                    && (!own || crate::standalone::is_local_key(key))
             })
             .map(|c| c.id))
-    }
-
-    /// True when a container whose `ct.owner` label is `label` belongs to this handle's owner (always, when unscoped).
-    fn owns(&self, label: Option<&str>) -> bool {
-        self.owner
-            .is_none_or(|o| crate::front::Owner::of(label) == o)
     }
 
     /// Claims `key` for a create; None when one is already running for it.
@@ -303,7 +267,7 @@ impl LocalPodman {
         self.guards.set_gvisor(r);
     }
 
-    /// Late nft applier probe: updates `direct_egress_ready` for every clone/scoped handle of this runtime.
+    /// Late nft applier probe: updates `direct_egress_ready` for every clone of this runtime.
     pub fn set_direct_egress(&self, ready: bool) {
         self.guards.set_direct_egress(ready);
     }
@@ -396,13 +360,6 @@ impl LocalPodman {
         }
     }
 
-    #[cfg(test)]
-    /// Shares the node's persisted key -> project state (the monitor and the Hello features read it).
-    pub(crate) fn with_quota_state(mut self, q: Arc<crate::disk_quota::QuotaState>) -> Self {
-        self.guards = self.guards.with_quota_state(q);
-        self
-    }
-
     pub fn quota_state(&self) -> &Arc<crate::disk_quota::QuotaState> {
         self.guards.quota_state()
     }
@@ -483,8 +440,7 @@ impl LocalPodman {
     /// Capped with a project quota like `/work` (`JIT_CAP_BYTES`). Any failure -> Err (fail closed, create aborts).
     async fn ensure_jit_volume(&self, image: &str) -> RtResult<String> {
         let id = self.podman.image_id(image).await.map_err(map_err)?;
-        let owner = self.owner.unwrap_or(crate::front::Owner::Server).as_str();
-        let name = crate::gpu::spec::jit_volume_name(owner, &id);
+        let name = crate::gpu::spec::jit_volume_name("local", &id);
         // managed label: uninstall cleanup finds it like every other ctnode volume
         let lab: std::collections::BTreeMap<String, String> = [
             ("ct.gpu.jit".to_string(), "1".to_string()),
@@ -669,7 +625,10 @@ impl LocalPodman {
             .pointer("/Config/Labels")
             .and_then(|l| l.get(CANARY_LABEL))
             .is_some();
-        let mine = self.owns(v.pointer("/Config/Labels/ct.owner").and_then(Value::as_str));
+        let mine = v
+            .pointer("/Config/Labels/ct.key")
+            .and_then(Value::as_str)
+            .is_some_and(crate::standalone::is_local_key);
         match v["Id"].as_str() {
             Some(cid) if ok && !canary && mine => Ok((cid.to_string(), v.clone())),
             _ => Err(RtError::NotFound),
@@ -815,12 +774,6 @@ impl Runtime for LocalPodman {
     }
     async fn create(&self, s: &SandboxSpec) -> RtResult<String> {
         crate::net::valid_key(&s.key).map_err(RtError::Rejected)?;
-        // key namespaces never overlap: local keys are `l-*`, server keys (u<id>-..) never are; unscoped handles are unchecked
-        if let Some(o) = self.owner {
-            if s.key.starts_with("l-") != (o == crate::front::Owner::Local) {
-                return Err(RtError::Rejected("key prefix does not match owner".into()));
-            }
-        }
         validate_egress_allow(&s.egress_allow).map_err(RtError::Rejected)?;
         // taken ONCE: check_create and the runtime selection below judge the same recipe
         let mut recipe = self.effective_recipe();
@@ -986,7 +939,6 @@ impl Runtime for LocalPodman {
             }
             // reserved labels set by the node itself (user labels may not use ct.*): survive agent restarts
             cs["labels"]["ct.egress"] = json!(if s.egress == EgressPolicy::Direct { "direct" } else { "proxy" });
-            cs["labels"]["ct.owner"] = json!(self.owner.unwrap_or(crate::front::Owner::Server).as_str());
             cs["labels"]["ct.disk"] = json!(s.disk_bytes.to_string());
             // granted ceilings, read back by the standalone counter after a restart (user labels cannot use ct.*)
             cs["labels"]["ct.cap.cpus"] = json!(((s.cpus * 1000.0).round() as u64).to_string());
@@ -1305,7 +1257,9 @@ impl Runtime for LocalPodman {
         Ok(l.into_iter()
             .filter(|c| {
                 !c.labels.contains_key(CANARY_LABEL)
-                    && self.owns(c.labels.get("ct.owner").map(String::as_str))
+                    && c.labels
+                        .get("ct.key")
+                        .is_some_and(|k| crate::standalone::is_local_key(k))
             })
             .map(|c| SandboxState {
                 key: c
@@ -1485,15 +1439,7 @@ impl Runtime for LocalPodman {
     }
 
     async fn capacity(&self) -> RtResult<NodeCapacity> {
-        let total = self.raw_capacity().await?;
-        // THE one place the server's view is reduced (Hello and RpcOp::Capacity both land here): owner=Local sees the total
-        match (self.owner, self.guards.local_use()) {
-            (Some(crate::front::Owner::Server), Some(sa)) => {
-                let used = sa.used(&self.scoped(crate::front::Owner::Local)).await?;
-                Ok(crate::standalone::advertised(total, used))
-            }
-            _ => Ok(total),
-        }
+        self.raw_capacity().await
     }
 }
 
@@ -2142,7 +2088,7 @@ mod runtime_tests {
     fn recipe() -> NodeRecipe {
         // the agent's shared cfg dir must exist for a real create with the cache on (fail closed otherwise)
         static TD: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        // one dir per call: tests share key "k" and create/remove wipe etc_dir (sibling of pkg_cache.dir): a shared dir races
+        // one dir per call: tests share key "l-k" and create/remove wipe etc_dir (sibling of pkg_cache.dir): a shared dir races
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let base = TD.get_or_init(|| tempfile::tempdir().unwrap());
         let td = base.path().join(
@@ -2161,24 +2107,14 @@ mod runtime_tests {
 
     fn inspect_body(rt: &str) -> String {
         let l = NodeRecipe::default().managed_label;
-        json!({"Id": "cid", "OCIRuntime": rt, "Name": "/k", "Config": {"Labels": {l: "true", "ct.key": "k"}}}).to_string()
+        json!({"Id": "cid", "OCIRuntime": rt, "Name": "/k", "Config": {"Labels": {l: "true", "ct.key": "l-k"}}}).to_string()
     }
 
-    fn owner_podman() -> (tempfile::TempDir, PathBuf, Log) {
+    fn mixed_podman() -> (tempfile::TempDir, PathBuf, Log) {
         let m = NodeRecipe::default().managed_label;
-        let lab = move |key: &str, owner: Option<&str>| {
-            let mut l = json!({m.clone(): "true", "ct.key": key});
-            if let Some(o) = owner {
-                l["ct.owner"] = json!(o);
-            }
-            l
-        };
+        let lab = move |key: &str| json!({m.clone(): "true", "ct.key": key});
         fake_podman(move |_, p, _| {
-            let all = [
-                ("a", lab("a", None)),
-                ("b", lab("b", Some("server"))),
-                ("c", lab("c", Some("local"))),
-            ];
+            let all = [("a", lab("a")), ("b", lab("u1-b")), ("c", lab("l-c"))];
             if p.starts_with("/containers/json") {
                 return (200, Value::Array(all.iter().map(|(id, l)| json!({"Id": id, "Names": [id], "State": "running", "Labels": l})).collect()).to_string());
             }
@@ -2197,55 +2133,15 @@ mod runtime_tests {
     }
 
     #[tokio::test]
-    async fn owner_list_only_returns_that_owner_and_unlabelled_is_server() {
-        let (_d, sock, _log) = owner_podman();
+    async fn non_local_containers_are_hidden() {
+        let (_d, sock, _log) = mixed_podman();
         let lp = LocalPodman::new(sock, recipe());
-        let keys = |v: Vec<SandboxState>| v.into_iter().map(|s| s.key).collect::<Vec<_>>();
-        assert_eq!(
-            keys(lp.scoped(crate::front::Owner::Server).list().await.unwrap()),
-            vec!["a", "b"]
-        );
-        assert_eq!(
-            keys(lp.scoped(crate::front::Owner::Local).list().await.unwrap()),
-            vec!["c"]
-        );
-        assert_eq!(
-            keys(lp.list().await.unwrap()),
-            vec!["a", "b", "c"],
-            "unscoped handle sees all"
-        );
-    }
-
-    #[tokio::test]
-    async fn owner_foreign_container_is_not_found() {
-        let (_d, sock, _log) = owner_podman();
-        let lp = LocalPodman::new(sock, recipe());
-        let (srv, loc) = (
-            lp.scoped(crate::front::Owner::Server),
-            lp.scoped(crate::front::Owner::Local),
-        );
-        assert!(matches!(loc.inspect("a").await, Err(RtError::NotFound)));
-        assert!(matches!(loc.inspect("b").await, Err(RtError::NotFound)));
-        assert!(matches!(srv.inspect("c").await, Err(RtError::NotFound)));
-        assert!(loc.inspect("c").await.is_ok() && srv.inspect("a").await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn owner_find_ignores_other_owner() {
-        let (_d, sock, _log) = owner_podman();
-        let lp = LocalPodman::new(sock, recipe());
-        assert!(lp
-            .scoped(crate::front::Owner::Local)
-            .find("a")
-            .await
-            .unwrap()
-            .is_none());
-        assert!(lp
-            .scoped(crate::front::Owner::Server)
-            .find("a")
-            .await
-            .unwrap()
-            .is_some());
+        let keys: Vec<_> = lp.list().await.unwrap().into_iter().map(|s| s.key).collect();
+        assert_eq!(keys, vec!["l-c"]);
+        assert!(matches!(lp.inspect("a").await, Err(RtError::NotFound)));
+        assert!(matches!(lp.inspect("b").await, Err(RtError::NotFound)));
+        assert!(lp.inspect("c").await.is_ok());
+        assert!(lp.find("a").await.unwrap().is_none());
     }
 
     fn spec_for(key: &str) -> SandboxSpec {
@@ -2272,19 +2168,11 @@ mod runtime_tests {
     }
 
     #[tokio::test]
-    async fn owner_create_enforces_key_prefix() {
-        let (_d, sock, log) = owner_podman();
+    async fn create_enforces_key_prefix() {
+        let (_d, sock, log) = mixed_podman();
         let lp = LocalPodman::new(sock, recipe());
-        let (srv, loc) = (
-            lp.scoped(crate::front::Owner::Server),
-            lp.scoped(crate::front::Owner::Local),
-        );
         assert!(matches!(
-            loc.create(&spec_for("u1-x")).await,
-            Err(RtError::Rejected(_))
-        ));
-        assert!(matches!(
-            srv.create(&spec_for("l-x")).await,
+            lp.create(&spec_for("u1-x")).await,
             Err(RtError::Rejected(_))
         ));
         assert!(
@@ -2295,7 +2183,7 @@ mod runtime_tests {
     }
 
     #[tokio::test]
-    async fn owner_create_refuses_key_that_exists_under_another_owner() {
+    async fn create_refuses_key_that_already_exists() {
         let m = NodeRecipe::default().managed_label;
         let (_d, sock, log) = fake_podman(move |_, p, _| {
             if p.starts_with("/containers/json") {
@@ -2308,7 +2196,7 @@ mod runtime_tests {
             }
             (200, "{}".into())
         });
-        let loc = LocalPodman::new(sock, recipe()).scoped(crate::front::Owner::Local);
+        let loc = LocalPodman::new(sock, recipe());
         assert!(
             matches!(loc.create(&spec_for("l-x")).await, Err(RtError::Rejected(m)) if m == "sandbox already exists")
         );
@@ -2320,15 +2208,8 @@ mod runtime_tests {
     }
 
     #[tokio::test]
-    async fn owner_create_labels_container_with_its_owner() {
-        for (owner, key, want) in [
-            (crate::front::Owner::Local, "l-k", "\"ct.owner\":\"local\""),
-            (
-                crate::front::Owner::Server,
-                "u1-k",
-                "\"ct.owner\":\"server\"",
-            ),
-        ] {
+    async fn create_labels_keep_egress_and_drop_owner() {
+        {
             let (_d, sock, log) = fake_podman(move |m, p, _| match (m, p) {
                 ("GET", p) if p.contains("/volumes/") => (404, "{}".into()),
                 ("POST", "/networks/create") => (
@@ -2344,8 +2225,7 @@ mod runtime_tests {
             let mut r = recipe();
             r.userns = "auto".into();
             let _ = LocalPodman::new(sock, r)
-                .scoped(owner)
-                .create(&spec_for(key))
+                .create(&spec_for("l-k"))
                 .await;
             let body = log
                 .lock()
@@ -2354,7 +2234,7 @@ mod runtime_tests {
                 .find(|l| l.starts_with("BODY "))
                 .cloned()
                 .unwrap_or_default();
-            assert!(body.contains(want), "{body}");
+            assert!(body.contains("\"ct.egress\":\"proxy\"") && !body.contains("ct.owner"), "{body}");
         }
     }
 
@@ -2395,8 +2275,8 @@ mod runtime_tests {
             }
         });
         let lp = LocalPodman::new(sock, recipe());
-        let g = lp.hold("k").expect("first claim");
-        assert!(lp.hold("k").is_none(), "second claim of the same key");
+        let g = lp.hold("l-k").expect("first claim");
+        assert!(lp.hold("l-k").is_none(), "second claim of the same key");
         assert!(matches!(lp.start("cid").await, Err(RtError::Rejected(m)) if m == "busy"));
         assert!(matches!(lp.restart("cid").await, Err(RtError::Rejected(m)) if m == "busy"));
         assert!(matches!(lp.remove("cid", false).await, Err(RtError::Rejected(m)) if m == "busy"));
@@ -2418,9 +2298,9 @@ mod runtime_tests {
         res.unwrap();
         // create_tenant drops its LocalPodman; the guard must not leak across: covered by BusyGuard::drop
         let lp = LocalPodman::new(PathBuf::from("/nonexistent"), recipe());
-        drop(lp.hold("k"));
+        drop(lp.hold("l-k"));
         assert!(
-            lp.hold("k").is_some(),
+            lp.hold("l-k").is_some(),
             "key free again after the guard dropped"
         );
     }
@@ -2644,7 +2524,7 @@ mod runtime_tests {
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
-            key: "k".into(),
+            key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
             cpu_weight: 100,
@@ -2710,7 +2590,7 @@ mod runtime_tests {
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
-            key: "k".into(),
+            key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
             cpu_weight: 100,
@@ -2801,7 +2681,7 @@ mod runtime_tests {
             }
         }
         let s = SandboxSpec {
-            key: "k".into(),
+            key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
             cpu_weight: 100,
@@ -2845,19 +2725,19 @@ mod runtime_tests {
     /// Thấp-3: missing ct.bridge label falls back to podman network inspect during Egress::rebuild.
     #[tokio::test]
     async fn egress_rebuild_missing_bridge_uses_network_inspect() {
-        let net_name = names("k1").0;
+        let net_name = names("l-k1").0;
         let net_path = format!("/networks/{net_name}/json");
         let (_d, sock, log) = fake_podman(move |m, p, _| {
             match (m, p) {
             ("GET", p) if p.starts_with("/containers/json") => (
                 200,
-                json!([{"Id": "cid", "Names": ["k1"], "State": "running", "Labels": {"ct.managed": "1", "ct.key": "k1"}}]).to_string(),
+                json!([{"Id": "cid", "Names": ["l-k1"], "State": "running", "Labels": {"ct.managed": "1", "ct.key": "l-k1"}}]).to_string(),
             ),
             ("GET", "/containers/cid/json") => (
                 200,
                 json!({
                     "Id": "cid",
-                    "Config": {"Labels": {"ct.managed": "1", "ct.key": "k1", "ct.subnet": "10.89.1.0/24"}},
+                    "Config": {"Labels": {"ct.managed": "1", "ct.key": "l-k1", "ct.subnet": "10.89.1.0/24"}},
                     "NetworkSettings": {"Networks": {}}
                 })
                 .to_string(),
@@ -2898,7 +2778,7 @@ mod runtime_tests {
         );
         assert!(has(&log, "/networks/"), "{:?}", log.lock().unwrap());
         // ct.gateway was also recovered from network inspect (10.89.1.1 is non-loopback, so BindGateway fails with a real IP rather than "no gateway")
-        let ve = eg.verify("k1").await.unwrap_err();
+        let ve = eg.verify("l-k1").await.unwrap_err();
         assert!(
             !ve.contains("no gateway"),
             "expected recovered gateway IP, got: {ve}"
@@ -2931,7 +2811,7 @@ mod runtime_tests {
                 ("GET", p) if p.starts_with("/containers/json") => (
                     200,
                     if created {
-                        json!([{"Id": "cid", "Names": ["k"], "State": "created", "Labels": {}}])
+                        json!([{"Id": "cid", "Names": ["l-k"], "State": "created", "Labels": {}}])
                             .to_string()
                     } else {
                         "[]".into()
@@ -2942,7 +2822,7 @@ mod runtime_tests {
             }
         });
         let s = SandboxSpec {
-            key: "k".into(),
+            key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
             cpu_weight: 100,
@@ -2975,7 +2855,7 @@ mod runtime_tests {
         target: Option<(u32, u32)>,
     ) -> (RtResult<String>, Log, tempfile::TempDir) {
         let vd = tempfile::tempdir().unwrap();
-        let vol = names("k").1;
+        let vol = names("l-k").1;
         std::fs::create_dir_all(vd.path().join(&vol).join("_data")).unwrap();
         if let Some(m) = marker {
             std::fs::write(vd.path().join(&vol).join(WORK_MARKER), m).unwrap();
@@ -3002,7 +2882,7 @@ mod runtime_tests {
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
-            key: "k".into(),
+            key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
             cpu_weight: 100,
@@ -3042,7 +2922,7 @@ mod runtime_tests {
     ) -> (RtResult<String>, Log, Vec<String>) {
         let root = tempfile::tempdir().unwrap();
         let vols = root.path().join("storage/volumes");
-        std::fs::create_dir_all(vols.join(names("k").1).join("_data")).unwrap();
+        std::fs::create_dir_all(vols.join(names("l-k").1).join("_data")).unwrap();
         let upper = root.path().join("storage/overlay/x/diff");
         let (_h, hsock, seen) = crate::disk_quota::tests::fake_helper(reply);
         let (_d, sock, log) = fake_podman(move |m, p, _| match (m, p) {
@@ -3065,7 +2945,7 @@ mod runtime_tests {
             _ => (200, "{}".into()),
         });
         let s = SandboxSpec {
-            key: "k".into(),
+            key: "l-k".into(),
             image: "img".into(),
             cpus: 1.0,
             cpu_weight: 100,
@@ -3108,18 +2988,18 @@ mod runtime_tests {
             .filter(|v| v["op"] == "set")
             .collect();
         assert_eq!(sets.len(), 3, "{reqs:?}");
-        let pid = crate::disk_quota::project_id("k");
+        let pid = crate::disk_quota::project_id("l-k");
         assert!(sets
             .iter()
             .all(|v| v["project"] == pid && v["bytes"] == 777));
         assert_eq!(
-            sets[0]["rel"], "ctnode/sandbox-etc/k",
+            sets[0]["rel"], "ctnode/sandbox-etc/l-k",
             "etc dir is tagged first, before its files exist"
         );
         let sets = &sets[1..];
         assert_eq!(
             sets[0]["rel"],
-            format!("storage/volumes/{}/_data", names("k").1)
+            format!("storage/volumes/{}/_data", names("l-k").1)
         );
         // parent of UpperDir (holds diff AND work): XFS refuses cross-project renames (EXDEV) for overlay copy-up/whiteouts
         assert_eq!(sets[1]["rel"], "storage/overlay/x");
@@ -3133,11 +3013,11 @@ mod runtime_tests {
         let (_h, hsock, seen) =
             crate::disk_quota::tests::fake_helper(|_| Some(r#"{"ok":true}"#.into()));
         let l = NodeRecipe::default().managed_label;
-        let labels = json!({l.clone(): "true", "ct.key": "k", "ct.disk": "777"});
+        let labels = json!({l.clone(): "true", "ct.key": "l-k", "ct.disk": "777"});
         let (_d, sock, _log) = fake_podman(move |m, p, _| match (m, p) {
             ("GET", p) if p.starts_with("/containers/json") => (
                 200,
-                json!([{"Id": "cid", "Names": ["k"], "State": "running", "Labels": labels}])
+                json!([{"Id": "cid", "Names": ["l-k"], "State": "running", "Labels": labels}])
                     .to_string(),
             ),
             ("GET", p) if p.ends_with("/json") => {
@@ -3162,13 +3042,13 @@ mod runtime_tests {
                 .filter(|l| l.contains("\"set\""))
                 .count()
         };
-        let guard = lp.hold("k").unwrap();
+        let guard = lp.hold("l-k").unwrap();
         lp.reapply_disk_quota().await;
         assert_eq!(sets(), 0, "busy key skipped");
         drop(guard);
         lp.reapply_disk_quota().await;
         assert_eq!(sets(), 2);
-        assert!(lp.quota_state().is_confirmed("k"));
+        assert!(lp.quota_state().is_confirmed("l-k"));
         lp.reapply_disk_quota().await;
         assert_eq!(sets(), 2, "confirmed key is not re-applied");
     }
@@ -3180,11 +3060,11 @@ mod runtime_tests {
         let (_h, hsock, seen) =
             crate::disk_quota::tests::fake_helper(|_| Some(r#"{"ok":true}"#.into()));
         let l = NodeRecipe::default().managed_label;
-        let labels = json!({l.clone(): "true", "ct.key": "k", "ct.disk": "777"});
+        let labels = json!({l.clone(): "true", "ct.key": "l-k", "ct.disk": "777"});
         let (_d, sock, _log) = fake_podman(move |m, p, _| match (m, p) {
             ("GET", p) if p.starts_with("/containers/json") => (
                 200,
-                json!([{"Id": "cid", "Names": ["k"], "State": "running", "Labels": labels}])
+                json!([{"Id": "cid", "Names": ["l-k"], "State": "running", "Labels": labels}])
                     .to_string(),
             ),
             ("GET", p) if p.ends_with("/json") => {
@@ -3203,7 +3083,7 @@ mod runtime_tests {
             socket: Some(hsock),
             root_in_node: root.path().to_path_buf(),
         };
-        std::fs::create_dir_all(etc_dir(&r, "k")).unwrap();
+        std::fs::create_dir_all(etc_dir(&r, "l-k")).unwrap();
         LocalPodman::new(sock, r).reapply_disk_quota().await;
         let sets: Vec<Value> = seen
             .lock()
@@ -3213,7 +3093,7 @@ mod runtime_tests {
             .filter(|v| v["op"] == "set")
             .collect();
         assert_eq!(sets.len(), 3, "{sets:?}");
-        assert_eq!(sets[2]["rel"], "ctnode/sandbox-etc/k");
+        assert_eq!(sets[2]["rel"], "ctnode/sandbox-etc/l-k");
         assert!(sets
             .iter()
             .all(|v| v["project"] == sets[0]["project"] && v["bytes"] == 777));
@@ -3267,7 +3147,7 @@ mod runtime_tests {
     }
 
     fn marker_of(vd: &tempfile::TempDir) -> String {
-        std::fs::read_to_string(vd.path().join(names("k").1).join(WORK_MARKER))
+        std::fs::read_to_string(vd.path().join(names("l-k").1).join(WORK_MARKER))
             .unwrap()
             .trim()
             .to_string()
@@ -3398,7 +3278,7 @@ mod runtime_tests {
             log.lock().unwrap()
         );
         assert!(
-            has(&log, &format!("DELETE /volumes/{}", names("k").1)),
+            has(&log, &format!("DELETE /volumes/{}", names("l-k").1)),
             "new volume must go: {:?}",
             log.lock().unwrap()
         );
@@ -3672,7 +3552,7 @@ mod runtime_tests {
         crate::secrets::set(&sec_store, "API_KEY", b"super-secret-value-999").unwrap();
         let mut r = recipe();
         r.secrets_dir = Some(sec_store.clone());
-        let ed = etc_dir(&r, "k");
+        let ed = etc_dir(&r, "l-k");
 
         let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let (_d, sock, log) = fake_podman(move |m, p, _lg| {
@@ -3692,7 +3572,7 @@ mod runtime_tests {
                     "Id": "cid",
                     "OCIRuntime": "ct-runsc",
                     "Name": "/k",
-                    "Config": {"Labels": {"ct.managed": "true", "ct.key": "k", "ct.secrets": "API_KEY"}},
+                    "Config": {"Labels": {"ct.managed": "true", "ct.key": "l-k", "ct.secrets": "API_KEY"}},
                     "HostConfig": {
                         "Runtime": "ct-runsc",
                         "IDMappings": {
@@ -3708,7 +3588,7 @@ mod runtime_tests {
         }
         });
         let lp = LocalPodman::new(sock, r.clone());
-        let mut s = spec_for("k");
+        let mut s = spec_for("l-k");
         s.secrets = vec!["API_KEY".into(), "API_KEY".into()];
         let id = lp.create(&s).await.unwrap();
         assert_eq!(id, "cid");
@@ -3778,7 +3658,7 @@ mod runtime_tests {
             _ => (500, "should not be called".into()),
         });
         let lp = LocalPodman::new(sock, r);
-        let mut s = spec_for("k");
+        let mut s = spec_for("l-k");
         s.secrets = vec!["MISSING_KEY".into()];
         let err = lp.create(&s).await.unwrap_err();
         assert!(matches!(err, RtError::Rejected(ref m) if m.contains("MISSING_KEY")));
@@ -3861,7 +3741,7 @@ mod runtime_tests {
                 ("GET", p) if p.starts_with("/containers/json") => (
                     200,
                     if created && !fail_create {
-                        json!([{"Id": "cid", "Names": ["k"], "State": "created", "Labels": {}}]).to_string()
+                        json!([{"Id": "cid", "Names": ["l-k"], "State": "created", "Labels": {}}]).to_string()
                     } else {
                         "[]".into()
                     },

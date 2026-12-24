@@ -103,7 +103,7 @@ impl Drop for Guard {
 }
 
 fn key(t: &str) -> String {
-    format!("t4-{t}-{}", rnd())
+    format!("l-t4-{t}-{}", rnd())
 }
 
 fn sh(c: &str) -> ExecReq {
@@ -567,7 +567,7 @@ async fn proxy_sandbox_network_has_gateway_and_proxy_env() {
 
 /// Real gVisor: needs CTNODE_IT_GVISOR=1 and CTNODE_IT_SOCKET pointing at a podman service inside the IT node started with
 /// `--runtime <runsc wrapper adding --overlay2=none --network=sandbox --directfs=false>` (default runtime = runsc; the
-/// test asserts it via uname). A sandbox (server-style key `t4-..`, not the Owner::Local path) writing past its disk cap is stopped by the soft monitor tick, one within
+/// test asserts it via uname). A sandbox (key `l-t4-..`) writing past its disk cap is stopped by the soft monitor tick, one within
 /// the cap keeps running. Measures the writable layer (podman size_rw); /work is seeded as empty because the node's
 /// volume dir is not visible to the test process.
 #[tokio::test]
@@ -786,7 +786,7 @@ async fn gvisor_work_volume_over_disk_cap_is_stopped_by_monitor() {
     r.remove(&id2, true).await.unwrap();
 }
 
-/// Real gVisor, Owner::Local path (key `l-..`): even when the spec asks for swap, the container's cgroup memory.swap.max
+/// Real gVisor (key `l-..`): even when the spec asks for swap, the container's cgroup memory.swap.max
 /// must be 0 (ctmgr-0011). Same IT-node setup as the disk-cap test above; the cgroup file is read while the sandbox runs,
 /// through `podman exec` into the IT node (CTNODE_IT_NODE_CT, default ctnode-it-node; rootful cgroupfs layout).
 #[tokio::test]

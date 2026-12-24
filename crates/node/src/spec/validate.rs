@@ -19,17 +19,7 @@ pub fn effective_pids(requested: u32) -> u32 {
     requested.max(MIN_PIDS)
 }
 
-/// Swap a sandbox may use. Local (self-host, key `l-*`) sandboxes never get swap, even if a path skipped
-/// `check_caps` (defence in depth, ctmgr-0011); hosted sandboxes keep their plan's swap.
-fn swap_allowed(s: &SandboxSpec) -> u64 {
-    if s.key.starts_with("l-") {
-        0
-    } else {
-        s.swap_bytes
-    }
-}
-
-/// libpod LinuxResources. libpod swap is memory+swap total.
+/// libpod LinuxResources. libpod swap is memory+swap total: swap == memory, no sandbox gets swap.
 /// No memory.high (`unified`) for any runtime: measured on gVisor, memory.high + an anon hog throttles the sentry forever
 /// (oom_kill 0, exec hangs >3 min); without it the sandbox is OOM-killed in ~15 s and page cache (dd 800M) is fine.
 /// See docs/superpowers/specs/2026-12-08-gvisor-memory-high-results.md.
@@ -44,7 +34,7 @@ pub fn resources(s: &SandboxSpec) -> Value {
     }
     let mut out = json!({
         "cpu": cpu,
-        "memory": {"limit": s.memory_bytes, "swap": s.memory_bytes + swap_allowed(s)},
+        "memory": {"limit": s.memory_bytes, "swap": s.memory_bytes},
         "pids": {"limit": effective_pids(s.pids)},
     });
     if let Some(w) = s.io_weight {
@@ -72,11 +62,16 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
         return Err("direct egress not enabled on this node".into());
     }
     let sel = select_runtime(r)?;
+    // the one local-key gate: swap, GUI and GPU are only for `l-*` sandboxes
+    if !crate::standalone::is_local_key(&s.key) {
+        return Err(if s.gpu.is_some() {
+            crate::gpu::E_GPU_REQUIRES_LOCAL.into()
+        } else {
+            "only local sandboxes (l-*) are allowed".into()
+        });
+    }
     if s.gui.is_some() {
         s.validate()?;
-        if !s.key.starts_with("l-") {
-            return Err("gui capability is only allowed for local sandboxes (l-*)".into());
-        }
         if sel.name != "crun" {
             return Err(format!(
                 "gui capability requires crun runtime (got {}); gVisor and other runtimes are not supported",
@@ -85,7 +80,7 @@ pub fn check_create(s: &SandboxSpec, r: &NodeRecipe) -> Result<(), String> {
         }
     }
     if let Some(ref g) = s.gpu {
-        check_gpu(s, g, r)?;
+        check_gpu(g, r)?;
     }
     if r.userns.is_empty() && !r.allow_shared_userns_for_tests {
         return Err("node userns not configured".into());
@@ -117,14 +112,11 @@ pub fn resolve_gpu_device(g: &ctcommon::GpuSpec, r: &NodeRecipe) -> Option<Strin
     }
 }
 
-/// GPU request gate (fail closed): local key, policy `allow_unsafe` crun (the sandbox then runs
+/// GPU request gate (fail closed): policy `allow_unsafe` crun (the sandbox then runs
 /// crun, see `sandbox_runtime_override`), policy and extension both enabled, device in their
 /// intersection, sane VRAM.
-fn check_gpu(s: &SandboxSpec, g: &ctcommon::GpuSpec, r: &NodeRecipe) -> Result<(), String> {
+fn check_gpu(g: &ctcommon::GpuSpec, r: &NodeRecipe) -> Result<(), String> {
     use crate::gpu::*;
-    if !s.key.starts_with("l-") {
-        return Err(E_GPU_REQUIRES_LOCAL.into());
-    }
     if !(r.allow_unsafe_crun || r.allow_crun_for_tests) {
         return Err(E_GPU_REQUIRES_CRUN.into());
     }

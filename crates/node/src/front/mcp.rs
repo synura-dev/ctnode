@@ -1,10 +1,10 @@
 //! `mcp` frontend: local MCP streamable-HTTP server (owner = local). Every request passes `gate`: Host check ->
 //! IP lockout -> bearer -> rate limit (60/min tools/call, 600/min other). Tools (`sandbox_*`) build an `RpcOp`, then run the same path as the cli frontend:
-//! `ensure_for` -> `dispatch` on the `Owner::Local` runtime -> `NodeHooks::after` (limits bookkeeping). Keys get the `l-`
+//! `ensure_for` -> `dispatch` on the local runtime -> `NodeHooks::after` (limits bookkeeping). Keys get the `l-`
 //! prefix (cli `localize`). create/exec/delete hold one `heavy()` permit; none left = immediate "busy".
 //! Errors never carry host paths: only fixed codes/messages reach the client, details go to the log.
 use super::cli::{run_local, Backend, LocalErr, Tagged};
-use super::{Frontend, Owner};
+use super::Frontend;
 use crate::core::NodeCore;
 use crate::events::{clean_text, EventKind, UsageEvent, MAX_DATA_BYTES, MAX_NOTE_CHARS};
 use crate::mcp_token::TokenStore;
@@ -565,7 +565,7 @@ impl NodeTools {
         }
     }
 
-    /// Name -> container id among local sandboxes (the scoped runtime never sees server-owned ones).
+    /// Name -> container id among local sandboxes (the runtime only sees `l-` keys).
     async fn id_of(&self, name: &str) -> Result<String, String> {
         let key = local_key(name).ok_or("invalid name")?;
         match self.op(RpcOp::Find { key }).await? {
@@ -1008,9 +1008,6 @@ impl Frontend for McpFront {
     fn name(&self) -> &'static str {
         "mcp"
     }
-    fn owner(&self) -> Owner {
-        Owner::Local
-    }
     async fn run(
         self: Box<Self>,
         core: Arc<NodeCore>,
@@ -1043,9 +1040,9 @@ mod tests {
         be: Arc<FakeBe>,
     }
 
-    /// owner label per key; `FakeRt` only sees its owner's entries.
+    /// sandbox keys; `FakeRt` only sees the `l-` ones.
     struct FakeBe {
-        store: Arc<Mutex<Vec<(String, Owner)>>>,
+        store: Arc<Mutex<Vec<String>>>,
         ensured: Mutex<Vec<String>>,
         limits: Mutex<Vec<String>>,
         entered: Arc<std::sync::atomic::AtomicUsize>,
@@ -1079,8 +1076,7 @@ mod tests {
         }
     }
     struct FakeRt(
-        Arc<Mutex<Vec<(String, Owner)>>>,
-        Owner,
+        Arc<Mutex<Vec<String>>>,
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<Semaphore>,
     );
@@ -1096,10 +1092,9 @@ mod tests {
             }
             Ok(())
         }
-        fn rt(&self, owner: Owner) -> Arc<dyn ctcommon::Runtime> {
+        fn rt(&self) -> Arc<dyn ctcommon::Runtime> {
             Arc::new(FakeRt(
                 self.store.clone(),
-                owner,
                 self.entered.clone(),
                 self.gate.clone(),
             ))
@@ -1126,7 +1121,7 @@ mod tests {
                 }
                 _ => {}
             }
-            self.0.lock().unwrap().push((s.key.clone(), self.1));
+            self.0.lock().unwrap().push(s.key.clone());
             Ok(format!("id-{}", s.key))
         }
         async fn start(&self, _: &str) -> Result<(), RtError> {
@@ -1142,7 +1137,7 @@ mod tests {
             self.0
                 .lock()
                 .unwrap()
-                .retain(|(k, _)| format!("id-{k}") != id);
+                .retain(|k| format!("id-{k}") != id);
             Ok(())
         }
         async fn find(&self, k: &str) -> Result<Option<String>, RtError> {
@@ -1151,8 +1146,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(x, o)| x == k && *o == self.1)
-                .map(|(x, _)| format!("id-{x}")))
+                .find(|x| *x == k && crate::standalone::is_local_key(x))
+                .map(|x| format!("id-{x}")))
         }
         async fn list(&self) -> Result<Vec<ctcommon::SandboxState>, RtError> {
             Ok(self
@@ -1160,8 +1155,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(_, o)| *o == self.1)
-                .map(|(k, _)| ctcommon::SandboxState {
+                .filter(|k| crate::standalone::is_local_key(k))
+                .map(|k| ctcommon::SandboxState {
                     key: k.clone(),
                     id: format!("id-{k}"),
                     state: "running".into(),
@@ -1182,8 +1177,8 @@ mod tests {
         }
         async fn exec(&self, _: &str, r: ExecReq) -> Result<ctcommon::ExecOut, RtError> {
             if r.argv[0] == "block" {
-                self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = self.3.acquire().await;
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.2.acquire().await;
             }
             Ok(ctcommon::ExecOut {
                 stdout: b"hi".to_vec(),
@@ -1357,7 +1352,7 @@ mod tests {
         u.be.store
             .lock()
             .unwrap()
-            .push(("u1-x".into(), Owner::Server));
+            .push("u1-x".into());
         let (_, t) = call(&u, "sandbox_list", serde_json::json!({}))
             .await
             .unwrap();
@@ -1454,7 +1449,7 @@ mod tests {
         )
         .await));
         assert!(
-            !u.be.store.lock().unwrap().iter().any(|(k, _)| k == "l-z"),
+            !u.be.store.lock().unwrap().iter().any(|k| k == "l-z"),
             "unknown field must not create"
         );
         assert!(bad(call(
@@ -2112,9 +2107,7 @@ mod tests {
             .lock()
             .unwrap()
             .extend([
-                ("u1-x".into(), Owner::Server),
-                // same key `local_key("y")` yields: only the owner filter can refuse it
-                ("l-y".into(), Owner::Server),
+                "u1-x".into(),
             ]);
         let base = serde_json::json!({"task": "t", "status": "ok"});
         for (k, v) in [

@@ -10,7 +10,7 @@
 //! sandboxes enter the LimitStore (disk quota/monitor) and removed ones are cleaned.
 //! Keys: the local namespace is `l-*`. A key given without the `l-` prefix gets it added (create/find), so `ctnode`
 //! users write plain names; a key that already has `l-` is left alone. Container ids are never touched.
-use super::{Frontend, Owner};
+use super::Frontend;
 use crate::agent::{dispatch, Hooks, NodeHooks};
 use crate::core::NodeCore;
 use crate::events::{kind_of_op, EventKind, EventSink, UsageEvent};
@@ -50,7 +50,7 @@ impl Cli {
 #[async_trait::async_trait]
 pub(crate) trait Backend: Send + Sync {
     async fn ensure(&self, op: &RpcOp) -> Result<()>;
-    fn rt(&self, owner: Owner) -> Arc<dyn Runtime>;
+    fn rt(&self) -> Arc<dyn Runtime>;
     /// Bookkeeping after the runtime answered (limits store); may turn a success into an error.
     async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError>;
     /// Standalone limits (image policy, ceilings, reservation); `None` = unlimited (fakes). Err = unreadable config (fail closed).
@@ -79,8 +79,8 @@ impl Backend for Tagged {
     async fn ensure(&self, op: &RpcOp) -> Result<()> {
         self.inner.ensure(op).await
     }
-    fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
-        self.inner.rt(owner)
+    fn rt(&self) -> Arc<dyn Runtime> {
+        self.inner.rt()
     }
     async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
         self.inner.after(op, res).await
@@ -220,7 +220,7 @@ fn rt_class(e: &RtError) -> &'static str {
 /// THE pipeline of every owner=Local op (cli and mcp): localize keys -> (create: image + ceilings) -> ensure ->
 /// (create: reservation) -> dispatch on the Local-scoped runtime -> after hook (-> remove: recount).
 /// Create and Remove run in a detached task from dispatch to after+commit/recount: a caller that disconnects cannot
-/// leave a container created but its slot released (or the reverse). Owner=Server never comes through here.
+/// leave a container created but its slot released (or the reverse).
 /// Every logged op emits exactly one usage event: inside `work` once dispatched, here when refused before that.
 pub(crate) async fn run_local(be: Arc<dyn Backend>, op: RpcOp) -> Result<RpcOk, LocalErr> {
     let mut rec = Rec::new(&*be, &op);
@@ -277,7 +277,7 @@ async fn pipeline(
         }
     }
     be.ensure(&op).await.map_err(LocalErr::NotReady)?;
-    let rt = be.rt(Owner::Local);
+    let rt = be.rt();
     let mut rsv: Option<crate::standalone::Reservation> = None;
     if let (Some(sa), RpcOp::Create { spec }) = (&sa, &op) {
         rsv = Some(sa.reserve(&*rt, spec).await.map_err(LocalErr::Rt)?);
@@ -320,14 +320,14 @@ impl Backend for NodeCore {
     async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
         // built here: a remove must not start the proxy/gvisor; `after` only reads `rt` + `limits`.
         let h = NodeHooks {
-            rt: self.active_runtime_for(Owner::Local),
+            rt: self.active_runtime(),
             limits: self.limits.clone(),
             pk: None,
         };
         h.after(op, res).await
     }
-    fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
-        self.active_runtime_for(owner)
+    fn rt(&self) -> Arc<dyn Runtime> {
+        self.active_runtime()
     }
     fn standalone(&self) -> Result<Option<Arc<Standalone>>, String> {
         NodeCore::standalone(self).map(Some)
@@ -341,9 +341,6 @@ impl Backend for NodeCore {
 impl Frontend for Cli {
     fn name(&self) -> &'static str {
         "cli"
-    }
-    fn owner(&self) -> Owner {
-        Owner::Local
     }
     async fn run(self: Box<Self>, core: Arc<NodeCore>, stop: CancellationToken) -> Result<()> {
         // SAFETY: geteuid has no preconditions
@@ -543,13 +540,13 @@ mod tests {
     #[derive(Default)]
     /// .1 capacity override, .2 create fails, .3 create takes 200 ms, .4 limits json per sandbox id (inspect)
     struct Store(
-        Mutex<Vec<(String, Owner)>>,
+        Mutex<Vec<String>>,
         Mutex<Option<NodeCapacity>>,
         std::sync::atomic::AtomicBool,
         std::sync::atomic::AtomicBool,
         Mutex<std::collections::HashMap<String, Value>>,
     );
-    struct FakeRt(Arc<Store>, Owner);
+    struct FakeRt(Arc<Store>);
     struct FakeBe(Arc<Store>, Mutex<Vec<&'static str>>, Mutex<Vec<String>>);
 
     #[async_trait::async_trait]
@@ -560,8 +557,8 @@ mod tests {
             }
             Ok(())
         }
-        fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
-            Arc::new(FakeRt(self.0.clone(), owner))
+        fn rt(&self) -> Arc<dyn Runtime> {
+            Arc::new(FakeRt(self.0.clone()))
         }
         // mirrors NodeHooks::after: create -> limits.set(key); remove -> drop keys no longer live
         async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
@@ -574,7 +571,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .iter()
-                        .map(|(k, _)| k.clone())
+                        .cloned()
                         .collect();
                     self.2.lock().unwrap().retain(|k| live.contains(k));
                 }
@@ -594,7 +591,7 @@ mod tests {
             if self.0 .2.load(SeqCst) {
                 return Err(RtError::Other("boom".into()));
             }
-            self.0 .0.lock().unwrap().push((s.key.clone(), self.1));
+            self.0 .0.lock().unwrap().push(s.key.clone());
             Ok(format!("id-{}", s.key))
         }
         async fn start(&self, _: &str) -> Result<(), RtError> {
@@ -611,7 +608,7 @@ mod tests {
                  .0
                 .lock()
                 .unwrap()
-                .retain(|(k, _)| format!("id-{k}") != id);
+                .retain(|k| format!("id-{k}") != id);
             Ok(())
         }
         async fn find(&self, k: &str) -> Result<Option<String>, RtError> {
@@ -621,8 +618,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(x, o)| x == k && *o == self.1)
-                .map(|(x, _)| format!("id-{x}")))
+                .find(|x| *x == k && crate::standalone::is_local_key(x))
+                .map(|x| format!("id-{x}")))
         }
         async fn list(&self) -> Result<Vec<SandboxState>, RtError> {
             Ok(self
@@ -631,8 +628,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(_, o)| *o == self.1)
-                .map(|(k, _)| SandboxState {
+                .filter(|k| crate::standalone::is_local_key(k))
+                .map(|k| SandboxState {
                     key: k.clone(),
                     id: format!("id-{k}"),
                     state: "running".into(),
@@ -868,7 +865,7 @@ mod tests {
             .0
             .lock()
             .unwrap()
-            .push(("u1-x".into(), Owner::Server));
+            .push("u1-x".into());
         let r = ask(&u.sock, r#"{"op":"list"}"#).await;
         assert_eq!(r["ok"]["items"].as_array().unwrap().len(), 0, "{r}");
         assert!(ask(&u.sock, r#"{"op":"find","key":"u1-x"}"#).await["ok"]["id"].is_null());
@@ -942,8 +939,8 @@ mod tests {
             self.3.fetch_add(1, SeqCst);
             Ok(())
         }
-        fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
-            Arc::new(FakeRt(self.0.clone(), owner))
+        fn rt(&self) -> Arc<dyn Runtime> {
+            Arc::new(FakeRt(self.0.clone()))
         }
         async fn after(&self, _: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
             res
@@ -1097,7 +1094,7 @@ mod tests {
                 "{good}"
             );
             s.0.lock().unwrap().clear();
-            be.1.resync(&*be.rt(Owner::Local)).await;
+            be.1.resync(&*be.rt()).await;
         }
     }
 
@@ -1168,7 +1165,7 @@ mod tests {
         for i in 0..3 {
             s.0.lock()
                 .unwrap()
-                .push((format!("l-old{i}"), Owner::Local));
+                .push(format!("l-old{i}"));
         }
         assert!(
             rejected(&mk(&be, "a").await),
@@ -1196,7 +1193,7 @@ mod tests {
         for i in 0..2 {
             st.0.lock()
                 .unwrap()
-                .push((format!("l-big{i}"), Owner::Local));
+                .push(format!("l-big{i}"));
         }
         assert!(
             rejected(&mk(&be, "a").await),
@@ -1208,7 +1205,7 @@ mod tests {
     async fn server_owned_containers_are_not_counted() {
         let (s, be) = lim(1);
         for i in 0..5 {
-            s.0.lock().unwrap().push((format!("u1-{i}"), Owner::Server));
+            s.0.lock().unwrap().push(format!("u1-{i}"));
         }
         assert!(mk(&be, "a").await.is_ok());
     }
@@ -1221,7 +1218,7 @@ mod tests {
             disk_bytes: 600 * MIB,
             ram_used_pct: None,
         });
-        st.0.lock().unwrap().push(("l-old".into(), Owner::Local));
+        st.0.lock().unwrap().push("l-old".into());
         st.4.lock()
             .unwrap()
             .insert("id-l-old".into(), json!({"cap": cap}));
@@ -1285,7 +1282,7 @@ mod tests {
             disk_bytes: 400 * MIB,
             ram_used_pct: None,
         });
-        st.0.lock().unwrap().push(("l-old".into(), Owner::Local));
+        st.0.lock().unwrap().push("l-old".into());
         st.4.lock().unwrap().insert("id-l-old".into(), json!({"cap": {"cpus": "500", "mem": (64 * MIB).to_string(), "disk": (256 * MIB).to_string(), "pids": "128"}}));
         let cfg = crate::standalone::StandaloneCfg {
             max_sandboxes: None,
@@ -1310,7 +1307,7 @@ mod tests {
             ram_used_pct: None,
         });
         if !cap.is_null() {
-            st.0.lock().unwrap().push(("l-old".into(), Owner::Local));
+            st.0.lock().unwrap().push("l-old".into());
             st.4.lock()
                 .unwrap()
                 .insert("id-l-old".into(), json!({"cap": cap}));
@@ -1433,51 +1430,6 @@ mod tests {
         }
     }
 
-    // ---- task 18: capacity the server sees = total - local share ----
-    #[tokio::test]
-    async fn server_view_of_capacity_excludes_local_sandboxes_and_returns_them_on_remove() {
-        use crate::standalone::advertised;
-        let (s, be) = lim(4);
-        let total = NodeCapacity {
-            cpus: 8.0,
-            memory_bytes: 1024 * MIB,
-            disk_bytes: 100 * 256 * MIB,
-            ram_used_pct: None,
-        };
-        *s.1.lock().unwrap() = Some(total.clone());
-        let local = be.rt(Owner::Local);
-        assert_eq!(
-            advertised(total.clone(), be.1.used(&*local).await.unwrap()),
-            total,
-            "nothing local yet"
-        );
-        assert!(mk(&be, "a").await.is_ok());
-        let v = advertised(total.clone(), be.1.used(&*local).await.unwrap());
-        assert_eq!(
-            (v.cpus, v.memory_bytes, v.disk_bytes),
-            (7.0, 960 * MIB, 99 * 256 * MIB)
-        );
-        assert_eq!(
-            local.capacity().await.unwrap(),
-            total,
-            "owner Local still sees the real total"
-        );
-        // an in-flight reservation is charged too
-        let r = be.1.reserve(&*local, &sp("b", "alpine", 64)).await.unwrap();
-        assert_eq!(
-            advertised(total.clone(), be.1.used(&*local).await.unwrap()).memory_bytes,
-            896 * MIB
-        );
-        drop(r);
-        s.0.lock().unwrap().clear();
-        be.1.resync(&*local).await;
-        assert_eq!(
-            advertised(total.clone(), be.1.used(&*local).await.unwrap()),
-            total,
-            "removed -> given back"
-        );
-    }
-
     // ---- usage events ----
     use crate::events::VecSink;
 
@@ -1487,8 +1439,8 @@ mod tests {
         async fn ensure(&self, _: &RpcOp) -> Result<()> {
             Ok(())
         }
-        fn rt(&self, owner: Owner) -> Arc<dyn Runtime> {
-            Arc::new(FakeRt(self.0.clone(), owner))
+        fn rt(&self) -> Arc<dyn Runtime> {
+            Arc::new(FakeRt(self.0.clone()))
         }
         async fn after(&self, _: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
             res
@@ -1604,22 +1556,4 @@ mod tests {
         assert_eq!(ev[0].ok, Some(false));
     }
 
-    #[test]
-    fn advertised_never_goes_negative() {
-        let t = NodeCapacity {
-            cpus: 1.0,
-            memory_bytes: 10,
-            disk_bytes: 10,
-            ram_used_pct: None,
-        };
-        assert_eq!(
-            crate::standalone::advertised(t, (5.0, 99, 99)),
-            NodeCapacity {
-                cpus: 0.0,
-                memory_bytes: 0,
-                disk_bytes: 0,
-                ram_used_pct: None
-            }
-        );
-    }
 }

@@ -424,7 +424,7 @@ impl crate::gvisor::level_probe::LevelCanary for RunscCanary {
         use crate::gvisor::probe::criteria;
         use ctcommon::runtime::Runtime;
         use std::os::unix::fs::DirBuilderExt;
-        let id = format!("ct-probe-{:016x}", rand::random::<u64>());
+        let id = format!("l-ct-probe-{:016x}", rand::random::<u64>());
         let dir = std::env::temp_dir().join(format!("ctnode-oci-{id}"));
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -1103,7 +1103,7 @@ pub(crate) mod tests {
             runtime_prefs: vec!["ct-fake".into()],
             ..Default::default()
         };
-        let s: ctcommon::SandboxSpec = serde_json::from_value(serde_json::json!({"key":"u1-a","image":"alpine","cpus":0.5,"cpu_weight":50,"memory_bytes":536870912u64,"swap_bytes":1073741824u64,"pids":512,"nofile":4096,"disk_bytes":2147483648u64,"egress":"proxy_allowlist","labels":{}})).unwrap();
+        let s: ctcommon::SandboxSpec = serde_json::from_value(serde_json::json!({"key":"l-a","image":"alpine","cpus":0.5,"cpu_weight":50,"memory_bytes":536870912u64,"swap_bytes":1073741824u64,"pids":512,"nofile":4096,"disk_bytes":2147483648u64,"egress":"proxy_allowlist","labels":{}})).unwrap();
         assert_eq!(
             crate::spec::check_create(&s, &r).unwrap_err(),
             "isolation_below_floor"

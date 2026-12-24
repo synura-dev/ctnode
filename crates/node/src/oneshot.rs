@@ -492,7 +492,7 @@ mod tests {
         async fn ensure(&self, _: &RpcOp) -> Result<()> {
             Ok(())
         }
-        fn rt(&self, _: crate::front::Owner) -> Arc<dyn ctcommon::Runtime> {
+        fn rt(&self) -> Arc<dyn ctcommon::Runtime> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Arc::new(FakeRt)
         }

@@ -98,11 +98,8 @@ impl HealthProbe for CoreProbe {
         statvfs_free_total(&self.core.cfg.state_dir)
     }
     async fn cgroup_counters(&self) -> Result<Vec<(String, Reading)>, String> {
-        use crate::front::Owner;
-        // podman lists are owner-scoped; the other drivers return the same list twice (deduped by key)
-        let server = self.core.active_runtime_for(Owner::Server);
-        let local = self.core.active_runtime_for(Owner::Local);
-        counters_of(&[&*server, &*local], &self.paths).await
+        let rt = self.core.active_runtime();
+        counters_of(&[&*rt], &self.paths).await
     }
 }
 
