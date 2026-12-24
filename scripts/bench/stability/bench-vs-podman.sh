@@ -220,9 +220,9 @@ wrap() { echo "read a _ </proc/uptime; { $1; } >/dev/null 2>&1 || exit 1; read b
 run_one() { # <out file> <ct|pm> <script>
   local out
   if [ "$2" = ct ]; then
-    out=$(SB_T=180 sb a exec --timeout 150 "${P}r" sh -c "$3") || die "ctnode workload: $out"
+    out=$(SB_T=180 sb a exec --timeout 150 "${P}r" sh -c "$3") || die "ctnode workload (rc=$?, ${1##*/}): $out"
   else
-    out=$(timeout 180 podman exec "$PM-r" sh -c "$3") || die "podman workload: $out"
+    out=$(timeout 180 podman exec "$PM-r" sh -c "$3") || die "podman workload (rc=$?, ${1##*/}): $out"
   fi
   awk '{printf "%.2f\n", $2-$1}' <<<"$out" >>"$1"
 }
