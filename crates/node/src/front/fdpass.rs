@@ -4,7 +4,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, Interest};
 use tokio::process::{Child, Command};
 
@@ -78,12 +78,25 @@ pub(crate) fn recv(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<Own
 }
 
 /// A file under the console dir (socket, pid file), removed on drop.
-pub(crate) struct TmpFile(pub(crate) PathBuf);
+pub(crate) struct TmpFile(pub(crate) PathBuf, SystemTime);
 
 impl TmpFile {
+    /// Claims `path` before its writer starts: what a killed daemon left there goes away.
+    pub(crate) fn fresh(path: PathBuf) -> io::Result<TmpFile> {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        // file times come from a coarser clock than `now`
+        Ok(TmpFile(path, SystemTime::now() - Duration::from_millis(100)))
+    }
+
     /// SIGHUP to the process whose pid the file holds (the shell inside the sandbox, a session leader).
+    /// A file older than the claim holds someone else's pid.
     pub(crate) fn hangup(&self) {
+        let written = std::fs::metadata(&self.0).and_then(|m| m.modified());
         let pid = std::fs::read_to_string(&self.0).ok();
+        let pid = pid.filter(|_| written.is_ok_and(|t| t >= self.1));
         if let Some(pid) = pid.and_then(|s| s.trim().parse::<i32>().ok()).filter(|p| *p > 1) {
             // SAFETY: kill takes no pointers.
             unsafe { libc::kill(pid, libc::SIGHUP) };
@@ -114,12 +127,11 @@ pub(crate) async fn spawn_with_console(
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = format!("{}-{seq}", std::process::id());
     let path = dir.join(&name);
-    let _ = std::fs::remove_file(&path); // left by a killed daemon with the same pid
+    let _file = TmpFile::fresh(path.clone())?; // a killed daemon with the same pid may have left one
     // sun_path holds ~107 bytes: bind through the directory fd (crun does the same for long paths).
     let dirfd = std::fs::File::open(dir)?;
     let short = format!("/proc/self/fd/{}/{name}", dirfd.as_raw_fd());
     let listener = tokio::net::UnixListener::bind(short)?;
-    let _file = TmpFile(path.clone());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let mut child = cmd
         .arg("--console-socket")
@@ -230,6 +242,30 @@ mod tests {
             assert_eq!(libc::sendmsg(a.as_raw_fd(), &msg, 0), 1);
         }
         assert!(recv(b.as_raw_fd(), &mut [0u8; 4]).is_err());
+    }
+
+    #[test]
+    fn a_stale_pid_file_is_never_signalled() {
+        use std::os::unix::process::ExitStatusExt;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("p.pid");
+        std::fs::write(&path, "1234").unwrap();
+        let file = TmpFile::fresh(path.clone()).unwrap();
+        assert!(!path.exists(), "left by a killed daemon");
+
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(&path, child.id().to_string()).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(60);
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(old).unwrap();
+        file.hangup();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(child.try_wait().unwrap().is_none(), "older than the claim: no signal");
+        f.set_modified(SystemTime::now()).unwrap();
+        file.hangup();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGHUP));
+        drop(file);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

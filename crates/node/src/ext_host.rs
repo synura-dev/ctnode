@@ -320,7 +320,7 @@ pub struct LoadedExtension {
 }
 
 impl LoadedExtension {
-    /// Build an `ExtensionSpec` for launching this extension via `ExtensionHost::start`, if it has a signed binary.
+    /// Build an `ExtensionSpec` for launching this extension via `UnixSocketAppRunner::start`, if it has a signed binary.
     pub fn to_spec(&self, socket_dir: &Path) -> Option<ExtensionSpec> {
         Some(ExtensionSpec {
             name: self.name.clone(),

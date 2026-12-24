@@ -1249,10 +1249,11 @@ impl CrunDirectDriver {
         let dir = self.cfg.state_root.join("tty");
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pid = crate::front::fdpass::TmpFile(dir.join(format!("{id}.{seq}.pid")));
+        let fail = |e: std::io::Error| RtError::Other(format!("crun-direct: shell: {e}"));
+        let name = format!("{id}.{}.{seq}.pid", std::process::id());
+        let pid = crate::front::fdpass::TmpFile::fresh(dir.join(name)).map_err(fail)?;
         let mut cmd = Command::new(&self.cfg.crun_bin);
         cmd.args(args).arg("--tty").arg("--pid-file").arg(&pid.0);
-        let fail = |e: std::io::Error| RtError::Other(format!("crun-direct: shell: {e}"));
         let (master, child) =
             crate::front::fdpass::spawn_with_console(cmd, &tail, &dir, self.cfg.cmd_timeout)
                 .await
