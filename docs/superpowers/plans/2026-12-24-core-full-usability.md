@@ -237,7 +237,7 @@ Phase 2: P1 snapshot/fork, P2 CRIU, P3 logs -f, P4 build Containerfile (ext)
 
 ## Câu hỏi (kèm mặc định; builder làm theo mặc định nếu chưa có trả lời)
 
-- Q1. Cho bind cổng công khai (0.0.0.0) không? **Mặc định**: chỉ khi profile có `allow_public_bind=true`; profile mặc định false.
+- Q1. Bind cổng công khai (0.0.0.0): **ĐÃ CHỐT (A1, 2026-12-24)**: luôn từ chối ("public bind is not supported; use 127.0.0.1"); không có cờ profile (YAGNI, giữ ngân sách shortcut).
 - Q2. Cổng Allowlist/None dùng forwarder trong daemon (nhẹ, mất khi daemon tắt) hay tiến trình forwarder tách riêng (sống khi daemon tắt, thêm khoảng 1-2 MB mỗi sandbox)? **Mặc định**: trong daemon.
 - Q3. Daemon tắt thì egress Allowlist đóng hay chuyển sang Direct? **Mặc định**: đóng (fail closed).
 - Q4. MCP có cần shell tương tác không? **Mặc định**: không; agent dùng exec.
