@@ -1,0 +1,26 @@
+# Sample declarative service manifest for ext-service
+# Place in ~/.config/ctnode/services/<name>.toml (or $CTNODE_SERVICES_DIR)
+
+name = "web-api"
+image = "alpine:3.20"
+entrypoint = ["/bin/sh", "-c", "while true; do sleep 60; done"]
+ports = ["127.0.0.1:8080:80"]
+secrets = ["API_KEY"]
+egress = ["api.example.com"]
+cpus = 0.5
+mem_mb = 256
+disk_bytes = 536870912
+
+restart = "on-failure"
+restart_backoff_secs = 2
+max_restarts = 10
+
+[[volumes]]
+host_path = "/srv/ctnode/web-api/data"
+container_path = "/data"
+readonly = false
+
+[healthcheck]
+cmd = ["/bin/sh", "-c", "test -d /data"]
+interval_secs = 15
+retries = 3

@@ -1,0 +1,14 @@
+[Unit]
+Description=ctnode daemon with ext-service orchestrator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ctnode serve --ext-dir %h/.config/ctnode/exts
+Restart=on-failure
+RestartSec=3
+Environment=CTNODE_SERVICES_DIR=%h/.config/ctnode/services
+
+[Install]
+WantedBy=default.target
