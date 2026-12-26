@@ -134,6 +134,10 @@ pub struct NodeRecipe {
     pub pkg_cache: crate::pkgcache::PkgCacheCfg,
     /// XFS prjquota hard cap via the root helper (docs/disk-quota.md); socket unset = off.
     pub disk_quota: crate::disk_quota::DiskQuotaCfg,
+    /// Opt-in: allow publishing sandbox ports on non-loopback interfaces (default: false).
+    pub allow_public_bind: bool,
+    /// Optional inclusive `[lo, hi]` host port range for public binds when `allow_public_bind = true`.
+    pub public_port_range: Option<[u16; 2]>,
     /// Runtime-only (self-host: cli/mcp modes): every sandbox network needs the INPUT guard applied, else create is refused (`gateway-guard`).
     #[serde(skip)]
     pub gateway_guard: bool,
@@ -188,6 +192,8 @@ impl Default for NodeRecipe {
             volumes_dir: PathBuf::from("/var/lib/containers/storage/volumes"),
             pkg_cache: Default::default(),
             disk_quota: Default::default(),
+            allow_public_bind: false,
+            public_port_range: None,
             gateway_guard: false,
             topology: Topology::Nested,
             state_dir: None,
@@ -201,6 +207,13 @@ impl Default for NodeRecipe {
 }
 
 impl NodeRecipe {
+    pub fn port_policy(&self) -> ctcommon::PortPolicy {
+        ctcommon::PortPolicy {
+            allow_public_bind: self.allow_public_bind,
+            public_port_range: self.public_port_range.map(|[lo, hi]| (lo, hi)),
+        }
+    }
+
     /// Checks serde cannot express; called when the recipe file is loaded.
     pub fn validate(&self) -> Result<(), String> {
         if !self.runtime_flags.is_empty() {
@@ -217,6 +230,13 @@ impl NodeRecipe {
         }
         if self.pkg_cache.port == self.proxy_port {
             return Err("pkg_cache.port must differ from proxy_port".into());
+        }
+        if let Some([lo, hi]) = self.public_port_range {
+            if lo < 1024 || lo > hi {
+                return Err(format!(
+                    "public_port_range [{lo}, {hi}] must satisfy 1024 <= lo <= hi"
+                ));
+            }
         }
         Ok(())
     }
@@ -302,5 +322,31 @@ mod tests {
         assert_eq!("SIBLING".parse::<Topology>().unwrap(), Topology::Sibling);
         assert!("bogus".parse::<Topology>().is_err());
         assert_eq!(Topology::Sibling.to_string(), "sibling");
+    }
+
+    #[test]
+    fn public_bind_defaults_off_and_validates_range() {
+        let old: NodeRecipe = toml::from_str("proxy_port = 3128").unwrap();
+        assert!(!old.allow_public_bind);
+        assert_eq!(old.public_port_range, None);
+        assert_eq!(old.port_policy(), ctcommon::PortPolicy::default());
+
+        let r: NodeRecipe = toml::from_str(
+            "allow_public_bind = true\npublic_port_range = [20000, 20100]",
+        )
+        .unwrap();
+        assert!(r.validate().is_ok());
+        assert_eq!(
+            r.port_policy(),
+            ctcommon::PortPolicy {
+                allow_public_bind: true,
+                public_port_range: Some((20000, 20100)),
+            }
+        );
+
+        let low: NodeRecipe = toml::from_str("public_port_range = [80, 2000]").unwrap();
+        assert!(low.validate().is_err());
+        let inverted: NodeRecipe = toml::from_str("public_port_range = [3000, 2000]").unwrap();
+        assert!(inverted.validate().is_err());
     }
 }

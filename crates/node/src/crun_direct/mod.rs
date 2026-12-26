@@ -58,6 +58,7 @@ pub struct CrunDirectCfg {
     pub pkgcache_ready: Arc<AtomicBool>,
     pub egress_override: Option<net::CrunEgressMode>,
     pub secrets_dir: Option<PathBuf>,
+    pub port_policy: ctcommon::PortPolicy,
     /// `nsenter` used to read, inside a running sandbox's user namespace, what `du` is denied.
     pub nsenter_bin: PathBuf,
     /// Binary run as `__userns <op>` inside the maintenance user namespace (this executable).
@@ -89,6 +90,7 @@ impl std::fmt::Debug for CrunDirectCfg {
             .field("pkgcache_ready", &self.pkgcache_ready.load(Ordering::Relaxed))
             .field("egress_override", &self.egress_override)
             .field("secrets_dir", &self.secrets_dir)
+            .field("port_policy", &self.port_policy)
             .finish()
     }
 }
@@ -155,6 +157,7 @@ impl CrunDirectCfg {
             pkgcache_ready: Arc::new(AtomicBool::new(false)),
             egress_override: None,
             secrets_dir: None,
+            port_policy: ctcommon::PortPolicy::default(),
             monitor_interval: monitor::MonitorCfg::default().interval,
             host_disk: statvfs_total_avail,
         }
@@ -1164,13 +1167,13 @@ fn raise_meta_limits(bundle: &Path, patch: &ResourceUpdate) -> RtResult<()> {
 }
 
 /// Published ports recorded in `meta.json`, held to the same rules as at create.
-fn meta_ports(meta: &Value) -> RtResult<Vec<ctcommon::PortMap>> {
+fn meta_ports(meta: &Value, policy: &ctcommon::PortPolicy) -> RtResult<Vec<ctcommon::PortMap>> {
     let Some(v) = meta.get("ports") else {
         return Ok(Vec::new());
     };
     serde_json::from_value::<Vec<ctcommon::PortMap>>(v.clone())
         .ok()
-        .filter(|p| ctcommon::validate_ports(p).is_ok())
+        .filter(|p| ctcommon::validate_ports_with_policy(p, policy).is_ok())
         .ok_or_else(|| RtError::Rejected("crun-direct: bad ports in meta.json".into()))
 }
 
@@ -2417,7 +2420,8 @@ impl Runtime for CrunDirectDriver {
         if !crate::standalone::is_local_key(&spec.key) {
             return Err(RtError::Rejected("sandbox key must start with l-".into()));
         }
-        ctcommon::validate_ports(&spec.ports).map_err(RtError::Rejected)?;
+        ctcommon::validate_ports_with_policy(&spec.ports, &self.cfg.port_policy)
+            .map_err(RtError::Rejected)?;
         ctcommon::validate_egress_allow(&spec.egress_allow).map_err(RtError::Rejected)?;
         let (pasta, wide) = (self.cfg.pasta_bin.as_deref(), self.cfg.egress_override);
         let egress_mode = net::resolve_egress_mode(spec.egress, pasta, wide)?;
@@ -2716,7 +2720,7 @@ impl Runtime for CrunDirectDriver {
         let meta = read_meta(&bundle);
         // checked before the stop: a sandbox that cannot come back is left running
         let egress_policy = meta_egress(&meta)?;
-        let ports = meta_ports(&meta)?;
+        let ports = meta_ports(&meta, &self.cfg.port_policy)?;
         // no layout field = layout 1, mounted on the host by an older ctnode
         let legacy = self.cfg.rootless && meta.get("rootfs_layout").is_none();
         let mut legacy_layers = Vec::new();
@@ -2926,7 +2930,8 @@ impl Runtime for CrunDirectDriver {
                 _ => "stopped".to_string(),
             };
             out.push(SandboxState {
-                ports: meta_ports(&read_meta(&self.bundle_dir(&name))).unwrap_or_default(),
+                ports: meta_ports(&read_meta(&self.bundle_dir(&name)), &self.cfg.port_policy)
+                    .unwrap_or_default(),
                 key: name.clone(),
                 id: name,
                 state,
@@ -4929,13 +4934,22 @@ case "$3" in state) echo '{"status":"stopped"}';; esac"#,
 
     #[test]
     fn ports_meta_round_trip_and_bad_meta_refused() {
+        let default_policy = ctcommon::PortPolicy::default();
         let mut spec = sample_spec();
         spec.ports = vec!["18080:8080".parse().unwrap()];
-        assert_eq!(meta_ports(&bundle_meta(&spec)).unwrap(), spec.ports);
-        assert!(meta_ports(&json!({})).unwrap().is_empty());
+        assert_eq!(meta_ports(&bundle_meta(&spec), &default_policy).unwrap(), spec.ports);
+        assert!(meta_ports(&json!({}), &default_policy).unwrap().is_empty());
         for bad in [json!(7), json!([{"host":18080,"container":1,"bind":"0.0.0.0"}])] {
-            assert!(meta_ports(&json!({ "ports": bad })).is_err());
+            assert!(meta_ports(&json!({ "ports": bad }), &default_policy).is_err());
         }
+        let public_policy = ctcommon::PortPolicy {
+            allow_public_bind: true,
+            public_port_range: Some((18000, 18100)),
+        };
+        let pub_meta = json!({ "ports": [{"host": 18080, "container": 80, "bind": "0.0.0.0"}] });
+        assert!(meta_ports(&pub_meta, &public_policy).is_ok());
+        let out_of_range = json!({ "ports": [{"host": 19000, "container": 80, "bind": "0.0.0.0"}] });
+        assert!(meta_ports(&out_of_range, &public_policy).is_err());
     }
 
     #[tokio::test]

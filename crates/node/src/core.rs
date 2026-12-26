@@ -181,6 +181,7 @@ impl NodeCore {
             ccfg.layout = Some(crate::layout::HomeLayout::from_env());
             ccfg.egress_table = Some(egress_table.clone());
             ccfg.proxy_port = cfg.recipe.proxy_port;
+            ccfg.port_policy = cfg.recipe.port_policy();
             ccfg.pkgcache_ready = pkgcache_ready.clone();
             ccfg.secrets_dir = Some(crate::secrets::store_dir_for(&cfg.recipe));
             if cfg.recipe.pkg_cache.enabled {
@@ -204,6 +205,7 @@ impl NodeCore {
                 ccfg.layout = Some(crate::layout::HomeLayout::from_env());
                 ccfg.egress_table = Some(egress_table.clone());
                 ccfg.proxy_port = cfg.recipe.proxy_port;
+            ccfg.port_policy = cfg.recipe.port_policy();
                 ccfg.pkgcache_ready = pkgcache_ready.clone();
                 ccfg.secrets_dir = Some(crate::secrets::store_dir_for(&cfg.recipe));
                 if cfg.recipe.pkg_cache.enabled {

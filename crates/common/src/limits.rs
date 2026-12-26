@@ -638,9 +638,35 @@ impl std::str::FromStr for PortMap {
     }
 }
 
-/// Daemon-side rules for the published ports of one sandbox.
-/// Policy: ports are only published on loopback; a public bind is always refused.
+/// Node-level policy for published host ports.
+/// By default only loopback binds are allowed (`allow_public_bind: false`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortPolicy {
+    pub allow_public_bind: bool,
+    pub public_port_range: Option<(u16, u16)>,
+}
+
+/// Bind an ephemeral TCP port on `127.0.0.1:0` and return the assigned port (`>= 1024`).
+pub fn allocate_loopback_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| format!("allocate loopback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("allocate loopback port: {e}"))?
+        .port();
+    if port < 1024 {
+        return Err(format!("allocated loopback port {port} is < 1024"));
+    }
+    Ok(port)
+}
+
+/// Daemon-side rules for the published ports of one sandbox, using the default loopback-only policy.
 pub fn validate_ports(ports: &[PortMap]) -> Result<(), String> {
+    validate_ports_with_policy(ports, &PortPolicy::default())
+}
+
+/// Daemon-side rules for the published ports of one sandbox under an explicit `PortPolicy`.
+pub fn validate_ports_with_policy(ports: &[PortMap], policy: &PortPolicy) -> Result<(), String> {
     if ports.len() > MAX_PORTS {
         return Err(format!("too many ports (max {MAX_PORTS})"));
     }
@@ -655,7 +681,17 @@ pub fn validate_ports(ports: &[PortMap]) -> Result<(), String> {
             return Err(format!("host port {} published twice", p.host));
         }
         if !p.bind.is_loopback() {
-            return Err("public bind is not supported; use 127.0.0.1".into());
+            if !policy.allow_public_bind {
+                return Err("public bind is not supported; use 127.0.0.1".into());
+            }
+            if let Some((lo, hi)) = policy.public_port_range {
+                if lo > hi || p.host < lo || p.host > hi {
+                    return Err(format!(
+                        "public host port {} must be within {lo}..={hi}",
+                        p.host
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -908,6 +944,33 @@ mod tests {
             );
         }
         assert!(validate_ports(&[pm(2000, "::1")]).is_ok());
+    }
+
+    #[test]
+    fn ports_public_bind_opt_in_and_range() {
+        let open = PortPolicy {
+            allow_public_bind: true,
+            public_port_range: None,
+        };
+        assert!(validate_ports_with_policy(&[pm(2000, "0.0.0.0")], &open).is_ok());
+        assert!(validate_ports_with_policy(&[pm(1023, "0.0.0.0")], &open).is_err());
+
+        let ranged = PortPolicy {
+            allow_public_bind: true,
+            public_port_range: Some((20000, 20010)),
+        };
+        assert!(validate_ports_with_policy(&[pm(20000, "0.0.0.0")], &ranged).is_ok());
+        assert!(validate_ports_with_policy(&[pm(20010, "0.0.0.0")], &ranged).is_ok());
+        assert!(validate_ports_with_policy(&[pm(19999, "0.0.0.0")], &ranged).is_err());
+        assert!(validate_ports_with_policy(&[pm(20011, "0.0.0.0")], &ranged).is_err());
+        // Loopback binds are not restricted to public_port_range.
+        assert!(validate_ports_with_policy(&[pm(8080, "127.0.0.1")], &ranged).is_ok());
+    }
+
+    #[test]
+    fn allocate_loopback_port_returns_unprivileged_port() {
+        let port = allocate_loopback_port().expect("ephemeral loopback port");
+        assert!(port >= 1024, "expected port >= 1024, got {port}");
     }
 
     #[test]
