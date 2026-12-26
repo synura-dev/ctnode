@@ -64,6 +64,7 @@ pub(crate) struct NodeCore {
     #[cfg(test)]
     pub(crate) guards: NodeGuards,
     pub(crate) active_driver: Arc<dyn crate::driver::SandboxDriver>,
+    pub(crate) drivers: Arc<crate::driver::DriverRegistry>,
     pub(crate) limits: Arc<LimitStore>,
     /// Usage event sink: empty (discard) until the daemon opens it (`front::open_events`).
     pub(crate) events: EventCell,
@@ -403,9 +404,25 @@ impl NodeCore {
         self.active_driver.clone()
     }
 
-    /// Active runtime selected at `NodeCore::start` according to `cfg.driver`.
+    /// Active runtime selected at `NodeCore::start` according to `cfg.driver`,
+    /// wrapped with multi-driver routing when extension drivers are registered.
     pub fn active_runtime(&self) -> Arc<dyn ctcommon::runtime::Runtime + Send + Sync> {
-        self.active_driver.clone()
+        if self.drivers.extension_names().is_empty() {
+            self.active_driver.clone()
+        } else {
+            Arc::new(MultiDriverRuntime {
+                active: self.active_driver.clone(),
+                drivers: self.drivers.clone(),
+            })
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn dispatch(
+        &self,
+        op: RpcOp,
+    ) -> ctcommon::RtResult<ctcommon::proto::RpcOk> {
+        crate::agent::dispatch(self.active_runtime().as_ref(), op).await
     }
 
     /// No I/O, no task: nothing heavy runs until a cell is asked for.
@@ -416,6 +433,27 @@ impl NodeCore {
         limits: Arc<LimitStore>,
         boot: Arc<dyn Boot>,
         active_driver: Arc<dyn crate::driver::SandboxDriver>,
+    ) -> Arc<NodeCore> {
+        let drivers = Arc::new(crate::driver::DriverRegistry::new(active_driver.clone()));
+        Self::assemble_with_drivers(
+            cfg,
+            #[cfg(feature = "runtime-podman")]
+            lp,
+            limits,
+            boot,
+            active_driver,
+            drivers,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assemble_with_drivers(
+        cfg: AgentCfg,
+        #[cfg(feature = "runtime-podman")] lp: Arc<LocalPodman>,
+        limits: Arc<LimitStore>,
+        boot: Arc<dyn Boot>,
+        active_driver: Arc<dyn crate::driver::SandboxDriver>,
+        drivers: Arc<crate::driver::DriverRegistry>,
     ) -> Arc<NodeCore> {
         #[cfg(feature = "runtime-podman")]
         let guards = lp.guards().clone();
@@ -434,6 +472,7 @@ impl NodeCore {
             #[cfg(all(test, feature = "runtime-podman"))]
             lp,
             active_driver,
+            drivers,
             limits,
             events: Default::default(),
             ext_features: vec![],
@@ -532,7 +571,7 @@ impl NodeCore {
         if let Some(why) = crate::channel_refusal(crate::CHANNEL, &cfg.driver.to_string()) {
             anyhow::bail!("driver init failed: {why}");
         }
-        let active_driver = Self::build_driver_registry(
+        let (active_driver, crun_mon, drivers) = Self::build_driver_registry(
             &cfg,
             #[cfg(feature = "runtime-podman")]
             &lp,
@@ -543,9 +582,12 @@ impl NodeCore {
             std::env::var_os("CTNODE_ROOTFS_DIR").map(std::path::PathBuf::from),
             &real.guards,
         )
-        .and_then(|reg| Ok((reg.for_kind(cfg.driver)?, crun_monitor_handle(&reg))))
+        .and_then(|reg| {
+            let active = reg.for_kind(cfg.driver)?;
+            let mon = crun_monitor_handle(&reg);
+            Ok((active, mon, Arc::new(reg)))
+        })
         .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
-        let (active_driver, crun_mon) = active_driver;
         real.active_rt = Some(active_driver.clone());
         real.crun_mon = crun_mon;
         let events = real.events.clone();
@@ -556,6 +598,7 @@ impl NodeCore {
             #[cfg(all(test, feature = "runtime-podman"))]
             lp,
             active_driver,
+            drivers,
             limits,
             events,
             ext_features,
@@ -654,6 +697,159 @@ impl NodeCore {
         Ok(())
     }
 
+}
+
+/// Routes `Runtime` operations across the active driver and registered extension drivers.
+/// - `list()` merges results from `active` and every extension driver (logging and skipping failing extensions).
+/// - Per-`id` operations and `find()` with `ext:<driver_name>:` route directly to that extension driver (`find()` falls back to `drv.list()` only on `Ok(None)`).
+/// - Everything else (`create`, `capacity`, unprefixed ids/keys) delegates to `active`.
+struct MultiDriverRuntime {
+    active: Arc<dyn crate::driver::SandboxDriver>,
+    drivers: Arc<crate::driver::DriverRegistry>,
+}
+
+impl MultiDriverRuntime {
+    fn resolve_for_id(&self, id: &str) -> ctcommon::RtResult<Arc<dyn crate::driver::SandboxDriver>> {
+        if let Some(rest) = id.strip_prefix("ext:") {
+            if let Some((driver_name, _)) = rest.split_once(':') {
+                return self.drivers.for_name(driver_name);
+            }
+        }
+        Ok(self.active.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl ctcommon::runtime::Runtime for MultiDriverRuntime {
+    fn isolated_ready(&self) -> bool {
+        self.active.isolated_ready()
+    }
+    fn supports(&self, feature: &str) -> bool {
+        self.active.supports(feature)
+    }
+    fn driver_name(&self) -> &str {
+        self.active.driver_name()
+    }
+    async fn create(&self, spec: &ctcommon::SandboxSpec) -> ctcommon::RtResult<String> {
+        self.active.create(spec).await
+    }
+    async fn start(&self, id: &str) -> ctcommon::RtResult<()> {
+        self.resolve_for_id(id)?.start(id).await
+    }
+    async fn stop(&self, id: &str, timeout_secs: u64) -> ctcommon::RtResult<()> {
+        self.resolve_for_id(id)?.stop(id, timeout_secs).await
+    }
+    async fn pause(&self, id: &str) -> ctcommon::RtResult<()> {
+        self.resolve_for_id(id)?.pause(id).await
+    }
+    async fn unpause(&self, id: &str) -> ctcommon::RtResult<()> {
+        self.resolve_for_id(id)?.unpause(id).await
+    }
+    async fn update(&self, id: &str, patch: ctcommon::ResourceUpdate) -> ctcommon::RtResult<()> {
+        self.resolve_for_id(id)?.update(id, patch).await
+    }
+    async fn restart(&self, id: &str) -> ctcommon::RtResult<()> {
+        self.resolve_for_id(id)?.restart(id).await
+    }
+    async fn remove(&self, id: &str, purge_work: bool) -> ctcommon::RtResult<()> {
+        self.resolve_for_id(id)?.remove(id, purge_work).await
+    }
+    async fn find(&self, key: &str) -> ctcommon::RtResult<Option<String>> {
+        if let Some(rest) = key.strip_prefix("ext:") {
+            if rest.contains(':') {
+                let drv = self.resolve_for_id(key)?;
+                return match drv.find(key).await? {
+                    Some(id) => Ok(Some(id)),
+                    None => {
+                        let list = drv.list().await?;
+                        Ok(list.into_iter().find(|s| s.id == key).map(|s| s.id))
+                    }
+                };
+            }
+        }
+        self.active.find(key).await
+    }
+    async fn list(&self) -> ctcommon::RtResult<Vec<ctcommon::SandboxState>> {
+        let mut items = self.active.list().await?;
+        for drv in self.drivers.all_drivers() {
+            if Arc::ptr_eq(&drv, &self.active) {
+                continue;
+            }
+            match drv.list().await {
+                Ok(ext_items) => items.extend(ext_items),
+                Err(e) => tracing::warn!(
+                    "extension driver {} list failed (skipping): {e}",
+                    drv.name()
+                ),
+            }
+        }
+        Ok(items)
+    }
+    async fn inspect(&self, id: &str) -> ctcommon::RtResult<ctcommon::SandboxInfo> {
+        self.resolve_for_id(id)?.inspect(id).await
+    }
+    async fn logs(&self, id: &str, tail: u32) -> ctcommon::RtResult<Vec<u8>> {
+        self.resolve_for_id(id)?.logs(id, tail).await
+    }
+    async fn stats(&self, id: &str) -> ctcommon::RtResult<serde_json::Value> {
+        self.resolve_for_id(id)?.stats(id).await
+    }
+    async fn disk_used(&self, id: &str) -> ctcommon::RtResult<Option<u64>> {
+        self.resolve_for_id(id)?.disk_used(id).await
+    }
+    async fn cgroup_dir(&self, id: &str) -> Option<std::path::PathBuf> {
+        self.resolve_for_id(id).ok()?.cgroup_dir(id).await
+    }
+    async fn exec(&self, id: &str, req: ctcommon::ExecReq) -> ctcommon::RtResult<ctcommon::ExecOut> {
+        self.resolve_for_id(id)?.exec(id, req).await
+    }
+    async fn archive_put(
+        &self,
+        id: &str,
+        dir: &str,
+        tar: Vec<u8>,
+    ) -> ctcommon::RtResult<()> {
+        self.resolve_for_id(id)?.archive_put(id, dir, tar).await
+    }
+    async fn capacity(&self) -> ctcommon::RtResult<ctcommon::NodeCapacity> {
+        self.active.capacity().await
+    }
+    async fn xfer_put_open(&self, xfer: &str, max: u64) -> ctcommon::RtResult<()> {
+        self.active.xfer_put_open(xfer, max).await
+    }
+    async fn xfer_put_chunk(&self, xfer: &str, seq: u32, data: Vec<u8>) -> ctcommon::RtResult<()> {
+        self.active.xfer_put_chunk(xfer, seq, data).await
+    }
+    async fn xfer_put_commit(
+        &self,
+        id: &str,
+        xfer: &str,
+        path: &str,
+        archive: bool,
+        unpacked_max: u64,
+    ) -> ctcommon::RtResult<(u64, u64)> {
+        self.resolve_for_id(id)?
+            .xfer_put_commit(id, xfer, path, archive, unpacked_max)
+            .await
+    }
+    async fn xfer_get_open(
+        &self,
+        id: &str,
+        xfer: &str,
+        path: &str,
+        archive: bool,
+        max: u64,
+    ) -> ctcommon::RtResult<u64> {
+        self.resolve_for_id(id)?
+            .xfer_get_open(id, xfer, path, archive, max)
+            .await
+    }
+    async fn xfer_get_read(&self, xfer: &str, offset: u64, len: u32) -> ctcommon::RtResult<Vec<u8>> {
+        self.active.xfer_get_read(xfer, offset, len).await
+    }
+    async fn xfer_close(&self, xfer: &str) -> ctcommon::RtResult<()> {
+        self.active.xfer_close(xfer).await
+    }
 }
 
 /// Failed measurements in a row after which a running crun-direct sandbox is stopped.
@@ -1162,6 +1358,223 @@ impl Boot for RealBoot {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    struct MockDriver {
+        name: &'static str,
+        items: Vec<ctcommon::SandboxState>,
+        fail_list: bool,
+        paused: std::sync::Mutex<Vec<String>>,
+        inspected: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MockDriver {
+        fn new(name: &'static str, items: Vec<ctcommon::SandboxState>) -> Self {
+            Self {
+                name,
+                items,
+                fail_list: false,
+                paused: Default::default(),
+                inspected: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ctcommon::runtime::Runtime for MockDriver {
+        async fn create(&self, _spec: &ctcommon::SandboxSpec) -> ctcommon::RtResult<String> {
+            Ok(format!("{}-created", self.name))
+        }
+        async fn start(&self, _id: &str) -> ctcommon::RtResult<()> {
+            Ok(())
+        }
+        async fn stop(&self, _id: &str, _timeout_secs: u64) -> ctcommon::RtResult<()> {
+            Ok(())
+        }
+        async fn pause(&self, id: &str) -> ctcommon::RtResult<()> {
+            self.paused.lock().unwrap().push(id.to_string());
+            Ok(())
+        }
+        async fn unpause(&self, _id: &str) -> ctcommon::RtResult<()> {
+            Ok(())
+        }
+        async fn restart(&self, _id: &str) -> ctcommon::RtResult<()> {
+            Ok(())
+        }
+        async fn remove(&self, _id: &str, _purge_work: bool) -> ctcommon::RtResult<()> {
+            Ok(())
+        }
+        async fn find(&self, _key: &str) -> ctcommon::RtResult<Option<String>> {
+            Ok(None)
+        }
+        async fn list(&self) -> ctcommon::RtResult<Vec<ctcommon::SandboxState>> {
+            if self.fail_list {
+                return Err(ctcommon::RtError::Unavailable("ext offline".into()));
+            }
+            Ok(self.items.clone())
+        }
+        async fn inspect(&self, id: &str) -> ctcommon::RtResult<ctcommon::SandboxInfo> {
+            self.inspected.lock().unwrap().push(id.to_string());
+            Ok(ctcommon::SandboxInfo {
+                key: id.to_string(),
+                image: self.name.to_string(),
+                state: "running".into(),
+                started_at: None,
+                limits: serde_json::json!({}),
+            })
+        }
+        async fn logs(&self, _id: &str, _tail: u32) -> ctcommon::RtResult<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn stats(&self, _id: &str) -> ctcommon::RtResult<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+        async fn disk_used(&self, _id: &str) -> ctcommon::RtResult<Option<u64>> {
+            Ok(None)
+        }
+        async fn exec(
+            &self,
+            _id: &str,
+            _req: ctcommon::ExecReq,
+        ) -> ctcommon::RtResult<ctcommon::ExecOut> {
+            Err(ctcommon::RtError::Rejected("unsupported".into()))
+        }
+        async fn archive_put(
+            &self,
+            _id: &str,
+            _dir: &str,
+            _tar: Vec<u8>,
+        ) -> ctcommon::RtResult<()> {
+            Ok(())
+        }
+        async fn capacity(&self) -> ctcommon::RtResult<ctcommon::NodeCapacity> {
+            Ok(ctcommon::NodeCapacity {
+                cpus: 1.0,
+                memory_bytes: 1024,
+                disk_bytes: 1024,
+                ram_used_pct: None,
+            })
+        }
+    }
+
+    impl crate::driver::SandboxDriver for MockDriver {
+        fn kind(&self) -> crate::driver::DriverKind {
+            crate::driver::DriverKind::External
+        }
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn supports_fast_lane(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_driver_list_and_ext_routing() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = AgentCfg::test(d.path());
+        #[cfg(feature = "runtime-podman")]
+        let lp = Arc::new(LocalPodman::new(cfg.sock.clone(), cfg.recipe.clone()));
+        let limits = Arc::new(LimitStore::open(d.path().join("limits.json")));
+
+        let def_drv = Arc::new(MockDriver::new(
+            "default",
+            vec![ctcommon::SandboxState {
+                key: "oci-1".into(),
+                id: "sb-oci-1".into(),
+                state: "running".into(),
+                ports: vec![],
+            }],
+        ));
+        let ext_drv = Arc::new(MockDriver::new(
+            "ext-mock",
+            vec![ctcommon::SandboxState {
+                key: "app-1".into(),
+                id: "ext:ext-mock:app-1".into(),
+                state: "running".into(),
+                ports: vec![],
+            }],
+        ));
+        let mut fail_drv = MockDriver::new("ext-fail", vec![]);
+        fail_drv.fail_list = true;
+
+        let mut reg = crate::driver::DriverRegistry::new(def_drv.clone());
+        reg.register_extension("ext-mock", ext_drv.clone()).unwrap();
+        reg.register_extension("ext-fail", Arc::new(fail_drv)).unwrap();
+        assert_eq!(reg.all_drivers().len(), 3);
+
+        let core = NodeCore::assemble_with_drivers(
+            cfg,
+            #[cfg(feature = "runtime-podman")]
+            lp,
+            limits,
+            Arc::new(Count::default()),
+            def_drv.clone(),
+            Arc::new(reg),
+        );
+
+        // RpcOp::List merges default + ext-mock and tolerates ext-fail error.
+        let list_ok = core.dispatch(RpcOp::List {}).await.unwrap();
+        let ctcommon::proto::RpcOk::List { items } = list_ok else {
+            panic!("expected RpcOk::List");
+        };
+        let ids: Vec<&str> = items.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["sb-oci-1", "ext:ext-mock:app-1"]);
+
+        // RpcOp::Pause & RpcOp::Inspect route ext:ext-mock:* to ext_drv.
+        core.dispatch(RpcOp::Pause {
+            id: "ext:ext-mock:app-1".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            ext_drv.paused.lock().unwrap().as_slice(),
+            &["ext:ext-mock:app-1"]
+        );
+        assert!(def_drv.paused.lock().unwrap().is_empty());
+
+        let info_ok = core
+            .dispatch(RpcOp::Inspect {
+                id: "ext:ext-mock:app-1".into(),
+            })
+            .await
+            .unwrap();
+        let ctcommon::proto::RpcOk::Info { info } = info_ok else {
+            panic!("expected RpcOk::Info");
+        };
+        assert_eq!(info.image, "ext-mock");
+
+        // Unprefixed id routes to default driver.
+        let def_info = core
+            .dispatch(RpcOp::Inspect {
+                id: "sb-oci-1".into(),
+            })
+            .await
+            .unwrap();
+        let ctcommon::proto::RpcOk::Info { info } = def_info else {
+            panic!("expected RpcOk::Info");
+        };
+        assert_eq!(info.image, "default");
+
+        // Unknown extension driver fails closed.
+        let err = core
+            .dispatch(RpcOp::Pause {
+                id: "ext:missing:app-1".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unsupported runtime: missing"), "{err}");
+
+        // find() resolves ext:<driver>:<app> via the extension driver (fallback to list()).
+        assert_eq!(
+            core.active_runtime().find("ext:ext-mock:app-1").await.unwrap(),
+            Some("ext:ext-mock:app-1".into())
+        );
+        assert_eq!(
+            core.active_runtime().find("ext:ext-mock:nope").await.unwrap(),
+            None
+        );
+        assert!(core.active_runtime().find("ext:missing:app-1").await.is_err());
+    }
 
     #[derive(Default)]
     struct Count {

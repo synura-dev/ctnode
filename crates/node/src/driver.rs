@@ -305,6 +305,23 @@ impl DriverRegistry {
         self.default.clone()
     }
 
+    /// Returns `[default_driver, ...extension_drivers]` deduplicated by `Arc::ptr_eq`.
+    pub fn all_drivers(&self) -> Vec<Arc<dyn SandboxDriver>> {
+        let mut out: Vec<Arc<dyn SandboxDriver>> = Vec::new();
+        let mut push_unique = |d: &Arc<dyn SandboxDriver>| {
+            if !out.iter().any(|existing| Arc::ptr_eq(existing, d)) {
+                out.push(d.clone());
+            }
+        };
+        if let Some(d) = &self.default {
+            push_unique(d);
+        }
+        for (d, _) in self.extensions.values() {
+            push_unique(d);
+        }
+        out
+    }
+
     pub fn extension_names(&self) -> Vec<&str> {
         self.extensions.keys().map(String::as_str).collect()
     }
