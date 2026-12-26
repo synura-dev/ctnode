@@ -1,0 +1,13 @@
+# Example ctnode runtime extension manifest: desktop app sandbox driver (ext-app / bwrap).
+# Copy this manifest (and its minisign .minisig signature) into ~/.config/ctnode/exts/
+# and replace `sha256` with the actual `sha256sum` of the `ctnode-app` binary.
+name = "ext-app"
+api = 1
+
+[runtime]
+kind = "driver"
+name = "app"
+binary = "ctnode-app"
+sig = "ctnode-app.minisig"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+isolation = "userns-container"

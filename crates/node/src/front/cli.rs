@@ -627,7 +627,28 @@ async fn shell(
     }
 }
 
+/// Validate an extension-driver sandbox identifier (`ext:<driver>:<id>`).
+pub(crate) fn valid_ext_id(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("ext:") else {
+        return false;
+    };
+    let Some((drv, id)) = rest.split_once(':') else {
+        return false;
+    };
+    let ok_part = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s != "."
+            && s != ".."
+            && s.bytes().any(|b| b.is_ascii_alphanumeric())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    ok_part(drv) && ok_part(id)
+}
+
 /// `l-` prefix on every key an op carries (idempotent); an empty or invalid name is rejected.
+/// Extension-driver identifiers (`ext:<driver>:<id>`) pass through untouched on `Find`.
 pub(crate) fn localize(op: RpcOp) -> Result<RpcOp, RtError> {
     let key = |k: String| local_key(&k).ok_or_else(|| RtError::Rejected("invalid name".into()));
     Ok(match op {
@@ -635,7 +656,10 @@ pub(crate) fn localize(op: RpcOp) -> Result<RpcOp, RtError> {
             spec.key = key(spec.key)?;
             RpcOp::Create { spec }
         }
-        RpcOp::Find { key: k } => RpcOp::Find { key: key(k)? },
+        RpcOp::Find { key: k } => {
+            let key = if valid_ext_id(&k) { k } else { key(k)? };
+            RpcOp::Find { key }
+        }
         o => o,
     })
 }
@@ -2094,5 +2118,21 @@ mod tests {
         let known = json!({"cap": cap, "egress": "none"});
         assert_eq!(admitted("none", Some(known)).await.0, 3);
         assert_eq!(admitted("none", Some(json!({"cap": cap}))).await.0, 2);
+    }
+
+    #[test]
+    fn localize_passes_through_valid_ext_id_on_find() {
+        let op = localize(RpcOp::Find {
+            key: "ext:app:firefox".into(),
+        })
+        .expect("valid ext id should pass through localize");
+        match op {
+            RpcOp::Find { key } => assert_eq!(key, "ext:app:firefox"),
+            other => panic!("unexpected op: {other:?}"),
+        }
+        assert!(localize(RpcOp::Find {
+            key: "ext:app:..".into(),
+        })
+        .is_err());
     }
 }
