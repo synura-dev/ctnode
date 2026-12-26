@@ -1109,6 +1109,10 @@ impl NodeTools {
                 )
             }
             "expose" => {
+                let _p = match self.busy() {
+                    Ok(p) => p,
+                    Err(r) => return Ok(r),
+                };
                 let Some(container_port) = a.container_port.filter(|&p| p != 0) else {
                     return Ok(text(false, "container_port is required".into()));
                 };
@@ -1141,6 +1145,10 @@ impl NodeTools {
                 })
             }
             "unexpose" => {
+                let _p = match self.busy() {
+                    Ok(p) => p,
+                    Err(r) => return Ok(r),
+                };
                 let id = match self.id_of(&a.name).await {
                     Ok(i) => i,
                     Err(m) => return Ok(text(false, m)),
@@ -1149,7 +1157,7 @@ impl NodeTools {
                     return Ok(text(false, "publish unavailable".into()));
                 };
                 if let Some(ep_id) = a.endpoint_id {
-                    Ok(match publish.close(&ep_id).await {
+                    Ok(match publish.close_for_sandbox_endpoint(&id, &ep_id).await {
                         Ok(()) => text(
                             true,
                             serde_json::json!({"closed": [ep_id]}).to_string(),
@@ -2975,6 +2983,21 @@ mod tests {
         .await
         .unwrap();
         assert!(err, "{t}");
+
+        // cross-sandbox unexpose is rejected
+        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "exp2"}))
+            .await
+            .unwrap();
+        assert!(!err, "{t}");
+        let (err, t) = call(
+            &u,
+            "sandbox_control",
+            serde_json::json!({"name": "exp2", "action": "unexpose", "endpoint_id": ep1_id}),
+        )
+        .await
+        .unwrap();
+        assert!(err, "{t}");
+        assert!(t.contains("does not belong to sandbox"), "{t}");
 
         // unexpose by endpoint_id
         let (err, t) = call(

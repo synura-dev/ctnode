@@ -42,6 +42,13 @@ fn extract_bind_port(url_str: &str) -> Option<(IpAddr, u16)> {
     Some((ip, port))
 }
 
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
 fn endpoints_conflict(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -53,6 +60,7 @@ fn endpoints_conflict(a: &str, b: &str) -> bool {
     if port_a != port_b {
         return false;
     }
+    let (ip_a, ip_b) = (normalize_ip(ip_a), normalize_ip(ip_b));
     ip_a == ip_b || ip_a.is_unspecified() || ip_b.is_unspecified()
 }
 
@@ -81,8 +89,8 @@ pub trait PublishProvider: Send + Sync {
     fn name(&self) -> &str;
     async fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String>;
     async fn close(&self, endpoint_id: &str) -> Result<(), String>;
-    async fn status(&self, _endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
-        Ok(None)
+    async fn status(&self, ep: &PublishedEndpoint) -> Result<Option<PublishedEndpoint>, String> {
+        Ok(Some(ep.clone()))
     }
 }
 
@@ -220,30 +228,62 @@ impl PublishRegistry {
             .cloned()
             .ok_or_else(|| format!("unknown publish provider: {}", spec.provider))?;
 
-        let mut eps = self.endpoints.write().await;
-        let mut endpoint = provider.open(&spec).await?;
-        if eps
-            .values()
-            .any(|existing| endpoints_conflict(&existing.url, &endpoint.url))
         {
-            let _ = provider.close(&endpoint.id).await;
-            return Err(format!(
-                "duplicate or conflicting bind/host_port already published: {}",
-                endpoint.url
-            ));
-        }
-        if endpoint.expires_at.is_none() {
-            if let Some(ttl) = spec.ttl_secs {
-                endpoint.expires_at = Some(now_unix_secs().saturating_add(ttl));
+            let eps = self.endpoints.read().await;
+            let count = eps
+                .values()
+                .filter(|ep| ep.sandbox_id == spec.sandbox_id)
+                .count();
+            if count >= ctcommon::MAX_PORTS {
+                return Err(format!(
+                    "too many published ports for sandbox (max {})",
+                    ctcommon::MAX_PORTS
+                ));
             }
         }
-        eps.insert(endpoint.id.clone(), endpoint.clone());
+
+        let mut endpoint = provider.open(&spec).await?;
+        let rollback_err = {
+            let mut eps = self.endpoints.write().await;
+            let count = eps
+                .values()
+                .filter(|ep| ep.sandbox_id == spec.sandbox_id)
+                .count();
+            if count >= ctcommon::MAX_PORTS {
+                Some(format!(
+                    "too many published ports for sandbox (max {})",
+                    ctcommon::MAX_PORTS
+                ))
+            } else if eps
+                .values()
+                .any(|existing| endpoints_conflict(&existing.url, &endpoint.url))
+            {
+                Some(format!(
+                    "duplicate or conflicting bind/host_port already published: {}",
+                    endpoint.url
+                ))
+            } else {
+                if endpoint.expires_at.is_none() {
+                    if let Some(ttl) = spec.ttl_secs {
+                        endpoint.expires_at = Some(now_unix_secs().saturating_add(ttl));
+                    }
+                }
+                eps.insert(endpoint.id.clone(), endpoint.clone());
+                None
+            }
+        };
+        if let Some(err) = rollback_err {
+            let _ = provider.close(&endpoint.id).await;
+            return Err(err);
+        }
         Ok(endpoint)
     }
 
     pub async fn close(&self, endpoint_id: &str) -> Result<(), String> {
-        let mut eps = self.endpoints.write().await;
-        let tracked = eps
+        let tracked = self
+            .endpoints
+            .read()
+            .await
             .get(endpoint_id)
             .cloned()
             .ok_or_else(|| format!("unknown published endpoint: {endpoint_id}"))?;
@@ -257,7 +297,36 @@ impl PublishRegistry {
             .ok_or_else(|| format!("unknown publish provider: {}", tracked.provider))?;
 
         provider.close(endpoint_id).await?;
-        eps.remove(endpoint_id);
+        self.endpoints.write().await.remove(endpoint_id);
+        Ok(())
+    }
+
+    pub async fn close_for_sandbox_endpoint(
+        &self,
+        sandbox_id: &str,
+        endpoint_id: &str,
+    ) -> Result<(), String> {
+        let tracked = self
+            .endpoints
+            .read()
+            .await
+            .get(endpoint_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown published endpoint: {endpoint_id}"))?;
+        if tracked.sandbox_id != sandbox_id {
+            return Err("endpoint does not belong to sandbox".into());
+        }
+
+        let provider = self
+            .providers
+            .read()
+            .await
+            .get(&tracked.provider)
+            .cloned()
+            .ok_or_else(|| format!("unknown publish provider: {}", tracked.provider))?;
+
+        provider.close(endpoint_id).await?;
+        self.endpoints.write().await.remove(endpoint_id);
         Ok(())
     }
 
@@ -275,14 +344,14 @@ impl PublishRegistry {
             .cloned()
             .ok_or_else(|| format!("unknown publish provider: {}", tracked.provider))?;
 
-        match provider.status(endpoint_id).await? {
+        match provider.status(&tracked).await? {
             Some(mut ep) => {
                 if ep.expires_at.is_none() {
                     ep.expires_at = tracked.expires_at;
                 }
                 Ok(Some(ep))
             }
-            None => Ok(Some(tracked)),
+            None => Ok(None),
         }
     }
 
@@ -300,8 +369,10 @@ impl PublishRegistry {
     }
 
     pub async fn close_for_sandbox(&self, sandbox_id: &str) -> Vec<String> {
-        let mut eps = self.endpoints.write().await;
-        let targets: Vec<(String, String)> = eps
+        let targets: Vec<(String, String)> = self
+            .endpoints
+            .read()
+            .await
             .values()
             .filter(|ep| ep.sandbox_id == sandbox_id)
             .map(|ep| (ep.id.clone(), ep.provider.clone()))
@@ -312,7 +383,7 @@ impl PublishRegistry {
             let provider = self.providers.read().await.get(&provider_name).cloned();
             if let Some(provider) = provider {
                 if provider.close(&id).await.is_ok() {
-                    eps.remove(&id);
+                    self.endpoints.write().await.remove(&id);
                     closed.push(id);
                 }
             }
@@ -322,8 +393,10 @@ impl PublishRegistry {
     }
 
     pub async fn reap_expired(&self, now_secs: u64) -> Vec<String> {
-        let mut eps = self.endpoints.write().await;
-        let targets: Vec<(String, String)> = eps
+        let targets: Vec<(String, String)> = self
+            .endpoints
+            .read()
+            .await
             .values()
             .filter(|ep| ep.expires_at.is_some_and(|exp| exp <= now_secs))
             .map(|ep| (ep.id.clone(), ep.provider.clone()))
@@ -334,7 +407,7 @@ impl PublishRegistry {
             let provider = self.providers.read().await.get(&provider_name).cloned();
             if let Some(provider) = provider {
                 if provider.close(&id).await.is_ok() {
-                    eps.remove(&id);
+                    self.endpoints.write().await.remove(&id);
                     reaped.push(id);
                 }
             }
@@ -385,8 +458,8 @@ mod tests {
             Ok(())
         }
 
-        async fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
-            Ok(self.endpoints.read().await.get(endpoint_id).cloned())
+        async fn status(&self, ep: &PublishedEndpoint) -> Result<Option<PublishedEndpoint>, String> {
+            Ok(self.endpoints.read().await.get(&ep.id).cloned())
         }
     }
 
@@ -670,5 +743,95 @@ mod tests {
 
         // after close, loopback can open again
         reg.open(lb_spec).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ipv4_mapped_ipv6_conflict_rejected() {
+        let reg = PublishRegistry::new(PortPolicy {
+            allow_public_bind: true,
+            public_port_range: Some((20000, 20010)),
+        });
+        let mapped_unspec: IpAddr = "::ffff:0.0.0.0".parse().unwrap();
+        let pub_ep = reg
+            .open(PublishSpec {
+                provider: "public".into(),
+                sandbox_id: "sb-v6".into(),
+                target_port: 3000,
+                bind: Some(mapped_unspec),
+                host_port: Some(20005),
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+        let lb_res = reg
+            .open(PublishSpec {
+                provider: "loopback".into(),
+                sandbox_id: "sb-v4".into(),
+                target_port: 3000,
+                bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                host_port: Some(20005),
+                ttl_secs: None,
+            })
+            .await;
+        assert!(lb_res.is_err(), "expected IPv4-mapped IPv6 unspecified to conflict with 127.0.0.1");
+        reg.close(&pub_ep.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn max_ports_per_sandbox_enforced() {
+        let reg = PublishRegistry::new(PortPolicy::default());
+        reg.register(Arc::new(MockTunnelProvider::new()))
+            .await
+            .unwrap();
+        for i in 0..ctcommon::MAX_PORTS {
+            reg.open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-max".into(),
+                target_port: 8000 + i as u16,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+        }
+        let err = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-max".into(),
+                target_port: 9000,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("too many published ports"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn close_for_sandbox_endpoint_rejects_foreign_sandbox() {
+        let reg = PublishRegistry::new(PortPolicy::default());
+        let ep = reg
+            .open(PublishSpec {
+                provider: "loopback".into(),
+                sandbox_id: "sb-owner".into(),
+                target_port: 8080,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+        let err = reg
+            .close_for_sandbox_endpoint("sb-other", &ep.id)
+            .await
+            .unwrap_err();
+        assert!(err.contains("does not belong to sandbox"), "{err}");
+        assert_eq!(reg.status(&ep.id).await.unwrap(), Some(ep.clone()));
+        reg.close_for_sandbox_endpoint("sb-owner", &ep.id)
+            .await
+            .unwrap();
+        assert_eq!(reg.status(&ep.id).await.unwrap(), None);
     }
 }
