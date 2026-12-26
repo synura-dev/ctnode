@@ -298,8 +298,13 @@ impl Wire {
     }
 
     async fn id_of(&mut self, name: &str) -> Result<Result<String, Outcome>> {
-        let Some(key) = local_key(name) else {
-            return Ok(Err(fail(2, "invalid name")));
+        let key = if crate::front::cli::valid_ext_id(name) {
+            name.to_string()
+        } else {
+            let Some(k) = local_key(name) else {
+                return Ok(Err(fail(2, "invalid name")));
+            };
+            k
         };
         Ok(match self.ok(RpcOp::Find { key }).await? {
             Ok(RpcOk::MaybeId { id: Some(id) }) => Ok(id),
