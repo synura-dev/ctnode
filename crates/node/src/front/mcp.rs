@@ -465,7 +465,7 @@ pub struct FileArg {
 #[serde(deny_unknown_fields)]
 pub struct ControlArg {
     pub name: String,
-    /// `start`, `stop`, `pause`, `unpause`, `update`, or `delete`.
+    /// `start`, `stop`, `pause`, `unpause`, `update`, `delete`, `expose`, or `unexpose`.
     pub action: String,
     /// vCPU, > 0 (for `update`).
     pub cpus: Option<f64>,
@@ -477,6 +477,16 @@ pub struct ControlArg {
     pub io_weight: Option<u16>,
     /// Memory limit in bytes, > 0 (for `update`).
     pub memory_bytes: Option<u64>,
+    /// Container port to expose (for `expose`).
+    pub container_port: Option<u16>,
+    /// Optional host port (for `expose`; required when `public: true`).
+    pub host_port: Option<u16>,
+    /// Bind publicly instead of loopback (for `expose`, default false).
+    pub public: Option<bool>,
+    /// Optional TTL in seconds (for `expose`).
+    pub ttl_secs: Option<u64>,
+    /// Endpoint id to close (for `unexpose`; omit to close all endpoints for the sandbox).
+    pub endpoint_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -984,7 +994,7 @@ impl NodeTools {
         }
     }
 
-    #[tool(description = "Control a sandbox lifecycle or resources: start, stop, pause, unpause, update, or delete.")]
+    #[tool(description = "Control a sandbox lifecycle, resources, or exposed ports: start, stop, pause, unpause, update, delete, expose, or unexpose.")]
     async fn sandbox_control(&self, Parameters(a): Parameters<ControlArg>) -> Res {
         match a.action.as_str() {
             "start" => {
@@ -1097,6 +1107,62 @@ impl NodeTools {
                         Err(m) => text(false, m),
                     },
                 )
+            }
+            "expose" => {
+                let Some(container_port) = a.container_port.filter(|&p| p != 0) else {
+                    return Ok(text(false, "container_port is required".into()));
+                };
+                let id = match self.id_of(&a.name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                let Some(publish) = self.be.as_ref().and_then(|b| b.publish()) else {
+                    return Ok(text(false, "publish unavailable".into()));
+                };
+                let provider = if a.public.unwrap_or(false) {
+                    "public"
+                } else {
+                    "loopback"
+                };
+                let spec = crate::publish::PublishSpec {
+                    provider: provider.into(),
+                    sandbox_id: id,
+                    target_port: container_port,
+                    bind: None,
+                    host_port: a.host_port,
+                    ttl_secs: a.ttl_secs,
+                };
+                Ok(match publish.open(spec).await {
+                    Ok(ep) => text(
+                        true,
+                        serde_json::to_string(&ep).unwrap_or_else(|_| "{}".into()),
+                    ),
+                    Err(e) => text(false, e),
+                })
+            }
+            "unexpose" => {
+                let id = match self.id_of(&a.name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                let Some(publish) = self.be.as_ref().and_then(|b| b.publish()) else {
+                    return Ok(text(false, "publish unavailable".into()));
+                };
+                if let Some(ep_id) = a.endpoint_id {
+                    Ok(match publish.close(&ep_id).await {
+                        Ok(()) => text(
+                            true,
+                            serde_json::json!({"closed": [ep_id]}).to_string(),
+                        ),
+                        Err(e) => text(false, e),
+                    })
+                } else {
+                    let closed = publish.close_for_sandbox(&id).await;
+                    Ok(text(
+                        true,
+                        serde_json::json!({"closed": closed}).to_string(),
+                    ))
+                }
             }
             _ => Ok(text(false, "invalid action".into())),
         }
@@ -1386,6 +1452,7 @@ mod tests {
         last_exec: Arc<Mutex<Option<ExecReq>>>,
         files: Arc<Mutex<HashMap<(String, String), Vec<u8>>>>,
         xfers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        publish: Arc<crate::publish::PublishRegistry>,
     }
     impl Default for FakeBe {
         fn default() -> Self {
@@ -1411,6 +1478,9 @@ mod tests {
                 last_exec: Default::default(),
                 files: Default::default(),
                 xfers: Default::default(),
+                publish: Arc::new(crate::publish::PublishRegistry::new(
+                    ctcommon::PortPolicy::default(),
+                )),
             }
         }
     }
@@ -1446,6 +1516,9 @@ mod tests {
         }
         fn standalone(&self) -> Result<Option<Arc<crate::standalone::Standalone>>, String> {
             Ok(Some(self.sa.clone()))
+        }
+        fn publish(&self) -> Option<Arc<crate::publish::PublishRegistry>> {
+            Some(Arc::clone(&self.publish))
         }
         async fn after(&self, op: &RpcOp, res: Result<RpcOk, RtError>) -> Result<RpcOk, RtError> {
             if let (RpcOp::Create { spec }, Ok(_)) = (op, &res) {
@@ -2852,6 +2925,98 @@ mod tests {
             "{first}"
         );
         assert_eq!(ports[1].as_str().unwrap(), "127.0.0.1:8080->3000");
+        u.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn sandbox_control_expose_and_unexpose() {
+        let u = up().await;
+
+        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "exp1"}))
+            .await
+            .unwrap();
+        assert!(!err, "{t}");
+
+        // missing container_port fails
+        let (err, t) = call(
+            &u,
+            "sandbox_control",
+            serde_json::json!({"name": "exp1", "action": "expose"}),
+        )
+        .await
+        .unwrap();
+        assert!(err, "{t}");
+        assert!(t.contains("container_port"), "{t}");
+
+        // expose loopback (auto host_port)
+        let (err, t) = call(
+            &u,
+            "sandbox_control",
+            serde_json::json!({"name": "exp1", "action": "expose", "container_port": 8080, "ttl_secs": 60}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        let ep1 = jv(&t);
+        let ep1_id = ep1["id"].as_str().expect("endpoint id").to_string();
+        assert!(
+            ep1["url"].as_str().unwrap().starts_with("http://127.0.0.1:"),
+            "{ep1}"
+        );
+        assert_eq!(ep1["target_port"].as_u64(), Some(8080));
+        assert!(ep1["expires_at"].as_u64().is_some());
+
+        // public expose rejected under default loopback-only policy
+        let (err, t) = call(
+            &u,
+            "sandbox_control",
+            serde_json::json!({"name": "exp1", "action": "expose", "container_port": 3000, "host_port": 20005, "public": true}),
+        )
+        .await
+        .unwrap();
+        assert!(err, "{t}");
+
+        // unexpose by endpoint_id
+        let (err, t) = call(
+            &u,
+            "sandbox_control",
+            serde_json::json!({"name": "exp1", "action": "unexpose", "endpoint_id": ep1_id}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        let v = jv(&t);
+        assert_eq!(v["closed"].as_array().unwrap().len(), 1);
+
+        // expose two endpoints, then unexpose all for sandbox
+        let (err, t) = call(
+            &u,
+            "sandbox_control",
+            serde_json::json!({"name": "exp1", "action": "expose", "container_port": 8001}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        let (err, t) = call(
+            &u,
+            "sandbox_control",
+            serde_json::json!({"name": "exp1", "action": "expose", "container_port": 8002}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+
+        let (err, t) = call(
+            &u,
+            "sandbox_control",
+            serde_json::json!({"name": "exp1", "action": "unexpose"}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        let v = jv(&t);
+        assert_eq!(v["closed"].as_array().unwrap().len(), 2);
+
         u.stop.cancel();
     }
 }

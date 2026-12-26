@@ -71,6 +71,7 @@ pub(crate) struct NodeCore {
     pub(crate) ext_features: Vec<String>,
     pub(crate) ext_mgr: Arc<crate::ext_mgr::ExtensionManager>,
     pub(crate) telemetry: Arc<crate::telemetry::TelemetryHub>,
+    pub(crate) publish: Arc<crate::publish::PublishRegistry>,
     #[cfg(test)]
     pub(crate) runtimes: crate::runtime_ext::RuntimeRegistry,
     boot: Arc<dyn Boot>,
@@ -526,6 +527,9 @@ impl NodeCore {
             cfg.state_dir.clone(),
             Default::default(),
         ));
+        let publish = Arc::new(crate::publish::PublishRegistry::new(
+            cfg.recipe.port_policy(),
+        ));
         Arc::new(NodeCore {
             cfg,
             guards,
@@ -538,6 +542,7 @@ impl NodeCore {
             ext_features: vec![],
             ext_mgr,
             telemetry: Arc::new(crate::telemetry::TelemetryHub::new()),
+            publish,
             #[cfg(test)]
             runtimes: Default::default(),
             boot,
@@ -652,6 +657,9 @@ impl NodeCore {
         real.active_rt = Some(active_driver.clone());
         real.crun_mon = crun_mon;
         let events = real.events.clone();
+        let publish = Arc::new(crate::publish::PublishRegistry::new(
+            cfg.recipe.port_policy(),
+        ));
         let core = Arc::new(NodeCore {
             cfg,
             #[cfg(test)]
@@ -665,6 +673,7 @@ impl NodeCore {
             ext_features,
             ext_mgr,
             telemetry: Arc::new(crate::telemetry::TelemetryHub::new()),
+            publish,
             #[cfg(test)]
             runtimes: runtime_reg,
             boot: Arc::new(real),

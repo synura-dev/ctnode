@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ctcommon::{allocate_loopback_port, validate_ports_with_policy, PortMap, PortPolicy};
 use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -30,6 +31,31 @@ fn format_http_url(bind: IpAddr, port: u16) -> String {
     }
 }
 
+fn extract_bind_port(url_str: &str) -> Option<(IpAddr, u16)> {
+    let u = url::Url::parse(url_str).ok()?;
+    let port = u.port()?;
+    let ip = match u.host()? {
+        url::Host::Ipv4(v4) => IpAddr::V4(v4),
+        url::Host::Ipv6(v6) => IpAddr::V6(v6),
+        url::Host::Domain(_) => return None,
+    };
+    Some((ip, port))
+}
+
+fn endpoints_conflict(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some((ip_a, port_a)), Some((ip_b, port_b))) = (extract_bind_port(a), extract_bind_port(b))
+    else {
+        return false;
+    };
+    if port_a != port_b {
+        return false;
+    }
+    ip_a == ip_b || ip_a.is_unspecified() || ip_b.is_unspecified()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PublishSpec {
     pub provider: String,
@@ -50,107 +76,78 @@ pub struct PublishedEndpoint {
     pub expires_at: Option<u64>,
 }
 
+#[async_trait::async_trait]
 pub trait PublishProvider: Send + Sync {
     fn name(&self) -> &str;
-    fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String>;
-    fn close(&self, endpoint_id: &str) -> Result<(), String>;
-    fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String>;
+    async fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String>;
+    async fn close(&self, endpoint_id: &str) -> Result<(), String>;
+    async fn status(&self, _endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
+        Ok(None)
+    }
 }
 
-pub struct LoopbackProvider {
-    endpoints: RwLock<HashMap<String, PublishedEndpoint>>,
-}
+#[derive(Default)]
+pub struct LoopbackProvider;
 
 impl LoopbackProvider {
     pub fn new() -> Self {
-        Self {
-            endpoints: RwLock::new(HashMap::new()),
-        }
+        Self
     }
 }
 
-impl Default for LoopbackProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
+#[async_trait::async_trait]
 impl PublishProvider for LoopbackProvider {
     fn name(&self) -> &str {
         "loopback"
     }
 
-    fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String> {
+    async fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String> {
         if spec.target_port == 0 {
             return Err("target_port must not be 0".into());
         }
         let bind = spec.bind.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         if !bind.is_loopback() {
-            return Err(format!("loopback provider requires loopback bind, got {bind}"));
+            return Err(format!(
+                "loopback provider requires loopback bind, got {bind}"
+            ));
         }
         let host_port = match spec.host_port {
             Some(p) if p < 1024 => return Err(format!("host port {p} must be >= 1024")),
             Some(p) => p,
             None => allocate_loopback_port()?,
         };
-        let url = format_http_url(bind, host_port);
-        let endpoint = PublishedEndpoint {
+        Ok(PublishedEndpoint {
             id: next_endpoint_id("loopback"),
             sandbox_id: spec.sandbox_id.clone(),
             provider: self.name().to_string(),
-            url: url.clone(),
+            url: format_http_url(bind, host_port),
             target_port: spec.target_port,
             expires_at: None,
-        };
-        let mut eps = self
-            .endpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if eps.values().any(|ep| ep.url == url) {
-            return Err(format!("duplicate bind/host_port already published: {bind}:{host_port}"));
-        }
-        eps.insert(endpoint.id.clone(), endpoint.clone());
-        Ok(endpoint)
+        })
     }
 
-    fn close(&self, endpoint_id: &str) -> Result<(), String> {
-        self.endpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(endpoint_id);
+    async fn close(&self, _endpoint_id: &str) -> Result<(), String> {
         Ok(())
-    }
-
-    fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
-        Ok(self
-            .endpoints
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(endpoint_id)
-            .cloned())
     }
 }
 
 pub struct PublicProvider {
     policy: PortPolicy,
-    endpoints: RwLock<HashMap<String, PublishedEndpoint>>,
 }
 
 impl PublicProvider {
     pub fn new(policy: PortPolicy) -> Self {
-        Self {
-            policy,
-            endpoints: RwLock::new(HashMap::new()),
-        }
+        Self { policy }
     }
 }
 
+#[async_trait::async_trait]
 impl PublishProvider for PublicProvider {
     fn name(&self) -> &str {
         "public"
     }
 
-    fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String> {
+    async fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String> {
         let bind = spec.bind.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let host_port = spec
             .host_port
@@ -162,41 +159,18 @@ impl PublishProvider for PublicProvider {
         };
         validate_ports_with_policy(&[pm], &self.policy)?;
 
-        let url = format_http_url(bind, host_port);
-        let endpoint = PublishedEndpoint {
+        Ok(PublishedEndpoint {
             id: next_endpoint_id("public"),
             sandbox_id: spec.sandbox_id.clone(),
             provider: self.name().to_string(),
-            url: url.clone(),
+            url: format_http_url(bind, host_port),
             target_port: spec.target_port,
             expires_at: None,
-        };
-        let mut eps = self
-            .endpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if eps.values().any(|ep| ep.url == url) {
-            return Err(format!("duplicate bind/host_port already published: {bind}:{host_port}"));
-        }
-        eps.insert(endpoint.id.clone(), endpoint.clone());
-        Ok(endpoint)
+        })
     }
 
-    fn close(&self, endpoint_id: &str) -> Result<(), String> {
-        self.endpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(endpoint_id);
+    async fn close(&self, _endpoint_id: &str) -> Result<(), String> {
         Ok(())
-    }
-
-    fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
-        Ok(self
-            .endpoints
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(endpoint_id)
-            .cloned())
     }
 }
 
@@ -218,15 +192,12 @@ impl PublishRegistry {
         }
     }
 
-    pub fn register(&self, provider: Arc<dyn PublishProvider>) -> Result<(), String> {
+    pub async fn register(&self, provider: Arc<dyn PublishProvider>) -> Result<(), String> {
         let name = provider.name();
         if name == "loopback" || name == "public" {
             return Err(format!("cannot overwrite built-in publish provider: {name}"));
         }
-        let mut providers = self
-            .providers
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut providers = self.providers.write().await;
         if providers.contains_key(name) {
             return Err(format!("publish provider already registered: {name}"));
         }
@@ -234,45 +205,45 @@ impl PublishRegistry {
         Ok(())
     }
 
-    pub fn providers(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .providers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
+    pub async fn providers(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.providers.read().await.keys().cloned().collect();
         names.sort();
         names
     }
 
-    pub fn open(&self, spec: PublishSpec) -> Result<PublishedEndpoint, String> {
+    pub async fn open(&self, spec: PublishSpec) -> Result<PublishedEndpoint, String> {
         let provider = self
             .providers
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .await
             .get(&spec.provider)
             .cloned()
             .ok_or_else(|| format!("unknown publish provider: {}", spec.provider))?;
 
-        let mut endpoint = provider.open(&spec)?;
+        let mut eps = self.endpoints.write().await;
+        let mut endpoint = provider.open(&spec).await?;
+        if eps
+            .values()
+            .any(|existing| endpoints_conflict(&existing.url, &endpoint.url))
+        {
+            let _ = provider.close(&endpoint.id).await;
+            return Err(format!(
+                "duplicate or conflicting bind/host_port already published: {}",
+                endpoint.url
+            ));
+        }
         if endpoint.expires_at.is_none() {
             if let Some(ttl) = spec.ttl_secs {
                 endpoint.expires_at = Some(now_unix_secs().saturating_add(ttl));
             }
         }
-        self.endpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(endpoint.id.clone(), endpoint.clone());
+        eps.insert(endpoint.id.clone(), endpoint.clone());
         Ok(endpoint)
     }
 
-    pub fn close(&self, endpoint_id: &str) -> Result<(), String> {
-        let tracked = self
-            .endpoints
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+    pub async fn close(&self, endpoint_id: &str) -> Result<(), String> {
+        let mut eps = self.endpoints.write().await;
+        let tracked = eps
             .get(endpoint_id)
             .cloned()
             .ok_or_else(|| format!("unknown published endpoint: {endpoint_id}"))?;
@@ -280,27 +251,18 @@ impl PublishRegistry {
         let provider = self
             .providers
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .await
             .get(&tracked.provider)
             .cloned()
             .ok_or_else(|| format!("unknown publish provider: {}", tracked.provider))?;
 
-        provider.close(endpoint_id)?;
-        self.endpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(endpoint_id);
+        provider.close(endpoint_id).await?;
+        eps.remove(endpoint_id);
         Ok(())
     }
 
-    pub fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
-        let tracked = self
-            .endpoints
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(endpoint_id)
-            .cloned();
-
+    pub async fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
+        let tracked = self.endpoints.read().await.get(endpoint_id).cloned();
         let Some(tracked) = tracked else {
             return Ok(None);
         };
@@ -308,27 +270,27 @@ impl PublishRegistry {
         let provider = self
             .providers
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .await
             .get(&tracked.provider)
             .cloned()
             .ok_or_else(|| format!("unknown publish provider: {}", tracked.provider))?;
 
-        match provider.status(endpoint_id)? {
+        match provider.status(endpoint_id).await? {
             Some(mut ep) => {
                 if ep.expires_at.is_none() {
                     ep.expires_at = tracked.expires_at;
                 }
                 Ok(Some(ep))
             }
-            None => Ok(None),
+            None => Ok(Some(tracked)),
         }
     }
 
-    pub fn list_for_sandbox(&self, sandbox_id: &str) -> Vec<PublishedEndpoint> {
+    pub async fn list_for_sandbox(&self, sandbox_id: &str) -> Vec<PublishedEndpoint> {
         let mut list: Vec<PublishedEndpoint> = self
             .endpoints
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .await
             .values()
             .filter(|ep| ep.sandbox_id == sandbox_id)
             .cloned()
@@ -337,40 +299,44 @@ impl PublishRegistry {
         list
     }
 
-    pub fn close_for_sandbox(&self, sandbox_id: &str) -> Vec<String> {
-        let ids: Vec<String> = self
-            .endpoints
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+    pub async fn close_for_sandbox(&self, sandbox_id: &str) -> Vec<String> {
+        let mut eps = self.endpoints.write().await;
+        let targets: Vec<(String, String)> = eps
             .values()
             .filter(|ep| ep.sandbox_id == sandbox_id)
-            .map(|ep| ep.id.clone())
+            .map(|ep| (ep.id.clone(), ep.provider.clone()))
             .collect();
 
         let mut closed = Vec::new();
-        for id in ids {
-            if self.close(&id).is_ok() {
-                closed.push(id);
+        for (id, provider_name) in targets {
+            let provider = self.providers.read().await.get(&provider_name).cloned();
+            if let Some(provider) = provider {
+                if provider.close(&id).await.is_ok() {
+                    eps.remove(&id);
+                    closed.push(id);
+                }
             }
         }
         closed.sort();
         closed
     }
 
-    pub fn reap_expired(&self, now_secs: u64) -> Vec<String> {
-        let ids: Vec<String> = self
-            .endpoints
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+    pub async fn reap_expired(&self, now_secs: u64) -> Vec<String> {
+        let mut eps = self.endpoints.write().await;
+        let targets: Vec<(String, String)> = eps
             .values()
             .filter(|ep| ep.expires_at.is_some_and(|exp| exp <= now_secs))
-            .map(|ep| ep.id.clone())
+            .map(|ep| (ep.id.clone(), ep.provider.clone()))
             .collect();
 
         let mut reaped = Vec::new();
-        for id in ids {
-            if self.close(&id).is_ok() {
-                reaped.push(id);
+        for (id, provider_name) in targets {
+            let provider = self.providers.read().await.get(&provider_name).cloned();
+            if let Some(provider) = provider {
+                if provider.close(&id).await.is_ok() {
+                    eps.remove(&id);
+                    reaped.push(id);
+                }
             }
         }
         reaped.sort();
@@ -394,12 +360,13 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl PublishProvider for MockTunnelProvider {
         fn name(&self) -> &str {
             "tunnel"
         }
 
-        fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String> {
+        async fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String> {
             let id = next_endpoint_id("tunnel");
             let ep = PublishedEndpoint {
                 id: id.clone(),
@@ -409,24 +376,24 @@ mod tests {
                 target_port: spec.target_port,
                 expires_at: None,
             };
-            self.endpoints.write().unwrap().insert(id, ep.clone());
+            self.endpoints.write().await.insert(id, ep.clone());
             Ok(ep)
         }
 
-        fn close(&self, endpoint_id: &str) -> Result<(), String> {
-            self.endpoints.write().unwrap().remove(endpoint_id);
+        async fn close(&self, endpoint_id: &str) -> Result<(), String> {
+            self.endpoints.write().await.remove(endpoint_id);
             Ok(())
         }
 
-        fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
-            Ok(self.endpoints.read().unwrap().get(endpoint_id).cloned())
+        async fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
+            Ok(self.endpoints.read().await.get(endpoint_id).cloned())
         }
     }
 
-    #[test]
-    fn loopback_allocates_unprivileged_port_and_returns_valid_endpoint() {
+    #[tokio::test]
+    async fn loopback_allocates_unprivileged_port_and_returns_valid_endpoint() {
         let reg = PublishRegistry::new(PortPolicy::default());
-        assert_eq!(reg.providers(), vec!["loopback", "public"]);
+        assert_eq!(reg.providers().await, vec!["loopback", "public"]);
 
         let ep = reg
             .open(PublishSpec {
@@ -437,6 +404,7 @@ mod tests {
                 host_port: None,
                 ttl_secs: None,
             })
+            .await
             .expect("loopback open should succeed");
 
         assert_eq!(ep.sandbox_id, "sb-1");
@@ -448,11 +416,11 @@ mod tests {
             .expect("url should start with http://127.0.0.1:");
         let port: u16 = port_str.parse().expect("port should be u16");
         assert!(port >= 1024, "allocated port {port} should be >= 1024");
-        assert_eq!(reg.status(&ep.id).unwrap(), Some(ep));
+        assert_eq!(reg.status(&ep.id).await.unwrap(), Some(ep));
     }
 
-    #[test]
-    fn public_provider_respects_port_policy_and_range() {
+    #[tokio::test]
+    async fn public_provider_respects_port_policy_and_range() {
         let closed_reg = PublishRegistry::new(PortPolicy::default());
         let spec = PublishSpec {
             provider: "public".into(),
@@ -462,13 +430,16 @@ mod tests {
             host_port: Some(20005),
             ttl_secs: None,
         };
-        assert!(closed_reg.open(spec.clone()).is_err());
+        assert!(closed_reg.open(spec.clone()).await.is_err());
 
         let ranged_reg = PublishRegistry::new(PortPolicy {
             allow_public_bind: true,
             public_port_range: Some((20000, 20010)),
         });
-        let ep = ranged_reg.open(spec).expect("in-range public port should succeed");
+        let ep = ranged_reg
+            .open(spec)
+            .await
+            .expect("in-range public port should succeed");
         assert_eq!(ep.url, "http://0.0.0.0:20005");
 
         let out_of_range = PublishSpec {
@@ -479,14 +450,16 @@ mod tests {
             host_port: Some(20011),
             ttl_secs: None,
         };
-        assert!(ranged_reg.open(out_of_range).is_err());
+        assert!(ranged_reg.open(out_of_range).await.is_err());
     }
 
-    #[test]
-    fn custom_provider_lifecycle_open_status_list_and_close_for_sandbox() {
+    #[tokio::test]
+    async fn custom_provider_lifecycle_open_status_list_and_close_for_sandbox() {
         let reg = PublishRegistry::new(PortPolicy::default());
-        reg.register(Arc::new(MockTunnelProvider::new())).unwrap();
-        assert_eq!(reg.providers(), vec!["loopback", "public", "tunnel"]);
+        reg.register(Arc::new(MockTunnelProvider::new()))
+            .await
+            .unwrap();
+        assert_eq!(reg.providers().await, vec!["loopback", "public", "tunnel"]);
 
         let ep1 = reg
             .open(PublishSpec {
@@ -497,6 +470,7 @@ mod tests {
                 host_port: None,
                 ttl_secs: None,
             })
+            .await
             .unwrap();
         let ep2 = reg
             .open(PublishSpec {
@@ -507,6 +481,7 @@ mod tests {
                 host_port: None,
                 ttl_secs: None,
             })
+            .await
             .unwrap();
         let ep_other = reg
             .open(PublishSpec {
@@ -517,24 +492,27 @@ mod tests {
                 host_port: None,
                 ttl_secs: None,
             })
+            .await
             .unwrap();
 
-        assert_eq!(reg.status(&ep1.id).unwrap(), Some(ep1.clone()));
-        assert_eq!(reg.list_for_sandbox("sb-a").len(), 2);
+        assert_eq!(reg.status(&ep1.id).await.unwrap(), Some(ep1.clone()));
+        assert_eq!(reg.list_for_sandbox("sb-a").await.len(), 2);
 
-        let closed = reg.close_for_sandbox("sb-a");
+        let closed = reg.close_for_sandbox("sb-a").await;
         assert_eq!(closed.len(), 2);
         assert!(closed.contains(&ep1.id));
         assert!(closed.contains(&ep2.id));
-        assert!(reg.list_for_sandbox("sb-a").is_empty());
-        assert_eq!(reg.status(&ep1.id).unwrap(), None);
-        assert_eq!(reg.status(&ep_other.id).unwrap(), Some(ep_other));
+        assert!(reg.list_for_sandbox("sb-a").await.is_empty());
+        assert_eq!(reg.status(&ep1.id).await.unwrap(), None);
+        assert_eq!(reg.status(&ep_other.id).await.unwrap(), Some(ep_other));
     }
 
-    #[test]
-    fn reap_expired_closes_only_expired_endpoints() {
+    #[tokio::test]
+    async fn reap_expired_closes_only_expired_endpoints() {
         let reg = PublishRegistry::new(PortPolicy::default());
-        reg.register(Arc::new(MockTunnelProvider::new())).unwrap();
+        reg.register(Arc::new(MockTunnelProvider::new()))
+            .await
+            .unwrap();
 
         let short = reg
             .open(PublishSpec {
@@ -545,6 +523,7 @@ mod tests {
                 host_port: None,
                 ttl_secs: Some(10),
             })
+            .await
             .unwrap();
         let long = reg
             .open(PublishSpec {
@@ -555,6 +534,7 @@ mod tests {
                 host_port: None,
                 ttl_secs: Some(3600),
             })
+            .await
             .unwrap();
         let permanent = reg
             .open(PublishSpec {
@@ -565,71 +545,77 @@ mod tests {
                 host_port: None,
                 ttl_secs: None,
             })
+            .await
             .unwrap();
 
         let cutoff = short.expires_at.expect("short should have expires_at") + 1;
-        let reaped = reg.reap_expired(cutoff);
+        let reaped = reg.reap_expired(cutoff).await;
         assert_eq!(reaped, vec![short.id.clone()]);
-        assert_eq!(reg.status(&short.id).unwrap(), None);
-        assert_eq!(reg.status(&long.id).unwrap(), Some(long));
-        assert_eq!(reg.status(&permanent.id).unwrap(), Some(permanent));
+        assert_eq!(reg.status(&short.id).await.unwrap(), None);
+        assert_eq!(reg.status(&long.id).await.unwrap(), Some(long));
+        assert_eq!(reg.status(&permanent.id).await.unwrap(), Some(permanent));
     }
 
     struct FailingCloseProvider {
         name: String,
-        endpoints: RwLock<HashMap<String, PublishedEndpoint>>,
     }
 
     impl FailingCloseProvider {
         fn new(name: &str) -> Self {
             Self {
                 name: name.to_string(),
-                endpoints: RwLock::new(HashMap::new()),
             }
         }
     }
 
+    #[async_trait::async_trait]
     impl PublishProvider for FailingCloseProvider {
         fn name(&self) -> &str {
             &self.name
         }
 
-        fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String> {
+        async fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String> {
             let id = next_endpoint_id(&self.name);
-            let ep = PublishedEndpoint {
+            Ok(PublishedEndpoint {
                 id: id.clone(),
                 sandbox_id: spec.sandbox_id.clone(),
                 provider: self.name.clone(),
                 url: format!("https://{id}.example.invalid"),
                 target_port: spec.target_port,
                 expires_at: None,
-            };
-            self.endpoints.write().unwrap().insert(id, ep.clone());
-            Ok(ep)
+            })
         }
 
-        fn close(&self, _endpoint_id: &str) -> Result<(), String> {
+        async fn close(&self, _endpoint_id: &str) -> Result<(), String> {
             Err("close failed".into())
         }
-
-        fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
-            Ok(self.endpoints.read().unwrap().get(endpoint_id).cloned())
-        }
     }
 
-    #[test]
-    fn register_rejects_builtin_and_duplicate_names() {
+    #[tokio::test]
+    async fn register_rejects_builtin_and_duplicate_names() {
         let reg = PublishRegistry::new(PortPolicy::default());
-        assert!(reg.register(Arc::new(FailingCloseProvider::new("loopback"))).is_err());
-        assert!(reg.register(Arc::new(FailingCloseProvider::new("public"))).is_err());
-        reg.register(Arc::new(MockTunnelProvider::new())).unwrap();
-        assert!(reg.register(Arc::new(MockTunnelProvider::new())).is_err());
+        assert!(reg
+            .register(Arc::new(FailingCloseProvider::new("loopback")))
+            .await
+            .is_err());
+        assert!(reg
+            .register(Arc::new(FailingCloseProvider::new("public")))
+            .await
+            .is_err());
+        reg.register(Arc::new(MockTunnelProvider::new()))
+            .await
+            .unwrap();
+        assert!(reg
+            .register(Arc::new(MockTunnelProvider::new()))
+            .await
+            .is_err());
     }
 
-    #[test]
-    fn close_error_retains_endpoint_in_registry() {
+    #[tokio::test]
+    async fn close_error_retains_endpoint_in_registry() {
         let reg = PublishRegistry::new(PortPolicy::default());
         reg.register(Arc::new(FailingCloseProvider::new("flaky")))
+            .await
             .unwrap();
         let ep = reg
             .open(PublishSpec {
@@ -640,14 +626,15 @@ mod tests {
                 host_port: None,
                 ttl_secs: None,
             })
+            .await
             .unwrap();
-        assert!(reg.close(&ep.id).is_err());
-        assert_eq!(reg.status(&ep.id).unwrap(), Some(ep.clone()));
-        assert_eq!(reg.list_for_sandbox("sb-flaky"), vec![ep]);
+        assert!(reg.close(&ep.id).await.is_err());
+        assert_eq!(reg.status(&ep.id).await.unwrap(), Some(ep.clone()));
+        assert_eq!(reg.list_for_sandbox("sb-flaky").await, vec![ep]);
     }
 
-    #[test]
-    fn duplicate_host_port_rejected_for_loopback_and_public() {
+    #[tokio::test]
+    async fn duplicate_and_cross_provider_port_conflicts_rejected() {
         let reg = PublishRegistry::new(PortPolicy {
             allow_public_bind: true,
             public_port_range: Some((20000, 20010)),
@@ -657,14 +644,9 @@ mod tests {
             sandbox_id: "sb-1".into(),
             target_port: 8080,
             bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            host_port: Some(18080),
+            host_port: Some(20005),
             ttl_secs: None,
         };
-        let ep1 = reg.open(lb_spec.clone()).unwrap();
-        assert!(reg.open(lb_spec.clone()).is_err());
-        reg.close(&ep1.id).unwrap();
-        reg.open(lb_spec).unwrap();
-
         let pub_spec = PublishSpec {
             provider: "public".into(),
             sandbox_id: "sb-2".into(),
@@ -673,9 +655,20 @@ mod tests {
             host_port: Some(20005),
             ttl_secs: None,
         };
-        let ep2 = reg.open(pub_spec.clone()).unwrap();
-        assert!(reg.open(pub_spec.clone()).is_err());
-        reg.close(&ep2.id).unwrap();
-        reg.open(pub_spec).unwrap();
+
+        // loopback 127.0.0.1:20005 blocks both duplicate loopback and public 0.0.0.0:20005
+        let ep1 = reg.open(lb_spec.clone()).await.unwrap();
+        assert!(reg.open(lb_spec.clone()).await.is_err());
+        assert!(reg.open(pub_spec.clone()).await.is_err());
+        reg.close(&ep1.id).await.unwrap();
+
+        // public 0.0.0.0:20005 blocks both duplicate public and loopback 127.0.0.1:20005
+        let ep2 = reg.open(pub_spec.clone()).await.unwrap();
+        assert!(reg.open(pub_spec.clone()).await.is_err());
+        assert!(reg.open(lb_spec.clone()).await.is_err());
+        reg.close(&ep2.id).await.unwrap();
+
+        // after close, loopback can open again
+        reg.open(lb_spec).await.unwrap();
     }
 }

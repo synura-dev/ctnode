@@ -109,6 +109,10 @@ pub(crate) trait Backend: Send + Sync {
     fn port_policy(&self) -> ctcommon::PortPolicy {
         ctcommon::PortPolicy::default()
     }
+    /// Publish registry for exposing sandbox ports (default: None for mock backends).
+    fn publish(&self) -> Option<Arc<crate::publish::PublishRegistry>> {
+        None
+    }
     /// A shell on a new PTY inside sandbox `id`: (PTY master, process that ends with the shell, its pid file).
     async fn shell(
         &self,
@@ -150,6 +154,9 @@ impl Backend for Tagged {
     }
     fn port_policy(&self) -> ctcommon::PortPolicy {
         self.inner.port_policy()
+    }
+    fn publish(&self) -> Option<Arc<crate::publish::PublishRegistry>> {
+        self.inner.publish()
     }
 }
 
@@ -382,7 +389,16 @@ impl Backend for NodeCore {
             limits: self.limits.clone(),
             pk: None,
         };
-        h.after(op, res).await
+        let out = h.after(op, res).await;
+        if out.is_ok() {
+            match op {
+                RpcOp::Stop { id, .. } | RpcOp::Remove { id, .. } => {
+                    self.publish.close_for_sandbox(id).await;
+                }
+                _ => {}
+            }
+        }
+        out
     }
     fn rt(&self) -> Arc<dyn Runtime> {
         self.active_runtime()
@@ -395,6 +411,9 @@ impl Backend for NodeCore {
     }
     fn port_policy(&self) -> ctcommon::PortPolicy {
         self.cfg.recipe.port_policy()
+    }
+    fn publish(&self) -> Option<Arc<crate::publish::PublishRegistry>> {
+        Some(Arc::clone(&self.publish))
     }
     async fn shell(
         &self,
