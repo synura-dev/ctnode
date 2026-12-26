@@ -649,6 +649,7 @@ impl NodeCore {
             .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
         let crun_mon = crun_monitor_handle(&reg);
         let drivers = Arc::new(reg);
+        real.caps = active_driver.capabilities();
         real.active_rt = Some(active_driver.clone());
         real.crun_mon = crun_mon;
         let events = real.events.clone();
@@ -975,7 +976,9 @@ fn report_node_events(ev: Vec<NodeEvent>, sink: &dyn EventSink) {
 
 /// The real resources (podman, nft, proxy, pkgcache, monitor).
 struct RealBoot {
+    #[cfg(not(feature = "runtime-podman"))]
     driver: crate::driver::DriverKind,
+    caps: crate::driver::DriverCapabilities,
     #[cfg(feature = "runtime-podman")]
     topology: crate::recipe::Topology,
     active_rt: Option<Arc<dyn Runtime>>,
@@ -1043,7 +1046,9 @@ impl RealBoot {
         );
         let limits = Arc::new(LimitStore::open(cfg.state_dir.join("limits.json")));
         RealBoot {
+            #[cfg(not(feature = "runtime-podman"))]
             driver: cfg.driver,
+            caps: cfg.driver.capabilities(),
             #[cfg(feature = "runtime-podman")]
             topology: cfg.topology,
             active_rt: None,
@@ -1108,35 +1113,38 @@ async fn serve_proxy(cfg: ProxyCfg, table: Arc<crate::wire::SandboxTable>) -> Re
 #[async_trait::async_trait]
 impl Boot for RealBoot {
     async fn net(&self) -> Result<NetState> {
-        if self.driver == crate::driver::DriverKind::RunscDirect {
-            // runsc-direct runs sandboxes without Podman socket or nft egress
-            return Ok(NetState { pk: None });
-        }
-        if self.driver == crate::driver::DriverKind::CrunDirect {
-            // crun-direct skips Podman bridge & nftables, but still serves local proxy & pkgcache
-            // for the loopback forwarders of allowlist sandboxes.
-            let mut pc = ProxyCfg::new(std::net::SocketAddr::from((
-                [127, 0, 0, 1],
-                self.recipe.proxy_port,
-            )));
-            pc.host_public = self.host_public.clone();
-            serve_proxy(pc, self.egress.table.clone()).await?;
-            let pk = start_pkgcache_on(
-                &self.recipe,
-                self.egress.table.clone(),
-                self.host_public.clone(),
-                [127, 0, 0, 1],
-            )
-            .await
-            .map(Arc::new);
-            if let Some(h) = pk.clone() {
-                self.pkgcache_ready.store(true, Ordering::Release);
-                spawn_evict(h);
+        match self.caps.net_boot {
+            crate::driver::NetBootMode::None => {
+                // runsc-direct runs sandboxes without Podman socket or nft egress
+                return Ok(NetState { pk: None });
             }
-            if let Some(crun) = &self.crun_mon {
-                crun.rebind_allowlist().await;
+            crate::driver::NetBootMode::LoopbackProxy => {
+                // crun-direct skips Podman bridge & nftables, but still serves local proxy & pkgcache
+                // for the loopback forwarders of allowlist sandboxes.
+                let mut pc = ProxyCfg::new(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    self.recipe.proxy_port,
+                )));
+                pc.host_public = self.host_public.clone();
+                serve_proxy(pc, self.egress.table.clone()).await?;
+                let pk = start_pkgcache_on(
+                    &self.recipe,
+                    self.egress.table.clone(),
+                    self.host_public.clone(),
+                    [127, 0, 0, 1],
+                )
+                .await
+                .map(Arc::new);
+                if let Some(h) = pk.clone() {
+                    self.pkgcache_ready.store(true, Ordering::Release);
+                    spawn_evict(h);
+                }
+                if let Some(crun) = &self.crun_mon {
+                    crun.rebind_allowlist().await;
+                }
+                return Ok(NetState { pk });
             }
-            return Ok(NetState { pk });
+            crate::driver::NetBootMode::PodmanEgress => {}
         }
         #[cfg(not(feature = "runtime-podman"))]
         {
@@ -1217,8 +1225,8 @@ impl Boot for RealBoot {
 
     #[cfg(feature = "runtime-podman")]
     async fn close_ports(&self) {
-        if self.driver != crate::driver::DriverKind::Podman {
-            return; // only the podman driver opens ports in nft
+        if !self.caps.uses_nft_ports {
+            return; // only drivers that open ports in nft need to close them
         }
         self.egress.set_proxy_open(false).await;
         self.egress.set_pkgcache_port(None).await;
@@ -1228,11 +1236,7 @@ impl Boot for RealBoot {
     }
 
     async fn gvisor(&self) {
-        // runsc-direct: the runsc binary was already verified fail-closed at start; crun-direct uses neither Podman nor gVisor
-        if matches!(
-            self.driver,
-            crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::CrunDirect
-        ) {
+        if !self.caps.uses_podman_gvisor_probe {
             return;
         }
         // without Podman there is no probe: the create gate of `guards` stays closed
@@ -1306,7 +1310,7 @@ impl Boot for RealBoot {
                 }
             });
         }
-        if self.driver == crate::driver::DriverKind::CrunDirect {
+        if self.caps.owns_crun_monitor {
             if self.crun_mon.is_none() {
                 tracing::error!("crun-direct: no driver handle, disk limits are not enforced");
             }
@@ -1377,7 +1381,7 @@ impl Boot for RealBoot {
 
     async fn has_running(&self) -> Result<bool> {
         // crun sandboxes beside another default driver need the disk monitor too
-        if self.driver != crate::driver::DriverKind::CrunDirect {
+        if !self.caps.owns_crun_monitor {
             if let Some(crun) = &self.crun_mon {
                 let l = crun
                     .list()
@@ -1388,10 +1392,7 @@ impl Boot for RealBoot {
                 }
             }
         }
-        if matches!(
-            self.driver,
-            crate::driver::DriverKind::RunscDirect | crate::driver::DriverKind::CrunDirect
-        ) {
+        if self.caps.lists_via_active_rt {
             if let Some(rt) = &self.active_rt {
                 let l = rt
                     .list()
