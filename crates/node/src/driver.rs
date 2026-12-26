@@ -305,6 +305,23 @@ impl DriverRegistry {
         self.default.clone()
     }
 
+    /// Returns `[default_driver, ...extension_drivers]` deduplicated by name.
+    pub fn all_drivers(&self) -> Vec<Arc<dyn SandboxDriver>> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(d) = &self.default {
+            if seen.insert(d.name().to_string()) {
+                out.push(d.clone());
+            }
+        }
+        for (name, (d, _)) in &self.extensions {
+            if seen.insert(name.clone()) {
+                out.push(d.clone());
+            }
+        }
+        out
+    }
+
     pub fn extension_names(&self) -> Vec<&str> {
         self.extensions.keys().map(String::as_str).collect()
     }
