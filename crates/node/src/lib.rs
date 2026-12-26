@@ -30,6 +30,7 @@ pub mod pkgcache;
 #[cfg(feature = "runtime-podman")]
 pub mod podman;
 pub mod policy_file;
+pub mod publish;
 pub mod quota_helper;
 pub mod recipe;
 pub mod runsc_direct;
