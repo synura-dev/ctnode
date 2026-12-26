@@ -48,23 +48,28 @@ fn parse_disk_size(s: &str) -> Result<u64, String> {
     }
 }
 
-/// Parse `--secret NAME=HOST_FILE_PATH`, read the host file (regular file, <= 64 KiB, non-empty),
+/// Parse `--secret NAME=HOST_FILE_PATH`, read the host file (regular file, O_NOFOLLOW|O_NONBLOCK, <= 64 KiB, non-empty),
 /// store it in the node secret store without logging its value, and return `NAME`.
 fn load_secret_arg(raw: &str, store_dir: &Path) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let Some((name, path_str)) = raw.split_once('=') else {
-        return Err(format!("invalid --secret {raw:?}: expected NAME=HOST_FILE_PATH"));
+        return Err("invalid --secret: expected NAME=HOST_FILE_PATH".into());
     };
     if !crate::secrets::valid_name(name) {
         return Err(format!("invalid secret name {name:?}: must match [A-Z0-9_]{{1,64}}"));
     }
     let path = Path::new(path_str);
-    let meta = std::fs::metadata(path)
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot open secret file for {name}: {e}"))?;
+    let meta = f
+        .metadata()
         .map_err(|e| format!("cannot stat secret file for {name}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("secret path for {name} is not a regular file"));
     }
-    let f = std::fs::File::open(path)
-        .map_err(|e| format!("cannot open secret file for {name}: {e}"))?;
     let val = crate::secrets::read_value(f)
         .map_err(|e| format!("invalid secret file for {name}: {e}"))?;
     if val.is_empty() {

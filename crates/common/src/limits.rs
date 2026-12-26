@@ -485,23 +485,40 @@ pub struct VolumeMount {
     pub readonly: bool,
 }
 
-const FORBIDDEN_VOLUME_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/run/secrets", "/etc"];
+const FORBIDDEN_VOLUME_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/run", "/etc"];
+const FORBIDDEN_HOST_PREFIXES: &[&str] = &[
+    "/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/var/run", "/run",
+];
+const FORBIDDEN_HOST_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", "secrets"];
+pub const MAX_VOLUMES: usize = 16;
+pub const MAX_ENTRYPOINT_ARGS: usize = 64;
 
 /// Validate custom volume mounts fail-closed:
-/// - `host_path` must be absolute, contain no `..`, exist, and match its `canonicalize()` (no symlink escape).
-/// - `container_path` must be absolute, contain no NUL or `..`, not duplicate, and not target `/`, `/proc`, `/sys`, `/dev`, `/run/secrets`, or `/etc` (or anything under them).
+/// - At most `MAX_VOLUMES` entries.
+/// - `host_path` must be absolute, contain no `.`/`..`, exist, match `canonicalize()` (no symlink escape),
+///   be a regular file or directory (no FIFO/socket/device), and not target sensitive host paths or `.ssh`/`.gnupg`/`.aws`/`secrets`.
+/// - `container_path` must be absolute, clean (no `//`, `/./`, `.`, `..`, NUL), not duplicate,
+///   and not target `/`, `/proc`, `/sys`, `/dev`, `/run`, or `/etc` (or anything under them).
 pub fn validate_volumes(volumes: &[VolumeMount]) -> Result<Vec<std::path::PathBuf>, String> {
+    if volumes.len() > MAX_VOLUMES {
+        return Err(format!("too many volumes (max {MAX_VOLUMES})"));
+    }
     let mut canonical_hosts = Vec::with_capacity(volumes.len());
     let mut seen_dst = std::collections::HashSet::with_capacity(volumes.len());
     for v in volumes {
         if !v.host_path.is_absolute() {
             return Err(format!("volume host_path must be absolute: {:?}", v.host_path));
         }
-        if v.host_path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(format!("volume host_path must not contain '..': {:?}", v.host_path));
+        if v.host_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        }) {
+            return Err(format!(
+                "volume host_path must not contain '.' or '..': {:?}",
+                v.host_path
+            ));
         }
         let canon = std::fs::canonicalize(&v.host_path)
             .map_err(|e| format!("volume host_path {:?} invalid: {e}", v.host_path))?;
@@ -511,12 +528,50 @@ pub fn validate_volumes(volumes: &[VolumeMount]) -> Result<Vec<std::path::PathBu
                 v.host_path
             ));
         }
+        let meta = std::fs::symlink_metadata(&canon)
+            .map_err(|e| format!("volume host_path {:?} stat failed: {e}", v.host_path))?;
+        if !(meta.is_file() || meta.is_dir()) {
+            return Err(format!(
+                "volume host_path {:?} must be a regular file or directory",
+                v.host_path
+            ));
+        }
+        if canon == std::path::Path::new("/") {
+            return Err("volume host_path must not be '/'".into());
+        }
+        for forbidden in FORBIDDEN_HOST_PREFIXES {
+            if canon.starts_with(forbidden) {
+                return Err(format!(
+                    "volume host_path {:?} is forbidden (under {forbidden})",
+                    v.host_path
+                ));
+            }
+        }
+        for comp in canon.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                if let Some(s) = seg.to_str() {
+                    if FORBIDDEN_HOST_COMPONENTS.contains(&s) {
+                        return Err(format!(
+                            "volume host_path {:?} contains forbidden component {s:?}",
+                            v.host_path
+                        ));
+                    }
+                }
+            }
+        }
         let dst = v.container_path.as_str();
         if !dst.starts_with('/') || dst.contains('\0') {
             return Err(format!("volume container_path must be absolute: {dst:?}"));
         }
-        if dst.split('/').any(|seg| seg == "..") {
-            return Err(format!("volume container_path must not contain '..': {dst:?}"));
+        if dst.contains("//") {
+            return Err(format!(
+                "volume container_path must not contain '//': {dst:?}"
+            ));
+        }
+        if dst.split('/').any(|seg| seg == ".." || seg == ".") {
+            return Err(format!(
+                "volume container_path must not contain '.' or '..': {dst:?}"
+            ));
         }
         let norm = dst.trim_end_matches('/');
         if norm.is_empty() {
@@ -615,6 +670,12 @@ impl SandboxSpec {
             validate_volumes(&self.volumes)?;
         }
         if let Some(ref ep) = self.entrypoint {
+            if ep.len() > MAX_ENTRYPOINT_ARGS {
+                return Err(format!("entrypoint too many args (max {MAX_ENTRYPOINT_ARGS})"));
+            }
+            if ep.first().is_some_and(|a| a.is_empty()) {
+                return Err("entrypoint[0] must not be empty".into());
+            }
             if ep.iter().any(|a| a.contains('\0')) {
                 return Err("entrypoint args must not contain NUL".into());
             }
@@ -1144,12 +1205,16 @@ mod tests {
             "/proc/1",
             "/sys",
             "/dev",
+            "/run",
             "/run/secrets",
             "/run/secrets/db",
             "/etc",
             "/etc/passwd",
+            "//etc",
+            "/./run/secrets",
             "relative",
             "/data/../etc",
+            "/data/./sub",
         ] {
             assert!(
                 validate_volumes(&[VolumeMount {
@@ -1161,6 +1226,32 @@ mod tests {
                 "expected {bad_dst} to be rejected"
             );
         }
+
+        // forbidden host_path (.ssh, /etc)
+        let ssh_dir = real_dir.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        assert!(validate_volumes(&[VolumeMount {
+            host_path: ssh_dir,
+            container_path: "/data".into(),
+            readonly: true,
+        }])
+        .is_err());
+        assert!(validate_volumes(&[VolumeMount {
+            host_path: std::path::PathBuf::from("/etc"),
+            container_path: "/data".into(),
+            readonly: true,
+        }])
+        .is_err());
+
+        // max volumes cap
+        let too_many: Vec<VolumeMount> = (0..=MAX_VOLUMES)
+            .map(|i| VolumeMount {
+                host_path: target_dir.clone(),
+                container_path: format!("/mnt/v{i}"),
+                readonly: true,
+            })
+            .collect();
+        assert!(validate_volumes(&too_many).is_err());
 
         // duplicate container_path
         assert!(validate_volumes(&[

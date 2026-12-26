@@ -508,7 +508,7 @@ fn events_tail(state_dir: &Path, params: &Value) -> Result<Value, String> {
     Ok(json!({ "events": t.events, "next_seq": t.next_seq, "truncated": t.truncated }))
 }
 
-async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> AdminResp {
+async fn handle(core: &Arc<NodeCore>, req: AdminReq, bound_ext_id: Option<&str>) -> AdminResp {
     let id = req.id;
     let params = req.params;
     // On a host-bound per-extension channel (`bound_ext_id.is_some()`), ignore client `req.ext_id`.
@@ -718,17 +718,23 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                     } else if let Err(e) = ctcommon::validate_ports(&spec.ports) {
                         Err(format!("invalid ports: {e}"))
                     } else {
-                        let rt = core.active_runtime();
-                        let res = rt
-                            .create(&spec)
-                            .await
-                            .map(|sb_id| json!({ "id": sb_id }))
-                            .map_err(|e| e.to_string());
+                        let key = spec.key.clone();
+                        let res: Result<Value, String> = match super::cli::run_local(
+                            core.clone(),
+                            ctcommon::proto::RpcOp::Create { spec },
+                        )
+                        .await
+                        {
+                            Ok(ctcommon::proto::RpcOk::Id { id: sb_id }) => Ok(json!({ "id": sb_id })),
+                            Ok(_) => Err("node error".into()),
+                            Err(super::cli::LocalErr::NotReady(m)) => Err(m.to_string()),
+                            Err(super::cli::LocalErr::Rt(e)) => Err(e.to_string()),
+                        };
                         if let Ok(ref v) = res {
                             record_audit(
                                 "sandbox_create",
                                 &actor,
-                                json!({ "id": v.get("id"), "key": spec.key }),
+                                json!({ "id": v.get("id"), "key": key }),
                             );
                         }
                         res
@@ -739,12 +745,16 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
         }
         "sandbox_start" => match req_str(&params, "id") {
             Ok(sb_id) => {
-                let rt = core.active_runtime();
-                let res = rt
-                    .start(sb_id)
-                    .await
-                    .map(|_| json!({ "id": sb_id, "started": true }))
-                    .map_err(|e| e.to_string());
+                let res: Result<Value, String> = match super::cli::run_local(
+                    core.clone(),
+                    ctcommon::proto::RpcOp::Start { id: sb_id.to_string() },
+                )
+                .await
+                {
+                    Ok(_) => Ok(json!({ "id": sb_id, "started": true })),
+                    Err(super::cli::LocalErr::NotReady(m)) => Err(m.to_string()),
+                    Err(super::cli::LocalErr::Rt(e)) => Err(e.to_string()),
+                };
                 if res.is_ok() {
                     record_audit("sandbox_start", &actor, json!({ "id": sb_id }));
                 }
@@ -758,16 +768,27 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                     .get("timeout_secs")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(10);
-                let rt = core.active_runtime();
-                let res = rt
-                    .stop(sb_id, timeout_secs)
+                if timeout_secs > 300 {
+                    Err("timeout_secs must be <= 300".into())
+                } else {
+                    let res: Result<Value, String> = match super::cli::run_local(
+                        core.clone(),
+                        ctcommon::proto::RpcOp::Stop {
+                            id: sb_id.to_string(),
+                            timeout_secs,
+                        },
+                    )
                     .await
-                    .map(|_| json!({ "id": sb_id, "stopped": true }))
-                    .map_err(|e| e.to_string());
-                if res.is_ok() {
-                    record_audit("sandbox_stop", &actor, json!({ "id": sb_id }));
+                    {
+                        Ok(_) => Ok(json!({ "id": sb_id, "stopped": true })),
+                        Err(super::cli::LocalErr::NotReady(m)) => Err(m.to_string()),
+                        Err(super::cli::LocalErr::Rt(e)) => Err(e.to_string()),
+                    };
+                    if res.is_ok() {
+                        record_audit("sandbox_stop", &actor, json!({ "id": sb_id }));
+                    }
+                    res
                 }
-                res
             }
             Err(e) => Err(e),
         },
@@ -784,9 +805,12 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                         arr.iter()
                             .map(|v| {
                                 v.as_str()
-                                    .filter(|s| !s.contains('\0'))
+                                    .filter(|s| s.len() <= 4096 && !s.contains('\0'))
                                     .map(str::to_string)
-                                    .ok_or_else(|| "argv entries must be strings without NUL".into())
+                                    .ok_or_else(|| {
+                                        "argv entries must be strings <= 4096 bytes without NUL"
+                                            .into()
+                                    })
                             })
                             .collect()
                     });
@@ -799,12 +823,15 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                     .and_then(|v| v.as_u64())
                     .map(|n| (n as usize).min(256 * 1024))
                     .unwrap_or(64 * 1024);
-                let workdir = params
-                    .get("workdir")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                match argv {
-                    Ok(argv) if (1..=300).contains(&timeout_secs) => {
+                let workdir = match params.get("workdir") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => match v.as_str() {
+                        Some(s) if !s.contains('\0') => Ok(Some(s.to_string())),
+                        _ => Err("workdir must be a string without NUL".to_string()),
+                    },
+                };
+                match (argv, workdir) {
+                    (Ok(argv), Ok(workdir)) if (1..=300).contains(&timeout_secs) => {
                         let req = ctcommon::ExecReq {
                             argv,
                             workdir,
@@ -812,20 +839,26 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                             timeout_secs,
                             cap,
                         };
-                        let rt = core.active_runtime();
-                        let res = rt
-                            .exec(sb_id, req)
-                            .await
-                            .map(|out| {
-                                json!({
-                                    "exit_code": out.exit_code,
-                                    "stdout": String::from_utf8_lossy(&out.stdout),
-                                    "stderr": String::from_utf8_lossy(&out.stderr),
-                                    "truncated": out.truncated,
-                                    "timed_out": out.timed_out,
-                                })
-                            })
-                            .map_err(|e| e.to_string());
+                        let res: Result<Value, String> = match super::cli::run_local(
+                            core.clone(),
+                            ctcommon::proto::RpcOp::Exec {
+                                id: sb_id.to_string(),
+                                req,
+                            },
+                        )
+                        .await
+                        {
+                            Ok(ctcommon::proto::RpcOk::Exec { out }) => Ok(json!({
+                                "exit_code": out.exit_code,
+                                "stdout": String::from_utf8_lossy(&out.stdout),
+                                "stderr": String::from_utf8_lossy(&out.stderr),
+                                "truncated": out.truncated,
+                                "timed_out": out.timed_out,
+                            })),
+                            Ok(_) => Err("node error".into()),
+                            Err(super::cli::LocalErr::NotReady(m)) => Err(m.to_string()),
+                            Err(super::cli::LocalErr::Rt(e)) => Err(e.to_string()),
+                        };
                         if let Ok(ref v) = res {
                             record_audit(
                                 "sandbox_exec",
@@ -835,8 +868,8 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                         }
                         res
                     }
-                    Ok(_) => Err("timeout_secs must be 1..=300".into()),
-                    Err(e) => Err(e),
+                    (Ok(_), Ok(_)) => Err("timeout_secs must be 1..=300".into()),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
                 }
             }
             Err(e) => Err(e),
@@ -1434,7 +1467,7 @@ mod tests {
     }
 
     #[cfg(feature = "runtime-podman")]
-    async fn tail_as(core: &NodeCore, ext: &str, params: Value) -> AdminResp {
+    async fn tail_as(core: &Arc<NodeCore>, ext: &str, params: Value) -> AdminResp {
         let req = AdminReq {
             id: "1".into(),
             op: "events_tail".into(),
@@ -1449,7 +1482,7 @@ mod tests {
     async fn events_tail_needs_admin_and_reads_after_cursor() {
         use crate::events::{EventKind, UsageEvent};
         let td = tempfile::tempdir().unwrap();
-        let core = events_core(td.path());
+        let core = Arc::new(events_core(td.path()));
         for (id, perm) in [("ev-admin", "admin"), ("ev-reader", "sandbox:read")] {
             let granted = vec![perm.to_string()];
             core.ext_mgr.set_permissions(id, granted).await.unwrap();
@@ -1538,5 +1571,48 @@ mod tests {
                 "op {op} must require sandbox:write"
             );
         }
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    #[tokio::test]
+    async fn sandbox_create_checks_scope_and_routes_through_run_local_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Arc::new(events_core(tmp.path()));
+        // Extension without sandbox:write is rejected fail-closed
+        let req_denied = AdminReq {
+            id: "1".into(),
+            op: "sandbox_create".into(),
+            params: json!({}),
+            ext_id: Some("ev-reader".into()),
+        };
+        let resp = handle(&core, req_denied, Some("ev-reader")).await;
+        assert!(!resp.ok);
+
+        // Local call with invalid key (rejected by run_local localize/policy before runtime)
+        let bad_spec = json!({
+            "key": "INVALID KEY WITH SPACES",
+            "image": "alpine",
+            "cpus": 0.5,
+            "cpu_weight": 50,
+            "memory_bytes": 536870912u64,
+            "swap_bytes": 0u64,
+            "pids": 512,
+            "nofile": 4096,
+            "disk_bytes": 2147483648u64,
+            "egress": "proxy_allowlist",
+            "labels": {}
+        });
+        let resp = handle(
+            &core,
+            AdminReq {
+                id: "2".into(),
+                op: "sandbox_create".into(),
+                params: json!({ "spec": bad_spec }),
+                ext_id: None,
+            },
+            None,
+        )
+        .await;
+        assert!(!resp.ok);
     }
 }

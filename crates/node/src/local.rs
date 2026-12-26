@@ -773,6 +773,11 @@ impl Runtime for LocalPodman {
         matches!(feature, "xfer1" | "egress_none")
     }
     async fn create(&self, s: &SandboxSpec) -> RtResult<String> {
+        if !s.volumes.is_empty() || s.entrypoint.is_some() {
+            return Err(RtError::Rejected(
+                "podman: custom volumes and entrypoint are not supported".into(),
+            ));
+        }
         crate::net::valid_key(&s.key).map_err(RtError::Rejected)?;
         validate_egress_allow(&s.egress_allow).map_err(RtError::Rejected)?;
         // taken ONCE: check_create and the runtime selection below judge the same recipe
