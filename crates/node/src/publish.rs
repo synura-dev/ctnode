@@ -93,18 +93,23 @@ impl PublishProvider for LoopbackProvider {
             Some(p) => p,
             None => allocate_loopback_port()?,
         };
+        let url = format_http_url(bind, host_port);
         let endpoint = PublishedEndpoint {
             id: next_endpoint_id("loopback"),
             sandbox_id: spec.sandbox_id.clone(),
             provider: self.name().to_string(),
-            url: format_http_url(bind, host_port),
+            url: url.clone(),
             target_port: spec.target_port,
             expires_at: None,
         };
-        self.endpoints
+        let mut eps = self
+            .endpoints
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(endpoint.id.clone(), endpoint.clone());
+            .unwrap_or_else(|e| e.into_inner());
+        if eps.values().any(|ep| ep.url == url) {
+            return Err(format!("duplicate bind/host_port already published: {bind}:{host_port}"));
+        }
+        eps.insert(endpoint.id.clone(), endpoint.clone());
         Ok(endpoint)
     }
 
@@ -157,18 +162,23 @@ impl PublishProvider for PublicProvider {
         };
         validate_ports_with_policy(&[pm], &self.policy)?;
 
+        let url = format_http_url(bind, host_port);
         let endpoint = PublishedEndpoint {
             id: next_endpoint_id("public"),
             sandbox_id: spec.sandbox_id.clone(),
             provider: self.name().to_string(),
-            url: format_http_url(bind, host_port),
+            url: url.clone(),
             target_port: spec.target_port,
             expires_at: None,
         };
-        self.endpoints
+        let mut eps = self
+            .endpoints
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(endpoint.id.clone(), endpoint.clone());
+            .unwrap_or_else(|e| e.into_inner());
+        if eps.values().any(|ep| ep.url == url) {
+            return Err(format!("duplicate bind/host_port already published: {bind}:{host_port}"));
+        }
+        eps.insert(endpoint.id.clone(), endpoint.clone());
         Ok(endpoint)
     }
 
@@ -197,20 +207,31 @@ pub struct PublishRegistry {
 
 impl PublishRegistry {
     pub fn new(port_policy: PortPolicy) -> Self {
-        let reg = Self {
-            providers: RwLock::new(HashMap::new()),
+        let mut providers: HashMap<String, Arc<dyn PublishProvider>> = HashMap::new();
+        let loopback: Arc<dyn PublishProvider> = Arc::new(LoopbackProvider::new());
+        let public: Arc<dyn PublishProvider> = Arc::new(PublicProvider::new(port_policy));
+        providers.insert(loopback.name().to_string(), loopback);
+        providers.insert(public.name().to_string(), public);
+        Self {
+            providers: RwLock::new(providers),
             endpoints: RwLock::new(HashMap::new()),
-        };
-        reg.register(Arc::new(LoopbackProvider::new()));
-        reg.register(Arc::new(PublicProvider::new(port_policy)));
-        reg
+        }
     }
 
-    pub fn register(&self, provider: Arc<dyn PublishProvider>) {
-        self.providers
+    pub fn register(&self, provider: Arc<dyn PublishProvider>) -> Result<(), String> {
+        let name = provider.name();
+        if name == "loopback" || name == "public" {
+            return Err(format!("cannot overwrite built-in publish provider: {name}"));
+        }
+        let mut providers = self
+            .providers
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(provider.name().to_string(), provider);
+            .unwrap_or_else(|e| e.into_inner());
+        if providers.contains_key(name) {
+            return Err(format!("publish provider already registered: {name}"));
+        }
+        providers.insert(name.to_string(), provider);
+        Ok(())
     }
 
     pub fn providers(&self) -> Vec<String> {
@@ -250,9 +271,10 @@ impl PublishRegistry {
     pub fn close(&self, endpoint_id: &str) -> Result<(), String> {
         let tracked = self
             .endpoints
-            .write()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(endpoint_id)
+            .get(endpoint_id)
+            .cloned()
             .ok_or_else(|| format!("unknown published endpoint: {endpoint_id}"))?;
 
         let provider = self
@@ -263,7 +285,12 @@ impl PublishRegistry {
             .cloned()
             .ok_or_else(|| format!("unknown publish provider: {}", tracked.provider))?;
 
-        provider.close(endpoint_id)
+        provider.close(endpoint_id)?;
+        self.endpoints
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(endpoint_id);
+        Ok(())
     }
 
     pub fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
@@ -458,7 +485,7 @@ mod tests {
     #[test]
     fn custom_provider_lifecycle_open_status_list_and_close_for_sandbox() {
         let reg = PublishRegistry::new(PortPolicy::default());
-        reg.register(Arc::new(MockTunnelProvider::new()));
+        reg.register(Arc::new(MockTunnelProvider::new())).unwrap();
         assert_eq!(reg.providers(), vec!["loopback", "public", "tunnel"]);
 
         let ep1 = reg
@@ -507,7 +534,7 @@ mod tests {
     #[test]
     fn reap_expired_closes_only_expired_endpoints() {
         let reg = PublishRegistry::new(PortPolicy::default());
-        reg.register(Arc::new(MockTunnelProvider::new()));
+        reg.register(Arc::new(MockTunnelProvider::new())).unwrap();
 
         let short = reg
             .open(PublishSpec {
@@ -546,5 +573,109 @@ mod tests {
         assert_eq!(reg.status(&short.id).unwrap(), None);
         assert_eq!(reg.status(&long.id).unwrap(), Some(long));
         assert_eq!(reg.status(&permanent.id).unwrap(), Some(permanent));
+    }
+
+    struct FailingCloseProvider {
+        name: String,
+        endpoints: RwLock<HashMap<String, PublishedEndpoint>>,
+    }
+
+    impl FailingCloseProvider {
+        fn new(name: &str) -> Self {
+            Self {
+                name: name.to_string(),
+                endpoints: RwLock::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl PublishProvider for FailingCloseProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn open(&self, spec: &PublishSpec) -> Result<PublishedEndpoint, String> {
+            let id = next_endpoint_id(&self.name);
+            let ep = PublishedEndpoint {
+                id: id.clone(),
+                sandbox_id: spec.sandbox_id.clone(),
+                provider: self.name.clone(),
+                url: format!("https://{id}.example.invalid"),
+                target_port: spec.target_port,
+                expires_at: None,
+            };
+            self.endpoints.write().unwrap().insert(id, ep.clone());
+            Ok(ep)
+        }
+
+        fn close(&self, _endpoint_id: &str) -> Result<(), String> {
+            Err("close failed".into())
+        }
+
+        fn status(&self, endpoint_id: &str) -> Result<Option<PublishedEndpoint>, String> {
+            Ok(self.endpoints.read().unwrap().get(endpoint_id).cloned())
+        }
+    }
+
+    #[test]
+    fn register_rejects_builtin_and_duplicate_names() {
+        let reg = PublishRegistry::new(PortPolicy::default());
+        assert!(reg.register(Arc::new(FailingCloseProvider::new("loopback"))).is_err());
+        assert!(reg.register(Arc::new(FailingCloseProvider::new("public"))).is_err());
+        reg.register(Arc::new(MockTunnelProvider::new())).unwrap();
+        assert!(reg.register(Arc::new(MockTunnelProvider::new())).is_err());
+    }
+
+    #[test]
+    fn close_error_retains_endpoint_in_registry() {
+        let reg = PublishRegistry::new(PortPolicy::default());
+        reg.register(Arc::new(FailingCloseProvider::new("flaky")))
+            .unwrap();
+        let ep = reg
+            .open(PublishSpec {
+                provider: "flaky".into(),
+                sandbox_id: "sb-flaky".into(),
+                target_port: 8080,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .unwrap();
+        assert!(reg.close(&ep.id).is_err());
+        assert_eq!(reg.status(&ep.id).unwrap(), Some(ep.clone()));
+        assert_eq!(reg.list_for_sandbox("sb-flaky"), vec![ep]);
+    }
+
+    #[test]
+    fn duplicate_host_port_rejected_for_loopback_and_public() {
+        let reg = PublishRegistry::new(PortPolicy {
+            allow_public_bind: true,
+            public_port_range: Some((20000, 20010)),
+        });
+        let lb_spec = PublishSpec {
+            provider: "loopback".into(),
+            sandbox_id: "sb-1".into(),
+            target_port: 8080,
+            bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            host_port: Some(18080),
+            ttl_secs: None,
+        };
+        let ep1 = reg.open(lb_spec.clone()).unwrap();
+        assert!(reg.open(lb_spec.clone()).is_err());
+        reg.close(&ep1.id).unwrap();
+        reg.open(lb_spec).unwrap();
+
+        let pub_spec = PublishSpec {
+            provider: "public".into(),
+            sandbox_id: "sb-2".into(),
+            target_port: 3000,
+            bind: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            host_port: Some(20005),
+            ttl_secs: None,
+        };
+        let ep2 = reg.open(pub_spec.clone()).unwrap();
+        assert!(reg.open(pub_spec.clone()).is_err());
+        reg.close(&ep2.id).unwrap();
+        reg.open(pub_spec).unwrap();
     }
 }

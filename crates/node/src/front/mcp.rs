@@ -394,6 +394,9 @@ fn parse_port_arg(s: &str) -> Result<PortMap, String> {
         let container = s
             .parse::<u16>()
             .map_err(|_| format!("invalid port {s:?} (want CONTAINER, HOST:CONTAINER, or BIND:HOST:CONTAINER)"))?;
+        if container == 0 {
+            return Err("container port must not be 0".into());
+        }
         let host = ctcommon::allocate_loopback_port()?;
         return Ok(PortMap {
             host,
@@ -402,6 +405,9 @@ fn parse_port_arg(s: &str) -> Result<PortMap, String> {
         });
     }
     let mut pm: PortMap = s.parse()?;
+    if pm.container == 0 {
+        return Err("container port must not be 0".into());
+    }
     if pm.host == 0 && s.split(':').count() == 2 {
         pm.host = ctcommon::allocate_loopback_port()?;
     }
@@ -698,6 +704,12 @@ impl NodeTools {
             Err(m) => return Ok(text(false, m)),
         };
         let raw_ports = a.ports.unwrap_or_default();
+        if raw_ports.len() > ctcommon::MAX_PORTS {
+            return Ok(text(
+                false,
+                format!("too many ports (max {})", ctcommon::MAX_PORTS),
+            ));
+        }
         if !raw_ports.is_empty() && egress != EgressPolicy::Direct {
             return Ok(text(
                 false,
@@ -826,6 +838,10 @@ impl NodeTools {
         if enc != "utf8" && enc != "base64" {
             return Ok(text(false, "invalid encoding".into()));
         }
+        let _g = match self.busy() {
+            Ok(p) => p,
+            Err(r) => return Ok(r),
+        };
         match a.action.as_str() {
             "read" => {
                 let id = match self.id_of(&a.name).await {
@@ -903,6 +919,9 @@ impl NodeTools {
                     return Ok(text(false, "missing content".into()));
                 };
                 let bytes = if enc == "base64" {
+                    if raw_content.len() > (FILE_MAX_BYTES * 4 / 3 + 4) {
+                        return Ok(text(false, "file exceeds 1 MiB limit".into()));
+                    }
                     match base64::engine::general_purpose::STANDARD.decode(&raw_content) {
                         Ok(b) => b,
                         Err(_) => return Ok(text(false, "invalid base64".into())),
@@ -2758,6 +2777,30 @@ mod tests {
         );
 
         assert!(parse_port_arg("not-a-port").is_err());
+        assert!(parse_port_arg("0").is_err());
+        assert!(parse_port_arg("0:0").is_err());
+    }
+
+    #[tokio::test]
+    async fn sandbox_create_rejects_too_many_ports() {
+        let u = up().await;
+        let ports: Vec<String> = (0..=ctcommon::MAX_PORTS)
+            .map(|i| format!("{}:{}", 20000 + i, 3000 + i))
+            .collect();
+        let (err, t) = call(
+            &u,
+            "sandbox_create",
+            serde_json::json!({
+                "name": "p-many",
+                "egress": "direct",
+                "ports": ports,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(err, "{t}");
+        assert!(t.contains("too many ports"), "{t}");
+        u.stop.cancel();
     }
 
     #[tokio::test]
