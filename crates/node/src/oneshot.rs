@@ -56,7 +56,7 @@ fn load_secret_arg(raw: &str, store_dir: &Path) -> Result<String, String> {
         return Err("invalid --secret: expected NAME=HOST_FILE_PATH".into());
     };
     if !crate::secrets::valid_name(name) {
-        return Err(format!("invalid secret name {name:?}: must match [A-Z0-9_]{{1,64}}"));
+        return Err("invalid secret name (allowed: [A-Z0-9_]{1,64})".into());
     }
     let path = Path::new(path_str);
     let f = std::fs::OpenOptions::new()

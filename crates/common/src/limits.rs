@@ -488,7 +488,9 @@ pub struct VolumeMount {
 const FORBIDDEN_VOLUME_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/run", "/etc"];
 const FORBIDDEN_HOST_PREFIXES: &[&str] = &[
     "/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/var/run", "/run",
+    "/usr", "/bin", "/sbin", "/lib", "/lib64",
 ];
+const FORBIDDEN_HOST_EXACT: &[&str] = &["/", "/var", "/var/lib"];
 const FORBIDDEN_HOST_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", "secrets"];
 pub const MAX_VOLUMES: usize = 16;
 pub const MAX_ENTRYPOINT_ARGS: usize = 64;
@@ -536,8 +538,14 @@ pub fn validate_volumes(volumes: &[VolumeMount]) -> Result<Vec<std::path::PathBu
                 v.host_path
             ));
         }
-        if canon == std::path::Path::new("/") {
-            return Err("volume host_path must not be '/'".into());
+        if FORBIDDEN_HOST_EXACT.iter().any(|p| canon == std::path::Path::new(p)) {
+            return Err(format!("volume host_path {:?} is forbidden", v.host_path));
+        }
+        if canon.starts_with("/home") && canon.components().count() < 4 {
+            return Err(format!(
+                "volume host_path {:?} must be a subdirectory under /home/<user>/",
+                v.host_path
+            ));
         }
         for forbidden in FORBIDDEN_HOST_PREFIXES {
             if canon.starts_with(forbidden) {
@@ -1242,6 +1250,33 @@ mod tests {
             readonly: true,
         }])
         .is_err());
+        for bad_host in ["/home", "/var", "/var/lib", "/usr"] {
+            if std::path::Path::new(bad_host).exists() {
+                assert!(
+                    validate_volumes(&[VolumeMount {
+                        host_path: std::path::PathBuf::from(bad_host),
+                        container_path: "/data".into(),
+                        readonly: true,
+                    }])
+                    .is_err(),
+                    "expected host_path {bad_host} to be rejected"
+                );
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir("/home") {
+            if let Some(entry) = rd.flatten().find(|e| e.path().is_dir()) {
+                assert!(
+                    validate_volumes(&[VolumeMount {
+                        host_path: entry.path(),
+                        container_path: "/data".into(),
+                        readonly: true,
+                    }])
+                    .is_err(),
+                    "expected /home/<user> {:?} to be rejected",
+                    entry.path()
+                );
+            }
+        }
 
         // max volumes cap
         let too_many: Vec<VolumeMount> = (0..=MAX_VOLUMES)
