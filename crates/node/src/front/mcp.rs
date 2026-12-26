@@ -15,7 +15,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use ctcommon::proto::{RpcOk, RpcOp};
-use ctcommon::{EgressPolicy, ExecReq, RtError, SandboxSpec};
+use ctcommon::{EgressPolicy, ExecReq, PortMap, RtError, SandboxSpec};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
@@ -382,6 +382,41 @@ pub struct CreateArg {
     /// Secret names from the node secret store to mount read-only at `/run/secrets/<NAME>`.
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// Published ports: `"<container>"`, `"0:<container>"` (auto-allocated loopback port), `"<host>:<container>"`, or `"<bind>:<host>:<container>"`. Requires `egress: "direct"`.
+    pub ports: Option<Vec<String>>,
+    /// Egress policy: `"allowlist"` (default), `"direct"`, or `"none"`.
+    pub egress: Option<String>,
+}
+
+fn parse_port_arg(s: &str) -> Result<PortMap, String> {
+    let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    if !s.contains(':') {
+        let container = s
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port {s:?} (want CONTAINER, HOST:CONTAINER, or BIND:HOST:CONTAINER)"))?;
+        let host = ctcommon::allocate_loopback_port()?;
+        return Ok(PortMap {
+            host,
+            container,
+            bind: loopback,
+        });
+    }
+    let mut pm: PortMap = s.parse()?;
+    if pm.host == 0 && s.split(':').count() == 2 {
+        pm.host = ctcommon::allocate_loopback_port()?;
+    }
+    Ok(pm)
+}
+
+fn parse_egress_arg(egress: Option<&str>) -> Result<EgressPolicy, String> {
+    match egress {
+        None | Some("allowlist") => Ok(EgressPolicy::ProxyAllowlist),
+        Some("direct") => Ok(EgressPolicy::Direct),
+        Some("none") => Ok(EgressPolicy::None),
+        Some(other) => Err(format!(
+            "invalid egress {other:?} (want \"allowlist\", \"direct\", or \"none\")"
+        )),
+    }
 }
 
 /// Any GPU field requests one; `gpu_mem_mb` 0/missing goes to the node untouched so `check_create` refuses it.
@@ -658,13 +693,35 @@ impl NodeTools {
         if a.secrets.len() > 64 || a.secrets.iter().any(|s| !crate::secrets::valid_name(s)) {
             return Ok(text(false, "invalid secret name".into()));
         }
+        let egress = match parse_egress_arg(a.egress.as_deref()) {
+            Ok(e) => e,
+            Err(m) => return Ok(text(false, m)),
+        };
+        let raw_ports = a.ports.unwrap_or_default();
+        if !raw_ports.is_empty() && egress != EgressPolicy::Direct {
+            return Ok(text(
+                false,
+                "ports require egress=\"direct\" (specify egress: \"direct\" explicitly)".into(),
+            ));
+        }
+        let mut ports = Vec::with_capacity(raw_ports.len());
+        for p in &raw_ports {
+            match parse_port_arg(p) {
+                Ok(pm) => ports.push(pm),
+                Err(m) => return Ok(text(false, m)),
+            }
+        }
+        let port_strs: Vec<String> = ports
+            .iter()
+            .map(|p| format!("{}:{}->{}", p.bind, p.host, p.container))
+            .collect();
         let _p = match self.busy() {
             Ok(p) => p,
             Err(r) => return Ok(r),
         };
         // a disconnect after this point cannot split create and bookkeeping: run_local runs them in a detached task
         let spec = SandboxSpec {
-            ports: vec![],
+            ports,
             key,
             image,
             cpus,
@@ -674,7 +731,7 @@ impl NodeTools {
             pids: 512,
             nofile: 4096,
             disk_bytes: disk,
-            egress: EgressPolicy::ProxyAllowlist,
+            egress,
             egress_allow: vec![],
             labels: Default::default(),
             cpuset_cpus: None,
@@ -687,7 +744,14 @@ impl NodeTools {
             entrypoint: None,
         };
         Ok(match self.op(RpcOp::Create { spec }).await {
-            Ok(RpcOk::Id { id }) => text(true, serde_json::json!({"id": id}).to_string()),
+            Ok(RpcOk::Id { id }) => {
+                let body = if port_strs.is_empty() {
+                    serde_json::json!({"id": id})
+                } else {
+                    serde_json::json!({"id": id, "ports": port_strs})
+                };
+                text(true, body.to_string())
+            }
             Ok(_) => text(false, "node error".into()),
             Err(m) => text(false, m),
         })
@@ -1373,6 +1437,9 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl ctcommon::Runtime for FakeRt {
+        fn supports(&self, cap: &str) -> bool {
+            cap == "ports"
+        }
         async fn create(&self, s: &SandboxSpec) -> Result<String, RtError> {
             match s.key.as_str() {
                 "l-rej" => return Err(RtError::Rejected("sandbox already exists".into())),
@@ -2654,5 +2721,94 @@ mod tests {
         ] {
             assert!(!valid_ext_id(bad), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_port_arg_formats() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let auto = parse_port_arg("3000").unwrap();
+        assert_eq!(auto.bind, loopback);
+        assert!(auto.host >= 1024, "expected port >= 1024, got {}", auto.host);
+        assert_eq!(auto.container, 3000);
+
+        let auto_zero = parse_port_arg("0:3000").unwrap();
+        assert_eq!(auto_zero.bind, loopback);
+        assert!(auto_zero.host >= 1024);
+        assert_eq!(auto_zero.container, 3000);
+
+        let mapped = parse_port_arg("8080:3000").unwrap();
+        assert_eq!(
+            mapped,
+            PortMap {
+                host: 8080,
+                container: 3000,
+                bind: loopback,
+            }
+        );
+
+        let bound = parse_port_arg("0.0.0.0:20000:3000").unwrap();
+        assert_eq!(
+            bound,
+            PortMap {
+                host: 20000,
+                container: 3000,
+                bind: "0.0.0.0".parse().unwrap(),
+            }
+        );
+
+        assert!(parse_port_arg("not-a-port").is_err());
+    }
+
+    #[tokio::test]
+    async fn sandbox_create_ports_requires_direct_egress_and_returns_ports() {
+        let u = up().await;
+
+        let (err, t) = call(
+            &u,
+            "sandbox_create",
+            serde_json::json!({"name": "p1", "ports": ["8080:3000"]}),
+        )
+        .await
+        .unwrap();
+        assert!(err, "{t}");
+        assert_eq!(
+            t,
+            "ports require egress=\"direct\" (specify egress: \"direct\" explicitly)"
+        );
+
+        let (err, t) = call(
+            &u,
+            "sandbox_create",
+            serde_json::json!({"name": "p1", "egress": "bogus"}),
+        )
+        .await
+        .unwrap();
+        assert!(err, "{t}");
+        assert!(t.contains("invalid egress"), "{t}");
+
+        let (err, t) = call(
+            &u,
+            "sandbox_create",
+            serde_json::json!({
+                "name": "p2",
+                "egress": "direct",
+                "ports": ["3000", "8080:3000"]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        let v = jv(&t);
+        assert!(v["id"].as_str().is_some(), "{v}");
+        let ports = v["ports"].as_array().expect("ports array in response");
+        assert_eq!(ports.len(), 2, "{ports:?}");
+        let first = ports[0].as_str().unwrap();
+        assert!(
+            first.starts_with("127.0.0.1:") && first.ends_with("->3000"),
+            "{first}"
+        );
+        assert_eq!(ports[1].as_str().unwrap(), "127.0.0.1:8080->3000");
+        u.stop.cancel();
     }
 }
