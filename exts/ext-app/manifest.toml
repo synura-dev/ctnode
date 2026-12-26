@@ -1,0 +1,12 @@
+# ctnode runtime extension: desktop app sandbox driver (ext-app / bwrap)
+# Copy this manifest (and its minisign .minisig signature) into ~/.config/ctnode/exts/
+id = "ext-app"
+version = "0.1.0"
+api = 1
+description = "Desktop application sandbox driver (bubblewrap + systemd --user scope)"
+
+[runtime]
+name = "app"
+binary = "ctnode-app"
+kind = "driver"
+isolation = "standard"

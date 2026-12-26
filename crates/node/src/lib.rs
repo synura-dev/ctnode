@@ -1,7 +1,7 @@
 //! Node side: LocalPodman runtime, egress proxy, sandbox drivers and local frontends.
 pub mod agent;
 pub(crate) mod core;
-pub use crate::core::{resolve_runsc_bin, usable_ext_level};
+pub use crate::core::{resolve_runsc_bin, usable_ext_level, MultiDriverRuntime};
 pub mod crun_direct;
 pub mod disk_quota;
 pub mod driver;

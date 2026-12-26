@@ -483,6 +483,23 @@ pub struct NodeTools {
     tool_router: ToolRouter<Self>,
 }
 
+/// Validate an extension-driver sandbox identifier (`ext:<driver>:<id>`).
+fn valid_ext_id(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("ext:") else {
+        return false;
+    };
+    let Some((drv, id)) = rest.split_once(':') else {
+        return false;
+    };
+    let ok_part = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    ok_part(drv) && ok_part(id)
+}
+
 impl NodeTools {
     fn new(guard: Arc<Guard>, be: Arc<dyn Backend>) -> Self {
         Self {
@@ -569,9 +586,14 @@ impl NodeTools {
         }
     }
 
-    /// Name -> container id among local sandboxes (the runtime only sees `l-` keys).
+    /// Name -> container id among local sandboxes (the runtime only sees `l-` keys,
+    /// except extension-driver sandboxes addressed directly as `ext:<driver>:<id>`).
     async fn id_of(&self, name: &str) -> Result<String, String> {
-        let key = local_key(name).ok_or("invalid name")?;
+        let key = if valid_ext_id(name) {
+            name.to_string()
+        } else {
+            local_key(name).ok_or("invalid name")?
+        };
         match self.op(RpcOp::Find { key }).await? {
             RpcOk::MaybeId { id: Some(id) } => Ok(id),
             RpcOk::MaybeId { id: None } => Err("not found".into()),
