@@ -143,12 +143,69 @@ fn handle<A: AdminApi>(mgr: &Mutex<ServiceManager<A>>, mut stream: UnixStream) -
     stream.write_all(out.as_bytes())
 }
 
-fn default_services_dir() -> PathBuf {
-    if let Ok(dir) = env::var("CTNODE_SERVICES_DIR") {
-        return PathBuf::from(dir);
+fn resolve_home_dir() -> PathBuf {
+    if let Ok(home) = env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home);
+        }
     }
-    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".config/ctnode/services")
+    // Fallback when launched under `ext_host` (`env_clear()`): resolve UID home from /etc/passwd.
+    if let Some(uid) = current_uid() {
+        if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+            let uid_str = uid.to_string();
+            for line in passwd.lines() {
+                let mut fields = line.split(':');
+                let _user = fields.next();
+                let _pw = fields.next();
+                let f_uid = fields.next();
+                let _gid = fields.next();
+                let _gecos = fields.next();
+                let f_home = fields.next();
+                if f_uid == Some(uid_str.as_str()) {
+                    if let Some(h) = f_home.filter(|s| !s.is_empty()) {
+                        return PathBuf::from(h);
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from("/tmp")
+}
+
+fn current_uid() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+fn parse_services_dir_arg() -> Option<PathBuf> {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--services-dir" {
+            if let Some(val) = args.next() {
+                return Some(PathBuf::from(val));
+            }
+        } else if let Some(val) = arg.strip_prefix("--services-dir=") {
+            return Some(PathBuf::from(val));
+        }
+    }
+    None
+}
+
+fn default_services_dir() -> PathBuf {
+    if let Some(dir) = parse_services_dir_arg() {
+        return dir;
+    }
+    if let Ok(dir) = env::var("CTNODE_SERVICES_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    resolve_home_dir().join(".config/ctnode/services")
 }
 
 fn main() {
@@ -209,7 +266,12 @@ mod tests {
             Ok(self.sbs.lock().unwrap().values().cloned().collect())
         }
         fn sandbox_create(&self, spec: Value) -> Result<String, String> {
-            let key = spec["key"].as_str().unwrap().to_string();
+            let raw_key = spec["key"].as_str().unwrap();
+            let key = if raw_key.starts_with("l-") {
+                raw_key.to_string()
+            } else {
+                format!("l-{raw_key}")
+            };
             let id = format!("id-{key}");
             self.sbs.lock().unwrap().insert(
                 key.clone(),

@@ -1,12 +1,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
+
+const MAX_ADMIN_RESP_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxEntry {
@@ -68,6 +70,9 @@ impl FdAdminClient {
             let fd: RawFd = fd_str
                 .parse()
                 .map_err(|_| format!("invalid CTNODE_ADMIN_FD: {fd_str:?}"))?;
+            if fd < 0 {
+                return Err(format!("invalid negative CTNODE_ADMIN_FD: {fd}"));
+            }
             // SAFETY: CTNODE_ADMIN_FD is passed by ctnode ext_host as an open UnixStream fd.
             let stream = unsafe { UnixStream::from_raw_fd(fd) };
             let timeout = Duration::from_secs(15);
@@ -124,14 +129,23 @@ fn send_and_recv(stream: &mut UnixStream, req_line: &str) -> Result<Value, Strin
         .map_err(|e| format!("admin write: {e}"))?;
     stream.flush().map_err(|e| format!("admin flush: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
+    let reader = BufReader::new(stream);
+    let mut buf = Vec::new();
     let n = reader
-        .read_line(&mut resp_line)
+        .take((MAX_ADMIN_RESP_BYTES as u64) + 1)
+        .read_until(b'\n', &mut buf)
         .map_err(|e| format!("admin read: {e}"))?;
     if n == 0 {
         return Err("admin channel closed".into());
     }
+    if buf.len() > MAX_ADMIN_RESP_BYTES {
+        return Err(format!(
+            "admin response exceeds {} bytes limit",
+            MAX_ADMIN_RESP_BYTES
+        ));
+    }
+    let resp_line =
+        std::str::from_utf8(&buf).map_err(|e| format!("admin non-utf8 response: {e}"))?;
     let resp: AdminResp =
         serde_json::from_str(resp_line.trim()).map_err(|e| format!("admin bad json: {e}"))?;
     if resp.ok {

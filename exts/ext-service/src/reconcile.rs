@@ -132,7 +132,8 @@ impl<A: AdminApi> ServiceManager<A> {
         rt.consecutive_health_failures = 0;
         rt.next_retry_at = None;
         rt.last_error = None;
-        let existing = self.admin.sandbox_inspect(name)?;
+        let sb_key = rt.manifest.sandbox_key();
+        let existing = self.admin.sandbox_inspect(&sb_key)?;
         reconcile_one(&self.admin, rt, existing.as_ref(), now);
         Ok(rt.view())
     }
@@ -145,7 +146,8 @@ impl<A: AdminApi> ServiceManager<A> {
         rt.desired_up = false;
         rt.next_retry_at = None;
         rt.consecutive_health_failures = 0;
-        if let Some(sb) = self.admin.sandbox_inspect(name)? {
+        let sb_key = rt.manifest.sandbox_key();
+        if let Some(sb) = self.admin.sandbox_inspect(&sb_key)? {
             rt.sandbox_id = Some(sb.id.clone());
             if is_running(&sb.state) {
                 self.admin.sandbox_stop(&sb.id, 10)?;
@@ -166,7 +168,8 @@ impl<A: AdminApi> ServiceManager<A> {
         rt.consecutive_health_failures = 0;
         rt.next_retry_at = None;
         rt.last_error = None;
-        if let Some(sb) = self.admin.sandbox_inspect(name)? {
+        let sb_key = rt.manifest.sandbox_key();
+        if let Some(sb) = self.admin.sandbox_inspect(&sb_key)? {
             rt.sandbox_id = Some(sb.id.clone());
             if is_running(&sb.state) {
                 self.admin.sandbox_stop(&sb.id, 10)?;
@@ -186,8 +189,8 @@ impl<A: AdminApi> ServiceManager<A> {
             .into_iter()
             .map(|e| (e.key.clone(), e))
             .collect();
-        for (name, rt) in &mut self.services {
-            let entry = by_key.get(name);
+        for rt in self.services.values_mut() {
+            let entry = by_key.get(&rt.manifest.sandbox_key());
             reconcile_one(&self.admin, rt, entry, now);
         }
         Ok(())
@@ -274,7 +277,8 @@ fn reconcile_one<A: AdminApi>(
                 return;
             }
             rt.last_healthcheck_at = Some(now);
-            let exec_res = admin.sandbox_exec(&sb.id, &hc.cmd, hc.interval_secs.min(30));
+            let exec_timeout = hc.interval_secs.clamp(1, 10);
+            let exec_res = admin.sandbox_exec(&sb.id, &hc.cmd, exec_timeout);
             let healthy = matches!(
                 exec_res,
                 Ok(ref r) if r.exit_code == 0 && !r.timed_out
@@ -291,7 +295,13 @@ fn reconcile_one<A: AdminApi>(
                 });
                 if rt.consecutive_health_failures >= hc.retries {
                     rt.phase = ServicePhase::Unhealthy;
-                    let _ = admin.sandbox_stop(&sb.id, 10);
+                    if let Err(e) = admin.sandbox_stop(&sb.id, 10) {
+                        rt.last_error = Some(format!("healthcheck stop failed: {e}"));
+                        if rt.record_restart_attempt(now) {
+                            rt.phase = ServicePhase::Backoff;
+                        }
+                        return;
+                    }
                     rt.consecutive_health_failures = 0;
                     if rt.manifest.restart != RestartPolicy::No {
                         if rt.record_restart_attempt(now) {
@@ -354,8 +364,13 @@ mod tests {
 
     impl MockAdmin {
         fn set_state(&self, name: &str, state: &str) {
+            let key = if name.starts_with("l-") {
+                name.to_string()
+            } else {
+                format!("l-{name}")
+            };
             let mut g = self.inner.lock().unwrap();
-            if let Some(e) = g.sandboxes.get_mut(name) {
+            if let Some(e) = g.sandboxes.get_mut(&key) {
                 e.state = state.to_string();
             }
         }
@@ -373,7 +388,12 @@ mod tests {
             Ok(self.inner.lock().unwrap().sandboxes.values().cloned().collect())
         }
         fn sandbox_create(&self, spec: serde_json::Value) -> Result<String, String> {
-            let key = spec["key"].as_str().unwrap().to_string();
+            let raw_key = spec["key"].as_str().unwrap();
+            let key = if raw_key.starts_with("l-") {
+                raw_key.to_string()
+            } else {
+                format!("l-{raw_key}")
+            };
             let id = format!("sb-{key}");
             let mut g = self.inner.lock().unwrap();
             g.create_calls += 1;

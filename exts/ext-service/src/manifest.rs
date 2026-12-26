@@ -10,8 +10,8 @@ pub const DEFAULT_MEM_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_BACKOFF_SECS: u64 = 2;
 pub const MAX_BACKOFF_SECS: u64 = 60;
-const MIN_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
-const MIN_DISK_BYTES: u64 = 16 * 1024 * 1024;
+const MIN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_DISK_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -201,16 +201,20 @@ impl ServiceManifest {
         self.ports.iter().map(PortMapSpec::resolve).collect()
     }
 
+    pub fn sandbox_key(&self) -> String {
+        format!("l-{}", self.name)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.name.is_empty()
-            || self.name.len() > 64
+            || self.name.len() > 24
             || !self
                 .name
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
             return Err(format!(
-                "invalid service name {:?}: must be 1..=64 chars of [a-z0-9_-]",
+                "invalid service name {:?}: must be 1..=24 chars of [a-z0-9-]",
                 self.name
             ));
         }
@@ -394,8 +398,13 @@ retries = 2
     fn reject_invalid_manifests_fail_closed() {
         // Unknown field
         assert!(ServiceManifest::parse_toml("name = \"a\"\nimage = \"alpine\"\nbogus = 1\n").is_err());
-        // Bad name
+        // Bad name (uppercase, underscore, or > 24 chars)
         assert!(ServiceManifest::parse_toml("name = \"Bad Name!\"\nimage = \"alpine\"\n").is_err());
+        assert!(ServiceManifest::parse_toml("name = \"bad_name\"\nimage = \"alpine\"\n").is_err());
+        assert!(ServiceManifest::parse_toml("name = \"aaaaaaaaaaaaaaaaaaaaaaaaa\"\nimage = \"alpine\"\n").is_err());
+        // Below MIN_MEMORY (64 MiB) or MIN_DISK (256 MiB)
+        assert!(ServiceManifest::parse_toml("name = \"a\"\nimage = \"alpine\"\nmem_mb = 32\n").is_err());
+        assert!(ServiceManifest::parse_toml("name = \"a\"\nimage = \"alpine\"\ndisk_bytes = 67108864\n").is_err());
         // Conflicting mem_bytes and mem_mb
         assert!(ServiceManifest::parse_toml(
             "name = \"a\"\nimage = \"alpine\"\nmem_bytes = 67108864\nmem_mb = 64\n"
