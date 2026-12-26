@@ -513,7 +513,11 @@ impl ExtensionRegistry {
                     )));
                 }
                 if let Some(rt) = &m.runtime {
-                    if ctcommon::sbspec::unsupported_kind(rt.kind) {
+                    if !matches!(
+                        rt.kind,
+                        ctcommon::isolation::RuntimeKind::Oci
+                            | ctcommon::isolation::RuntimeKind::Driver
+                    ) {
                         return Err(AppError::Protocol(format!(
                             "extension {}: {}: kind {:?}",
                             m.name,
@@ -1700,13 +1704,22 @@ pubkey = "{WRONG_PK}"
             format!("name = \"rt\"\n[runtime]\nkind = \"{kind}\"\nname = \"x\"\nbinary = \"x\"\nsig = \"s\"\nsha256 = \"ab\"\nisolation = \"{iso}\"\n")
         };
         for (k, i, want) in [
-            ("driver", "microvm", "runtime_kind_unsupported"),
             ("oci", "none", "isolation `none`"),
+            ("driver", "none", "isolation `none`"),
         ] {
             let d = tempfile::tempdir().unwrap();
             std::fs::write(d.path().join("01.toml"), rt(k, i)).unwrap();
             assert_skipped_invalid(d.path(), "01", want);
         }
+        // `driver` with non-`none` isolation is accepted.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("01.toml"), rt("driver", "userns-container")).unwrap();
+        let reg = load_signed(d.path(), &[]).unwrap();
+        assert_eq!(reg.extensions().len(), 1);
+        assert_eq!(
+            reg.extensions()[0].runtime.as_ref().unwrap().kind,
+            ctcommon::isolation::RuntimeKind::Driver
+        );
     }
 
     #[test]
