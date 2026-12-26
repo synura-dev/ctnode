@@ -86,6 +86,68 @@ impl FromStr for RuntimeKind {
     }
 }
 
+/// How `Boot::net` sets up networking for a driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetBootMode {
+    /// No proxy, pkgcache, or egress firewall needed (e.g. `runsc-direct`).
+    None,
+    /// Loopback-only proxy & pkgcache for allowlist forwarders (e.g. `crun-direct`).
+    LoopbackProxy,
+    /// Full Podman bridge + nftables egress + proxy + pkgcache.
+    PodmanEgress,
+}
+
+/// Lifecycle capabilities of a [`SandboxDriver`], used by `RealBoot` to dispatch
+/// boot, monitor, and shutdown behavior without hardcoding `DriverKind` branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverCapabilities {
+    pub net_boot: NetBootMode,
+    /// Opens proxy/pkgcache ports in nftables that must be closed on exit.
+    pub uses_nft_ports: bool,
+    /// Needs Podman's gVisor (`ct-runsc`) drop-in & probe loop.
+    pub uses_podman_gvisor_probe: bool,
+    /// Primary driver owns the crun disk monitor (skips Podman monitor and avoids
+    /// double-listing `crun_mon` in `has_running`).
+    pub owns_crun_monitor: bool,
+    /// `has_running` queries `active_rt.list()` instead of `LocalPodman::list()`.
+    pub lists_via_active_rt: bool,
+}
+
+impl DriverKind {
+    pub const fn capabilities(self) -> DriverCapabilities {
+        match self {
+            DriverKind::Podman => DriverCapabilities {
+                net_boot: NetBootMode::PodmanEgress,
+                uses_nft_ports: true,
+                uses_podman_gvisor_probe: true,
+                owns_crun_monitor: false,
+                lists_via_active_rt: false,
+            },
+            DriverKind::RunscDirect => DriverCapabilities {
+                net_boot: NetBootMode::None,
+                uses_nft_ports: false,
+                uses_podman_gvisor_probe: false,
+                owns_crun_monitor: false,
+                lists_via_active_rt: true,
+            },
+            DriverKind::CrunDirect => DriverCapabilities {
+                net_boot: NetBootMode::LoopbackProxy,
+                uses_nft_ports: false,
+                uses_podman_gvisor_probe: false,
+                owns_crun_monitor: true,
+                lists_via_active_rt: true,
+            },
+            DriverKind::External => DriverCapabilities {
+                net_boot: NetBootMode::PodmanEgress,
+                uses_nft_ports: false,
+                uses_podman_gvisor_probe: true,
+                owns_crun_monitor: false,
+                lists_via_active_rt: false,
+            },
+        }
+    }
+}
+
 pub trait SandboxDriver: Runtime + Send + Sync {
     fn kind(&self) -> DriverKind;
     fn runtime_kind(&self) -> RuntimeKind {
@@ -94,6 +156,9 @@ pub trait SandboxDriver: Runtime + Send + Sync {
     fn name(&self) -> &'static str;
     fn supports_fast_lane(&self) -> bool {
         false
+    }
+    fn capabilities(&self) -> DriverCapabilities {
+        self.kind().capabilities()
     }
     /// crun-direct only: a handle that shares this driver's disk meters (for the monitor).
     fn crun_handle(&self) -> Option<Arc<crate::crun_direct::CrunDirectDriver>> {
@@ -735,5 +800,43 @@ mod tests {
         assert_eq!(reg.runtime_kind_of("missing"), None);
         assert_eq!(reg.extensions_of_kind(RuntimeKind::Oci), vec!["kata"]);
         assert_eq!(reg.extensions_of_kind(RuntimeKind::Vm), vec!["firecracker"]);
+    }
+
+    #[test]
+    fn driver_capabilities_match_each_kind_and_trait_default() {
+        let podman = DriverKind::Podman.capabilities();
+        assert_eq!(podman.net_boot, NetBootMode::PodmanEgress);
+        assert!(podman.uses_nft_ports);
+        assert!(podman.uses_podman_gvisor_probe);
+        assert!(!podman.owns_crun_monitor);
+        assert!(!podman.lists_via_active_rt);
+
+        let runsc = DriverKind::RunscDirect.capabilities();
+        assert_eq!(runsc.net_boot, NetBootMode::None);
+        assert!(!runsc.uses_nft_ports);
+        assert!(!runsc.uses_podman_gvisor_probe);
+        assert!(!runsc.owns_crun_monitor);
+        assert!(runsc.lists_via_active_rt);
+
+        let crun = DriverKind::CrunDirect.capabilities();
+        assert_eq!(crun.net_boot, NetBootMode::LoopbackProxy);
+        assert!(!crun.uses_nft_ports);
+        assert!(!crun.uses_podman_gvisor_probe);
+        assert!(crun.owns_crun_monitor);
+        assert!(crun.lists_via_active_rt);
+
+        let ext = DriverKind::External.capabilities();
+        assert_eq!(ext.net_boot, NetBootMode::PodmanEgress);
+        assert!(!ext.uses_nft_ports);
+        assert!(ext.uses_podman_gvisor_probe);
+        assert!(!ext.owns_crun_monitor);
+        assert!(!ext.lists_via_active_rt);
+
+        let stub = StubDriver {
+            kind: DriverKind::CrunDirect,
+            name: "crun",
+            fast: true,
+        };
+        assert_eq!(stub.capabilities(), crun);
     }
 }
