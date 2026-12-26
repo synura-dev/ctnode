@@ -64,6 +64,14 @@ impl AgentCfg {
 }
 
 pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {
+    dispatch_with_policy(rt, op, &ctcommon::PortPolicy::default()).await
+}
+
+pub async fn dispatch_with_policy(
+    rt: &dyn Runtime,
+    op: RpcOp,
+    port_policy: &ctcommon::PortPolicy,
+) -> Result<RpcOk, RtError> {
     Ok(match op {
         RpcOp::Create { spec } => {
             if spec.egress == ctcommon::EgressPolicy::None && !rt.supports("egress_none") {
@@ -73,7 +81,8 @@ pub async fn dispatch(rt: &dyn Runtime, op: RpcOp) -> Result<RpcOk, RtError> {
                 )));
             }
             if !spec.ports.is_empty() {
-                ctcommon::validate_ports(&spec.ports).map_err(RtError::Rejected)?;
+                ctcommon::validate_ports_with_policy(&spec.ports, port_policy)
+                    .map_err(RtError::Rejected)?;
                 if !rt.supports("ports") {
                     return Err(RtError::Rejected(format!(
                         "ports not supported yet by driver {}",

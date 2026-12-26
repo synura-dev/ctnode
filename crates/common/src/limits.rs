@@ -647,6 +647,8 @@ pub struct PortPolicy {
 }
 
 /// Bind an ephemeral TCP port on `127.0.0.1:0` and return the assigned port (`>= 1024`).
+/// Best-effort: the listener is dropped before returning because `pasta` accepts a port number
+/// via CLI flag rather than an inherited socket fd.
 pub fn allocate_loopback_port() -> Result<u16, String> {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|e| format!("allocate loopback port: {e}"))?;
@@ -685,7 +687,12 @@ pub fn validate_ports_with_policy(ports: &[PortMap], policy: &PortPolicy) -> Res
                 return Err("public bind is not supported; use 127.0.0.1".into());
             }
             if let Some((lo, hi)) = policy.public_port_range {
-                if lo > hi || p.host < lo || p.host > hi {
+                if lo < 1024 || lo > hi {
+                    return Err(format!(
+                        "invalid public_port_range {lo}..={hi} (must satisfy 1024 <= lo <= hi)"
+                    ));
+                }
+                if p.host < lo || p.host > hi {
                     return Err(format!(
                         "public host port {} must be within {lo}..={hi}",
                         p.host
@@ -965,6 +972,25 @@ mod tests {
         assert!(validate_ports_with_policy(&[pm(20011, "0.0.0.0")], &ranged).is_err());
         // Loopback binds are not restricted to public_port_range.
         assert!(validate_ports_with_policy(&[pm(8080, "127.0.0.1")], &ranged).is_ok());
+
+        // Invalid ranges (lo > hi or lo < 1024) are rejected for public binds.
+        let inverted = PortPolicy {
+            allow_public_bind: true,
+            public_port_range: Some((20010, 20000)),
+        };
+        assert!(validate_ports_with_policy(&[pm(20005, "0.0.0.0")], &inverted).is_err());
+        let privileged_lo = PortPolicy {
+            allow_public_bind: true,
+            public_port_range: Some((80, 20000)),
+        };
+        assert!(validate_ports_with_policy(&[pm(2000, "0.0.0.0")], &privileged_lo).is_err());
+
+        // allow_public_bind: false still blocks public binds even when public_port_range is set.
+        let disabled_with_range = PortPolicy {
+            allow_public_bind: false,
+            public_port_range: Some((20000, 20010)),
+        };
+        assert!(validate_ports_with_policy(&[pm(20005, "0.0.0.0")], &disabled_with_range).is_err());
     }
 
     #[test]

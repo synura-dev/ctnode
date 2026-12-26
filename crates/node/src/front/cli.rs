@@ -105,6 +105,10 @@ pub(crate) trait Backend: Send + Sync {
     fn actor(&self) -> &str {
         "cli"
     }
+    /// Node port-publishing policy (default: loopback-only).
+    fn port_policy(&self) -> ctcommon::PortPolicy {
+        ctcommon::PortPolicy::default()
+    }
     /// A shell on a new PTY inside sandbox `id`: (PTY master, process that ends with the shell, its pid file).
     async fn shell(
         &self,
@@ -143,6 +147,9 @@ impl Backend for Tagged {
     }
     fn actor(&self) -> &str {
         self.actor.as_deref().unwrap_or_else(|| self.inner.actor())
+    }
+    fn port_policy(&self) -> ctcommon::PortPolicy {
+        self.inner.port_policy()
     }
 }
 
@@ -339,7 +346,7 @@ async fn pipeline(
         if let Some(r) = &mut rec {
             r.start = Instant::now(); // dur_ms = dispatch + bookkeeping, not the node's cold start
         }
-        let res = dispatch(&*rt, op.clone()).await;
+        let res = crate::agent::dispatch_with_policy(&*rt, op.clone(), &be.port_policy()).await;
         if let (Some(r), Ok(_)) = (rsv.take(), &res) {
             r.commit(); // on Err the guard drop frees the slot
         }
@@ -385,6 +392,9 @@ impl Backend for NodeCore {
     }
     fn events(&self) -> Arc<dyn EventSink> {
         NodeCore::events(self)
+    }
+    fn port_policy(&self) -> ctcommon::PortPolicy {
+        self.cfg.recipe.port_policy()
     }
     async fn shell(
         &self,
