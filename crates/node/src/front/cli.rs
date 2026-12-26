@@ -78,8 +78,6 @@ pub struct Cli {
     sock: PathBuf,
 }
 
-// shortcut: Cli::new is wired by main.rs in task 8
-#[allow(dead_code)]
 impl Cli {
     pub fn new(state_dir: &Path) -> Self {
         Cli {
