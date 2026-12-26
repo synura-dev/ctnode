@@ -527,8 +527,6 @@ pub fn build_oci_spec(
     rootfs: &Path,
     workdir: &Path,
     rootless: bool,
-    // shortcut: unused since the userns is joined before `crun`; kept to leave callers alone.
-    _id_map: Option<&uidmap::IdMapPlan>,
     net_spec: Option<&CrunDirectNetSpec>,
     staged_secrets: &[(String, PathBuf)],
 ) -> RtResult<Value> {
@@ -2602,7 +2600,6 @@ impl Runtime for CrunDirectDriver {
             &rootfs,
             &workdir,
             self.cfg.rootless,
-            id_map.as_ref(),
             Some(&net_spec),
             &staged_secrets,
         ) {
@@ -3283,7 +3280,6 @@ mod tests {
             Path::new("/var/lib/ctnode/rootfs/alpine"),
             Path::new("/var/lib/ctnode/crun/bundles/l-sb-crun-1/work"),
             true,
-            Some(&plan),
             None,
             &[],
         )
@@ -3364,13 +3360,13 @@ mod tests {
         for pids in [8u32, 32, 127, 128, 512] {
             let mut spec = sample_spec();
             spec.pids = pids;
-            let oci = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, None, &[]).unwrap();
+            let oci = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, &[]).unwrap();
             assert_eq!(oci["linux"]["resources"]["pids"]["limit"], pids, "pids {pids}");
         }
         for pids in [1u32, 2, 3] {
             let mut spec = sample_spec();
             spec.pids = pids;
-            let err = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, None, &[]).unwrap_err();
+            let err = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, &[]).unwrap_err();
             assert!(format!("{err}").contains(">= 4"), "{err}");
         }
     }
@@ -3421,15 +3417,15 @@ mod tests {
     fn build_oci_spec_rejects_invalid_limits_and_keys() {
         let mut bad_mem = sample_spec();
         bad_mem.memory_bytes = 0;
-        assert!(build_oci_spec(&bad_mem, Path::new("/r"), Path::new("/w"), true, None, None, &[]).is_err());
+        assert!(build_oci_spec(&bad_mem, Path::new("/r"), Path::new("/w"), true, None, &[]).is_err());
 
         let mut bad_pids = sample_spec();
         bad_pids.pids = 0;
-        assert!(build_oci_spec(&bad_pids, Path::new("/r"), Path::new("/w"), true, None, None, &[]).is_err());
+        assert!(build_oci_spec(&bad_pids, Path::new("/r"), Path::new("/w"), true, None, &[]).is_err());
 
         let mut bad_key = sample_spec();
         bad_key.key = "../escape".into();
-        assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true, None, None, &[]).is_err());
+        assert!(build_oci_spec(&bad_key, Path::new("/r"), Path::new("/w"), true, None, &[]).is_err());
     }
 
     #[test]
@@ -3443,7 +3439,7 @@ mod tests {
                 netns_path: None,
                 userns_path: None,
             };
-            let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), true, None, Some(&ns), &[]).unwrap();
+            let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), true, Some(&ns), &[]).unwrap();
             oci["mounts"].as_array().unwrap().iter().find(|m| m["destination"] == "/etc/resolv.conf").cloned()
         };
         let direct = resolv(net::CrunEgressMode::Direct).expect("Direct egress needs /etc/resolv.conf");
@@ -3474,7 +3470,6 @@ mod tests {
             Path::new("/r"),
             Path::new("/w"),
             true,
-            None,
             Some(&none_net),
             &[],
         )
@@ -3505,7 +3500,6 @@ mod tests {
             Path::new("/r"),
             Path::new("/w"),
             true,
-            None,
             Some(&direct_net),
             &[],
         )
@@ -3547,7 +3541,6 @@ mod tests {
             Path::new("/r"),
             Path::new("/w"),
             true,
-            None,
             Some(&proxy_net),
             &[],
         )
@@ -4037,7 +4030,7 @@ mod tests {
             let ns = v["linux"]["namespaces"].as_array().unwrap();
             ns.iter().map(|n| n["type"].as_str().unwrap().to_string()).collect()
         };
-        let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), true, None, Some(&joined), &[]).unwrap();
+        let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), true, Some(&joined), &[]).unwrap();
         assert!(!kinds(&oci).iter().any(|k| k == "network" || k == "user"), "{:?}", kinds(&oci));
 
         let tmp = tempfile::tempdir().unwrap();
@@ -4066,7 +4059,7 @@ mod tests {
 
     #[test]
     fn caps_need_a_user_namespace() {
-        let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), false, None, None, &[]).unwrap();
+        let oci = build_oci_spec(&sample_spec(), Path::new("/r"), Path::new("/w"), false, None, &[]).unwrap();
         let ns = oci["linux"]["namespaces"].as_array().unwrap();
         assert!(!ns.iter().any(|n| n["type"] == "user"));
         for set in ["bounding", "effective", "permitted", "inheritable", "ambient"] {
@@ -4142,7 +4135,6 @@ mod tests {
             Path::new("/r"),
             Path::new("/w"),
             true,
-            None,
             None,
             &staged,
         )
@@ -4641,7 +4633,7 @@ case "$3" in state) echo '{{"pid":{pid}}}';; esac"#
             netns_path: None,
             userns_path: None,
         };
-        let oci = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, None, Some(&ns), &[]).unwrap();
+        let oci = build_oci_spec(&spec, Path::new("/r"), Path::new("/w"), true, Some(&ns), &[]).unwrap();
         let dests: Vec<&str> = oci["mounts"].as_array().unwrap().iter().filter_map(|m| m["destination"].as_str()).collect();
         assert!(dests.contains(&"/etc/hosts") && !dests.contains(&"/etc/resolv.conf"), "{dests:?}");
         assert!(!oci["process"]["env"].to_string().contains("PROXY"));

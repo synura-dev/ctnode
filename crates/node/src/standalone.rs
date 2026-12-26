@@ -871,11 +871,17 @@ impl Standalone {
             let mut o = self.cfg.overhead.into_iter().max().unwrap_or(0);
             match rt.inspect(&s.id).await {
                 Ok(i) => {
+                    let stopped = matches!(
+                        i.state.to_ascii_lowercase().as_str(),
+                        "stopped" | "exited"
+                    );
                     if let Some(e) = i.limits["egress"]
                         .as_str()
                         .and_then(ctcommon::EgressPolicy::parse)
                     {
                         o = self.cfg.overhead[e as usize];
+                    } else if stopped {
+                        o = 0;
                     }
                     // 1) the ceilings the node recorded in labels at create, 2) podman's real memory/cpu, 3) the ceiling
                     let (lc, lm, ld, lp) = Self::granted(&i.limits["cap"]);
@@ -896,11 +902,14 @@ impl Standalone {
                     }
                     if let Some(x) = lp {
                         p = x;
+                    } else if stopped {
+                        p = fp.min(MIN_SANDBOX_PIDS as u64);
                     }
                     // crun-direct has no labels (see `flat`)
                     let memory = || i.limits["memory"].as_u64().or(i.limits["memory_bytes"].as_u64());
                     match lm.or_else(|| memory().filter(|x| *x > 0)) {
                         Some(x) => m = x,
+                        None if stopped => m = fm.min(MIN_MEM),
                         None => invalid.push("memory limit".into()),
                     }
                     match lc.or_else(|| {
@@ -913,6 +922,7 @@ impl Standalone {
                         }
                     }) {
                         Some(x) => c = x,
+                        None if stopped => c = fc.min(1.0),
                         None => invalid.push("cpu limit".into()),
                     }
                 }
@@ -1925,5 +1935,119 @@ mod tests {
         let t = "overhead_mib_direct = 999\noverhead_mib_allowlist = -5\noverhead_mib_none = 7";
         let (c, w) = loaded(Some(t), m);
         assert_eq!((c.overhead, w.len()), ([0, 256 * MIB, 7 * MIB], 2), "{w:?}");
+    }
+
+    #[tokio::test]
+    async fn stopped_sandbox_without_cap_labels_does_not_charge_running_cpu_or_ram() {
+        struct FakeRt;
+        #[async_trait::async_trait]
+        impl Runtime for FakeRt {
+            async fn create(&self, _: &SandboxSpec) -> Result<String, RtError> {
+                unimplemented!()
+            }
+            async fn start(&self, _: &str) -> Result<(), RtError> {
+                unimplemented!()
+            }
+            async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> {
+                unimplemented!()
+            }
+            async fn restart(&self, _: &str) -> Result<(), RtError> {
+                unimplemented!()
+            }
+            async fn remove(&self, _: &str, _: bool) -> Result<(), RtError> {
+                unimplemented!()
+            }
+            async fn find(&self, _: &str) -> Result<Option<String>, RtError> {
+                unimplemented!()
+            }
+            async fn list(&self) -> Result<Vec<ctcommon::SandboxState>, RtError> {
+                Ok(vec![ctcommon::SandboxState {
+                    key: "old-stopped".into(),
+                    id: "l-old-stopped".into(),
+                    state: "exited".into(),
+                    ports: Vec::new(),
+                }])
+            }
+            async fn inspect(&self, _: &str) -> Result<ctcommon::SandboxInfo, RtError> {
+                Ok(ctcommon::SandboxInfo {
+                    key: "old-stopped".into(),
+                    image: "alpine".into(),
+                    state: "exited".into(),
+                    started_at: None,
+                    limits: serde_json::json!({}),
+                })
+            }
+            async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> {
+                unimplemented!()
+            }
+            async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> {
+                unimplemented!()
+            }
+            async fn exec(
+                &self,
+                _: &str,
+                _: ctcommon::ExecReq,
+            ) -> Result<ctcommon::ExecOut, RtError> {
+                unimplemented!()
+            }
+            async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> {
+                unimplemented!()
+            }
+            async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> {
+                unimplemented!()
+            }
+            async fn capacity(&self) -> Result<ctcommon::NodeCapacity, RtError> {
+                Ok(ctcommon::NodeCapacity {
+                    cpus: 2.0,
+                    memory_bytes: 512 * MIB,
+                    disk_bytes: 100 * GIB,
+                    ram_used_pct: None,
+                })
+            }
+        }
+
+        let cfg = StandaloneCfg {
+            max_cpus: 4.0,
+            max_memory_bytes: 8 * GIB,
+            max_disk_bytes: 10 * GIB,
+            ..Default::default()
+        };
+        let s = Standalone::new(cfg);
+        let spec = SandboxSpec {
+            ports: vec![],
+            key: "new-sb".into(),
+            image: "alpine".into(),
+            cpus: 1.0,
+            cpu_weight: 100,
+            memory_bytes: 128 * MIB,
+            swap_bytes: 0,
+            pids: 64,
+            nofile: 256,
+            disk_bytes: 1 * GIB,
+            egress: ctcommon::EgressPolicy::None,
+            egress_allow: vec![],
+            labels: Default::default(),
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
+            gui: None,
+            gpu: None,
+            secrets: vec![],
+        };
+        let res = s.reserve(&FakeRt, &spec).await;
+        assert!(
+            res.is_ok(),
+            "stopped sandbox without ct.cap.* must not charge full max_cpus: {:?}",
+            res.err()
+        );
+        let _held = res.unwrap();
+        // A second 1.0-CPU sandbox must still be rejected: stopped sandbox keeps 1.0 CPU reserved
+        // (fail-closed if Start/Restart runs later) so 1.0 + 1.0 + 1.0 > 2.0.
+        let mut spec2 = spec.clone();
+        spec2.key = "new-sb-2".into();
+        assert!(
+            s.reserve(&FakeRt, &spec2).await.is_err(),
+            "second sandbox must be rejected to keep fail-closed capacity invariant"
+        );
     }
 }

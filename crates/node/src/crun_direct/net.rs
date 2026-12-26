@@ -343,6 +343,7 @@ pub struct PastaHandle {
     pid_file: PathBuf,
     pasta_pid: Option<u32>,
     holder_pid: Option<u32>,
+    holder_starttime: Option<u64>,
     /// Open `(user, net)` namespaces `pasta` was attached to (attach mode).
     pinned: Option<(File, File)>,
     keep: bool,
@@ -355,6 +356,10 @@ pub struct PastaRecord {
     pub starttime: u64,
     pub comm: String,
     pub exe: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_starttime: Option<u64>,
 }
 
 /// `comm`, parent and start time (field 22) of `pid`, readable for any process.
@@ -378,6 +383,8 @@ fn identify(pid: u32, pasta_bin: &Path) -> Option<PastaRecord> {
         starttime,
         comm,
         exe: exe.ok()?,
+        holder_pid: None,
+        holder_starttime: None,
     })
 }
 
@@ -410,9 +417,19 @@ pub async fn kill_recorded(bundle: &Path, pasta_bin: Option<&Path>) {
     let Ok(raw) = std::fs::read(&file) else {
         return;
     };
-    let stopped = match (serde_json::from_slice::<PastaRecord>(&raw), pasta_bin) {
-        (Ok(rec), Some(bin)) => stop_pasta(&rec, bin).await,
-        _ => false,
+    let stopped = match serde_json::from_slice::<PastaRecord>(&raw) {
+        Ok(rec) => {
+            let pasta_stopped = match pasta_bin {
+                Some(bin) => stop_pasta(&rec, bin).await,
+                None => false,
+            };
+            let holder_stopped = match rec.holder_pid {
+                Some(hpid) => stop_holder(hpid, rec.holder_starttime).await,
+                None => true,
+            };
+            pasta_stopped && holder_stopped
+        }
+        Err(_) => false,
     };
     if stopped {
         let _ = std::fs::remove_file(file);
@@ -530,12 +547,44 @@ fn read_first_child_pid(parent_pid: u32) -> Option<u32> {
     raw.split_whitespace().next()?.parse::<u32>().ok()
 }
 
-fn kill_holder_if_owned(hpid: u32, expected_ppid: Option<u32>) {
-    if expected_ppid.is_none() || proc_stat(hpid).map(|s| s.1) != expected_ppid {
-        return;
+/// Send SIGKILL to the holder process if its `starttime` still matches (pinned via `pidfd_open`),
+/// returning the `pidfd` when a signal was sent so async callers can wait for exit.
+fn signal_holder(hpid: u32, expected_starttime: Option<u64>) -> Result<Option<std::os::fd::OwnedFd>, ()> {
+    let Some(st) = expected_starttime else {
+        return Err(());
+    };
+    let pidfd = match super::pidfd_open(hpid.into()) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if proc_stat(hpid).map(|(_, _, starttime)| starttime) != Some(st) {
+        // PID was reused by another process; our original holder is already gone.
+        return Ok(None);
     }
-    unsafe {
-        libc::kill(hpid as libc::pid_t, libc::SIGKILL);
+    // SAFETY: a plain syscall on a descriptor we own; no siginfo.
+    if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, pidfd.as_raw_fd(), libc::SIGKILL, 0, 0) }
+        == 0
+    {
+        Ok(Some(pidfd))
+    } else {
+        Err(())
+    }
+}
+
+async fn stop_holder(hpid: u32, expected_starttime: Option<u64>) -> bool {
+    match signal_holder(hpid, expected_starttime) {
+        Ok(None) => true,
+        Ok(Some(pidfd)) => {
+            for _ in 0..50 {
+                if super::pidfd_exited(&pidfd) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            super::pidfd_exited(&pidfd)
+        }
+        Err(()) => false,
     }
 }
 
@@ -572,6 +621,7 @@ impl PastaHandle {
             pid_file,
             pasta_pid: None,
             holder_pid: None,
+            holder_starttime: None,
             pinned: None,
             keep: false,
         };
@@ -607,7 +657,11 @@ impl PastaHandle {
     }
 
     fn record(&self, pasta_bin: &Path) -> RtResult<()> {
-        let rec = self.child.id().and_then(|pid| identify(pid, pasta_bin));
+        let rec = self.child.id().and_then(|pid| identify(pid, pasta_bin)).map(|mut r| {
+            r.holder_pid = self.holder_pid;
+            r.holder_starttime = self.holder_starttime;
+            r
+        });
         rec.and_then(|r| serde_json::to_vec(&r).ok())
             .and_then(|r| std::fs::write(self.pid_file.with_extension("json"), r).ok())
             .ok_or_else(|| RtError::Other("crun-direct: cannot record pasta identity".into()))
@@ -646,6 +700,7 @@ impl PastaHandle {
                 .all(|ns| std::fs::metadata(format!("/proc/{holder}/ns/{ns}")).is_ok());
             if up {
                 (h.pasta_pid, h.holder_pid) = (Some(pasta), Some(holder));
+                h.holder_starttime = proc_stat(holder).map(|(_, _, st)| st);
             }
             up
         })
@@ -672,7 +727,7 @@ impl PastaHandle {
 
     fn kill(&mut self) {
         if let Some(hpid) = self.holder_pid.take() {
-            kill_holder_if_owned(hpid, self.pasta_pid);
+            let _ = signal_holder(hpid, self.holder_starttime.take());
         }
         // not reaped by anyone else while we hold `child`, so this cannot hit a reused pid
         let _ = self.child.start_kill();
@@ -1196,5 +1251,48 @@ mod tests {
         assert!(tmp.path().join("pasta.json").exists());
         // SAFETY: our own child, not reaped yet.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+
+    #[tokio::test]
+    async fn kill_recorded_kills_orphaned_holder_after_pasta_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pasta.pid");
+        let script = r#"sleep 30 & echo $$ > "$1"; wait"#;
+        let args: Vec<String> = ["-c", script, "x", pid_file.to_str().unwrap()]
+            .map(String::from)
+            .to_vec();
+        let mut pasta = PastaHandle::spawn_holder(
+            Path::new("/bin/sh"),
+            &args,
+            pid_file.clone(),
+            DEFAULT_PASTA_READY_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let pasta_pid = pasta.pasta_pid.expect("pasta_pid");
+        let holder_pid = pasta.holder_pid.expect("holder_pid");
+        pasta.keep = true;
+        drop(pasta);
+
+        // Simulate pasta crashing/exiting before cleanup, leaving holder orphaned.
+        unsafe { libc::kill(pasta_pid as libc::pid_t, libc::SIGKILL) };
+        assert!(gone(pasta_pid).await, "fake pasta should exit");
+        assert!(!gone(holder_pid).await, "holder should still be alive");
+
+        kill_recorded(tmp.path(), Some(Path::new("/bin/sh"))).await;
+        let dead = gone(holder_pid).await;
+        if !dead {
+            unsafe { libc::kill(holder_pid as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(dead, "kill_recorded must kill orphaned holder even after pasta exited");
+    }
+
+    #[test]
+    fn legacy_pasta_json_without_holder_fields_deserializes() {
+        let raw = r#"{"pid":123,"starttime":456,"comm":"pasta","exe":"/usr/bin/pasta"}"#;
+        let rec: PastaRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(rec.pid, 123);
+        assert_eq!(rec.holder_pid, None);
+        assert_eq!(rec.holder_starttime, None);
     }
 }
