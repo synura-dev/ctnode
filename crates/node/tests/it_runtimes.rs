@@ -284,3 +284,305 @@ async fn gvisor_ext_smoke() {
     cfg.ignore_cgroups = std::env::var("CTNODE_RUNSC_IGNORE_CGROUPS").as_deref() == Ok("1");
     smoke(Arc::new(RunscDirectDriver::new(cfg)), "gvisor").await;
 }
+
+mod multi_driver_ext_app {
+    use super::*;
+    use ctcommon::proto::{RpcOk, RpcOp};
+    use ctcommon::runtime::{
+        NodeCapacity, ResourceUpdate, RtError, RtResult, SandboxInfo, SandboxState,
+    };
+    use ctnode::driver::{DriverKind, DriverRegistry, RuntimeKind, SandboxDriver};
+    use ctnode::socket_driver::SocketDriver;
+    use ctnode::MultiDriverRuntime;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    struct MockOciDriver {
+        items: Vec<SandboxState>,
+    }
+
+    #[async_trait::async_trait]
+    impl Runtime for MockOciDriver {
+        fn isolated_ready(&self) -> bool {
+            true
+        }
+        fn supports(&self, feature: &str) -> bool {
+            matches!(feature, "pause" | "stats")
+        }
+        fn driver_name(&self) -> &str {
+            "crun-direct"
+        }
+        async fn create(&self, _spec: &SandboxSpec) -> RtResult<String> {
+            Err(RtError::Rejected("mock".into()))
+        }
+        async fn start(&self, _id: &str) -> RtResult<()> {
+            Ok(())
+        }
+        async fn stop(&self, _id: &str, _t: u64) -> RtResult<()> {
+            Ok(())
+        }
+        async fn pause(&self, _id: &str) -> RtResult<()> {
+            Ok(())
+        }
+        async fn unpause(&self, _id: &str) -> RtResult<()> {
+            Ok(())
+        }
+        async fn update(&self, _id: &str, _p: ResourceUpdate) -> RtResult<()> {
+            Ok(())
+        }
+        async fn restart(&self, _id: &str) -> RtResult<()> {
+            Ok(())
+        }
+        async fn remove(&self, _id: &str, _p: bool) -> RtResult<()> {
+            Ok(())
+        }
+        async fn find(&self, key: &str) -> RtResult<Option<String>> {
+            Ok(self
+                .items
+                .iter()
+                .find(|s| s.key == key || s.id == key)
+                .map(|s| s.id.clone()))
+        }
+        async fn list(&self) -> RtResult<Vec<SandboxState>> {
+            Ok(self.items.clone())
+        }
+        async fn inspect(&self, id: &str) -> RtResult<SandboxInfo> {
+            let s = self
+                .items
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or(RtError::NotFound)?;
+            Ok(SandboxInfo {
+                key: s.key.clone(),
+                image: "alpine:3.22.8".into(),
+                state: s.state.clone(),
+                started_at: None,
+                limits: json!({}),
+            })
+        }
+        async fn logs(&self, _id: &str, _tail: u32) -> RtResult<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn stats(&self, _id: &str) -> RtResult<serde_json::Value> {
+            Ok(json!({ "driver": "crun-direct" }))
+        }
+        async fn disk_used(&self, _id: &str) -> RtResult<Option<u64>> {
+            Ok(None)
+        }
+        async fn cgroup_dir(&self, _id: &str) -> Option<PathBuf> {
+            None
+        }
+        async fn exec(&self, _id: &str, _req: ExecReq) -> RtResult<ExecOut> {
+            Err(RtError::Rejected("mock".into()))
+        }
+        async fn archive_put(&self, _id: &str, _dst: &str, _tar: Vec<u8>) -> RtResult<()> {
+            Err(RtError::Rejected("mock".into()))
+        }
+        async fn capacity(&self) -> RtResult<NodeCapacity> {
+            Ok(NodeCapacity {
+                cpus: 4.0,
+                memory_bytes: 8 << 30,
+                disk_bytes: 100 << 30,
+                ram_used_pct: Some(10),
+            })
+        }
+    }
+
+    impl SandboxDriver for MockOciDriver {
+        fn name(&self) -> &'static str {
+            "crun-direct"
+        }
+        fn kind(&self) -> DriverKind {
+            DriverKind::CrunDirect
+        }
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Oci
+        }
+    }
+
+    /// End-to-end integration test: MultiDriverRuntime combining default OCI driver
+    /// with a real SocketDriver over a 0600 Unix socket for `ext:app:*`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multi_driver_socket_ext_app_list_and_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("rt-app.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let paused = Arc::new(AtomicBool::new(false));
+        let paused_srv = paused.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let paused_c = paused_srv.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = match serde_json::from_str(&line) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        };
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                        let status = if paused_c.load(Ordering::SeqCst) {
+                            "paused"
+                        } else {
+                            "running"
+                        };
+                        let resp = match method {
+                            "driver.hello" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocol_version": "1",
+                                    "name": "app",
+                                    "runtime_kind": "oci",
+                                    "features": ["pause", "app-bwrap"],
+                                    "pid": std::process::id()
+                                }
+                            }),
+                            "runtime.list" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": [{
+                                    "id": "ext:app:firefox",
+                                    "key": "ext:app:firefox",
+                                    "state": status,
+                                    "ports": []
+                                }]
+                            }),
+                            "runtime.find" => {
+                                let k = req
+                                    .pointer("/params/key")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let found = if k == "ext:app:firefox" {
+                                    json!("ext:app:firefox")
+                                } else {
+                                    serde_json::Value::Null
+                                };
+                                json!({ "jsonrpc": "2.0", "id": id, "result": found })
+                            }
+                            "runtime.inspect" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "key": "ext:app:firefox",
+                                    "image": "ext-app:bwrap",
+                                    "state": status,
+                                    "started_at": null,
+                                    "limits": null
+                                }
+                            }),
+                            "runtime.pause" => {
+                                paused_c.store(true, Ordering::SeqCst);
+                                json!({ "jsonrpc": "2.0", "id": id, "result": null })
+                            }
+                            "runtime.unpause" => {
+                                paused_c.store(false, Ordering::SeqCst);
+                                json!({ "jsonrpc": "2.0", "id": id, "result": null })
+                            }
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": "unsupported",
+                                    "data": { "kind": "rejected" }
+                                }
+                            }),
+                        };
+                        let mut out = serde_json::to_string(&resp).unwrap();
+                        out.push('\n');
+                        if w.write_all(out.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let sock_drv = SocketDriver::connect(sock_path, Some("app"), Duration::from_secs(5))
+            .await
+            .expect("SocketDriver::connect");
+
+        let oci_drv: Arc<dyn SandboxDriver> = Arc::new(MockOciDriver {
+            items: vec![SandboxState {
+                id: "oci-sb-1".into(),
+                key: "l-dev".into(),
+                state: "running".into(),
+                ports: vec![],
+            }],
+        });
+
+        let mut reg = DriverRegistry::new(oci_drv.clone());
+        reg.register_extension("app", Arc::new(sock_drv)).unwrap();
+        let rt = MultiDriverRuntime::new(oci_drv, Arc::new(reg));
+
+        // 1. RpcOp::List (used by MCP sandbox_list) returns both OCI and ext:app:* sandboxes
+        let listed = ctnode::agent::dispatch(&rt, RpcOp::List {})
+            .await
+            .expect("RpcOp::List");
+        let RpcOk::List { items } = listed else {
+            panic!("expected RpcOk::List");
+        };
+        let ids: Vec<&str> = items.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains(&"oci-sb-1"), "missing OCI sandbox: {ids:?}");
+        assert!(
+            ids.contains(&"ext:app:firefox"),
+            "missing ext:app sandbox: {ids:?}"
+        );
+
+        // 2. RpcOp::Find + Inspect + Pause + Unpause route to ext:app SocketDriver
+        let found = ctnode::agent::dispatch(
+            &rt,
+            RpcOp::Find {
+                key: "ext:app:firefox".into(),
+            },
+        )
+        .await
+        .expect("RpcOp::Find");
+        assert!(matches!(found, RpcOk::MaybeId { id: Some(ref s) } if s == "ext:app:firefox"));
+
+        ctnode::agent::dispatch(
+            &rt,
+            RpcOp::Pause {
+                id: "ext:app:firefox".into(),
+            },
+        )
+        .await
+        .expect("RpcOp::Pause");
+        assert!(paused.load(Ordering::SeqCst));
+
+        let info = ctnode::agent::dispatch(
+            &rt,
+            RpcOp::Inspect {
+                id: "ext:app:firefox".into(),
+            },
+        )
+        .await
+        .expect("RpcOp::Inspect");
+        let RpcOk::Info { info } = info else {
+            panic!("expected RpcOk::Info");
+        };
+        assert_eq!(info.state, "paused");
+
+        ctnode::agent::dispatch(
+            &rt,
+            RpcOp::Unpause {
+                id: "ext:app:firefox".into(),
+            },
+        )
+        .await
+        .expect("RpcOp::Unpause");
+        assert!(!paused.load(Ordering::SeqCst));
+
+        server.abort();
+    }
+}

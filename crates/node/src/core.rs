@@ -757,12 +757,19 @@ impl NodeCore {
 /// - `list()` merges results from `active` and every extension driver (logging and skipping failing extensions).
 /// - Per-`id` operations and `find()` with `ext:<driver_name>:` route directly to that extension driver (`find()` falls back to `drv.list()` only on `Ok(None)`).
 /// - Everything else (`create`, `capacity`, unprefixed ids/keys) delegates to `active`.
-struct MultiDriverRuntime {
+pub struct MultiDriverRuntime {
     active: Arc<dyn crate::driver::SandboxDriver>,
     drivers: Arc<crate::driver::DriverRegistry>,
 }
 
 impl MultiDriverRuntime {
+    pub fn new(
+        active: Arc<dyn crate::driver::SandboxDriver>,
+        drivers: Arc<crate::driver::DriverRegistry>,
+    ) -> Self {
+        Self { active, drivers }
+    }
+
     fn resolve_for_id(&self, id: &str) -> ctcommon::RtResult<Arc<dyn crate::driver::SandboxDriver>> {
         if let Some(rest) = id.strip_prefix("ext:") {
             if let Some((driver_name, _)) = rest.split_once(':') {

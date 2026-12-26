@@ -3,7 +3,7 @@
 //! `ensure_for` -> `dispatch` on the local runtime -> `NodeHooks::after` (limits bookkeeping). Keys get the `l-`
 //! prefix (cli `localize`). create/exec/delete hold one `heavy()` permit; none left = immediate "busy".
 //! Errors never carry host paths: only fixed codes/messages reach the client, details go to the log.
-use super::cli::{run_local, Backend, LocalErr, Tagged};
+use super::cli::{run_local, valid_ext_id, Backend, LocalErr, Tagged};
 use super::Frontend;
 use crate::core::NodeCore;
 use crate::events::{clean_text, EventKind, UsageEvent, MAX_DATA_BYTES, MAX_NOTE_CHARS};
@@ -569,9 +569,14 @@ impl NodeTools {
         }
     }
 
-    /// Name -> container id among local sandboxes (the runtime only sees `l-` keys).
+    /// Name -> container id among local sandboxes (the runtime only sees `l-` keys,
+    /// except extension-driver sandboxes addressed directly as `ext:<driver>:<id>`).
     async fn id_of(&self, name: &str) -> Result<String, String> {
-        let key = local_key(name).ok_or("invalid name")?;
+        let key = if valid_ext_id(name) {
+            name.to_string()
+        } else {
+            local_key(name).ok_or("invalid name")?
+        };
         match self.op(RpcOp::Find { key }).await? {
             RpcOk::MaybeId { id: Some(id) } => Ok(id),
             RpcOk::MaybeId { id: None } => Err("not found".into()),
@@ -2185,5 +2190,32 @@ mod tests {
         out.clear();
         cr.read_line(&mut out).await.unwrap();
         assert!(out.contains("needs the HTTP MCP frontend"), "{out}");
+    }
+
+    #[test]
+    fn valid_ext_id_rejects_traversal_and_malformed() {
+        assert!(valid_ext_id("ext:app:firefox"));
+        assert!(valid_ext_id("ext:app:my-app_1.2"));
+        let max_part = "a".repeat(64);
+        assert!(valid_ext_id(&format!("ext:{max_part}:{max_part}")));
+
+        let too_long = "a".repeat(65);
+        for bad in [
+            "ext:app:..",
+            "ext:..:.",
+            "ext:.:app",
+            "ext:app:.",
+            "ext:app:",
+            "ext::a",
+            "ext:app:---",
+            "ext:app:...",
+            "ext:app:a:b",
+            "ext:app",
+            "app:firefox",
+            &format!("ext:{too_long}:a"),
+            &format!("ext:app:{too_long}"),
+        ] {
+            assert!(!valid_ext_id(bad), "should reject {bad:?}");
+        }
     }
 }
