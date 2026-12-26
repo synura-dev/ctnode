@@ -1,0 +1,19 @@
+# ctnode ext-service manifest example
+# Build: cargo build --release --manifest-path exts/ext-service/Cargo.toml
+# Sign both binary and manifest with minisign before loading via `ctnode serve --ext-dir <dir>`:
+#   minisign -Sm /path/to/ctnode-ext-service -s ~/.minisign/ctnode-ext.key
+#   minisign -Sm ext-service.toml -s ~/.minisign/ctnode-ext.key
+
+name = "service"
+api = 1
+binary = "/path/to/ctnode-ext-service"
+sig = "/path/to/ctnode-ext-service.minisig"
+pubkey = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+startup_timeout_ms = 3000
+permissions = ["sandbox:read", "sandbox:write"]
+
+[limits]
+mem_mb = 64
+cpu_secs = 86400
+max_body_bytes = 1048576
+timeout_ms = 15000
