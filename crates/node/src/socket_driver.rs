@@ -87,6 +87,17 @@ impl RpcError {
     }
 }
 
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(ref mut c) = self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
 pub struct SocketDriver {
     static_name: &'static str,
     runtime_kind: RuntimeKind,
@@ -104,7 +115,7 @@ impl SocketDriver {
         expected_name: Option<&str>,
         default_timeout: Duration,
     ) -> RtResult<Self> {
-        Self::connect_with_child(sock_path, expected_name, default_timeout, None).await
+        Self::connect_with_child(sock_path, expected_name, default_timeout, ChildGuard(None)).await
     }
 
     /// Spawn a verified driver binary with a clean environment and fixed flags:
@@ -149,21 +160,16 @@ impl SocketDriver {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| RtError::Unavailable(format!("spawn driver {}: {e}", bin.display())))?;
+        let mut child = ChildGuard(Some(cmd.spawn().map_err(|e| {
+            RtError::Unavailable(format!("spawn driver {}: {e}", bin.display()))
+        })?));
 
         let deadline = tokio::time::Instant::now() + startup_timeout;
         loop {
             if UnixStream::connect(&sock_path).await.is_ok() {
-                let md = std::fs::metadata(&sock_path).map_err(|e| {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    RtError::Unavailable(format!("stat driver socket: {e}"))
-                })?;
+                let md = std::fs::metadata(&sock_path)
+                    .map_err(|e| RtError::Unavailable(format!("stat driver socket: {e}")))?;
                 if md.permissions().mode() & 0o077 != 0 {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return Err(RtError::Rejected(format!(
                         "driver socket {} permissions too open (mode {:o})",
                         sock_path.display(),
@@ -172,62 +178,33 @@ impl SocketDriver {
                 }
                 break;
             }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(RtError::Unavailable(format!(
-                    "driver exited before socket ready: {status}"
-                )));
+            if let Some(ref mut c) = child.0 {
+                if let Ok(Some(status)) = c.try_wait() {
+                    child.0 = None;
+                    return Err(RtError::Unavailable(format!(
+                        "driver exited before socket ready: {status}"
+                    )));
+                }
             }
             if tokio::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Err(RtError::Unavailable("driver startup timeout".into()));
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        match Self::connect_with_child(
-            sock_path,
-            expected_name,
-            DEFAULT_RPC_TIMEOUT,
-            Some(child),
-        )
-        .await
-        {
-            Ok(d) => Ok(d),
-            Err(e) => Err(e),
-        }
+        Self::connect_with_child(sock_path, expected_name, DEFAULT_RPC_TIMEOUT, child).await
     }
 
     async fn connect_with_child(
         sock_path: PathBuf,
         expected_name: Option<&str>,
         default_timeout: Duration,
-        mut child: Option<Child>,
+        mut child: ChildGuard,
     ) -> RtResult<Self> {
-        let hello: DriverHello = match rpc_call(
-            &sock_path,
-            1,
-            "driver.hello",
-            json!({}),
-            default_timeout,
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(e) => {
-                if let Some(ref mut c) = child {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-                return Err(e);
-            }
-        };
+        let hello: DriverHello =
+            rpc_call(&sock_path, 1, "driver.hello", json!({}), default_timeout).await?;
 
         if hello.protocol_version != PROTOCOL_VERSION {
-            if let Some(ref mut c) = child {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
             return Err(RtError::Rejected(format!(
                 "unsupported driver protocol_version: {}",
                 hello.protocol_version
@@ -235,26 +212,13 @@ impl SocketDriver {
         }
         if let Some(exp) = expected_name {
             if hello.name != exp {
-                if let Some(ref mut c) = child {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
                 return Err(RtError::Rejected(format!(
                     "driver name mismatch: expected {exp}, got {}",
                     hello.name
                 )));
             }
         }
-        let runtime_kind: RuntimeKind = match hello.runtime_kind.parse() {
-            Ok(k) => k,
-            Err(e) => {
-                if let Some(ref mut c) = child {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-                return Err(RtError::Rejected(e));
-            }
-        };
+        let runtime_kind: RuntimeKind = hello.runtime_kind.parse().map_err(RtError::Rejected)?;
 
         let static_name: &'static str = Box::leak(hello.name.into_boxed_str());
         Ok(Self {
@@ -264,7 +228,7 @@ impl SocketDriver {
             sock_path,
             default_timeout,
             next_id: AtomicU64::new(2),
-            child: Mutex::new(child),
+            child: Mutex::new(child.0.take()),
         })
     }
 

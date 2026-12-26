@@ -227,6 +227,10 @@ impl NodeCore {
                 );
                 continue;
             }
+            if rt.kind == ctcommon::isolation::RuntimeKind::Driver {
+                // Spawned asynchronously via `SocketDriver::spawn` in `register_socket_drivers`.
+                continue;
+            }
             // Non-podman node: a runtime below the create policy could never create, so it is not registered.
             if cfg.driver != crate::driver::DriverKind::Podman {
                 if let Some(why) = ext_policy_refusal(&cfg.recipe, rt) {
@@ -275,6 +279,55 @@ impl NodeCore {
             }
         }
         Ok(reg)
+    }
+
+    /// Spawn and register verified `RuntimeKind::Driver` extensions via `SocketDriver::spawn`.
+    /// No-op when no `RuntimeKind::Driver` runtimes are installed; individual spawn failures are
+    /// logged and skipped (fail-closed for that driver without blocking node startup).
+    pub(crate) async fn register_socket_drivers(
+        cfg: &AgentCfg,
+        runtimes: &crate::runtime_ext::RuntimeRegistry,
+        reg: &mut crate::driver::DriverRegistry,
+    ) {
+        for rt in runtimes.runtimes() {
+            if rt.kind != ctcommon::isolation::RuntimeKind::Driver {
+                continue;
+            }
+            if crate::driver::RESERVED_RUNTIME_NAMES.contains(&rt.name.as_str()) {
+                tracing::warn!(
+                    "extension driver {} skipped: collides with reserved runtime name",
+                    rt.name
+                );
+                continue;
+            }
+            if let Some(why) = ext_policy_refusal(&cfg.recipe, rt) {
+                tracing::warn!("extension driver {} not registered: {why}", rt.name);
+                continue;
+            }
+            let sock_path = cfg
+                .state_dir
+                .join("ext-sock")
+                .join(format!("rt-{}.sock", rt.name));
+            let driver_state_dir = cfg.state_dir.join("ext-driver").join(&rt.name);
+            match crate::socket_driver::SocketDriver::spawn(
+                &rt.path,
+                sock_path,
+                &driver_state_dir,
+                Some(&rt.name),
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            {
+                Ok(driver) => {
+                    if let Err(e) = reg.register_extension(rt.name.clone(), Arc::new(driver)) {
+                        tracing::warn!("extension driver {} not registered: {e}", rt.name);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("extension driver {} failed to spawn: {e}", rt.name);
+                }
+            }
+        }
     }
 
     /// Builds a `DriverRegistry`.
@@ -571,7 +624,7 @@ impl NodeCore {
         if let Some(why) = crate::channel_refusal(crate::CHANNEL, &cfg.driver.to_string()) {
             anyhow::bail!("driver init failed: {why}");
         }
-        let (active_driver, crun_mon, drivers) = Self::build_driver_registry(
+        let mut reg = Self::build_driver_registry(
             &cfg,
             #[cfg(feature = "runtime-podman")]
             &lp,
@@ -582,12 +635,13 @@ impl NodeCore {
             std::env::var_os("CTNODE_ROOTFS_DIR").map(std::path::PathBuf::from),
             &real.guards,
         )
-        .and_then(|reg| {
-            let active = reg.for_kind(cfg.driver)?;
-            let mon = crun_monitor_handle(&reg);
-            Ok((active, mon, Arc::new(reg)))
-        })
         .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
+        Self::register_socket_drivers(&cfg, &runtime_reg, &mut reg).await;
+        let active_driver = reg
+            .for_kind(cfg.driver)
+            .map_err(|e| anyhow::anyhow!("driver init failed: {e}"))?;
+        let crun_mon = crun_monitor_handle(&reg);
+        let drivers = Arc::new(reg);
         real.active_rt = Some(active_driver.clone());
         real.crun_mon = crun_mon;
         let events = real.events.clone();
