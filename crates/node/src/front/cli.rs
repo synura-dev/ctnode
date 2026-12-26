@@ -14,7 +14,7 @@
 use crate::crun_direct::SHELL_PAUSED;
 use crate::front::fdpass::TmpFile;
 use super::{fdpass, Frontend};
-use crate::agent::{dispatch, Hooks, NodeHooks};
+use crate::agent::{Hooks, NodeHooks};
 use crate::core::NodeCore;
 use crate::events::{kind_of_op, EventKind, EventSink, UsageEvent};
 use crate::standalone::{local_key, Standalone};

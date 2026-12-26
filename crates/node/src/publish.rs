@@ -94,6 +94,7 @@ pub trait PublishProvider: Send + Sync {
     }
 }
 
+// shortcut: port-allocation/policy metadata provider only (no real TCP forwarder bound yet; rootless crun-direct uses pasta -t).
 #[derive(Default)]
 pub struct LoopbackProvider;
 
@@ -139,6 +140,7 @@ impl PublishProvider for LoopbackProvider {
     }
 }
 
+// shortcut: port-allocation/policy metadata provider only (no real TCP forwarder bound yet; rootless crun-direct uses pasta -t).
 pub struct PublicProvider {
     policy: PortPolicy,
 }
@@ -368,13 +370,16 @@ impl PublishRegistry {
         list
     }
 
-    pub async fn close_for_sandbox(&self, sandbox_id: &str) -> Vec<String> {
+    async fn close_matching<F>(&self, predicate: F) -> Vec<String>
+    where
+        F: Fn(&PublishedEndpoint) -> bool,
+    {
         let targets: Vec<(String, String)> = self
             .endpoints
             .read()
             .await
             .values()
-            .filter(|ep| ep.sandbox_id == sandbox_id)
+            .filter(|ep| predicate(ep))
             .map(|ep| (ep.id.clone(), ep.provider.clone()))
             .collect();
 
@@ -382,8 +387,9 @@ impl PublishRegistry {
         for (id, provider_name) in targets {
             let provider = self.providers.read().await.get(&provider_name).cloned();
             if let Some(provider) = provider {
-                if provider.close(&id).await.is_ok() {
-                    self.endpoints.write().await.remove(&id);
+                if provider.close(&id).await.is_ok()
+                    && self.endpoints.write().await.remove(&id).is_some()
+                {
                     closed.push(id);
                 }
             }
@@ -392,28 +398,32 @@ impl PublishRegistry {
         closed
     }
 
-    pub async fn reap_expired(&self, now_secs: u64) -> Vec<String> {
-        let targets: Vec<(String, String)> = self
-            .endpoints
-            .read()
-            .await
-            .values()
-            .filter(|ep| ep.expires_at.is_some_and(|exp| exp <= now_secs))
-            .map(|ep| (ep.id.clone(), ep.provider.clone()))
-            .collect();
+    pub async fn close_for_sandbox(&self, sandbox_id: &str) -> Vec<String> {
+        self.close_matching(|ep| ep.sandbox_id == sandbox_id).await
+    }
 
-        let mut reaped = Vec::new();
-        for (id, provider_name) in targets {
-            let provider = self.providers.read().await.get(&provider_name).cloned();
-            if let Some(provider) = provider {
-                if provider.close(&id).await.is_ok() {
-                    self.endpoints.write().await.remove(&id);
-                    reaped.push(id);
-                }
+    pub async fn reap_expired(&self, now_secs: u64) -> Vec<String> {
+        self.close_matching(|ep| ep.expires_at.is_some_and(|exp| exp <= now_secs))
+            .await
+    }
+
+    pub fn spawn_reaper(
+        self: &Arc<Self>,
+        interval: std::time::Duration,
+    ) -> tokio::task::AbortHandle {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let Some(reg) = weak.upgrade() else {
+                    break;
+                };
+                let _ = reg.reap_expired(now_unix_secs()).await;
             }
-        }
-        reaped.sort();
-        reaped
+        })
+        .abort_handle()
     }
 }
 
@@ -833,5 +843,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reg.status(&ep.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn spawn_reaper_cleans_expired_endpoints_and_aborts_cleanly() {
+        let reg = Arc::new(PublishRegistry::new(PortPolicy::default()));
+        reg.register(Arc::new(MockTunnelProvider::new()))
+            .await
+            .unwrap();
+
+        let expired = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-reaper".into(),
+                target_port: 8080,
+                bind: None,
+                host_port: None,
+                ttl_secs: Some(0),
+            })
+            .await
+            .unwrap();
+        let active = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-reaper".into(),
+                target_port: 8081,
+                bind: None,
+                host_port: None,
+                ttl_secs: Some(3600),
+            })
+            .await
+            .unwrap();
+
+        let handle = reg.spawn_reaper(std::time::Duration::from_millis(20));
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        assert_eq!(reg.status(&expired.id).await.unwrap(), None);
+        assert_eq!(reg.status(&active.id).await.unwrap(), Some(active));
+
+        handle.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(handle.is_finished());
     }
 }

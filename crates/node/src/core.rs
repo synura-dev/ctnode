@@ -72,6 +72,7 @@ pub(crate) struct NodeCore {
     pub(crate) ext_mgr: Arc<crate::ext_mgr::ExtensionManager>,
     pub(crate) telemetry: Arc<crate::telemetry::TelemetryHub>,
     pub(crate) publish: Arc<crate::publish::PublishRegistry>,
+    publish_reaper: Option<tokio::task::AbortHandle>,
     #[cfg(test)]
     pub(crate) runtimes: crate::runtime_ext::RuntimeRegistry,
     boot: Arc<dyn Boot>,
@@ -543,6 +544,7 @@ impl NodeCore {
             ext_mgr,
             telemetry: Arc::new(crate::telemetry::TelemetryHub::new()),
             publish,
+            publish_reaper: None,
             #[cfg(test)]
             runtimes: Default::default(),
             boot,
@@ -661,6 +663,9 @@ impl NodeCore {
         let publish = Arc::new(crate::publish::PublishRegistry::new(
             cfg.recipe.port_policy(),
         ));
+        let publish_reaper = tokio::runtime::Handle::try_current()
+            .ok()
+            .map(|_| publish.spawn_reaper(Duration::from_secs(30)));
         let core = Arc::new(NodeCore {
             cfg,
             #[cfg(test)]
@@ -675,6 +680,7 @@ impl NodeCore {
             ext_mgr,
             telemetry: Arc::new(crate::telemetry::TelemetryHub::new()),
             publish,
+            publish_reaper,
             #[cfg(test)]
             runtimes: runtime_reg,
             boot: Arc::new(real),
@@ -768,6 +774,14 @@ impl NodeCore {
         Ok(())
     }
 
+}
+
+impl Drop for NodeCore {
+    fn drop(&mut self) {
+        if let Some(handle) = self.publish_reaper.take() {
+            handle.abort();
+        }
+    }
 }
 
 /// Routes `Runtime` operations across the active driver and registered extension drivers.
