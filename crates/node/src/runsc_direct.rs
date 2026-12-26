@@ -874,6 +874,8 @@ pub(crate) mod tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         }
     }
 

@@ -367,11 +367,15 @@ pub struct CreateArg {
     /// RAM bytes, 64 MiB..=8 GiB; absent = 512 MiB.
     pub memory: Option<u64>,
     /// Disk bytes, 256 MiB..=64 GiB; absent = 2 GiB.
+    #[serde(alias = "disk_bytes")]
     pub disk: Option<u64>,
     /// Request an NVIDIA GPU with this much VRAM (MB). Reduces isolation (the sandbox runs on crun with GPU devices); needs the node policy to enable GPU. Absent = no GPU. The node validates the value and returns an `E_GPU_*` error code if refused.
     pub gpu_mem_mb: Option<u32>,
     /// GPU device id; only with GPU; must be allowed by the node policy.
     pub gpu_device: Option<String>,
+    /// Secret names from the node secret store to mount read-only at `/run/secrets/<NAME>`.
+    #[serde(default)]
+    pub secrets: Vec<String>,
 }
 
 /// Any GPU field requests one; `gpu_mem_mb` 0/missing goes to the node untouched so `check_create` refuses it.
@@ -624,6 +628,9 @@ impl NodeTools {
         {
             return Ok(text(false, "cpus/memory/disk out of range".into()));
         }
+        if a.secrets.len() > 64 || a.secrets.iter().any(|s| !crate::secrets::valid_name(s)) {
+            return Ok(text(false, "invalid secret name".into()));
+        }
         let _p = match self.busy() {
             Ok(p) => p,
             Err(r) => return Ok(r),
@@ -648,7 +655,9 @@ impl NodeTools {
             nice: None,
             gui: None,
             gpu: gpu_from_args(a.gpu_mem_mb, a.gpu_device),
-            secrets: vec![],
+            secrets: a.secrets,
+            volumes: vec![],
+            entrypoint: None,
         };
         Ok(match self.op(RpcOp::Create { spec }).await {
             Ok(RpcOk::Id { id }) => text(true, serde_json::json!({"id": id}).to_string()),

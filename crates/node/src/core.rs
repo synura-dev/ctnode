@@ -1299,6 +1299,8 @@ mod tests {
                 gui: None,
                 gpu: None,
                 secrets: vec![],
+                volumes: vec![],
+                entrypoint: None,
             },
         }
     }
@@ -2219,6 +2221,8 @@ HELPER_ON = "1"
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         assert_eq!(
             crate::spec::check_create(&s, &r),

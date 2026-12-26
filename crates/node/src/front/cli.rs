@@ -1400,6 +1400,8 @@ mod tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         }
     }
     async fn mk(be: &Arc<LimBe>, key: &str) -> Result<RpcOk, LocalErr> {

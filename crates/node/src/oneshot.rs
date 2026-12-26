@@ -30,6 +30,51 @@ fn parse_egress(v: &str) -> Result<EgressPolicy, String> {
     }
 }
 
+/// Parse a disk size like `2G`, `10G`, `512M`, `2GiB`, or raw bytes.
+fn parse_disk_size(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("empty disk size".into());
+    }
+    let expanded: String = match t.as_bytes().last() {
+        Some(b'G' | b'g') => format!("{}GiB", &t[..t.len() - 1]),
+        Some(b'M' | b'm') => format!("{}MiB", &t[..t.len() - 1]),
+        Some(b'K' | b'k') => format!("{}KiB", &t[..t.len() - 1]),
+        _ => t.to_string(),
+    };
+    match ctcommon::sbspec::parse_size(&expanded) {
+        Some(b) if b >= 1.0 => Ok(b as u64),
+        _ => Err(format!("invalid --disk {s:?}")),
+    }
+}
+
+/// Parse `--secret NAME=HOST_FILE_PATH`, read the host file (regular file, <= 64 KiB, non-empty),
+/// store it in the node secret store without logging its value, and return `NAME`.
+fn load_secret_arg(raw: &str, store_dir: &Path) -> Result<String, String> {
+    let Some((name, path_str)) = raw.split_once('=') else {
+        return Err(format!("invalid --secret {raw:?}: expected NAME=HOST_FILE_PATH"));
+    };
+    if !crate::secrets::valid_name(name) {
+        return Err(format!("invalid secret name {name:?}: must match [A-Z0-9_]{{1,64}}"));
+    }
+    let path = Path::new(path_str);
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot stat secret file for {name}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("secret path for {name} is not a regular file"));
+    }
+    let f = std::fs::File::open(path)
+        .map_err(|e| format!("cannot open secret file for {name}: {e}"))?;
+    let val = crate::secrets::read_value(f)
+        .map_err(|e| format!("invalid secret file for {name}: {e}"))?;
+    if val.is_empty() {
+        return Err(format!("secret file for {name} is empty"));
+    }
+    crate::secrets::set(store_dir, name, &val)
+        .map_err(|e| format!("cannot store secret {name}: {e}"))?;
+    Ok(name.to_string())
+}
+
 /// `*.` is dropped as the proxy's `Allowlist::new` does (an entry covers its subdomains), then the spec rule.
 fn parse_allow(v: &str) -> Result<String, String> {
     let d = v.strip_prefix("*.").unwrap_or(v).to_string();
@@ -111,6 +156,12 @@ pub enum SbCmd {
         /// Optional runtime override for this sandbox (e.g. podman, crun, runsc-direct).
         #[arg(long = "sb-runtime")]
         runtime: Option<String>,
+        /// Rootfs disk cap (e.g. 2G, 10G, 512M, 2GiB, or bytes); default 2 GiB.
+        #[arg(long)]
+        disk: Option<String>,
+        /// Mount a secret from a host file at `/run/secrets/<NAME>`: `NAME=HOST_FILE_PATH` (repeatable).
+        #[arg(long = "secret")]
+        secret: Vec<String>,
     },
     /// Needs a daemon (`ctnode serve`).
     Start {
@@ -472,6 +523,8 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
             publish,
             egress,
             allow,
+            disk,
+            secret,
         } => {
             let Some(key) = local_key(name) else {
                 return Ok(fail(2, "invalid name"));
@@ -479,6 +532,23 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
             let egress = egress.unwrap_or(EgressPolicy::ProxyAllowlist);
             if !allow.is_empty() && egress != EgressPolicy::ProxyAllowlist {
                 return Ok(fail(2, "--allow needs --egress allowlist"));
+            }
+            let disk_bytes = match disk {
+                Some(d) => match parse_disk_size(d) {
+                    Ok(b) => b,
+                    Err(e) => return Ok(fail(2, e)),
+                },
+                None => 2 << 30,
+            };
+            let mut secrets = Vec::with_capacity(secret.len());
+            if !secret.is_empty() {
+                let store_dir = crate::secrets::store_dir(&crate::paths::Paths::current().data);
+                for raw in secret {
+                    match load_secret_arg(raw, &store_dir) {
+                        Ok(n) => secrets.push(n),
+                        Err(e) => return Ok(fail(2, e)),
+                    }
+                }
             }
             let gui_spec = if *gui {
                 match detect_gui_spec() {
@@ -495,7 +565,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 }
                 labels.insert("ct.runtime".to_string(), rt.to_string());
             }
-            // shortcut: same defaults as the mcp frontend's sandbox_create (0.5 cpu, 512 MiB, 2 GiB); no flags for them yet
+            // shortcut: same defaults as the mcp frontend's sandbox_create (0.5 cpu, 512 MiB); no flags for them yet
             let spec = SandboxSpec {
                 ports: publish.clone(),
                 key,
@@ -506,7 +576,7 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 swap_bytes: 0,
                 pids: 512,
                 nofile: 4096,
-                disk_bytes: 2 << 30,
+                disk_bytes,
                 egress,
                 egress_allow: allow.clone(),
                 labels,
@@ -515,7 +585,9 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 nice: None,
                 gui: gui_spec,
                 gpu: gpu_spec(*gpu, *gpu_mem, gpu_device.clone()),
-                secrets: vec![],
+                secrets,
+                volumes: vec![],
+                entrypoint: None,
             };
             RpcOp::Create { spec }
         }
@@ -1089,6 +1161,8 @@ mod tests {
                 publish: vec![],
                 egress: None,
                 allow: vec![],
+                disk: None,
+                secret: vec![],
             },
             SbCmd::Start { name: "a".into() },
             SbCmd::Restart { name: "a".into() },
@@ -1304,5 +1378,33 @@ mod tests {
         assert!(gpu_of(&["--gpu-device", "GPU-1"]).is_err());
         assert!(gpu_of(&["--gpu"]).is_err());
         assert!(gpu_of(&["--gpu", "--gpu-mem", "99999999999"]).is_err());
+    }
+
+    #[test]
+    fn parse_disk_size_and_load_secret_arg() {
+        assert_eq!(parse_disk_size("2G").unwrap(), 2 << 30);
+        assert_eq!(parse_disk_size("10G").unwrap(), 10 << 30);
+        assert_eq!(parse_disk_size("512M").unwrap(), 512 << 20);
+        assert_eq!(parse_disk_size("2GiB").unwrap(), 2 << 30);
+        assert_eq!(parse_disk_size("1048576").unwrap(), 1_048_576);
+        assert!(parse_disk_size("").is_err());
+        assert!(parse_disk_size("0").is_err());
+        assert!(parse_disk_size("abc").is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("secrets");
+        let sf = tmp.path().join("api.key");
+        std::fs::write(&sf, "super-secret-val\n").unwrap();
+        let name = load_secret_arg(&format!("API_KEY={}", sf.display()), &store).unwrap();
+        assert_eq!(name, "API_KEY");
+        let resolved = crate::secrets::resolve(&store, &[name]).unwrap();
+        assert_eq!(resolved[0].1.expose(), "super-secret-val");
+
+        assert!(load_secret_arg("NO_EQUALS", &store).is_err());
+        assert!(load_secret_arg(&format!("bad-name={}", sf.display()), &store).is_err());
+        assert!(load_secret_arg("API_KEY=/no/such/file", &store).is_err());
+        let empty = tmp.path().join("empty.key");
+        std::fs::write(&empty, "").unwrap();
+        assert!(load_secret_arg(&format!("EMPTY_KEY={}", empty.display()), &store).is_err());
     }
 }

@@ -1571,6 +1571,8 @@ pub fn canary_sandbox_spec(name: &str, image: &str, mem: u64, pids: u32) -> Sand
         gui: None,
         gpu: None,
         secrets: vec![],
+        volumes: vec![],
+        entrypoint: None,
     }
 }
 
@@ -2195,6 +2197,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         }
     }
 
@@ -2596,6 +2600,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2663,6 +2669,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2755,6 +2763,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = String::new();
@@ -2897,6 +2907,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2958,6 +2970,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -3022,6 +3036,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();

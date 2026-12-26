@@ -467,6 +467,74 @@ pub struct SandboxSpec {
     /// Host TCP ports published into the sandbox.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<PortMap>,
+    /// Extra host bind mounts outside rootfs upperdir (not counted by disk_meter).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeMount>,
+    /// Optional PID 1 command; when `Some` and non-empty, overrides the default init script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Vec<String>>,
+}
+
+/// Extra host bind mount attached to a sandbox outside its rootfs upperdir.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeMount {
+    pub host_path: std::path::PathBuf,
+    pub container_path: String,
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+const FORBIDDEN_VOLUME_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/run/secrets", "/etc"];
+
+/// Validate custom volume mounts fail-closed:
+/// - `host_path` must be absolute, contain no `..`, exist, and match its `canonicalize()` (no symlink escape).
+/// - `container_path` must be absolute, contain no NUL or `..`, not duplicate, and not target `/`, `/proc`, `/sys`, `/dev`, `/run/secrets`, or `/etc` (or anything under them).
+pub fn validate_volumes(volumes: &[VolumeMount]) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut canonical_hosts = Vec::with_capacity(volumes.len());
+    let mut seen_dst = std::collections::HashSet::with_capacity(volumes.len());
+    for v in volumes {
+        if !v.host_path.is_absolute() {
+            return Err(format!("volume host_path must be absolute: {:?}", v.host_path));
+        }
+        if v.host_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("volume host_path must not contain '..': {:?}", v.host_path));
+        }
+        let canon = std::fs::canonicalize(&v.host_path)
+            .map_err(|e| format!("volume host_path {:?} invalid: {e}", v.host_path))?;
+        if canon != v.host_path {
+            return Err(format!(
+                "volume host_path {:?} must not traverse symlinks",
+                v.host_path
+            ));
+        }
+        let dst = v.container_path.as_str();
+        if !dst.starts_with('/') || dst.contains('\0') {
+            return Err(format!("volume container_path must be absolute: {dst:?}"));
+        }
+        if dst.split('/').any(|seg| seg == "..") {
+            return Err(format!("volume container_path must not contain '..': {dst:?}"));
+        }
+        let norm = dst.trim_end_matches('/');
+        if norm.is_empty() {
+            return Err("volume container_path must not be '/'".into());
+        }
+        for forbidden in FORBIDDEN_VOLUME_PREFIXES {
+            if norm == *forbidden || norm.starts_with(&format!("{forbidden}/")) {
+                return Err(format!(
+                    "volume container_path {dst:?} is forbidden (under {forbidden})"
+                ));
+            }
+        }
+        if !seen_dst.insert(norm.to_string()) {
+            return Err(format!("duplicate volume container_path: {dst:?}"));
+        }
+        canonical_hosts.push(canon);
+    }
+    Ok(canonical_hosts)
 }
 
 /// Most ports one sandbox may publish.
@@ -541,6 +609,14 @@ impl SandboxSpec {
                         self.memory_bytes
                     ));
                 }
+            }
+        }
+        if !self.volumes.is_empty() {
+            validate_volumes(&self.volumes)?;
+        }
+        if let Some(ref ep) = self.entrypoint {
+            if ep.iter().any(|a| a.contains('\0')) {
+                return Err("entrypoint args must not contain NUL".into());
             }
         }
         Ok(())
@@ -793,6 +869,8 @@ mod tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<SandboxSpec>(&j).unwrap(), s);
@@ -1007,5 +1085,111 @@ mod tests {
         let many: Vec<String> = (0..257).map(|i| format!("h{i}.com")).collect();
         assert!(validate_egress_allow(&many).is_err());
         assert!(validate_egress_allow(&many[..256]).is_ok());
+    }
+
+    #[test]
+    fn volumes_validation_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("ctnode-vol-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_dir = std::fs::canonicalize(&dir).unwrap();
+        let link_path = real_dir.join("link");
+        let target_dir = real_dir.join("target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::os::unix::fs::symlink(&target_dir, &link_path).unwrap();
+
+        // valid rw & ro
+        assert!(validate_volumes(&[
+            VolumeMount {
+                host_path: target_dir.clone(),
+                container_path: "/data".into(),
+                readonly: false,
+            },
+            VolumeMount {
+                host_path: real_dir.clone(),
+                container_path: "/mnt/ro".into(),
+                readonly: true,
+            },
+        ])
+        .is_ok());
+
+        // relative host_path
+        assert!(validate_volumes(&[VolumeMount {
+            host_path: std::path::PathBuf::from("relative/path"),
+            container_path: "/data".into(),
+            readonly: false,
+        }])
+        .is_err());
+
+        // non-existent host_path
+        assert!(validate_volumes(&[VolumeMount {
+            host_path: real_dir.join("does-not-exist"),
+            container_path: "/data".into(),
+            readonly: false,
+        }])
+        .is_err());
+
+        // symlink escape
+        assert!(validate_volumes(&[VolumeMount {
+            host_path: link_path.clone(),
+            container_path: "/data".into(),
+            readonly: false,
+        }])
+        .is_err());
+
+        // forbidden container_paths & traversal
+        for bad_dst in [
+            "/",
+            "/proc",
+            "/proc/1",
+            "/sys",
+            "/dev",
+            "/run/secrets",
+            "/run/secrets/db",
+            "/etc",
+            "/etc/passwd",
+            "relative",
+            "/data/../etc",
+        ] {
+            assert!(
+                validate_volumes(&[VolumeMount {
+                    host_path: target_dir.clone(),
+                    container_path: bad_dst.into(),
+                    readonly: false,
+                }])
+                .is_err(),
+                "expected {bad_dst} to be rejected"
+            );
+        }
+
+        // duplicate container_path
+        assert!(validate_volumes(&[
+            VolumeMount {
+                host_path: target_dir.clone(),
+                container_path: "/data".into(),
+                readonly: false,
+            },
+            VolumeMount {
+                host_path: real_dir.clone(),
+                container_path: "/data/".into(),
+                readonly: true,
+            },
+        ])
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_spec_backward_compat_defaults() {
+        let raw = r#"{
+            "key":"l-a","image":"alpine","cpus":0.5,"cpu_weight":50,
+            "memory_bytes":536870912,"swap_bytes":0,"pids":512,"nofile":4096,
+            "disk_bytes":2147483648,"egress":"proxy_allowlist","labels":{}
+        }"#;
+        let spec: SandboxSpec = serde_json::from_str(raw).unwrap();
+        assert!(spec.volumes.is_empty());
+        assert!(spec.entrypoint.is_none());
+        assert!(spec.validate().is_ok());
     }
 }

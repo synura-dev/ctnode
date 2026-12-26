@@ -462,6 +462,8 @@ impl crate::gvisor::level_probe::LevelCanary for RunscCanary {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let res = async {
             drv.create(&spec).await.map_err(|e| e.to_string())?;

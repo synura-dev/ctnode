@@ -475,7 +475,9 @@ async fn ctnode_app_scope_stop(unit: &str) -> Result<(), String> {
 fn required_permission_for_op(op: &str) -> Option<&'static str> {
     match op {
         "sandbox_list" | "sandbox_logs" | "sandbox_stats" => Some("sandbox:read"),
-        "sandbox_delete" => Some("sandbox:write"),
+        "sandbox_delete" | "sandbox_create" | "sandbox_start" | "sandbox_stop" | "sandbox_exec" => {
+            Some("sandbox:write")
+        }
         "egress_get" | "egress_stats" => Some("egress:read"),
         "egress_set" => Some("egress:write"),
         "ext_list"
@@ -707,6 +709,138 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                 }
             }
         }
+        "sandbox_create" => {
+            let raw_spec = params.get("spec").unwrap_or(&params);
+            match serde_json::from_value::<ctcommon::SandboxSpec>(raw_spec.clone()) {
+                Ok(spec) => {
+                    if let Err(e) = spec.validate() {
+                        Err(format!("invalid spec: {e}"))
+                    } else if let Err(e) = ctcommon::validate_ports(&spec.ports) {
+                        Err(format!("invalid ports: {e}"))
+                    } else {
+                        let rt = core.active_runtime();
+                        let res = rt
+                            .create(&spec)
+                            .await
+                            .map(|sb_id| json!({ "id": sb_id }))
+                            .map_err(|e| e.to_string());
+                        if let Ok(ref v) = res {
+                            record_audit(
+                                "sandbox_create",
+                                &actor,
+                                json!({ "id": v.get("id"), "key": spec.key }),
+                            );
+                        }
+                        res
+                    }
+                }
+                Err(e) => Err(format!("invalid spec: {e}")),
+            }
+        }
+        "sandbox_start" => match req_str(&params, "id") {
+            Ok(sb_id) => {
+                let rt = core.active_runtime();
+                let res = rt
+                    .start(sb_id)
+                    .await
+                    .map(|_| json!({ "id": sb_id, "started": true }))
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    record_audit("sandbox_start", &actor, json!({ "id": sb_id }));
+                }
+                res
+            }
+            Err(e) => Err(e),
+        },
+        "sandbox_stop" => match req_str(&params, "id") {
+            Ok(sb_id) => {
+                let timeout_secs = params
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10);
+                let rt = core.active_runtime();
+                let res = rt
+                    .stop(sb_id, timeout_secs)
+                    .await
+                    .map(|_| json!({ "id": sb_id, "stopped": true }))
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    record_audit("sandbox_stop", &actor, json!({ "id": sb_id }));
+                }
+                res
+            }
+            Err(e) => Err(e),
+        },
+        "sandbox_exec" => match req_str(&params, "id") {
+            Ok(sb_id) => {
+                let argv: Result<Vec<String>, String> = params
+                    .get("argv")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| "missing or invalid parameter: argv".to_string())
+                    .and_then(|arr| {
+                        if arr.is_empty() || arr.len() > 64 {
+                            return Err("argv must have 1..=64 entries".into());
+                        }
+                        arr.iter()
+                            .map(|v| {
+                                v.as_str()
+                                    .filter(|s| !s.contains('\0'))
+                                    .map(str::to_string)
+                                    .ok_or_else(|| "argv entries must be strings without NUL".into())
+                            })
+                            .collect()
+                    });
+                let timeout_secs = params
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30);
+                let cap = params
+                    .get("cap")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).min(256 * 1024))
+                    .unwrap_or(64 * 1024);
+                let workdir = params
+                    .get("workdir")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                match argv {
+                    Ok(argv) if (1..=300).contains(&timeout_secs) => {
+                        let req = ctcommon::ExecReq {
+                            argv,
+                            workdir,
+                            env: vec![],
+                            timeout_secs,
+                            cap,
+                        };
+                        let rt = core.active_runtime();
+                        let res = rt
+                            .exec(sb_id, req)
+                            .await
+                            .map(|out| {
+                                json!({
+                                    "exit_code": out.exit_code,
+                                    "stdout": String::from_utf8_lossy(&out.stdout),
+                                    "stderr": String::from_utf8_lossy(&out.stderr),
+                                    "truncated": out.truncated,
+                                    "timed_out": out.timed_out,
+                                })
+                            })
+                            .map_err(|e| e.to_string());
+                        if let Ok(ref v) = res {
+                            record_audit(
+                                "sandbox_exec",
+                                &actor,
+                                json!({ "id": sb_id, "exit_code": v.get("exit_code") }),
+                            );
+                        }
+                        res
+                    }
+                    Ok(_) => Err("timeout_secs must be 1..=300".into()),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        },
         "sandbox_delete" => match req_str(&params, "id") {
             Ok(sb_id) => {
                 let res = if is_ctnode_app_scope(sb_id) {
@@ -1387,5 +1521,22 @@ mod tests {
         assert!(ev.data["detail"].as_str().unwrap().len() <= 260);
         // the ring keeps its own copy
         assert!(recent_audit(0).iter().any(|e| e.action == "t5_tee"));
+    }
+
+    #[test]
+    fn sandbox_write_ops_require_sandbox_write_scope() {
+        for op in [
+            "sandbox_create",
+            "sandbox_start",
+            "sandbox_stop",
+            "sandbox_exec",
+            "sandbox_delete",
+        ] {
+            assert_eq!(
+                required_permission_for_op(op),
+                Some("sandbox:write"),
+                "op {op} must require sandbox:write"
+            );
+        }
     }
 }

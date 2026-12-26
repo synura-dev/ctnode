@@ -8,7 +8,8 @@ pub mod sbspec;
 
 pub use app_runner::{AppError, AppLimits, AppRequest, AppResponse, AppRunner};
 pub use limits::{
-    seed_default, validate_ports, PortMap, MAX_PORTS, validate_cpuset_cpus, validate_egress_allow, validate_io_weight, validate_nice,
+    seed_default, validate_ports, validate_volumes, PortMap, VolumeMount, MAX_PORTS,
+    validate_cpuset_cpus, validate_egress_allow, validate_io_weight, validate_nice,
     EgressPolicy, GpuSpec, GuiSpec, PlanLimits, SandboxSpec, LEGACY_KEYS, MIN_CPUS, MIN_DISK, MIN_MEMORY,
 };
 pub use runtime::{
