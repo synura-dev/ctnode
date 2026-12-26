@@ -353,7 +353,13 @@ const LOGS_TAIL_MAX: u32 = 1000;
 const LOGS_OUT_CAP: usize = 64 * 1024;
 const ARGV_MAX: usize = 64;
 const ARG_LEN_MAX: usize = 4096;
+const FILE_MAX_BYTES: usize = 1024 * 1024;
+const STOP_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_IMAGE: &str = "docker.io/library/alpine:latest";
+
+fn gen_xfer_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -388,43 +394,59 @@ fn gpu_from_args(mem: Option<u32>, device: Option<String>) -> Option<ctcommon::G
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct NameArg {
-    /// Sandbox name as given to `sandbox_create` (the `l-` prefix is optional).
-    pub name: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ExecArg {
     pub name: String,
     /// Program and arguments (no shell string); at most 64 entries of 4096 bytes.
     pub argv: Vec<String>,
     /// 1..=300 seconds; absent = 30.
     pub timeout_secs: Option<u64>,
+    /// Working directory inside the sandbox (non-empty, no NUL).
+    pub workdir: Option<String>,
+    /// Environment variables as `KEY=VALUE` strings (at most 64 entries of 4096 bytes).
+    pub env: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct LogsArg {
+pub struct FileArg {
     pub name: String,
-    /// Lines from the end, 1..=1000; absent = 100.
-    pub tail: Option<u32>,
+    /// `read` or `write`.
+    pub action: String,
+    /// File path inside the sandbox (non-empty, no NUL).
+    pub path: String,
+    /// File content for `write` (max 1 MiB decoded).
+    pub content: Option<String>,
+    /// `utf8` (default) or `base64`.
+    pub encoding: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct UpdateArg {
+pub struct ControlArg {
     pub name: String,
-    /// vCPU, > 0.
+    /// `start`, `stop`, `pause`, `unpause`, `update`, or `delete`.
+    pub action: String,
+    /// vCPU, > 0 (for `update`).
     pub cpus: Option<f64>,
-    /// CPU set (e.g. "0-1,4").
+    /// CPU set, e.g. "0-1,4" (for `update`).
     pub cpuset_cpus: Option<String>,
-    /// CPU weight, 1..=10000.
+    /// CPU weight, 1..=10000 (for `update`).
     pub cpu_weight: Option<u32>,
-    /// Block IO weight, 1..=10000.
+    /// Block IO weight, 1..=10000 (for `update`).
     pub io_weight: Option<u16>,
-    /// Memory limit in bytes (> 0).
+    /// Memory limit in bytes, > 0 (for `update`).
     pub memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryArg {
+    /// Sandbox name; omit to list all local sandboxes.
+    pub name: Option<String>,
+    /// `info` (default), `logs`, or `stats` when `name` is set.
+    pub view: Option<String>,
+    /// Lines from the end for `logs`, 1..=1000; absent = 100.
+    pub tail: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -546,7 +568,7 @@ impl NodeTools {
                 });
             }
             Err(_) => {
-                return Err("timed out waiting for the daemon; the operation may still be running (check with sandbox_list)".into())
+                return Err("timed out waiting for the daemon; the operation may still be running (check with sandbox_query)".into())
             }
         };
         let mut v: serde_json::Value = serde_json::from_str(&out).map_err(|_| "node error")?;
@@ -671,18 +693,7 @@ impl NodeTools {
         })
     }
 
-    #[tool(description = "List this node's local sandboxes.")]
-    async fn sandbox_list(&self) -> Res {
-        Ok(match self.op(RpcOp::List {}).await {
-            Ok(RpcOk::List { items }) => {
-                text(true, serde_json::json!({"items": items}).to_string())
-            }
-            Ok(_) => text(false, "node error".into()),
-            Err(m) => text(false, m),
-        })
-    }
-
-    #[tool(description = "Run a program in a sandbox (argv array, no shell). Output is capped.")]
+    #[tool(description = "Run a program in a sandbox (argv array, no shell). Supports optional workdir and env. Output is capped.")]
     async fn sandbox_exec(&self, Parameters(a): Parameters<ExecArg>) -> Res {
         let t = a.timeout_secs.unwrap_or(EXEC_TIMEOUT_DEF);
         if a.argv.is_empty()
@@ -694,6 +705,28 @@ impl NodeTools {
         {
             return Ok(text(false, "invalid argv or timeout_secs".into()));
         }
+        if let Some(ref w) = a.workdir {
+            if w.is_empty() || w.len() > ARG_LEN_MAX || w.contains('\0') {
+                return Ok(text(false, "invalid workdir".into()));
+            }
+        }
+        let raw_env = a.env.unwrap_or_default();
+        if raw_env.len() > ARGV_MAX {
+            return Ok(text(false, "invalid env".into()));
+        }
+        let mut env = Vec::with_capacity(raw_env.len());
+        for s in raw_env {
+            if s.len() > ARG_LEN_MAX || s.contains('\0') {
+                return Ok(text(false, "invalid env".into()));
+            }
+            let Some((k, v)) = s.split_once('=') else {
+                return Ok(text(false, "invalid env".into()));
+            };
+            if k.is_empty() {
+                return Ok(text(false, "invalid env".into()));
+            }
+            env.push((k.to_string(), v.to_string()));
+        }
         let _p = match self.busy() {
             Ok(p) => p,
             Err(r) => return Ok(r),
@@ -704,8 +737,8 @@ impl NodeTools {
         };
         let req = ExecReq {
             argv: a.argv,
-            workdir: None,
-            env: vec![],
+            workdir: a.workdir,
+            env,
             timeout_secs: t,
             cap: EXEC_OUT_CAP,
         };
@@ -719,125 +752,327 @@ impl NodeTools {
         })
     }
 
-    #[tool(description = "Last log lines of a sandbox (max 1000).")]
-    async fn sandbox_logs(&self, Parameters(a): Parameters<LogsArg>) -> Res {
-        let tail = a.tail.unwrap_or(LOGS_TAIL_DEF);
-        if !(1..=LOGS_TAIL_MAX).contains(&tail) {
-            return Ok(text(false, "tail must be 1..=1000".into()));
+    #[tool(description = "Read or write a file in a sandbox (max 1 MiB, utf8 or base64).")]
+    async fn sandbox_file(&self, Parameters(a): Parameters<FileArg>) -> Res {
+        use base64::Engine;
+        if a.path.is_empty() || a.path.len() > ARG_LEN_MAX || a.path.contains('\0') {
+            return Ok(text(false, "invalid path".into()));
         }
-        let id = match self.id_of(&a.name).await {
-            Ok(i) => i,
-            Err(m) => return Ok(text(false, m)),
-        };
-        Ok(match self.op(RpcOp::Logs { id, tail }).await {
-            Ok(RpcOk::Bytes { data }) => text(true, lossy(&data, LOGS_OUT_CAP)),
-            Ok(_) => text(false, "node error".into()),
-            Err(m) => text(false, m),
-        })
+        let enc = a.encoding.as_deref().unwrap_or("utf8");
+        if enc != "utf8" && enc != "base64" {
+            return Ok(text(false, "invalid encoding".into()));
+        }
+        match a.action.as_str() {
+            "read" => {
+                let id = match self.id_of(&a.name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                let xfer = gen_xfer_id();
+                let size = match self
+                    .op(RpcOp::XferGetOpen {
+                        id,
+                        xfer: xfer.clone(),
+                        path: a.path,
+                        archive: false,
+                        max: FILE_MAX_BYTES as u64,
+                    })
+                    .await
+                {
+                    Ok(RpcOk::XferSize { bytes }) => bytes,
+                    Ok(_) => {
+                        let _ = self.op(RpcOp::XferClose { xfer }).await;
+                        return Ok(text(false, "node error".into()));
+                    }
+                    Err(m) => return Ok(text(false, m)),
+                };
+                if size > FILE_MAX_BYTES as u64 {
+                    let _ = self.op(RpcOp::XferClose { xfer }).await;
+                    return Ok(text(false, "file exceeds 1 MiB limit".into()));
+                }
+                let mut out = Vec::with_capacity(size as usize);
+                while (out.len() as u64) < size {
+                    let want = ((size - out.len() as u64) as usize)
+                        .min(ctcommon::proto::XFER_CHUNK) as u32;
+                    match self
+                        .op(RpcOp::XferGetRead {
+                            xfer: xfer.clone(),
+                            offset: out.len() as u64,
+                            len: want,
+                        })
+                        .await
+                    {
+                        Ok(RpcOk::Bytes { data }) => {
+                            if data.is_empty() {
+                                break;
+                            }
+                            if out.len() + data.len() > FILE_MAX_BYTES {
+                                let _ = self.op(RpcOp::XferClose { xfer }).await;
+                                return Ok(text(false, "file exceeds 1 MiB limit".into()));
+                            }
+                            out.extend_from_slice(&data);
+                        }
+                        Ok(_) => {
+                            let _ = self.op(RpcOp::XferClose { xfer }).await;
+                            return Ok(text(false, "node error".into()));
+                        }
+                        Err(m) => {
+                            let _ = self.op(RpcOp::XferClose { xfer }).await;
+                            return Ok(text(false, m));
+                        }
+                    }
+                }
+                let _ = self.op(RpcOp::XferClose { xfer }).await;
+                let content = if enc == "base64" {
+                    base64::engine::general_purpose::STANDARD.encode(&out)
+                } else {
+                    String::from_utf8_lossy(&out).into_owned()
+                };
+                Ok(text(
+                    true,
+                    serde_json::json!({"content": content, "encoding": enc, "bytes": out.len()})
+                        .to_string(),
+                ))
+            }
+            "write" => {
+                let Some(raw_content) = a.content else {
+                    return Ok(text(false, "missing content".into()));
+                };
+                let bytes = if enc == "base64" {
+                    match base64::engine::general_purpose::STANDARD.decode(&raw_content) {
+                        Ok(b) => b,
+                        Err(_) => return Ok(text(false, "invalid base64".into())),
+                    }
+                } else {
+                    raw_content.into_bytes()
+                };
+                if bytes.len() > FILE_MAX_BYTES {
+                    return Ok(text(false, "file exceeds 1 MiB limit".into()));
+                }
+                let id = match self.id_of(&a.name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                let xfer = gen_xfer_id();
+                if let Err(m) = self
+                    .op(RpcOp::XferPutOpen {
+                        xfer: xfer.clone(),
+                        max: FILE_MAX_BYTES as u64,
+                    })
+                    .await
+                {
+                    return Ok(text(false, m));
+                }
+                for (seq, chunk) in bytes.chunks(ctcommon::proto::XFER_CHUNK).enumerate() {
+                    let data_b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+                    if let Err(m) = self
+                        .op(RpcOp::XferPutChunk {
+                            xfer: xfer.clone(),
+                            seq: seq as u32,
+                            data_b64,
+                        })
+                        .await
+                    {
+                        let _ = self.op(RpcOp::XferClose { xfer }).await;
+                        return Ok(text(false, m));
+                    }
+                }
+                match self
+                    .op(RpcOp::XferPutCommit {
+                        id,
+                        xfer: xfer.clone(),
+                        path: a.path,
+                        archive: false,
+                        unpacked_max: FILE_MAX_BYTES as u64,
+                    })
+                    .await
+                {
+                    Ok(_) => Ok(text(
+                        true,
+                        serde_json::json!({"written": bytes.len()}).to_string(),
+                    )),
+                    Err(m) => {
+                        let _ = self.op(RpcOp::XferClose { xfer }).await;
+                        Ok(text(false, m))
+                    }
+                }
+            }
+            _ => Ok(text(false, "invalid action".into())),
+        }
     }
 
-    #[tool(description = "Delete a sandbox and its work data.")]
-    async fn sandbox_delete(&self, Parameters(a): Parameters<NameArg>) -> Res {
-        let _p = match self.busy() {
-            Ok(p) => p,
-            Err(r) => return Ok(r),
-        };
-        let id = match self.id_of(&a.name).await {
-            Ok(i) => i,
-            Err(m) => return Ok(text(false, m)),
-        };
-        Ok(
-            match self
-                .op(RpcOp::Remove {
-                    id,
-                    purge_work: true,
+    #[tool(description = "Control a sandbox lifecycle or resources: start, stop, pause, unpause, update, or delete.")]
+    async fn sandbox_control(&self, Parameters(a): Parameters<ControlArg>) -> Res {
+        match a.action.as_str() {
+            "start" => {
+                let id = match self.id_of(&a.name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                Ok(match self.op(RpcOp::Start { id }).await {
+                    Ok(_) => text(true, "started".into()),
+                    Err(m) => text(false, m),
                 })
-                .await
-            {
-                Ok(_) => text(true, "deleted".into()),
+            }
+            "stop" => {
+                let id = match self.id_of(&a.name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                Ok(
+                    match self
+                        .op(RpcOp::Stop {
+                            id,
+                            timeout_secs: STOP_TIMEOUT_SECS,
+                        })
+                        .await
+                    {
+                        Ok(_) => text(true, "stopped".into()),
+                        Err(m) => text(false, m),
+                    },
+                )
+            }
+            "pause" => {
+                let id = match self.id_of(&a.name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                Ok(match self.op(RpcOp::Pause { id }).await {
+                    Ok(_) => text(true, "paused".into()),
+                    Err(m) => text(false, m),
+                })
+            }
+            "unpause" => {
+                let id = match self.id_of(&a.name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                Ok(match self.op(RpcOp::Unpause { id }).await {
+                    Ok(_) => text(true, "unpaused".into()),
+                    Err(m) => text(false, m),
+                })
+            }
+            "update" => {
+                let patch = ctcommon::ResourceUpdate {
+                    cpus: a.cpus,
+                    cpuset_cpus: a.cpuset_cpus,
+                    cpu_weight: a.cpu_weight,
+                    io_weight: a.io_weight,
+                    memory_bytes: a.memory_bytes,
+                };
+                if patch.is_empty() {
+                    return Ok(text(false, "empty resource update".into()));
+                }
+                if let Err(e) = patch.validate() {
+                    return Ok(text(false, e));
+                }
+                let (mc, mm) = self
+                    .be
+                    .as_ref()
+                    .and_then(|b| b.standalone().ok().flatten())
+                    .map_or((MAX_CPUS, MAX_MEM), |s| {
+                        (s.cfg().max_cpus, s.cfg().max_memory_bytes)
+                    });
+                if patch.cpus.is_some_and(|c| c > mc)
+                    || patch
+                        .memory_bytes
+                        .is_some_and(|m| !(MIN_MEM..=mm.max(MIN_MEM)).contains(&m))
+                {
+                    return Ok(text(false, "cpus/memory out of range".into()));
+                }
+                let _p = match self.busy() {
+                    Ok(p) => p,
+                    Err(r) => return Ok(r),
+                };
+                let id = match self.id_of(&a.name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                Ok(match self.op(RpcOp::Update { id, patch }).await {
+                    Ok(_) => text(true, "updated".into()),
+                    Err(m) => text(false, m),
+                })
+            }
+            "delete" => {
+                let _p = match self.busy() {
+                    Ok(p) => p,
+                    Err(r) => return Ok(r),
+                };
+                let id = match self.id_of(&a.name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                Ok(
+                    match self
+                        .op(RpcOp::Remove {
+                            id,
+                            purge_work: true,
+                        })
+                        .await
+                    {
+                        Ok(_) => text(true, "deleted".into()),
+                        Err(m) => text(false, m),
+                    },
+                )
+            }
+            _ => Ok(text(false, "invalid action".into())),
+        }
+    }
+
+    #[tool(description = "Query sandboxes: omit name to list all; pass name with view=info (default), logs, or stats.")]
+    async fn sandbox_query(&self, Parameters(a): Parameters<QueryArg>) -> Res {
+        let Some(name) = a.name else {
+            return Ok(match self.op(RpcOp::List {}).await {
+                Ok(RpcOk::List { items }) => {
+                    text(true, serde_json::json!({"items": items}).to_string())
+                }
+                Ok(_) => text(false, "node error".into()),
                 Err(m) => text(false, m),
-            },
-        )
-    }
-
-    #[tool(description = "Freeze a running sandbox (cgroup freezer).")]
-    async fn sandbox_pause(&self, Parameters(a): Parameters<NameArg>) -> Res {
-        let id = match self.id_of(&a.name).await {
-            Ok(i) => i,
-            Err(m) => return Ok(text(false, m)),
-        };
-        Ok(match self.op(RpcOp::Pause { id }).await {
-            Ok(_) => text(true, "paused".into()),
-            Err(m) => text(false, m),
-        })
-    }
-
-    #[tool(description = "Thaw a paused sandbox.")]
-    async fn sandbox_unpause(&self, Parameters(a): Parameters<NameArg>) -> Res {
-        let id = match self.id_of(&a.name).await {
-            Ok(i) => i,
-            Err(m) => return Ok(text(false, m)),
-        };
-        Ok(match self.op(RpcOp::Unpause { id }).await {
-            Ok(_) => text(true, "unpaused".into()),
-            Err(m) => text(false, m),
-        })
-    }
-
-    #[tool(description = "Live-update cgroup resource limits on a sandbox.")]
-    async fn sandbox_update(&self, Parameters(a): Parameters<UpdateArg>) -> Res {
-        let patch = ctcommon::ResourceUpdate {
-            cpus: a.cpus,
-            cpuset_cpus: a.cpuset_cpus,
-            cpu_weight: a.cpu_weight,
-            io_weight: a.io_weight,
-            memory_bytes: a.memory_bytes,
-        };
-        if patch.is_empty() {
-            return Ok(text(false, "empty resource update".into()));
-        }
-        if let Err(e) = patch.validate() {
-            return Ok(text(false, e));
-        }
-        let (mc, mm) = self
-            .be
-            .as_ref()
-            .and_then(|b| b.standalone().ok().flatten())
-            .map_or((MAX_CPUS, MAX_MEM), |s| {
-                (s.cfg().max_cpus, s.cfg().max_memory_bytes)
             });
-        if patch.cpus.is_some_and(|c| c > mc)
-            || patch
-                .memory_bytes
-                .is_some_and(|m| !(MIN_MEM..=mm.max(MIN_MEM)).contains(&m))
-        {
-            return Ok(text(false, "cpus/memory out of range".into()));
+        };
+        match a.view.as_deref().unwrap_or("info") {
+            "info" => {
+                let id = match self.id_of(&name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                Ok(match self.op(RpcOp::Inspect { id }).await {
+                    Ok(RpcOk::Info { info }) => text(
+                        true,
+                        serde_json::to_string(&info).unwrap_or_else(|_| "{}".into()),
+                    ),
+                    Ok(_) => text(false, "node error".into()),
+                    Err(m) => text(false, m),
+                })
+            }
+            "logs" => {
+                let tail = a.tail.unwrap_or(LOGS_TAIL_DEF);
+                if !(1..=LOGS_TAIL_MAX).contains(&tail) {
+                    return Ok(text(false, "tail must be 1..=1000".into()));
+                }
+                let id = match self.id_of(&name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                Ok(match self.op(RpcOp::Logs { id, tail }).await {
+                    Ok(RpcOk::Bytes { data }) => text(true, lossy(&data, LOGS_OUT_CAP)),
+                    Ok(_) => text(false, "node error".into()),
+                    Err(m) => text(false, m),
+                })
+            }
+            "stats" => {
+                let id = match self.id_of(&name).await {
+                    Ok(i) => i,
+                    Err(m) => return Ok(text(false, m)),
+                };
+                Ok(match self.op(RpcOp::Stats { id }).await {
+                    Ok(RpcOk::Json { v }) => text(true, v.to_string()),
+                    Ok(_) => text(false, "node error".into()),
+                    Err(m) => text(false, m),
+                })
+            }
+            _ => Ok(text(false, "invalid view".into())),
         }
-        let _p = match self.busy() {
-            Ok(p) => p,
-            Err(r) => return Ok(r),
-        };
-        let id = match self.id_of(&a.name).await {
-            Ok(i) => i,
-            Err(m) => return Ok(text(false, m)),
-        };
-        Ok(match self.op(RpcOp::Update { id, patch }).await {
-            Ok(_) => text(true, "updated".into()),
-            Err(m) => text(false, m),
-        })
-    }
-
-    #[tool(description = "Live resource usage stats of a sandbox.")]
-    async fn sandbox_stats(&self, Parameters(a): Parameters<NameArg>) -> Res {
-        let id = match self.id_of(&a.name).await {
-            Ok(i) => i,
-            Err(m) => return Ok(text(false, m)),
-        };
-        Ok(match self.op(RpcOp::Stats { id }).await {
-            Ok(RpcOk::Json { v }) => text(true, v.to_string()),
-            Ok(_) => text(false, "node error".into()),
-            Err(m) => text(false, m),
-        })
     }
 
     #[tool(description = "Report the outcome of a task you ran on this node (no secrets in note).")]
@@ -1065,6 +1300,9 @@ mod tests {
         /// real limits resolved for a fake 16 GiB / 8 cpu / 100 GiB machine (the production branch, not the MAX_* fallback)
         sa: Arc<crate::standalone::Standalone>,
         sink: Arc<VecSink>,
+        last_exec: Arc<Mutex<Option<ExecReq>>>,
+        files: Arc<Mutex<HashMap<(String, String), Vec<u8>>>>,
+        xfers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     }
     impl Default for FakeBe {
         fn default() -> Self {
@@ -1087,6 +1325,9 @@ mod tests {
                 gate: Arc::new(Semaphore::new(0)),
                 sa: crate::standalone::Standalone::new(cfg),
                 sink: Default::default(),
+                last_exec: Default::default(),
+                files: Default::default(),
+                xfers: Default::default(),
             }
         }
     }
@@ -1094,6 +1335,9 @@ mod tests {
         Arc<Mutex<Vec<String>>>,
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<Semaphore>,
+        Arc<Mutex<Option<ExecReq>>>,
+        Arc<Mutex<HashMap<(String, String), Vec<u8>>>>,
+        Arc<Mutex<HashMap<String, Vec<u8>>>>,
     );
 
     #[async_trait::async_trait]
@@ -1112,6 +1356,9 @@ mod tests {
                 self.store.clone(),
                 self.entered.clone(),
                 self.gate.clone(),
+                self.last_exec.clone(),
+                self.files.clone(),
+                self.xfers.clone(),
             ))
         }
         fn standalone(&self) -> Result<Option<Arc<crate::standalone::Standalone>>, String> {
@@ -1143,6 +1390,15 @@ mod tests {
             Ok(())
         }
         async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn pause(&self, _: &str) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn unpause(&self, _: &str) -> Result<(), RtError> {
+            Ok(())
+        }
+        async fn update(&self, _: &str, _: ctcommon::ResourceUpdate) -> Result<(), RtError> {
             Ok(())
         }
         async fn restart(&self, _: &str) -> Result<(), RtError> {
@@ -1179,19 +1435,26 @@ mod tests {
                 })
                 .collect())
         }
-        async fn inspect(&self, _: &str) -> Result<ctcommon::SandboxInfo, RtError> {
-            Err(RtError::NotFound)
+        async fn inspect(&self, id: &str) -> Result<ctcommon::SandboxInfo, RtError> {
+            Ok(ctcommon::SandboxInfo {
+                key: id.strip_prefix("id-").unwrap_or(id).into(),
+                image: DEFAULT_IMAGE.into(),
+                state: "running".into(),
+                started_at: None,
+                limits: serde_json::json!({}),
+            })
         }
         async fn logs(&self, _: &str, tail: u32) -> Result<Vec<u8>, RtError> {
             Ok(format!("tail={tail}").into_bytes())
         }
         async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> {
-            Ok(serde_json::json!({}))
+            Ok(serde_json::json!({"cpu_pct": 1.5}))
         }
         async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> {
             Ok(None)
         }
         async fn exec(&self, _: &str, r: ExecReq) -> Result<ctcommon::ExecOut, RtError> {
+            *self.3.lock().unwrap() = Some(r.clone());
             if r.argv[0] == "block" {
                 self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = self.2.acquire().await;
@@ -1215,36 +1478,65 @@ mod tests {
                 ram_used_pct: None,
             })
         }
-        async fn xfer_put_open(&self, _: &str, _: u64) -> Result<(), RtError> {
+        async fn xfer_put_open(&self, xfer: &str, _: u64) -> Result<(), RtError> {
+            self.5.lock().unwrap().insert(xfer.into(), Vec::new());
             Ok(())
         }
-        async fn xfer_put_chunk(&self, _: &str, _: u32, _: Vec<u8>) -> Result<(), RtError> {
+        async fn xfer_put_chunk(&self, xfer: &str, _: u32, data: Vec<u8>) -> Result<(), RtError> {
+            self.5
+                .lock()
+                .unwrap()
+                .entry(xfer.into())
+                .or_default()
+                .extend_from_slice(&data);
             Ok(())
         }
         async fn xfer_put_commit(
             &self,
-            _: &str,
-            _: &str,
-            _: &str,
+            id: &str,
+            xfer: &str,
+            path: &str,
             _: bool,
             _: u64,
         ) -> Result<(u64, u64), RtError> {
-            Ok((0, 0))
+            let data = self.5.lock().unwrap().remove(xfer).unwrap_or_default();
+            let len = data.len() as u64;
+            self.4
+                .lock()
+                .unwrap()
+                .insert((id.into(), path.into()), data);
+            Ok((len, len))
         }
         async fn xfer_get_open(
             &self,
-            _: &str,
-            _: &str,
-            _: &str,
+            id: &str,
+            xfer: &str,
+            path: &str,
             _: bool,
             _: u64,
         ) -> Result<u64, RtError> {
-            Ok(0)
+            let data = self
+                .4
+                .lock()
+                .unwrap()
+                .get(&(id.into(), path.into()))
+                .cloned()
+                .ok_or(RtError::NotFound)?;
+            let len = data.len() as u64;
+            self.5.lock().unwrap().insert(xfer.into(), data);
+            Ok(len)
         }
-        async fn xfer_get_read(&self, _: &str, _: u64, _: u32) -> Result<Vec<u8>, RtError> {
-            Ok(vec![])
+        async fn xfer_get_read(&self, xfer: &str, offset: u64, len: u32) -> Result<Vec<u8>, RtError> {
+            let m = self.5.lock().unwrap();
+            let Some(data) = m.get(xfer) else {
+                return Err(RtError::NotFound);
+            };
+            let start = (offset as usize).min(data.len());
+            let end = (start + len as usize).min(data.len());
+            Ok(data[start..end].to_vec())
         }
-        async fn xfer_close(&self, _: &str) -> Result<(), RtError> {
+        async fn xfer_close(&self, xfer: &str) -> Result<(), RtError> {
+            self.5.lock().unwrap().remove(xfer);
             Ok(())
         }
     }
@@ -1312,7 +1604,7 @@ mod tests {
             ["l-x"],
             "after hook saw the create"
         );
-        let (_, t) = call(&u, "sandbox_list", serde_json::json!({}))
+        let (_, t) = call(&u, "sandbox_query", serde_json::json!({}))
             .await
             .unwrap();
         assert_eq!(jv(&t)["items"][0]["key"], "l-x", "{t}");
@@ -1333,7 +1625,7 @@ mod tests {
         let (err, t) = call(
             &u,
             "sandbox_exec",
-            serde_json::json!({"name": "x", "argv": ["echo", "hi"]}),
+            serde_json::json!({"name": "x", "argv": ["echo", "hi"], "workdir": "/work", "env": ["FOO=bar"]}),
         )
         .await
         .unwrap();
@@ -1343,19 +1635,26 @@ mod tests {
             (v["stdout"].as_str(), v["exit_code"].as_i64()),
             (Some("hi"), Some(0))
         );
+        let req = u.be.last_exec.lock().unwrap().clone().unwrap();
+        assert_eq!(req.workdir.as_deref(), Some("/work"));
+        assert_eq!(req.env, vec![("FOO".to_string(), "bar".to_string())]);
         let (_, t) = call(
             &u,
-            "sandbox_logs",
-            serde_json::json!({"name": "x", "tail": 5}),
+            "sandbox_query",
+            serde_json::json!({"name": "x", "view": "logs", "tail": 5}),
         )
         .await
         .unwrap();
         assert_eq!(t, "tail=5");
-        let (err, _) = call(&u, "sandbox_delete", serde_json::json!({"name": "x"}))
-            .await
-            .unwrap();
+        let (err, _) = call(
+            &u,
+            "sandbox_control",
+            serde_json::json!({"name": "x", "action": "delete"}),
+        )
+        .await
+        .unwrap();
         assert!(!err);
-        let (_, t) = call(&u, "sandbox_list", serde_json::json!({}))
+        let (_, t) = call(&u, "sandbox_query", serde_json::json!({}))
             .await
             .unwrap();
         assert_eq!(jv(&t)["items"].as_array().unwrap().len(), 0);
@@ -1369,17 +1668,23 @@ mod tests {
             .lock()
             .unwrap()
             .push("u1-x".into());
-        let (_, t) = call(&u, "sandbox_list", serde_json::json!({}))
+        let (_, t) = call(&u, "sandbox_query", serde_json::json!({}))
             .await
             .unwrap();
         assert_eq!(jv(&t)["items"].as_array().unwrap().len(), 0, "{t}");
         for (tool, args) in [
-            ("sandbox_delete", serde_json::json!({"name": "u1-x"})),
+            (
+                "sandbox_control",
+                serde_json::json!({"name": "u1-x", "action": "delete"}),
+            ),
             (
                 "sandbox_exec",
                 serde_json::json!({"name": "u1-x", "argv": ["id"]}),
             ),
-            ("sandbox_logs", serde_json::json!({"name": "u1-x"})),
+            (
+                "sandbox_query",
+                serde_json::json!({"name": "u1-x", "view": "logs"}),
+            ),
         ] {
             let (err, t) = call(&u, tool, args).await.unwrap();
             assert!(err && t == "not found", "{tool}: {t}");
@@ -1427,7 +1732,7 @@ mod tests {
         assert!(err && t == "busy", "{t}");
         // light ops still work while saturated
         assert!(
-            !call(&u, "sandbox_list", serde_json::json!({}))
+            !call(&u, "sandbox_query", serde_json::json!({}))
                 .await
                 .unwrap()
                 .0
@@ -1503,6 +1808,9 @@ mod tests {
             serde_json::json!({"name": "x", "argv": []}),
             serde_json::json!({"name": "x", "argv": ["a"], "timeout_secs": 9999}),
             serde_json::json!({"name": "x", "argv": ["a"], "timeout_secs": 0}),
+            serde_json::json!({"name": "x", "argv": ["a"], "workdir": ""}),
+            serde_json::json!({"name": "x", "argv": ["a"], "env": ["NOEQUALS"]}),
+            serde_json::json!({"name": "x", "argv": ["a"], "env": ["=emptykey"]}),
         ] {
             assert!(
                 call(&u, "sandbox_exec", args.clone()).await.unwrap().0,
@@ -1512,8 +1820,8 @@ mod tests {
         assert!(
             call(
                 &u,
-                "sandbox_logs",
-                serde_json::json!({"name": "x", "tail": 100000})
+                "sandbox_query",
+                serde_json::json!({"name": "x", "view": "logs", "tail": 100000})
             )
             .await
             .unwrap()
@@ -1530,12 +1838,137 @@ mod tests {
                 .await
                 .unwrap();
             assert!(err && t == "invalid name or image", "create {n:?}: {t}");
-            let (err, t) = call(&u, "sandbox_delete", serde_json::json!({"name": n}))
-                .await
-                .unwrap();
+            let (err, t) = call(
+                &u,
+                "sandbox_control",
+                serde_json::json!({"name": n, "action": "delete"}),
+            )
+            .await
+            .unwrap();
             assert!(err && t == "invalid name", "delete {n:?}: {t}");
         }
         assert!(u.be.store.lock().unwrap().is_empty());
+        u.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn sandbox_file_read_write_and_limits() {
+        use base64::Engine;
+        let u = up().await;
+        call(&u, "sandbox_create", serde_json::json!({"name": "x"}))
+            .await
+            .unwrap();
+        // utf8 write + read
+        let (err, t) = call(
+            &u,
+            "sandbox_file",
+            serde_json::json!({"name": "x", "action": "write", "path": "/work/a.txt", "content": "hello world"}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        assert_eq!(jv(&t)["written"], 11);
+        let (err, t) = call(
+            &u,
+            "sandbox_file",
+            serde_json::json!({"name": "x", "action": "read", "path": "/work/a.txt"}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        assert_eq!(jv(&t)["content"], "hello world");
+        assert_eq!(jv(&t)["encoding"], "utf8");
+        assert_eq!(jv(&t)["bytes"], 11);
+        // base64 multi-chunk (> 256 KiB) write + read
+        let big = vec![0xABu8; 300_000];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&big);
+        let (err, t) = call(
+            &u,
+            "sandbox_file",
+            serde_json::json!({"name": "x", "action": "write", "path": "/work/big.bin", "content": b64, "encoding": "base64"}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        assert_eq!(jv(&t)["written"], 300_000);
+        let (err, t) = call(
+            &u,
+            "sandbox_file",
+            serde_json::json!({"name": "x", "action": "read", "path": "/work/big.bin", "encoding": "base64"}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        assert_eq!(jv(&t)["bytes"], 300_000);
+        assert_eq!(jv(&t)["content"], b64);
+        // reject empty path and > 1 MiB
+        let (err, t) = call(
+            &u,
+            "sandbox_file",
+            serde_json::json!({"name": "x", "action": "read", "path": ""}),
+        )
+        .await
+        .unwrap();
+        assert!(err && t == "invalid path", "{t}");
+        let too_big = "a".repeat(FILE_MAX_BYTES + 1);
+        let (err, t) = call(
+            &u,
+            "sandbox_file",
+            serde_json::json!({"name": "x", "action": "write", "path": "/work/huge", "content": too_big}),
+        )
+        .await
+        .unwrap();
+        assert!(err && t.contains("1 MiB"), "{t}");
+        u.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn sandbox_control_and_query_views_work() {
+        let u = up().await;
+        call(&u, "sandbox_create", serde_json::json!({"name": "x"}))
+            .await
+            .unwrap();
+        for (action, want) in [
+            ("start", "started"),
+            ("stop", "stopped"),
+            ("pause", "paused"),
+            ("unpause", "unpaused"),
+        ] {
+            let (err, t) = call(
+                &u,
+                "sandbox_control",
+                serde_json::json!({"name": "x", "action": action}),
+            )
+            .await
+            .unwrap();
+            assert!(!err && t == want, "{action}: {t}");
+        }
+        let (err, t) = call(
+            &u,
+            "sandbox_control",
+            serde_json::json!({"name": "x", "action": "update", "cpus": 1.0}),
+        )
+        .await
+        .unwrap();
+        assert!(!err && t == "updated", "{t}");
+        let (err, t) = call(
+            &u,
+            "sandbox_query",
+            serde_json::json!({"name": "x"}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        assert_eq!(jv(&t)["key"], "l-x");
+        let (err, t) = call(
+            &u,
+            "sandbox_query",
+            serde_json::json!({"name": "x", "view": "stats"}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        assert_eq!(jv(&t)["cpu_pct"], 1.5);
         u.stop.cancel();
     }
 
@@ -2038,14 +2471,15 @@ mod tests {
         for t in [
             "node_info",
             "sandbox_create",
-            "sandbox_list",
             "sandbox_exec",
-            "sandbox_logs",
-            "sandbox_delete",
+            "sandbox_file",
+            "sandbox_control",
+            "sandbox_query",
+            "task_report",
         ] {
             assert!(out.contains(t), "{t} missing: {out}");
         }
-        let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_list","arguments":{}}}"#;
+        let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_query","arguments":{}}}"#;
         cw.write_all(format!("{call}\n").as_bytes()).await.unwrap();
         out.clear();
         cr.read_line(&mut out).await.unwrap();
@@ -2075,7 +2509,10 @@ mod tests {
                 "sandbox_exec",
                 serde_json::json!({"name": "x", "argv": ["true"]}),
             ),
-            ("sandbox_delete", serde_json::json!({"name": "x"})),
+            (
+                "sandbox_control",
+                serde_json::json!({"name": "x", "action": "delete"}),
+            ),
         ] {
             call(&u, tool, args).await.unwrap();
         }
@@ -2165,7 +2602,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stdio_lists_eleven_tools_and_refuses_task_report() {
+    async fn stdio_lists_seven_tools_and_refuses_task_report() {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let state = tempfile::tempdir().unwrap();
         let (cr, sw) = tokio::io::duplex(65536);
@@ -2184,7 +2621,7 @@ mod tests {
                 cr.read_line(&mut out).await.unwrap();
             }
         }
-        assert_eq!(jv(&out)["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(jv(&out)["result"]["tools"].as_array().unwrap().len(), 7);
         let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_report","arguments":{"task":"t","status":"ok"}}}"#;
         cw.write_all(format!("{call}\n").as_bytes()).await.unwrap();
         out.clear();
