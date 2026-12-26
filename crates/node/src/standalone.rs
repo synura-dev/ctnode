@@ -864,6 +864,9 @@ impl Standalone {
         );
         let mut found = Vec::new();
         for s in list {
+            if s.id.starts_with("ext:") {
+                continue;
+            }
             let (mut c, mut m) = (fc, fm);
             let (mut d, mut p) = (fd, fp);
             let (mut missing, mut invalid) = (Vec::new(), Vec::new());
@@ -1047,7 +1050,11 @@ impl Standalone {
         let epoch = self.st.lock().unwrap().epoch;
         match rt.list().await {
             Ok(l) => {
-                let live: std::collections::HashSet<_> = l.into_iter().map(|s| s.key).collect();
+                let live: std::collections::HashSet<_> = l
+                    .into_iter()
+                    .filter(|s| !s.id.starts_with("ext:"))
+                    .map(|s| s.key)
+                    .collect();
                 let mut g = self.st.lock().unwrap();
                 if g.epoch == epoch {
                     g.map.retain(|k, e| e.pending || live.contains(k));
@@ -2052,6 +2059,88 @@ mod tests {
         assert!(
             s.reserve(&FakeRt, &spec2).await.is_err(),
             "second sandbox must be rejected to keep fail-closed capacity invariant"
+        );
+    }
+
+    #[tokio::test]
+    async fn seed_ignores_ext_sandboxes() {
+        struct ExtRt;
+        #[async_trait::async_trait]
+        impl Runtime for ExtRt {
+            async fn create(&self, _: &SandboxSpec) -> Result<String, RtError> { unimplemented!() }
+            async fn start(&self, _: &str) -> Result<(), RtError> { unimplemented!() }
+            async fn stop(&self, _: &str, _: u64) -> Result<(), RtError> { unimplemented!() }
+            async fn restart(&self, _: &str) -> Result<(), RtError> { unimplemented!() }
+            async fn remove(&self, _: &str, _: bool) -> Result<(), RtError> { unimplemented!() }
+            async fn find(&self, _: &str) -> Result<Option<String>, RtError> { unimplemented!() }
+            async fn list(&self) -> Result<Vec<ctcommon::SandboxState>, RtError> {
+                Ok(vec![
+                    ctcommon::SandboxState {
+                        key: "desktop-1".into(),
+                        id: "ext:desktop:desktop-1".into(),
+                        state: "running".into(),
+                        ports: Vec::new(),
+                    },
+                    ctcommon::SandboxState {
+                        key: "desktop-2".into(),
+                        id: "ext:desktop:desktop-2".into(),
+                        state: "running".into(),
+                        ports: Vec::new(),
+                    },
+                ])
+            }
+            async fn inspect(&self, _: &str) -> Result<ctcommon::SandboxInfo, RtError> {
+                panic!("seed must not inspect ext: sandboxes");
+            }
+            async fn stats(&self, _: &str) -> Result<serde_json::Value, RtError> { unimplemented!() }
+            async fn disk_used(&self, _: &str) -> Result<Option<u64>, RtError> { unimplemented!() }
+            async fn exec(&self, _: &str, _: ctcommon::ExecReq) -> Result<ctcommon::ExecOut, RtError> { unimplemented!() }
+            async fn logs(&self, _: &str, _: u32) -> Result<Vec<u8>, RtError> { unimplemented!() }
+            async fn archive_put(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), RtError> { unimplemented!() }
+            async fn capacity(&self) -> Result<ctcommon::NodeCapacity, RtError> {
+                Ok(ctcommon::NodeCapacity {
+                    cpus: 2.0,
+                    memory_bytes: 512 * MIB,
+                    disk_bytes: 100 * GIB,
+                    ram_used_pct: None,
+                })
+            }
+        }
+
+        let cfg = StandaloneCfg {
+            max_sandboxes: Some(1),
+            max_cpus: 2.0,
+            max_memory_bytes: 512 * MIB,
+            max_disk_bytes: 10 * GIB,
+            ..Default::default()
+        };
+        let s = Standalone::new(cfg);
+        let spec = SandboxSpec {
+            ports: vec![],
+            key: "l-oci-1".into(),
+            image: "alpine".into(),
+            cpus: 1.0,
+            cpu_weight: 100,
+            memory_bytes: 128 * MIB,
+            swap_bytes: 0,
+            pids: 64,
+            nofile: 256,
+            disk_bytes: 1 * GIB,
+            egress: ctcommon::EgressPolicy::None,
+            egress_allow: vec![],
+            labels: Default::default(),
+            cpuset_cpus: None,
+            io_weight: None,
+            nice: None,
+            gui: None,
+            gpu: None,
+            secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
+        };
+        assert!(
+            s.reserve(&ExtRt, &spec).await.is_ok(),
+            "ext: sandboxes must not consume OCI standalone quota"
         );
     }
 }

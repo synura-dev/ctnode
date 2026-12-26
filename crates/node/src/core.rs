@@ -755,13 +755,24 @@ impl ctcommon::runtime::Runtime for MultiDriverRuntime {
         self.resolve_for_id(id)?.remove(id, purge_work).await
     }
     async fn find(&self, key: &str) -> ctcommon::RtResult<Option<String>> {
+        if let Some(rest) = key.strip_prefix("ext:") {
+            if rest.contains(':') {
+                let drv = self.resolve_for_id(key)?;
+                match drv.find(key).await {
+                    Ok(Some(id)) => return Ok(Some(id)),
+                    Ok(None) | Err(_) => {
+                        let list = drv.list().await?;
+                        return Ok(list.into_iter().find(|s| s.id == key).map(|s| s.id));
+                    }
+                }
+            }
+        }
         self.active.find(key).await
     }
     async fn list(&self) -> ctcommon::RtResult<Vec<ctcommon::SandboxState>> {
         let mut items = self.active.list().await?;
-        let active_name = self.active.name();
         for drv in self.drivers.all_drivers() {
-            if drv.name() == active_name {
+            if Arc::ptr_eq(&drv, &self.active) {
                 continue;
             }
             match drv.list().await {
@@ -1552,6 +1563,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unsupported runtime: missing"), "{err}");
+
+        // find() resolves ext:<driver>:<app> via the extension driver (fallback to list()).
+        assert_eq!(
+            core.active_runtime().find("ext:ext-mock:app-1").await.unwrap(),
+            Some("ext:ext-mock:app-1".into())
+        );
+        assert_eq!(
+            core.active_runtime().find("ext:ext-mock:nope").await.unwrap(),
+            None
+        );
+        assert!(core.active_runtime().find("ext:missing:app-1").await.is_err());
     }
 
     #[derive(Default)]
