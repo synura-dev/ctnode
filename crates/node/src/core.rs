@@ -701,8 +701,8 @@ impl NodeCore {
 
 /// Routes `Runtime` operations across the active driver and registered extension drivers.
 /// - `list()` merges results from `active` and every extension driver (logging and skipping failing extensions).
-/// - Per-`id` operations with `ext:<driver_name>:` route directly to that extension driver.
-/// - Everything else (`create`, `find`, `capacity`, unprefixed ids) delegates to `active`.
+/// - Per-`id` operations and `find()` with `ext:<driver_name>:` route directly to that extension driver (`find()` falls back to `drv.list()` only on `Ok(None)`).
+/// - Everything else (`create`, `capacity`, unprefixed ids/keys) delegates to `active`.
 struct MultiDriverRuntime {
     active: Arc<dyn crate::driver::SandboxDriver>,
     drivers: Arc<crate::driver::DriverRegistry>,
@@ -758,13 +758,13 @@ impl ctcommon::runtime::Runtime for MultiDriverRuntime {
         if let Some(rest) = key.strip_prefix("ext:") {
             if rest.contains(':') {
                 let drv = self.resolve_for_id(key)?;
-                match drv.find(key).await {
-                    Ok(Some(id)) => return Ok(Some(id)),
-                    Ok(None) | Err(_) => {
+                return match drv.find(key).await? {
+                    Some(id) => Ok(Some(id)),
+                    None => {
                         let list = drv.list().await?;
-                        return Ok(list.into_iter().find(|s| s.id == key).map(|s| s.id));
+                        Ok(list.into_iter().find(|s| s.id == key).map(|s| s.id))
                     }
-                }
+                };
             }
         }
         self.active.find(key).await
