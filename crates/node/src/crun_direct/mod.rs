@@ -687,6 +687,19 @@ pub fn build_oci_spec(
             "options": ["rbind", "ro", "nosuid", "nodev", "noexec"]
         }));
     }
+    if !spec.volumes.is_empty() {
+        let canonical_hosts = ctcommon::validate_volumes(&spec.volumes)
+            .map_err(|e| RtError::Rejected(format!("crun-direct: invalid volume: {e}")))?;
+        for (vol, host_path) in spec.volumes.iter().zip(canonical_hosts.iter()) {
+            let mode = if vol.readonly { "ro" } else { "rw" };
+            mounts.push(json!({
+                "destination": vol.container_path,
+                "type": "bind",
+                "source": host_path.to_string_lossy(),
+                "options": ["rbind", mode, "nosuid", "nodev"]
+            }));
+        }
+    }
 
     let mut env = vec![
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
@@ -784,12 +797,24 @@ pub fn build_oci_spec(
         .map_err(|e| RtError::Unavailable(format!("crun-direct: {e}")))?;
     linux.insert("seccomp".into(), profile);
 
+    let process_args: Value = match spec.entrypoint.as_deref() {
+        Some(cmd) if !cmd.is_empty() => {
+            if cmd.iter().any(|a| a.contains('\0')) {
+                return Err(RtError::Rejected(
+                    "crun-direct: entrypoint args must not contain NUL".into(),
+                ));
+            }
+            json!(cmd)
+        }
+        _ => json!(["/bin/sh", "-c", INIT_SCRIPT]),
+    };
+
     Ok(json!({
         "ociVersion": "1.0.2",
         "process": {
             "terminal": false,
             "user": { "uid": 0, "gid": 0 },
-            "args": ["/bin/sh", "-c", INIT_SCRIPT],
+            "args": process_args,
             "env": env,
             "cwd": "/work",
             "noNewPrivileges": true,
@@ -3187,6 +3212,8 @@ mod tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         }
     }
 
@@ -4993,5 +5020,52 @@ case "$3" in state) echo '{"status":"stopped"}';; esac"#,
             assert!(status.is_some(), "pasta left running (remove: {remove})");
             assert!(!record.exists());
         }
+    }
+
+    #[test]
+    fn build_oci_spec_supports_volumes_and_entrypoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vol_dir = std::fs::canonicalize(tmp.path()).unwrap().join("data");
+        std::fs::create_dir_all(&vol_dir).unwrap();
+
+        // default entrypoint (None) keeps INIT_SCRIPT
+        let spec_default = sample_spec();
+        let oci_def = build_oci_spec(
+            &spec_default,
+            tmp.path(),
+            tmp.path(),
+            true,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            oci_def["process"]["args"],
+            json!(["/bin/sh", "-c", INIT_SCRIPT])
+        );
+
+        // custom entrypoint + custom volumes
+        let mut spec = sample_spec();
+        spec.entrypoint = Some(vec!["/usr/bin/app".into(), "--serve".into()]);
+        spec.volumes = vec![ctcommon::VolumeMount {
+            host_path: vol_dir.clone(),
+            container_path: "/var/lib/app".into(),
+            readonly: true,
+        }];
+        let oci = build_oci_spec(&spec, tmp.path(), tmp.path(), true, None, &[]).unwrap();
+        assert_eq!(oci["process"]["args"], json!(["/usr/bin/app", "--serve"]));
+        assert!(oci["linux"]["seccomp"].is_object());
+        assert_eq!(oci["process"]["noNewPrivileges"], json!(true));
+        let mounts = oci["mounts"].as_array().unwrap();
+        let m = mounts
+            .iter()
+            .find(|m| m["destination"] == "/var/lib/app")
+            .expect("custom volume mounted");
+        assert_eq!(m["source"], vol_dir.to_string_lossy().as_ref());
+        assert_eq!(m["options"], json!(["rbind", "ro", "nosuid", "nodev"]));
+
+        // invalid volume rejected fail-closed
+        spec.volumes[0].container_path = "/etc/evil".into();
+        assert!(build_oci_spec(&spec, tmp.path(), tmp.path(), true, None, &[]).is_err());
     }
 }

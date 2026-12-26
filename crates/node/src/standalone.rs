@@ -1202,6 +1202,8 @@ mod tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         assert!(s.check_caps(&mut sp).is_ok());
         assert_eq!(sp.swap_bytes, 0, "swap forced to 0");
@@ -2033,6 +2035,8 @@ mod tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let res = s.reserve(&FakeRt, &spec).await;
         assert!(

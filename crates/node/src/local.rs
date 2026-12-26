@@ -773,6 +773,11 @@ impl Runtime for LocalPodman {
         matches!(feature, "xfer1" | "egress_none")
     }
     async fn create(&self, s: &SandboxSpec) -> RtResult<String> {
+        if !s.volumes.is_empty() || s.entrypoint.is_some() {
+            return Err(RtError::Rejected(
+                "podman: custom volumes and entrypoint are not supported".into(),
+            ));
+        }
         crate::net::valid_key(&s.key).map_err(RtError::Rejected)?;
         validate_egress_allow(&s.egress_allow).map_err(RtError::Rejected)?;
         // taken ONCE: check_create and the runtime selection below judge the same recipe
@@ -1571,6 +1576,8 @@ pub fn canary_sandbox_spec(name: &str, image: &str, mem: u64, pids: u32) -> Sand
         gui: None,
         gpu: None,
         secrets: vec![],
+        volumes: vec![],
+        entrypoint: None,
     }
 }
 
@@ -2195,6 +2202,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         }
     }
 
@@ -2596,6 +2605,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2663,6 +2674,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2755,6 +2768,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = String::new();
@@ -2897,6 +2912,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -2958,6 +2975,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();
@@ -3022,6 +3041,8 @@ mod runtime_tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         };
         let mut r = recipe();
         r.userns = "auto".into();

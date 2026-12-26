@@ -475,7 +475,9 @@ async fn ctnode_app_scope_stop(unit: &str) -> Result<(), String> {
 fn required_permission_for_op(op: &str) -> Option<&'static str> {
     match op {
         "sandbox_list" | "sandbox_logs" | "sandbox_stats" => Some("sandbox:read"),
-        "sandbox_delete" => Some("sandbox:write"),
+        "sandbox_delete" | "sandbox_create" | "sandbox_start" | "sandbox_stop" | "sandbox_exec" => {
+            Some("sandbox:write")
+        }
         "egress_get" | "egress_stats" => Some("egress:read"),
         "egress_set" => Some("egress:write"),
         "ext_list"
@@ -506,7 +508,7 @@ fn events_tail(state_dir: &Path, params: &Value) -> Result<Value, String> {
     Ok(json!({ "events": t.events, "next_seq": t.next_seq, "truncated": t.truncated }))
 }
 
-async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> AdminResp {
+async fn handle(core: &Arc<NodeCore>, req: AdminReq, bound_ext_id: Option<&str>) -> AdminResp {
     let id = req.id;
     let params = req.params;
     // On a host-bound per-extension channel (`bound_ext_id.is_some()`), ignore client `req.ext_id`.
@@ -707,6 +709,171 @@ async fn handle(core: &NodeCore, req: AdminReq, bound_ext_id: Option<&str>) -> A
                 }
             }
         }
+        "sandbox_create" => {
+            let raw_spec = params.get("spec").unwrap_or(&params);
+            match serde_json::from_value::<ctcommon::SandboxSpec>(raw_spec.clone()) {
+                Ok(spec) => {
+                    if let Err(e) = spec.validate() {
+                        Err(format!("invalid spec: {e}"))
+                    } else if let Err(e) = ctcommon::validate_ports(&spec.ports) {
+                        Err(format!("invalid ports: {e}"))
+                    } else {
+                        let key = spec.key.clone();
+                        let res: Result<Value, String> = match super::cli::run_local(
+                            core.clone(),
+                            ctcommon::proto::RpcOp::Create { spec },
+                        )
+                        .await
+                        {
+                            Ok(ctcommon::proto::RpcOk::Id { id: sb_id }) => Ok(json!({ "id": sb_id })),
+                            Ok(_) => Err("node error".into()),
+                            Err(super::cli::LocalErr::NotReady(m)) => Err(m.to_string()),
+                            Err(super::cli::LocalErr::Rt(e)) => Err(e.to_string()),
+                        };
+                        if let Ok(ref v) = res {
+                            record_audit(
+                                "sandbox_create",
+                                &actor,
+                                json!({ "id": v.get("id"), "key": key }),
+                            );
+                        }
+                        res
+                    }
+                }
+                Err(e) => Err(format!("invalid spec: {e}")),
+            }
+        }
+        "sandbox_start" => match req_str(&params, "id") {
+            Ok(sb_id) => {
+                let res: Result<Value, String> = match super::cli::run_local(
+                    core.clone(),
+                    ctcommon::proto::RpcOp::Start { id: sb_id.to_string() },
+                )
+                .await
+                {
+                    Ok(_) => Ok(json!({ "id": sb_id, "started": true })),
+                    Err(super::cli::LocalErr::NotReady(m)) => Err(m.to_string()),
+                    Err(super::cli::LocalErr::Rt(e)) => Err(e.to_string()),
+                };
+                if res.is_ok() {
+                    record_audit("sandbox_start", &actor, json!({ "id": sb_id }));
+                }
+                res
+            }
+            Err(e) => Err(e),
+        },
+        "sandbox_stop" => match req_str(&params, "id") {
+            Ok(sb_id) => {
+                let timeout_secs = params
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10);
+                if timeout_secs > 300 {
+                    Err("timeout_secs must be <= 300".into())
+                } else {
+                    let res: Result<Value, String> = match super::cli::run_local(
+                        core.clone(),
+                        ctcommon::proto::RpcOp::Stop {
+                            id: sb_id.to_string(),
+                            timeout_secs,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(_) => Ok(json!({ "id": sb_id, "stopped": true })),
+                        Err(super::cli::LocalErr::NotReady(m)) => Err(m.to_string()),
+                        Err(super::cli::LocalErr::Rt(e)) => Err(e.to_string()),
+                    };
+                    if res.is_ok() {
+                        record_audit("sandbox_stop", &actor, json!({ "id": sb_id }));
+                    }
+                    res
+                }
+            }
+            Err(e) => Err(e),
+        },
+        "sandbox_exec" => match req_str(&params, "id") {
+            Ok(sb_id) => {
+                let argv: Result<Vec<String>, String> = params
+                    .get("argv")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| "missing or invalid parameter: argv".to_string())
+                    .and_then(|arr| {
+                        if arr.is_empty() || arr.len() > 64 {
+                            return Err("argv must have 1..=64 entries".into());
+                        }
+                        arr.iter()
+                            .map(|v| {
+                                v.as_str()
+                                    .filter(|s| s.len() <= 4096 && !s.contains('\0'))
+                                    .map(str::to_string)
+                                    .ok_or_else(|| {
+                                        "argv entries must be strings <= 4096 bytes without NUL"
+                                            .into()
+                                    })
+                            })
+                            .collect()
+                    });
+                let timeout_secs = params
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30);
+                let cap = params
+                    .get("cap")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).min(256 * 1024))
+                    .unwrap_or(64 * 1024);
+                let workdir = match params.get("workdir") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => match v.as_str() {
+                        Some(s) if !s.contains('\0') => Ok(Some(s.to_string())),
+                        _ => Err("workdir must be a string without NUL".to_string()),
+                    },
+                };
+                match (argv, workdir) {
+                    (Ok(argv), Ok(workdir)) if (1..=300).contains(&timeout_secs) => {
+                        let req = ctcommon::ExecReq {
+                            argv,
+                            workdir,
+                            env: vec![],
+                            timeout_secs,
+                            cap,
+                        };
+                        let res: Result<Value, String> = match super::cli::run_local(
+                            core.clone(),
+                            ctcommon::proto::RpcOp::Exec {
+                                id: sb_id.to_string(),
+                                req,
+                            },
+                        )
+                        .await
+                        {
+                            Ok(ctcommon::proto::RpcOk::Exec { out }) => Ok(json!({
+                                "exit_code": out.exit_code,
+                                "stdout": String::from_utf8_lossy(&out.stdout),
+                                "stderr": String::from_utf8_lossy(&out.stderr),
+                                "truncated": out.truncated,
+                                "timed_out": out.timed_out,
+                            })),
+                            Ok(_) => Err("node error".into()),
+                            Err(super::cli::LocalErr::NotReady(m)) => Err(m.to_string()),
+                            Err(super::cli::LocalErr::Rt(e)) => Err(e.to_string()),
+                        };
+                        if let Ok(ref v) = res {
+                            record_audit(
+                                "sandbox_exec",
+                                &actor,
+                                json!({ "id": sb_id, "exit_code": v.get("exit_code") }),
+                            );
+                        }
+                        res
+                    }
+                    (Ok(_), Ok(_)) => Err("timeout_secs must be 1..=300".into()),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        },
         "sandbox_delete" => match req_str(&params, "id") {
             Ok(sb_id) => {
                 let res = if is_ctnode_app_scope(sb_id) {
@@ -1300,7 +1467,7 @@ mod tests {
     }
 
     #[cfg(feature = "runtime-podman")]
-    async fn tail_as(core: &NodeCore, ext: &str, params: Value) -> AdminResp {
+    async fn tail_as(core: &Arc<NodeCore>, ext: &str, params: Value) -> AdminResp {
         let req = AdminReq {
             id: "1".into(),
             op: "events_tail".into(),
@@ -1315,7 +1482,7 @@ mod tests {
     async fn events_tail_needs_admin_and_reads_after_cursor() {
         use crate::events::{EventKind, UsageEvent};
         let td = tempfile::tempdir().unwrap();
-        let core = events_core(td.path());
+        let core = Arc::new(events_core(td.path()));
         for (id, perm) in [("ev-admin", "admin"), ("ev-reader", "sandbox:read")] {
             let granted = vec![perm.to_string()];
             core.ext_mgr.set_permissions(id, granted).await.unwrap();
@@ -1387,5 +1554,65 @@ mod tests {
         assert!(ev.data["detail"].as_str().unwrap().len() <= 260);
         // the ring keeps its own copy
         assert!(recent_audit(0).iter().any(|e| e.action == "t5_tee"));
+    }
+
+    #[test]
+    fn sandbox_write_ops_require_sandbox_write_scope() {
+        for op in [
+            "sandbox_create",
+            "sandbox_start",
+            "sandbox_stop",
+            "sandbox_exec",
+            "sandbox_delete",
+        ] {
+            assert_eq!(
+                required_permission_for_op(op),
+                Some("sandbox:write"),
+                "op {op} must require sandbox:write"
+            );
+        }
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    #[tokio::test]
+    async fn sandbox_create_checks_scope_and_routes_through_run_local_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Arc::new(events_core(tmp.path()));
+        // Extension without sandbox:write is rejected fail-closed
+        let req_denied = AdminReq {
+            id: "1".into(),
+            op: "sandbox_create".into(),
+            params: json!({}),
+            ext_id: Some("ev-reader".into()),
+        };
+        let resp = handle(&core, req_denied, Some("ev-reader")).await;
+        assert!(!resp.ok);
+
+        // Local call with invalid key (rejected by run_local localize/policy before runtime)
+        let bad_spec = json!({
+            "key": "INVALID KEY WITH SPACES",
+            "image": "alpine",
+            "cpus": 0.5,
+            "cpu_weight": 50,
+            "memory_bytes": 536870912u64,
+            "swap_bytes": 0u64,
+            "pids": 512,
+            "nofile": 4096,
+            "disk_bytes": 2147483648u64,
+            "egress": "proxy_allowlist",
+            "labels": {}
+        });
+        let resp = handle(
+            &core,
+            AdminReq {
+                id: "2".into(),
+                op: "sandbox_create".into(),
+                params: json!({ "spec": bad_spec }),
+                ext_id: None,
+            },
+            None,
+        )
+        .await;
+        assert!(!resp.ok);
     }
 }

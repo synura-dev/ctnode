@@ -409,6 +409,11 @@ impl Runtime for RunscDirectDriver {
     }
 
     async fn create(&self, spec: &SandboxSpec) -> RtResult<String> {
+        if !spec.volumes.is_empty() || spec.entrypoint.is_some() {
+            return Err(RtError::Rejected(
+                "runsc-direct: custom volumes and entrypoint are not supported".into(),
+            ));
+        }
         validate_name(&spec.key)?;
         if !crate::standalone::is_local_key(&spec.key) {
             return Err(RtError::Rejected("sandbox key must start with l-".into()));
@@ -874,6 +879,8 @@ pub(crate) mod tests {
             gui: None,
             gpu: None,
             secrets: vec![],
+            volumes: vec![],
+            entrypoint: None,
         }
     }
 
