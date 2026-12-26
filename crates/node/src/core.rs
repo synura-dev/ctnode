@@ -300,6 +300,10 @@ impl NodeCore {
                 );
                 continue;
             }
+            if let Some(why) = ext_policy_refusal(&cfg.recipe, rt) {
+                tracing::warn!("extension driver {} not registered: {why}", rt.name);
+                continue;
+            }
             let sock_path = cfg
                 .state_dir
                 .join("ext-sock")
