@@ -1288,4 +1288,69 @@ pub(crate) mod tests {
         );
         assert!(reg.runtimes().is_empty() && reg.best().is_none() && reg.rejected().len() == 3);
     }
+
+    #[tokio::test]
+    async fn driver_kind_skips_allowed_platforms_and_enforces_sha_and_sig() {
+        let (d, mut decl) = signed_dir();
+        let st = tempfile::tempdir().unwrap();
+        decl.name = "app".into();
+        decl.kind = RuntimeKind::Driver;
+        decl.args.clear();
+        let good_sha = decl.sha256.clone();
+
+        // 1. Valid Driver runtime with empty args passes (no ALLOWED_PLATFORMS check).
+        let mut reg = RuntimeRegistry::default();
+        reg.load(
+            &decl,
+            d.path(),
+            &tk(PK),
+            st.path(),
+            &P(Some(IsolationLevel::Gvisor), ""),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reg.runtimes().len(), 1);
+        assert_eq!(reg.runtimes()[0].name, "app");
+        assert_eq!(reg.runtimes()[0].kind, RuntimeKind::Driver);
+        let _ = std::fs::set_permissions(
+            reg.runtimes()[0].path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        );
+
+        // 2. Wrong sha256 -> fail closed with E_SHA.
+        decl.sha256 = "0".repeat(64);
+        let mut reg_bad_sha = RuntimeRegistry::default();
+        assert_eq!(
+            reg_bad_sha
+                .load(
+                    &decl,
+                    d.path(),
+                    &tk(PK),
+                    st.path(),
+                    &P(Some(IsolationLevel::Gvisor), ""),
+                )
+                .await
+                .unwrap_err(),
+            E_SHA
+        );
+        assert!(reg_bad_sha.runtimes().is_empty());
+
+        // 3. Untrusted / missing minisign key -> fail closed with E_SIG.
+        decl.sha256 = good_sha;
+        let mut reg_bad_sig = RuntimeRegistry::default();
+        assert_eq!(
+            reg_bad_sig
+                .load(
+                    &decl,
+                    d.path(),
+                    &[],
+                    st.path(),
+                    &P(Some(IsolationLevel::Gvisor), ""),
+                )
+                .await
+                .unwrap_err(),
+            E_SIG
+        );
+        assert!(reg_bad_sig.runtimes().is_empty());
+    }
 }
