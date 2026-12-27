@@ -144,11 +144,21 @@ impl ExtensionManager {
         }
     }
 
-    fn ext_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn ext_known(&self, id: &str) -> bool {
+        self.find_ext(id).is_ok()
+            || (id.starts_with("ctnode-") && self.discover_cli_exts().iter().any(|c| c.id == id))
+    }
+
+    fn ext_lock(&self, id: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        if !self.ext_known(id) {
+            return None;
+        }
         let mut map = self.ext_locks.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        Some(
+            map.entry(id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone(),
+        )
     }
 
     pub fn save_state(&self, id: &str, state: &ExtState) -> Result<(), String> {
@@ -449,7 +459,9 @@ impl ExtensionManager {
     }
 
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<ExtInfo, String> {
-        let lock = self.ext_lock(id);
+        let Some(lock) = self.ext_lock(id) else {
+            return Err(format!("extension not found: {id}"));
+        };
         let _guard = lock.lock().await;
         if let Ok(ext) = self.find_ext(id) {
             let mut state = self.load_state(id)?;
@@ -508,9 +520,11 @@ impl ExtensionManager {
         id: &str,
         perms: Vec<String>,
     ) -> Result<ExtInfo, String> {
-        let lock = self.ext_lock(id);
-        let _guard = lock.lock().await;
         let ext = self.find_ext(id)?;
+        let Some(lock) = self.ext_lock(id) else {
+            return Err(format!("extension not found: {id}"));
+        };
+        let _guard = lock.lock().await;
         let mut deduped = Vec::with_capacity(perms.len());
         for p in perms {
             if !is_valid_permission(&p) {
@@ -541,9 +555,11 @@ impl ExtensionManager {
         id: &str,
         config: Map<String, Value>,
     ) -> Result<ExtInfo, String> {
-        let lock = self.ext_lock(id);
-        let _guard = lock.lock().await;
         let ext = self.find_ext(id)?;
+        let Some(lock) = self.ext_lock(id) else {
+            return Err(format!("extension not found: {id}"));
+        };
+        let _guard = lock.lock().await;
         let mut state = self.load_state(id)?;
         state.config = config;
         self.save_state(id, &state)?;
@@ -556,9 +572,11 @@ impl ExtensionManager {
     }
 
     pub async fn restart(&self, id: &str) -> Result<ExtInfo, String> {
-        let lock = self.ext_lock(id);
-        let _guard = lock.lock().await;
         let ext = self.find_ext(id)?;
+        let Some(lock) = self.ext_lock(id) else {
+            return Err(format!("extension not found: {id}"));
+        };
+        let _guard = lock.lock().await;
         self.stop_runner(id).await;
         let state = self.load_state(id)?;
         if state.enabled && ext.binary_path.is_some() {
@@ -823,5 +841,23 @@ mod tests {
         mgr.set_enabled("demo", true).await.unwrap();
         mgr.set_permissions("demo", vec![]).await.unwrap();
         assert!(mgr.require_permission("demo", "sandbox:read").is_err());
+    }
+
+    #[tokio::test]
+    async fn ext_lock_ignores_unknown_ids() {
+        let td = tempfile::tempdir().unwrap();
+        let mgr = test_manager(td.path(), vec![sample_ext("demo")]);
+
+        for bogus in ["missing", "ctnode-missing", "../evil", ""] {
+            assert!(mgr.ext_lock(bogus).is_none());
+            assert!(mgr.set_enabled(bogus, true).await.is_err());
+            assert!(mgr.set_permissions(bogus, vec![]).await.is_err());
+            assert!(mgr.set_config(bogus, Map::new()).await.is_err());
+            assert!(mgr.restart(bogus).await.is_err());
+        }
+        assert!(mgr.ext_locks.lock().unwrap().is_empty());
+
+        assert!(mgr.ext_lock("demo").is_some());
+        assert_eq!(mgr.ext_locks.lock().unwrap().len(), 1);
     }
 }

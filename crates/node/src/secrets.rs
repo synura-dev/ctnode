@@ -320,8 +320,21 @@ pub fn shift_sandbox_dir(ed: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+fn open_path_nofollow(p: &Path) -> Option<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::fd::FromRawFd;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
 /// Zero and remove all staged secret files under `<ed>/secrets/`, then remove the directory.
-/// Safe to call when absent; never follows symlinks.
+/// Safe to call when absent; never follows symlinks and never modifies hardlinked targets.
 pub fn clean_sandbox_dir(ed: &Path) {
     let dst_dir = sandbox_dir(ed);
     let Ok(meta) = std::fs::symlink_metadata(&dst_dir) else {
@@ -330,36 +343,46 @@ pub fn clean_sandbox_dir(ed: &Path) {
     if !meta.is_dir() {
         return;
     }
+    let euid = unsafe { libc::geteuid() };
     if let Ok(rd) = std::fs::read_dir(&dst_dir) {
         for entry in rd.flatten() {
             let p = entry.path();
             if let Ok(m) = std::fs::symlink_metadata(&p) {
                 if m.file_type().is_file() {
                     let len = m.len().min(MAX_VALUE) as usize;
-                    if len > 0 {
+                    if len > 0 && m.nlink() == 1 {
                         use std::os::fd::AsRawFd;
-                        if let Ok(rf) = std::fs::OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                            .open(&p)
-                        {
-                            if let Ok(rm) = rf.metadata() {
-                                if rm.file_type().is_file()
-                                    && unsafe { libc::fchmod(rf.as_raw_fd(), 0o600) } == 0
+                        use std::os::unix::fs::PermissionsExt;
+                        // O_PATH avoids symlink traversal and works even on mode 0o000 files.
+                        if let Some(pf) = open_path_nofollow(&p) {
+                            if let Ok(pm) = pf.metadata() {
+                                if pm.file_type().is_file()
+                                    && pm.nlink() == 1
+                                    && pm.uid() == euid
                                 {
-                                    if let Ok(mut wf) = std::fs::OpenOptions::new()
-                                        .write(true)
-                                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                                        .open(&p)
-                                    {
-                                        if let Ok(wm) = wf.metadata() {
-                                            if wm.file_type().is_file()
-                                                && wm.dev() == rm.dev()
-                                                && wm.ino() == rm.ino()
-                                            {
-                                                let zeros = vec![0u8; len];
-                                                let _ = wf.write_all(&zeros);
-                                                let _ = wf.sync_all();
+                                    let fd_path = format!("/proc/self/fd/{}", pf.as_raw_fd());
+                                    let chmod_ok = pm.mode() & 0o600 == 0o600
+                                        || std::fs::set_permissions(
+                                            &fd_path,
+                                            std::fs::Permissions::from_mode(0o600),
+                                        )
+                                        .is_ok();
+                                    if chmod_ok {
+                                        if let Ok(mut wf) = std::fs::OpenOptions::new()
+                                            .write(true)
+                                            .custom_flags(libc::O_NONBLOCK)
+                                            .open(&fd_path)
+                                        {
+                                            if let Ok(wm) = wf.metadata() {
+                                                if wm.file_type().is_file()
+                                                    && wm.nlink() == 1
+                                                    && wm.dev() == pm.dev()
+                                                    && wm.ino() == pm.ino()
+                                                {
+                                                    let zeros = vec![0u8; len];
+                                                    let _ = wf.write_all(&zeros);
+                                                    let _ = wf.sync_all();
+                                                }
                                             }
                                         }
                                     }
@@ -955,6 +978,41 @@ mod tests {
         assert!(!dst.exists());
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
         assert_eq!(mode(&outside), 0o400);
+    }
+
+    #[test]
+    fn clean_sandbox_dir_does_not_modify_hardlink_target() {
+        let t = tempfile::tempdir().unwrap();
+        let ed = t.path().join("etc-k");
+        let dst = sandbox_dir(&ed);
+        std::fs::create_dir_all(&dst).unwrap();
+        let outside = t.path().join("outside");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::hard_link(&outside, dst.join("HARDLINK")).unwrap();
+        clean_sandbox_dir(&ed);
+        assert!(!dst.exists());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
+        assert_eq!(mode(&outside), 0o400);
+    }
+
+    #[test]
+    fn clean_sandbox_dir_handles_mode_0000_file() {
+        use std::io::{Seek, SeekFrom};
+        let t = tempfile::tempdir().unwrap();
+        let ed = t.path().join("etc-k");
+        let dst = sandbox_dir(&ed);
+        std::fs::create_dir_all(&dst).unwrap();
+        let p = dst.join("ZERO");
+        std::fs::write(&p, b"secret-zero").unwrap();
+        let mut reader = std::fs::File::open(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        clean_sandbox_dir(&ed);
+        assert!(!dst.exists());
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, vec![0u8; b"secret-zero".len()]);
     }
 
     #[test]

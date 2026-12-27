@@ -498,7 +498,9 @@ pub fn tail(dir: &Path, after_seq: u64, limit: usize, kinds: &[EventKind]) -> io
     Ok(t)
 }
 
-#[derive(Clone, Debug, Default)]
+const DEFAULT_QUERY_LIMIT: usize = 50;
+
+#[derive(Clone, Debug)]
 pub struct EventFilter {
     pub sb: Option<String>,
     pub kinds: Vec<EventKind>,
@@ -506,8 +508,20 @@ pub struct EventFilter {
     pub since_ms: Option<u64>,
     /// Keep only events with `ok == Some(false)`.
     pub errors_only: bool,
-    /// Maximum number of most recent matching events returned (0 defaults to 50).
+    /// Maximum number of most recent matching events returned (0 returns none; default 50).
     pub limit: usize,
+}
+
+impl Default for EventFilter {
+    fn default() -> Self {
+        Self {
+            sb: None,
+            kinds: Vec::new(),
+            since_ms: None,
+            errors_only: false,
+            limit: DEFAULT_QUERY_LIMIT,
+        }
+    }
 }
 
 impl EventFilter {
@@ -553,6 +567,17 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe as i64 - 719468
 }
 
+fn days_in_month(y: i64, m: u32) -> u32 {
+    let leap = (y.rem_euclid(4) == 0 && y.rem_euclid(100) != 0) || y.rem_euclid(400) == 0;
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
 fn parse_iso_ms(s: &str) -> Option<u64> {
     let (date, rest) = match s.split_once('T').or_else(|| s.split_once(' ')) {
         Some((d, t)) => (d, Some(t)),
@@ -562,7 +587,7 @@ fn parse_iso_ms(s: &str) -> Option<u64> {
     let y: i64 = dp.next()?.parse().ok()?;
     let m: u32 = dp.next()?.parse().ok()?;
     let d: u32 = dp.next()?.parse().ok()?;
-    if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if dp.next().is_some() || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
         return None;
     }
     let days = days_from_civil(y, m, d);
@@ -574,9 +599,22 @@ fn parse_iso_ms(s: &str) -> Option<u64> {
             } else if let Some(pos) = t.rfind(['+', '-']).filter(|&i| i > 0) {
                 let sign = if &t[pos..pos + 1] == "+" { 1i64 } else { -1i64 };
                 let off = &t[pos + 1..];
-                let (oh, om) = off.split_once(':')?;
-                let oh: i64 = oh.parse().ok()?;
-                let om: i64 = om.parse().ok()?;
+                let (oh_s, om_s) = if let Some(pair) = off.split_once(':') {
+                    pair
+                } else if off.len() == 4 && off.bytes().all(|b| b.is_ascii_digit()) {
+                    off.split_at(2)
+                } else {
+                    return None;
+                };
+                if oh_s.is_empty()
+                    || om_s.len() != 2
+                    || !oh_s.bytes().all(|b| b.is_ascii_digit())
+                    || !om_s.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let oh: i64 = oh_s.parse().ok()?;
+                let om: i64 = om_s.parse().ok()?;
                 if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
                     return None;
                 }
@@ -662,11 +700,13 @@ pub fn parse_since_ms(raw: &str, now_ms: u64) -> Result<u64, String> {
 /// Return matching events across `events.jsonl` and rotated files (`events.jsonl.1`, ...),
 /// scanning newest-to-oldest within `MAX_QUERY_BYTES` and returning matches in chronological order.
 pub fn query(dir: &Path, filter: &EventFilter) -> io::Result<QueryOut> {
-    let limit = if filter.limit == 0 {
-        50
-    } else {
-        filter.limit.min(MAX_QUERY_EVENTS)
-    };
+    if filter.limit == 0 {
+        return Ok(QueryOut {
+            events: Vec::new(),
+            truncated: false,
+        });
+    }
+    let limit = filter.limit.min(MAX_QUERY_EVENTS);
     let mut rotated_nums: Vec<u32> = match fs::read_dir(dir) {
         Ok(rd) => rd
             .flatten()
@@ -1081,9 +1121,25 @@ mod tests {
         assert_eq!(parse_since_ms("1700000000123", now).unwrap(), 1_700_000_000_123);
         assert_eq!(parse_since_ms("1970-01-01T00:00:01Z", now).unwrap(), 1_000);
         assert_eq!(parse_since_ms("1970-01-01T01:00:01.25+01:00", now).unwrap(), 1_250);
+        assert_eq!(parse_since_ms("1970-01-01T01:00:01.25+0100", now).unwrap(), 1_250);
+        assert_eq!(parse_since_ms("1970-01-01T00:00:01.25-0100", now).unwrap(), 3_601_250);
         assert_eq!(parse_since_ms("1970-01-02", now).unwrap(), 86_400_000);
-        assert!(parse_since_ms("bad", now).is_err());
-        assert!(parse_since_ms("2025-13-01T00:00:00Z", now).is_err());
+        assert_eq!(parse_since_ms("2024-02-29T00:00:00Z", now).unwrap(), 1_709_164_800_000);
+        assert_eq!(parse_since_ms("2000-02-29T00:00:00Z", now).unwrap(), 951_782_400_000);
+        for bad in [
+            "bad",
+            "2025-13-01T00:00:00Z",
+            "2025-02-31T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2025-04-31T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "1970-01-01T00:00:00+010",
+            "1970-01-01T00:00:00+2400",
+            "1970-01-01T00:00:00+0160",
+            "1970-01-01T00:00:00+01:+0",
+        ] {
+            assert!(parse_since_ms(bad, now).is_err(), "expected err for {bad:?}");
+        }
     }
 
     #[test]
@@ -1160,5 +1216,16 @@ mod tests {
             since.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
             vec![5]
         );
+
+        let zero = query(
+            dir,
+            &EventFilter {
+                limit: 0,
+                ..EventFilter::default()
+            },
+        )
+        .unwrap();
+        assert!(zero.events.is_empty());
+        assert!(!zero.truncated);
     }
 }

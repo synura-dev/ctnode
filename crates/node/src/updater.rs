@@ -413,6 +413,8 @@ pub fn apply_verified_update_with_version(
                 .open(&bak_tmp)
                 .with_context(|| format!("create backup temp {}", bak_tmp.display()))?;
             std::io::copy(&mut src, &mut dst).context("copy target to backup temp")?;
+            dst.set_permissions(std::fs::Permissions::from_mode(0o755))
+                .context("chmod 0755 backup temp file")?;
             dst.sync_all().context("sync backup temp")?;
             drop(dst);
             std::fs::rename(&bak_tmp, &bak).with_context(|| {
@@ -800,6 +802,10 @@ QiUZB4w+XhGWH2MEwZf6CCkdFAJJt3jBeaYfmfQ87On4bTkDcj6ucyVHoOqp4yj+YNBBiNT6d6mBo0sg
         assert_eq!(std::fs::read(&target).unwrap(), TEST_PAYLOAD);
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
+        assert_eq!(
+            std::fs::metadata(&expected_bak).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         assert_eq!(std::fs::read(&expected_bak).unwrap(), b"old-binary");
         assert!(!has_tmp_files(dir.path()));
     }

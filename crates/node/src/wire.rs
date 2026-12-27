@@ -518,7 +518,8 @@ impl Egress {
         let mut st = self.st.lock().await;
         let mut next_subnets = st.subnets.clone();
         let mut next_nets = st.nets.clone();
-        let mut next_table = self.table.inner.read().unwrap().clone();
+        let mut table_updates: BTreeMap<String, (EgressPolicy, Arc<Allowlist>, Option<IpAddr>)> =
+            BTreeMap::new();
         let mut found = vec![];
         for (key, v) in items {
             let l = |k: &str| {
@@ -551,29 +552,47 @@ impl Egress {
                     },
                 );
             }
-            next_table
-                .by_key
-                .insert(key.clone(), (policy, Arc::new(Allowlist::new(&allow))));
             let net = v
                 .pointer(&format!(
                     "/NetworkSettings/Networks/{}/IPAddress",
                     names(&key).0
                 ))
                 .and_then(|x| x.as_str());
-            if let Some(ip) = net.and_then(|x| x.parse().ok()) {
-                next_table.by_ip.retain(|_, k| k != &key);
-                next_table.by_ip.insert(ip, key.clone());
-            }
+            let ip: Option<IpAddr> = net.and_then(|x| x.parse().ok());
+            let prev_ip = table_updates.get(&key).and_then(|t| t.2);
+            table_updates.insert(
+                key.clone(),
+                (policy, Arc::new(Allowlist::new(&allow)), ip.or(prev_ip)),
+            );
             found.push(Found {
                 key,
                 disk_bytes: l("ct.disk").and_then(|d| d.parse().ok()),
                 free: policy == EgressPolicy::ProxyAllowlist,
             });
         }
-        let next_has_direct = next_table
-            .by_key
-            .values()
-            .any(|(p, _)| *p == EgressPolicy::Direct);
+        let (next_has_direct, prev_table) = {
+            let cur = self.table.inner.read().unwrap();
+            let has_direct = cur
+                .by_key
+                .iter()
+                .any(|(k, (p, _))| !table_updates.contains_key(k) && *p == EgressPolicy::Direct)
+                || table_updates
+                    .values()
+                    .any(|(p, _, _)| *p == EgressPolicy::Direct);
+            let prev: HashMap<String, _> = table_updates
+                .iter()
+                .map(|(k, (_, _, ip))| {
+                    let prev_key = cur.by_key.get(k).cloned();
+                    let prev_ip = cur
+                        .by_ip
+                        .iter()
+                        .find_map(|(&addr, owner)| (owner == k).then_some(addr));
+                    let prev_ip_owner = ip.and_then(|addr| cur.by_ip.get(&addr).cloned());
+                    (k.clone(), (prev_key, prev_ip, prev_ip_owner))
+                })
+                .collect();
+            (has_direct, prev)
+        };
         let applied = self
             .push_subnets(&st, &next_subnets, next_has_direct, true)
             .await?;
@@ -583,7 +602,31 @@ impl Egress {
         if let Some(text) = applied {
             st.last = text;
         }
-        *self.table.inner.write().unwrap() = next_table;
+        {
+            let mut cur = self.table.inner.write().unwrap();
+            for (key, (policy, allow, ip)) in table_updates {
+                let (prev_key, prev_ip, prev_ip_owner) =
+                    prev_table.get(&key).cloned().unwrap_or((None, None, None));
+                let key_unchanged = match (prev_key, cur.by_key.get(&key)) {
+                    (None, None) => true,
+                    (Some((pp, pa)), Some((cp, ca))) => pp == *cp && Arc::ptr_eq(&pa, ca),
+                    _ => false,
+                };
+                if key_unchanged {
+                    cur.by_key.insert(key.clone(), (policy, allow));
+                }
+                if let Some(ip) = ip {
+                    let cur_ip = cur
+                        .by_ip
+                        .iter()
+                        .find_map(|(&addr, owner)| (owner == &key).then_some(addr));
+                    if cur_ip == prev_ip && cur.by_ip.get(&ip) == prev_ip_owner.as_ref() {
+                        cur.by_ip.retain(|_, owner| owner != &key);
+                        cur.by_ip.insert(ip, key);
+                    }
+                }
+            }
+        }
         st.rebuilt = true;
         Ok(found)
     }
@@ -1245,6 +1288,74 @@ mod tests {
             .source_policy("10.89.1.2".parse().unwrap())
             .unwrap();
         assert_eq!(p.key, "k1");
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_preserves_concurrent_table_updates() {
+        struct GateApplier {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl Applier for GateApplier {
+            async fn apply(&self, _text: &str) -> Result<()> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(())
+            }
+        }
+
+        let applier = Arc::new(GateApplier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let eg = Arc::new(Egress::new(
+            NodeRecipe::default(),
+            Default::default(),
+            Some(applier.clone()),
+        ));
+
+        let eg_task = eg.clone();
+        let handle = tokio::spawn(async move {
+            eg_task
+                .rebuild_from(vec![("k1".into(), labelled("10.89.1.0/24"))])
+                .await
+        });
+        applier.entered.notified().await;
+
+        // Concurrent updates while push_subnets().await is in flight:
+        // k2 is unrelated; k1 overlaps rebuild_from's item list.
+        eg.table
+            .set("k2", EgressPolicy::ProxyAllowlist, &["example.com".into()]);
+        eg.table.bind("k2", "10.89.2.2".parse().unwrap());
+        eg.table
+            .set("k1", EgressPolicy::ProxyAllowlist, &["only.example".into()]);
+        eg.table.bind("k1", "10.89.1.99".parse().unwrap());
+
+        applier.release.notify_one();
+        handle.await.unwrap().unwrap();
+
+        let p2 = eg
+            .table
+            .source_policy("10.89.2.2".parse().unwrap())
+            .expect("k2 binding preserved");
+        assert_eq!(p2.key, "k2");
+        assert!(p2.allow.allows("example.com"));
+        assert_eq!(
+            eg.table.policy_for("10.89.2.2".parse().unwrap()),
+            Some(EgressPolicy::ProxyAllowlist)
+        );
+
+        let p1 = eg
+            .table
+            .source_policy("10.89.1.99".parse().unwrap())
+            .expect("k1 concurrent bind preserved");
+        assert_eq!(p1.key, "k1");
+        assert!(p1.allow.allows("only.example") && !p1.allow.allows("a.org"));
+        assert!(eg
+            .table
+            .source_policy("10.89.1.2".parse().unwrap())
+            .is_none());
     }
 
     #[cfg(unix)]
