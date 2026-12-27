@@ -184,9 +184,33 @@ impl PublishProvider for PublicProvider {
     }
 }
 
+#[derive(Default)]
+struct ClosingState {
+    active: HashMap<String, usize>,
+    epoch: HashMap<String, u64>,
+}
+
+pub struct ClosingGuard<'a> {
+    closing: &'a std::sync::Mutex<ClosingState>,
+    sandbox_id: String,
+}
+
+impl Drop for ClosingGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = state.active.get_mut(&self.sandbox_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.active.remove(&self.sandbox_id);
+            }
+        }
+    }
+}
+
 pub struct PublishRegistry {
     providers: RwLock<HashMap<String, Arc<dyn PublishProvider>>>,
     endpoints: RwLock<HashMap<String, PublishedEndpoint>>,
+    closing: std::sync::Mutex<ClosingState>,
 }
 
 impl PublishRegistry {
@@ -199,6 +223,7 @@ impl PublishRegistry {
         Self {
             providers: RwLock::new(providers),
             endpoints: RwLock::new(HashMap::new()),
+            closing: std::sync::Mutex::new(ClosingState::default()),
         }
     }
 
@@ -230,6 +255,14 @@ impl PublishRegistry {
             .cloned()
             .ok_or_else(|| format!("unknown publish provider: {}", spec.provider))?;
 
+        let start_epoch = {
+            let state = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+            if state.active.contains_key(&spec.sandbox_id) {
+                return Err("sandbox is closing".into());
+            }
+            state.epoch.get(&spec.sandbox_id).copied().unwrap_or(0)
+        };
+
         {
             let eps = self.endpoints.read().await;
             let count = eps
@@ -247,11 +280,18 @@ impl PublishRegistry {
         let mut endpoint = provider.open(&spec).await?;
         let rollback_err = {
             let mut eps = self.endpoints.write().await;
+            let is_closing_or_staled = {
+                let state = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+                state.active.contains_key(&spec.sandbox_id)
+                    || state.epoch.get(&spec.sandbox_id).copied().unwrap_or(0) != start_epoch
+            };
             let count = eps
                 .values()
                 .filter(|ep| ep.sandbox_id == spec.sandbox_id)
                 .count();
-            if count >= ctcommon::MAX_PORTS {
+            if is_closing_or_staled {
+                Some("sandbox is closing".into())
+            } else if count >= ctcommon::MAX_PORTS {
                 Some(format!(
                     "too many published ports for sandbox (max {})",
                     ctcommon::MAX_PORTS
@@ -398,8 +438,34 @@ impl PublishRegistry {
         closed
     }
 
+    pub fn begin_closing(&self, sandbox_id: &str) -> ClosingGuard<'_> {
+        let mut state = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+        *state.active.entry(sandbox_id.to_string()).or_insert(0) += 1;
+        let epoch = state.epoch.entry(sandbox_id.to_string()).or_insert(0);
+        *epoch = epoch.wrapping_add(1);
+        ClosingGuard {
+            closing: &self.closing,
+            sandbox_id: sandbox_id.to_string(),
+        }
+    }
+
     pub async fn close_for_sandbox(&self, sandbox_id: &str) -> Vec<String> {
         self.close_matching(|ep| ep.sandbox_id == sandbox_id).await
+    }
+
+    pub async fn on_sandbox_stopped(&self, sandbox_id: &str) -> Vec<String> {
+        let _guard = self.begin_closing(sandbox_id);
+        let closed = self.close_for_sandbox(sandbox_id).await;
+        drop(_guard);
+        let remaining = self.list_for_sandbox(sandbox_id).await;
+        if !remaining.is_empty() {
+            tracing::warn!(
+                sandbox = sandbox_id,
+                remaining = remaining.len(),
+                "some published endpoints failed to close"
+            );
+        }
+        closed
     }
 
     pub async fn reap_expired(&self, now_secs: u64) -> Vec<String> {
@@ -884,5 +950,94 @@ mod tests {
         handle.abort();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(handle.is_finished());
+    }
+
+    #[tokio::test]
+    async fn open_rejected_while_sandbox_closing() {
+        let reg = PublishRegistry::new(PortPolicy::default());
+        let spec = PublishSpec {
+            provider: "loopback".into(),
+            sandbox_id: "sb-closing".into(),
+            target_port: 8080,
+            bind: None,
+            host_port: None,
+            ttl_secs: None,
+        };
+
+        let g1 = reg.begin_closing("sb-closing");
+        let g2 = reg.begin_closing("sb-closing");
+        let err = reg.open(spec.clone()).await.unwrap_err();
+        assert!(err.contains("sandbox is closing"), "{err}");
+
+        drop(g1);
+        let err = reg.open(spec.clone()).await.unwrap_err();
+        assert!(err.contains("sandbox is closing"), "{err}");
+
+        drop(g2);
+        let ep = reg.open(spec).await.expect("open should succeed after closing finishes");
+        assert_eq!(ep.sandbox_id, "sb-closing");
+    }
+
+    #[tokio::test]
+    async fn on_sandbox_stopped_closes_endpoints_and_releases_guard() {
+        let reg = PublishRegistry::new(PortPolicy::default());
+        reg.register(Arc::new(MockTunnelProvider::new()))
+            .await
+            .unwrap();
+
+        let ep1 = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-stop".into(),
+                target_port: 8080,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+        let ep2 = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-stop".into(),
+                target_port: 8081,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+        let keep = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-keep".into(),
+                target_port: 8082,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+
+        let closed = reg.on_sandbox_stopped("sb-stop").await;
+        assert_eq!(closed.len(), 2);
+        assert!(closed.contains(&ep1.id));
+        assert!(closed.contains(&ep2.id));
+        assert!(reg.list_for_sandbox("sb-stop").await.is_empty());
+        assert_eq!(reg.status(&keep.id).await.unwrap(), Some(keep));
+
+        // Guard released: opening a new endpoint for the same sandbox_id succeeds.
+        let reopened = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-stop".into(),
+                target_port: 8083,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .expect("open should succeed after on_sandbox_stopped");
+        assert_eq!(reopened.sandbox_id, "sb-stop");
     }
 }

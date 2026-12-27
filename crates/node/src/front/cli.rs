@@ -390,21 +390,10 @@ impl Backend for NodeCore {
             pk: None,
         };
         let out = h.after(op, res).await;
-        let close_id = match (op, &out) {
-            (RpcOp::Stop { id, .. }, Ok(_))
-            | (RpcOp::Remove { id, .. }, Ok(_) | Err(RtError::NotFound)) => Some(id.as_str()),
-            _ => None,
-        };
-        if let Some(id) = close_id {
-            self.publish.close_for_sandbox(id).await;
-            let remaining = self.publish.list_for_sandbox(id).await;
-            if !remaining.is_empty() {
-                tracing::warn!(
-                    sandbox = id,
-                    remaining = remaining.len(),
-                    "some published endpoints failed to close"
-                );
-            }
+        if let (RpcOp::Stop { id, .. }, Ok(_))
+        | (RpcOp::Remove { id, .. }, Ok(_) | Err(RtError::NotFound)) = (op, &out)
+        {
+            self.publish.on_sandbox_stopped(id).await;
         }
         out
     }
