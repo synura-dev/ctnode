@@ -8,7 +8,8 @@ use ctcommon::runtime::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,13 +88,39 @@ impl RpcError {
     }
 }
 
+fn kill_child_group(c: &mut Child) {
+    let pgid = c.id() as libc::pid_t;
+    if pgid > 0 {
+        // SAFETY: child was spawned in its own process group (`process_group(0)`)
+        // and has not been reaped yet.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+fn verify_driver_peer_uid(stream: &UnixStream) -> RtResult<()> {
+    let cred = stream
+        .peer_cred()
+        .map_err(|e| RtError::Unavailable(format!("driver peer_cred failed: {e}")))?;
+    let expected_uid = unsafe { libc::geteuid() };
+    if cred.uid() != expected_uid {
+        return Err(RtError::Rejected(format!(
+            "driver socket peer uid mismatch: got {}, expected {expected_uid}",
+            cred.uid()
+        )));
+    }
+    Ok(())
+}
+
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(ref mut c) = self.0 {
-            let _ = c.kill();
-            let _ = c.wait();
+            kill_child_group(c);
         }
     }
 }
@@ -138,9 +165,25 @@ impl SocketDriver {
             .map_err(|e| RtError::Unavailable(format!("create driver state dir: {e}")))?;
         std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| RtError::Unavailable(format!("chmod driver state dir 0700: {e}")))?;
-        let _ = std::fs::remove_file(&sock_path);
+        match std::fs::symlink_metadata(&sock_path) {
+            Ok(md) => {
+                if !md.file_type().is_socket() {
+                    return Err(RtError::Rejected(format!(
+                        "refusing to unlink non-socket path {}",
+                        sock_path.display()
+                    )));
+                }
+                std::fs::remove_file(&sock_path)
+                    .map_err(|e| RtError::Unavailable(format!("remove stale driver socket: {e}")))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(RtError::Unavailable(format!("stat stale driver socket: {e}")));
+            }
+        }
 
         let mut cmd = Command::new(bin);
+        cmd.process_group(0);
         cmd.env_clear();
         for key in ["PATH", "HOME", "XDG_RUNTIME_DIR"] {
             if let Some(val) = std::env::var_os(key) {
@@ -166,7 +209,8 @@ impl SocketDriver {
 
         let deadline = tokio::time::Instant::now() + startup_timeout;
         loop {
-            if UnixStream::connect(&sock_path).await.is_ok() {
+            if let Ok(stream) = UnixStream::connect(&sock_path).await {
+                verify_driver_peer_uid(&stream)?;
                 let md = std::fs::metadata(&sock_path)
                     .map_err(|e| RtError::Unavailable(format!("stat driver socket: {e}")))?;
                 if md.permissions().mode() & 0o077 != 0 {
@@ -296,8 +340,7 @@ impl Drop for SocketDriver {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.child.lock() {
             if let Some(ref mut c) = *guard {
-                let _ = c.kill();
-                let _ = c.wait();
+                kill_child_group(c);
             }
         }
     }
@@ -329,6 +372,7 @@ async fn rpc_call<T: DeserializeOwned>(
         let mut stream = UnixStream::connect(sock_path)
             .await
             .map_err(|e| RtError::Unavailable(format!("connect driver socket: {e}")))?;
+        verify_driver_peer_uid(&stream)?;
         stream
             .write_all(&line)
             .await
@@ -773,5 +817,27 @@ mod tests {
             "{err:?}"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn spawn_refuses_to_unlink_non_socket_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("driver.sock");
+        std::fs::write(&sock, b"keep").unwrap();
+        let err = SocketDriver::spawn(
+            Path::new("/bin/true"),
+            sock.clone(),
+            &dir.path().join("state"),
+            Some("vm"),
+            Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(err, RtError::Rejected(ref m) if m.contains("non-socket")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&sock).unwrap(), b"keep");
     }
 }

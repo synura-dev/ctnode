@@ -155,6 +155,8 @@ enum Cmd {
         #[command(flatten)]
         run: RunOpts,
     },
+    /// Filter durable event logs (`<state>/events/events.jsonl`) directly without UDS or `jq`.
+    Events(ctnode::oneshot::EventsOpts),
     /// External extension subcommand (`ctnode <ext> [args...]` -> `ctnode-<ext>`).
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -876,6 +878,13 @@ async fn amain() -> Result<()> {
             });
             std::process::exit(code);
         }
+        Cmd::Events(opts) => {
+            let code = ctnode::oneshot::run_events(opts).unwrap_or_else(|e| {
+                eprintln!("error: {e:#}");
+                ctnode::oneshot::TOOL_ERR
+            });
+            std::process::exit(code);
+        }
         Cmd::External(args) => {
             std::process::exit(ctnode::ext_host::run_cli_extension(&args));
         }
@@ -1467,6 +1476,37 @@ mod tests {
         assert_eq!(run.ext_dir, Some(PathBuf::from("/etc/ctnode/ext.d")));
 
         assert!(Cli::try_parse_from(["ctnode", "serve", "--topology", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn events_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "ctnode",
+            "events",
+            "--state",
+            "/tmp/s",
+            "--sb",
+            "l-demo",
+            "--kind",
+            "exec,op_error",
+            "--since",
+            "15m",
+            "--errors",
+            "--limit",
+            "20",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Events(o) => {
+                assert_eq!(o.state, PathBuf::from("/tmp/s"));
+                assert_eq!(o.sb.as_deref(), Some("l-demo"));
+                assert_eq!(o.kinds, vec!["exec", "op_error"]);
+                assert_eq!(o.since.as_deref(), Some("15m"));
+                assert!(o.errors);
+                assert_eq!(o.limit, 20);
+            }
+            _ => panic!("expected Events"),
+        }
     }
 
     #[test]

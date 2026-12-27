@@ -222,6 +222,18 @@ impl Store {
 
     /// Hết chỗ hoặc đo lỗi: trả writer "bỏ qua" (không tạo file, `commit` -> `Skipped`).
     pub fn writer(&self, key: &str) -> io::Result<TmpWriter<'_>> {
+        self.open_writer(StoreRef::Borrowed(self), key)
+    }
+
+    /// Như `writer`, giữ `Arc<Store>` để có thể đưa qua `spawn_blocking` giữa các chunk async.
+    pub fn writer_owned(
+        self: &std::sync::Arc<Self>,
+        key: &str,
+    ) -> io::Result<TmpWriter<'static>> {
+        self.open_writer(StoreRef::Owned(self.clone()), key)
+    }
+
+    fn open_writer<'a>(&self, store: StoreRef<'a>, key: &str) -> io::Result<TmpWriter<'a>> {
         if !valid_key(key) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad key"));
         }
@@ -234,7 +246,7 @@ impl Store {
             None
         };
         Ok(TmpWriter {
-            store: self,
+            store,
             key: key.to_string(),
             name,
             path,
@@ -308,8 +320,23 @@ impl Store {
     }
 }
 
+enum StoreRef<'a> {
+    Borrowed(&'a Store),
+    Owned(std::sync::Arc<Store>),
+}
+
+impl std::ops::Deref for StoreRef<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        match self {
+            StoreRef::Borrowed(s) => s,
+            StoreRef::Owned(s) => s,
+        }
+    }
+}
+
 pub struct TmpWriter<'a> {
-    store: &'a Store,
+    store: StoreRef<'a>,
     key: String,
     name: String,
     path: PathBuf,
@@ -350,7 +377,7 @@ impl TmpWriter<'_> {
     /// fsync tmp, rename object (tên theo nonce) rồi rename meta: rename meta là điểm commit duy nhất.
     /// Hai writer cùng key: commit sau thắng, object cũ bị xoá sau khi meta mới đã có hiệu lực.
     pub fn commit(mut self, mut meta: Meta) -> io::Result<PutOutcome> {
-        let s = self.store;
+        let s = &*self.store;
         let Some(file) = self.file.take() else {
             return Ok(PutOutcome::Skipped);
         };

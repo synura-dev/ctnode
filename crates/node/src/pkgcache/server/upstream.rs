@@ -276,20 +276,17 @@ impl Shared {
             object: String::new(),
         };
         let tail = matches!(r.class, Class::Blob);
-        let (sh, k) = (self.clone(), key.to_string());
-        let res =
-            tokio::task::spawn_blocking(move || sh.store_body(&k, resp, expect, meta, fl, tail))
-                .await
-                .map_err(|_| Fail::Upstream)?;
+        let res = self.store_body(key, resp, expect, meta, fl, tail).await;
         match res {
             Err(Fail::Upstream) if old.is_some() => self.stale_or(old, false), // đứt giữa body
             r => r,
         }
     }
 
-    /// Chạy trong luồng blocking, ghi tmp theo tốc độ upstream (không bị client nào cản) và công bố tiến độ.
-    fn store_body(
-        &self,
+    /// Đọc chunk async trên runtime, chỉ tách `spawn_blocking` cho các thao tác đĩa ngắn (không giữ
+    /// blocking thread suốt thời gian tải upstream) và công bố tiến độ.
+    async fn store_body(
+        self: &Arc<Self>,
         key: &str,
         resp: UpstreamResp,
         expect: Expect,
@@ -297,7 +294,7 @@ impl Shared {
         fl: Arc<Flight>,
         tail: bool,
     ) -> FlightRes {
-        let r = self.store_body_in(key, resp, expect, meta, &fl, tail);
+        let r = self.store_body_in(key, resp, expect, meta, &fl, tail).await;
         if r.is_err() {
             fl.prog.send_modify(|p| {
                 if p.end == End::Running {
@@ -308,8 +305,8 @@ impl Shared {
         r
     }
 
-    fn store_body_in(
-        &self,
+    async fn store_body_in(
+        self: &Arc<Self>,
         key: &str,
         mut resp: UpstreamResp,
         expect: Expect,
@@ -318,42 +315,68 @@ impl Shared {
         tail: bool,
     ) -> FlightRes {
         // Head chỉ công bố SAU khi writer mở được; writer lỗi (blob) => không cache, mỗi requester tự passthrough.
-        let mut w = self
-            .store
-            .writer(key)
-            .map_err(|_| if tail { Fail::Pass } else { Fail::NoRoom })?;
-        if w.skipped() {
+        let (store, k) = (self.store.clone(), key.to_string());
+        let etag = meta.etag.clone();
+        let content_len = header(&resp.headers, "content-length");
+        let opened = tokio::task::spawn_blocking(move || {
+            let w = store
+                .writer_owned(&k)
+                .map_err(|_| if tail { Fail::Pass } else { Fail::NoRoom })?;
+            if w.skipped() {
+                return Ok(None);
+            }
+            // Tail thẳng file tmp của store (được tính vào inflight/max_bytes/min_free_pct), không spool riêng.
+            let head = if tail {
+                let rd = Arc::new(w.reader().map_err(|_| Fail::Pass)?);
+                Some((
+                    Head {
+                        etag,
+                        len: content_len,
+                    },
+                    rd,
+                ))
+            } else {
+                None
+            };
+            Ok(Some((w, head)))
+        })
+        .await
+        .map_err(|_| Fail::Upstream)??;
+        let Some((w, head)) = opened else {
             // Hết chỗ đĩa (spec §121): không ghi gì (kể cả spool); requester tự pass-through (blob vẫn kiểm hash).
             Metrics::inc(&self.m.store_skipped_low_disk);
             return Err(Fail::NoRoom);
-        }
-        // Tail thẳng file tmp của store (được tính vào inflight/max_bytes/min_free_pct), không spool riêng.
-        if tail {
-            let rd = Arc::new(w.reader().map_err(|_| Fail::Pass)?);
-            let head = Head {
-                etag: meta.etag.clone(),
-                len: header(&resp.headers, "content-length"),
-            };
+        };
+        if let Some((head, rd)) = head {
             fl.prog.send_modify(|p| {
                 p.head = Some(head);
                 p.file = Some(rd);
             });
         }
-        let mut hasher = hasher_for(&expect);
+        let mut state = Some((w, hasher_for(&expect)));
         let mut written = 0u64;
-        let h = tokio::runtime::Handle::current();
         loop {
-            match h.block_on(resp.body.chunk()) {
+            match resp.body.chunk().await {
                 Ok(Some(c)) => {
-                    Metrics::add(&self.m.bytes_upstream, c.len() as u64);
-                    if let Some(hs) = hasher.as_mut() {
-                        hs.update(&c);
-                    }
+                    let chunk_len = c.len() as u64;
+                    Metrics::add(&self.m.bytes_upstream, chunk_len);
+                    let (mut w, mut hs) = state.take().expect("writer present while streaming");
                     // shortcut: đứt ghi giữa chừng (đầy đĩa) => reset người đang tail, chưa chuyển sang passthrough.
-                    w.write(&c).map_err(|_| Fail::NoRoom)?;
+                    let wrote = tokio::task::spawn_blocking(move || {
+                        if let Some(h) = hs.as_mut() {
+                            h.update(&c);
+                        }
+                        w.write(&c).map(|()| (w, hs))
+                    })
+                    .await
+                    .map_err(|_| Fail::Upstream)?;
+                    match wrote {
+                        Ok(next) => state = Some(next),
+                        Err(_) => return Err(Fail::NoRoom),
+                    }
                     // Chunk cuối luôn bị giữ lại: `released` chậm một chunk tới khi verify+commit xong.
                     let before = written;
-                    written += c.len() as u64;
+                    written += chunk_len;
                     fl.prog.send_modify(|p| {
                         p.released = before;
                         p.written = written;
@@ -367,6 +390,7 @@ impl Shared {
             }
         }
         drop(resp);
+        let (w, hasher) = state.take().expect("writer present at commit");
         let digest = hasher.map(|x| x.finish()).unwrap_or_default();
         meta.verified = match verdict(&expect, &digest) {
             Some(v) => v,
@@ -375,15 +399,21 @@ impl Shared {
                 return Err(Fail::Integrity);
             }
         };
-        let res = match w.commit(meta) {
-            Ok(PutOutcome::Committed) => {
-                let s = self.store.stats();
+        let store = self.store.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            let outcome = w.commit(meta)?;
+            Ok::<_, io::Error>((outcome, store.stats(), store.evicted()))
+        })
+        .await
+        .map_err(|_| Fail::Upstream)?;
+        let res = match committed {
+            Ok((PutOutcome::Committed, s, ev)) => {
                 Metrics::set(&self.m.objects, s.entries as u64);
                 Metrics::set(&self.m.stored_bytes, s.total_bytes);
-                Metrics::set(&self.m.evictions, self.store.evicted());
+                Metrics::set(&self.m.evictions, ev);
                 Ok(Outcome::Stored)
             }
-            Ok(PutOutcome::Skipped) => {
+            Ok((PutOutcome::Skipped, _, _)) => {
                 Metrics::inc(&self.m.store_skipped_low_disk);
                 Err(Fail::NoRoom)
             }

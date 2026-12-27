@@ -21,7 +21,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Inner {
     by_ip: HashMap<IpAddr, String>,
     by_key: HashMap<String, (EgressPolicy, Arc<Allowlist>)>,
@@ -369,18 +369,34 @@ impl Egress {
     /// Fail-closed for `Direct` sandboxes when no applier is configured; empty / `ProxyAllowlist`-only
     /// nodes without `nft` remain allowed.
     async fn push(&self, st: &mut St, force: bool) -> Result<()> {
+        if let Some(text) = self
+            .push_subnets(st, &st.subnets, self.table.has_direct(), force)
+            .await?
+        {
+            st.last = text;
+        }
+        Ok(())
+    }
+
+    async fn push_subnets(
+        &self,
+        st: &St,
+        subnets_map: &BTreeMap<String, (IpAddr, u8, Option<String>)>,
+        has_direct: bool,
+        force: bool,
+    ) -> Result<Option<String>> {
         let Some(a) = st.applier.clone() else {
             // self-host: sandbox networks sit on a gateway where every 0.0.0.0 listener is reachable (ctmgr-0026);
             // without the INPUT guard no sandbox network may exist (fail closed)
-            if self.recipe.gateway_guard && !st.subnets.is_empty() {
+            if self.recipe.gateway_guard && !subnets_map.is_empty() {
                 bail!("gateway-guard: nft INPUT guard unavailable (no applier)");
             }
-            if self.table.has_direct() {
+            if has_direct {
                 bail!("egress applier not configured (nft unavailable)");
             }
-            return Ok(());
+            return Ok(None);
         };
-        let subnets: Vec<_> = st.subnets.values().cloned().collect();
+        let subnets: Vec<_> = subnets_map.values().cloned().collect();
         // the iifname drop needs the bridge name: without it the guard would miss IPv6 link-local (fail closed)
         if self.recipe.gateway_guard
             && subnets
@@ -401,9 +417,9 @@ impl Egress {
         }
         if force || st.last != text {
             a.apply(&text).await?;
-            st.last = text;
+            return Ok(Some(text));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Accept rules for the proxy port, only while this process listens on it.
@@ -500,6 +516,9 @@ impl Egress {
         items: Vec<(String, serde_json::Value)>,
     ) -> Result<Vec<Found>> {
         let mut st = self.st.lock().await;
+        let mut next_subnets = st.subnets.clone();
+        let mut next_nets = st.nets.clone();
+        let mut next_table = self.table.inner.read().unwrap().clone();
         let mut found = vec![];
         for (key, v) in items {
             let l = |k: &str| {
@@ -522,8 +541,8 @@ impl Egress {
             if let Some(sn) = l("ct.subnet").and_then(|s| parse_subnet(&s)) {
                 let bridge = l("ct.bridge");
                 let gateway = l("ct.gateway").and_then(|g| g.parse().ok());
-                st.subnets.insert(key.clone(), (sn.0, sn.1, bridge.clone()));
-                st.nets.insert(
+                next_subnets.insert(key.clone(), (sn.0, sn.1, bridge.clone()));
+                next_nets.insert(
                     key.clone(),
                     NetRef {
                         subnet: sn,
@@ -532,7 +551,9 @@ impl Egress {
                     },
                 );
             }
-            self.table.set(&key, policy, &allow);
+            next_table
+                .by_key
+                .insert(key.clone(), (policy, Arc::new(Allowlist::new(&allow))));
             let net = v
                 .pointer(&format!(
                     "/NetworkSettings/Networks/{}/IPAddress",
@@ -540,7 +561,8 @@ impl Egress {
                 ))
                 .and_then(|x| x.as_str());
             if let Some(ip) = net.and_then(|x| x.parse().ok()) {
-                self.table.bind(&key, ip);
+                next_table.by_ip.retain(|_, k| k != &key);
+                next_table.by_ip.insert(ip, key.clone());
             }
             found.push(Found {
                 key,
@@ -548,7 +570,20 @@ impl Egress {
                 free: policy == EgressPolicy::ProxyAllowlist,
             });
         }
-        self.push(&mut st, true).await?;
+        let next_has_direct = next_table
+            .by_key
+            .values()
+            .any(|(p, _)| *p == EgressPolicy::Direct);
+        let applied = self
+            .push_subnets(&st, &next_subnets, next_has_direct, true)
+            .await?;
+        // Only commit state after apply/push succeeds so failed rebuilds never leave half-applied tables.
+        st.subnets = next_subnets;
+        st.nets = next_nets;
+        if let Some(text) = applied {
+            st.last = text;
+        }
+        *self.table.inner.write().unwrap() = next_table;
         st.rebuilt = true;
         Ok(found)
     }
@@ -791,6 +826,27 @@ mod tests {
             last.contains("10.89.1.0/24") && last.contains("10.89.2.0/24"),
             "{last}"
         );
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_leaves_subnets_and_table_unchanged_on_push_failure() {
+        let rec = Arc::new(Rec {
+            calls: Default::default(),
+            delay: false,
+            fail: true,
+        });
+        let eg = Egress::new(NodeRecipe::default(), Default::default(), Some(rec));
+        assert!(eg
+            .rebuild_from(vec![("k1".into(), labelled("10.89.1.0/24"))])
+            .await
+            .is_err());
+        let st = eg.st.lock().await;
+        assert!(st.subnets.is_empty());
+        assert!(st.nets.is_empty());
+        assert!(!st.rebuilt);
+        drop(st);
+        assert!(!eg.table.has_direct());
+        assert!(eg.table.policy_for("10.89.1.2".parse().unwrap()).is_none());
     }
 
     #[tokio::test]

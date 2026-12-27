@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 
 /// Default maximum unpacked bytes for `archive_put_tar` (256 MiB).
 pub const DEFAULT_ARCHIVE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of entries allowed in a single tar extraction (blocks 0-byte tar bombs).
+pub const DEFAULT_ARCHIVE_MAX_ENTRIES: u64 = 100_000;
 /// Maximum bytes read from the tail of `console.log` (4 MiB).
 const MAX_LOG_READ_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum concurrent `XferStore` sessions.
@@ -462,8 +464,17 @@ fn normalize_lexical(path: &Path) -> Option<PathBuf> {
 }
 
 /// Safely extract a tar stream into `dest_dir`, blocking `..`, absolute paths,
-/// symlink/hardlink escapes, special device nodes, and enforcing `max_bytes`.
+/// symlink/hardlink escapes, special device nodes, and enforcing `max_bytes` and `DEFAULT_ARCHIVE_MAX_ENTRIES`.
 fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path, max_bytes: u64) -> RtResult<u64> {
+    unpack_tar_safe_capped(reader, dest_dir, max_bytes, DEFAULT_ARCHIVE_MAX_ENTRIES)
+}
+
+fn unpack_tar_safe_capped<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+    max_bytes: u64,
+    max_entries: u64,
+) -> RtResult<u64> {
     // not canonicalized: callers pass a resolved path, and a symlink swapped in since then must fail
     let canon_root = std::path::absolute(dest_dir)
         .map_err(|e| RtError::Other(format!("dest dir {}: {e}", dest_dir.display())))?;
@@ -475,8 +486,15 @@ fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path, max_bytes: u64) -> RtRes
         .map_err(|e| RtError::Rejected(format!("invalid tar archive: {e}")))?;
 
     let mut total_unpacked: u64 = 0;
+    let mut entry_count: u64 = 0;
 
     for entry_res in entries {
+        entry_count = entry_count.saturating_add(1);
+        if max_entries > 0 && entry_count > max_entries {
+            return Err(RtError::Rejected(format!(
+                "archive exceeds max entry count ({max_entries})"
+            )));
+        }
         let mut entry =
             entry_res.map_err(|e| RtError::Rejected(format!("invalid tar entry: {e}")))?;
         let entry_path = entry
@@ -721,11 +739,26 @@ impl XferStore {
     }
 
     pub fn put_open(&self, xfer: &str, max: u64) -> RtResult<()> {
+        use std::os::unix::fs::OpenOptionsExt;
         if xfer.is_empty() {
             return Err(RtError::Rejected("empty xfer id".into()));
         }
+        {
+            let mut map = self.sessions.lock().unwrap();
+            Self::sweep_expired(&mut map);
+            if map.len() >= MAX_XFER_SESSIONS {
+                return Err(RtError::Rejected("too many active xfer sessions".into()));
+            }
+            if map.contains_key(xfer) {
+                return Err(RtError::Rejected(format!("xfer already open: {xfer}")));
+            }
+        }
         let tmp_path = self.next_tmp_path("put")?;
-        File::create(&tmp_path)
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
             .map_err(|e| RtError::Other(format!("create xfer tmp {}: {e}", tmp_path.display())))?;
         let mut map = self.sessions.lock().unwrap();
         Self::sweep_expired(&mut map);
@@ -865,6 +898,16 @@ impl XferStore {
     ) -> RtResult<u64> {
         if xfer.is_empty() {
             return Err(RtError::Rejected("empty xfer id".into()));
+        }
+        {
+            let mut map = self.sessions.lock().unwrap();
+            Self::sweep_expired(&mut map);
+            if map.len() >= MAX_XFER_SESSIONS {
+                return Err(RtError::Rejected("too many active xfer sessions".into()));
+            }
+            if map.contains_key(xfer) {
+                return Err(RtError::Rejected(format!("xfer already open: {xfer}")));
+            }
         }
         let (canon_work, target) = Self::resolve_work_path(work_dir, rel_path)?;
         let open_err = |e| fs_err("open xfer get target", &target, e);
@@ -1301,5 +1344,57 @@ mod tests {
         let _reader = File::open(&fifo).unwrap();
         writer.join().unwrap().unwrap();
         assert!(!opened, "the fifo was opened for reading");
+    }
+
+    #[test]
+    fn unpack_tar_safe_enforces_entry_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        let entries: Vec<(String, &[u8])> = (0..6)
+            .map(|i| (format!("f{i}.txt"), &b""[..]))
+            .collect();
+        let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+        let tar_bytes = make_tar(&refs);
+        let err = unpack_tar_safe_capped(&tar_bytes[..], &dest, 0, 5).unwrap_err();
+        assert!(
+            matches!(err, RtError::Rejected(ref m) if m.contains("max entry count")),
+            "{err:?}"
+        );
+        assert_eq!(
+            unpack_tar_safe_capped(&tar_bytes[..], &dest, 0, 6).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn put_open_uses_0600_and_get_open_checks_cap_before_packing() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("data.txt"), b"hello").unwrap();
+        let store = XferStore::new(staging.clone());
+
+        store.put_open("mode-check", 1024).unwrap();
+        let entry = fs::read_dir(&staging).unwrap().next().unwrap().unwrap();
+        let mode = entry.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        store.close("mode-check").unwrap();
+
+        for i in 0..MAX_XFER_SESSIONS {
+            store.put_open(&format!("s{i}"), 16).unwrap();
+        }
+        // Even an unreadable/non-existent target path must hit the session cap first.
+        let err = store
+            .get_open("overflow", &work, "does-not-exist", true, 1024)
+            .unwrap_err();
+        assert!(
+            matches!(err, RtError::Rejected(ref m) if m.contains("too many active xfer sessions")),
+            "{err:?}"
+        );
+        for i in 0..MAX_XFER_SESSIONS {
+            store.close(&format!("s{i}")).unwrap();
+        }
     }
 }

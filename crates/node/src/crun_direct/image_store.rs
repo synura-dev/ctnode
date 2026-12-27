@@ -1714,8 +1714,19 @@ mod tests {
         layout_in(tempfile::tempdir().unwrap())
     }
 
-    /// Beside the test binary: `/tmp` may be overlayfs, which refuses to create whiteouts.
+    /// Prefer `/tmp` when it supports whiteout `mknod` and matches our euid (host `/media` mounts
+    /// may be NTFS/FUSE with foreign ownership); fall back beside the test binary for overlayfs `/tmp`.
     fn temp_layout_for_whiteouts() -> (tempfile::TempDir, HomeLayout) {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join(".wh-probe");
+        let c = std::ffi::CString::new(probe.as_os_str().as_encoded_bytes()).unwrap();
+        let ok = unsafe { libc::mknod(c.as_ptr(), libc::S_IFCHR | 0o600, 0) } == 0
+            && fs::metadata(&dir).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() });
+        let _ = fs::remove_file(&probe);
+        if ok {
+            return layout_in(dir);
+        }
+        drop(dir);
         let exe = std::env::current_exe().unwrap();
         layout_in(tempfile::tempdir_in(exe.parent().unwrap()).unwrap())
     }

@@ -14,6 +14,9 @@ const FILE: &str = "events.jsonl";
 const FLUSH_LINES: u32 = 64;
 const MAX_TAIL_EVENTS: usize = 500;
 const TAIL_READ_CAP: u64 = 2 << 20;
+const MAX_QUERY_EVENTS: usize = 10_000;
+const MAX_QUERY_BYTES: u64 = 64 << 20;
+const QUERY_CHUNK_BYTES: u64 = 4 << 20;
 /// How much of a file's end is read to find the last seq.
 const SEQ_SCAN_BYTES: u64 = 64 << 10;
 /// Longer than any line the bounded fields can produce, twice over.
@@ -495,6 +498,272 @@ pub fn tail(dir: &Path, after_seq: u64, limit: usize, kinds: &[EventKind]) -> io
     Ok(t)
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EventFilter {
+    pub sb: Option<String>,
+    pub kinds: Vec<EventKind>,
+    /// Inclusive lower bound on `ts_ms`.
+    pub since_ms: Option<u64>,
+    /// Keep only events with `ok == Some(false)`.
+    pub errors_only: bool,
+    /// Maximum number of most recent matching events returned (0 defaults to 50).
+    pub limit: usize,
+}
+
+impl EventFilter {
+    fn matches(&self, ev: &UsageEvent) -> bool {
+        if let Some(ref sb) = self.sb {
+            if ev.sb.as_deref() != Some(sb.as_str()) {
+                return false;
+            }
+        }
+        if !self.kinds.is_empty() && !self.kinds.contains(&ev.kind) {
+            return false;
+        }
+        if let Some(since) = self.since_ms {
+            if ev.ts_ms < since {
+                return false;
+            }
+        }
+        if self.errors_only && ev.ok != Some(false) {
+            return false;
+        }
+        true
+    }
+}
+
+pub struct QueryOut {
+    pub events: Vec<UsageEvent>,
+    pub truncated: bool,
+}
+
+pub fn parse_event_kind(raw: &str) -> Result<EventKind, String> {
+    serde_json::from_value(serde_json::Value::String(raw.trim().to_string()))
+        .map_err(|_| format!("unknown event kind: {raw:?}"))
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+fn parse_iso_ms(s: &str) -> Option<u64> {
+    let (date, rest) = match s.split_once('T').or_else(|| s.split_once(' ')) {
+        Some((d, t)) => (d, Some(t)),
+        None => (s, None),
+    };
+    let mut dp = date.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    let (h, min, sec, ms, offset_secs): (i64, i64, i64, i64, i64) = match rest {
+        None => (0, 0, 0, 0, 0),
+        Some(t) => {
+            let (time_part, offset_secs) = if let Some(bare) = t.strip_suffix('Z').or_else(|| t.strip_suffix('z')) {
+                (bare, 0)
+            } else if let Some(pos) = t.rfind(['+', '-']).filter(|&i| i > 0) {
+                let sign = if &t[pos..pos + 1] == "+" { 1i64 } else { -1i64 };
+                let off = &t[pos + 1..];
+                let (oh, om) = off.split_once(':')?;
+                let oh: i64 = oh.parse().ok()?;
+                let om: i64 = om.parse().ok()?;
+                if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                    return None;
+                }
+                (&t[..pos], sign * (oh * 3600 + om * 60))
+            } else {
+                (t, 0)
+            };
+            let (hms, frac) = match time_part.split_once('.') {
+                Some((a, b)) => (a, Some(b)),
+                None => (time_part, None),
+            };
+            let mut tp = hms.split(':');
+            let h: i64 = tp.next()?.parse().ok()?;
+            let min: i64 = tp.next()?.parse().ok()?;
+            let sec: i64 = tp.next()?.parse().ok()?;
+            if tp.next().is_some() || !(0..=23).contains(&h) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+                return None;
+            }
+            let ms = match frac {
+                None => 0,
+                Some(f) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => {
+                    let mut digits = f.chars().take(3).collect::<String>();
+                    while digits.len() < 3 {
+                        digits.push('0');
+                    }
+                    digits.parse::<i64>().ok()?
+                }
+                Some(_) => return None,
+            };
+            (h, min, sec, ms, offset_secs)
+        }
+    };
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(h * 3600 + min * 60 + sec)?
+        .checked_sub(offset_secs)?;
+    if total_secs < 0 {
+        return None;
+    }
+    (total_secs as u64).checked_mul(1000)?.checked_add(ms as u64)
+}
+
+/// Parse `--since` as relative duration (`30s`, `15m`, `2h`, `1d`, `500ms`),
+/// unix timestamp (seconds if `< 1e12`, milliseconds otherwise), or ISO-8601.
+pub fn parse_since_ms(raw: &str, now_ms: u64) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty --since value".into());
+    }
+    let lower = s.to_ascii_lowercase();
+    for (suffix, mult_ms) in [
+        ("ms", 1u64),
+        ("s", 1_000),
+        ("m", 60_000),
+        ("h", 3_600_000),
+        ("d", 86_400_000),
+    ] {
+        if let Some(num) = lower.strip_suffix(suffix) {
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                let n: u64 = num
+                    .parse()
+                    .map_err(|_| format!("invalid --since duration: {raw:?}"))?;
+                return Ok(now_ms.saturating_sub(n.saturating_mul(mult_ms)));
+            }
+        }
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        let n: u64 = s
+            .parse()
+            .map_err(|_| format!("invalid --since timestamp: {raw:?}"))?;
+        return if n >= 1_000_000_000_000 {
+            Ok(n)
+        } else {
+            n.checked_mul(1000)
+                .ok_or_else(|| format!("--since timestamp overflow: {raw:?}"))
+        };
+    }
+    parse_iso_ms(s).ok_or_else(|| {
+        format!("invalid --since {raw:?}: expected relative (e.g. 15m, 30s, 2h), unix s/ms, or ISO-8601")
+    })
+}
+
+/// Return matching events across `events.jsonl` and rotated files (`events.jsonl.1`, ...),
+/// scanning newest-to-oldest within `MAX_QUERY_BYTES` and returning matches in chronological order.
+pub fn query(dir: &Path, filter: &EventFilter) -> io::Result<QueryOut> {
+    let limit = if filter.limit == 0 {
+        50
+    } else {
+        filter.limit.min(MAX_QUERY_EVENTS)
+    };
+    let mut rotated_nums: Vec<u32> = match fs::read_dir(dir) {
+        Ok(rd) => rd
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(|s| s.strip_prefix(FILE)?.strip_prefix('.')?.parse::<u32>().ok())
+            })
+            .collect(),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(QueryOut {
+                events: Vec::new(),
+                truncated: false,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    rotated_nums.sort_unstable();
+    let mut paths = Vec::with_capacity(rotated_nums.len() + 1);
+    paths.push(dir.join(FILE));
+    for n in rotated_nums {
+        paths.push(rotated(dir, n));
+    }
+
+    let mut out = QueryOut {
+        events: Vec::new(),
+        truncated: false,
+    };
+    let mut budget = MAX_QUERY_BYTES;
+    for path in paths {
+        let Some(mut file) = open_existing(&path)? else {
+            continue;
+        };
+        let mut end = file.metadata()?.len();
+        let mut carry: Vec<u8> = Vec::new();
+        while end > 0 {
+            if budget == 0 {
+                out.truncated = true;
+                out.events.reverse();
+                return Ok(out);
+            }
+            let take = end.min(QUERY_CHUNK_BYTES).min(budget);
+            let start = end - take;
+            let mut buf = read_at(&mut file, start, take)?;
+            budget = budget.saturating_sub(buf.len() as u64);
+            if !carry.is_empty() {
+                buf.extend_from_slice(&carry);
+                carry.clear();
+            }
+            let slice_start = if start > 0 {
+                match buf.iter().position(|&b| b == b'\n') {
+                    Some(i) => {
+                        carry.extend_from_slice(&buf[..i]);
+                        i + 1
+                    }
+                    None => {
+                        carry = buf;
+                        end = start;
+                        continue;
+                    }
+                }
+            } else {
+                0
+            };
+            for raw_line in buf[slice_start..].split(|&b| b == b'\n').rev() {
+                if raw_line.is_empty() {
+                    continue;
+                }
+                let Some(ev) = parse(raw_line) else {
+                    continue;
+                };
+                if filter.matches(&ev) {
+                    out.events.push(ev);
+                    if out.events.len() == limit {
+                        out.events.reverse();
+                        return Ok(out);
+                    }
+                }
+            }
+            end = start;
+        }
+        if !carry.is_empty() {
+            if let Some(ev) = parse(&carry) {
+                if filter.matches(&ev) {
+                    out.events.push(ev);
+                    if out.events.len() == limit {
+                        out.events.reverse();
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+    out.events.reverse();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,5 +1060,105 @@ mod tests {
         assert_eq!(got(Some("1"), Some("0")), (256 << 10, 1));
         assert_eq!(got(Some("999999999999"), Some("99")), (64 << 20, 10));
         assert_eq!(got(Some("abc"), Some("-1")), (4 << 20, 3));
+    }
+
+    fn ev_line(seq: u64, ts_ms: u64, kind: EventKind, sb: &str, ok: bool) -> String {
+        let mut ev = UsageEvent::new(kind).sb(sb).ok(ok);
+        ev.seq = seq;
+        ev.ts_ms = ts_ms;
+        serde_json::to_string(&ev).unwrap() + "\n"
+    }
+
+    #[test]
+    fn parse_since_handles_relative_epoch_and_iso() {
+        let now = 1_700_000_000_000u64;
+        assert_eq!(parse_since_ms("30s", now).unwrap(), now - 30_000);
+        assert_eq!(parse_since_ms("5m", now).unwrap(), now - 300_000);
+        assert_eq!(parse_since_ms("2h", now).unwrap(), now - 7_200_000);
+        assert_eq!(parse_since_ms("1d", now).unwrap(), now - 86_400_000);
+        assert_eq!(parse_since_ms("250ms", now).unwrap(), now - 250);
+        assert_eq!(parse_since_ms("1700000000", now).unwrap(), 1_700_000_000_000);
+        assert_eq!(parse_since_ms("1700000000123", now).unwrap(), 1_700_000_000_123);
+        assert_eq!(parse_since_ms("1970-01-01T00:00:01Z", now).unwrap(), 1_000);
+        assert_eq!(parse_since_ms("1970-01-01T01:00:01.25+01:00", now).unwrap(), 1_250);
+        assert_eq!(parse_since_ms("1970-01-02", now).unwrap(), 86_400_000);
+        assert!(parse_since_ms("bad", now).is_err());
+        assert!(parse_since_ms("2025-13-01T00:00:00Z", now).is_err());
+    }
+
+    #[test]
+    fn query_filters_across_rotation_and_returns_recent_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(query(&dir.join("missing"), &EventFilter::default())
+            .unwrap()
+            .events
+            .is_empty());
+
+        let old = format!(
+            "{}{}",
+            ev_line(1, 1_000, EventKind::Exec, "sb-a", false),
+            ev_line(2, 2_000, EventKind::SbCreate, "sb-b", true),
+        );
+        let cur = format!(
+            "{}{}{}{}",
+            ev_line(3, 3_000, EventKind::Exec, "sb-a", true),
+            ev_line(4, 4_000, EventKind::Exec, "sb-a", false),
+            ev_line(5, 5_000, EventKind::OpError, "sb-b", false),
+            r#"{"v":1,"seq":6"#,
+        );
+        std::fs::write(dir.join("events.jsonl.1"), old).unwrap();
+        std::fs::write(dir.join("events.jsonl"), cur).unwrap();
+
+        let all = query(dir, &EventFilter::default()).unwrap();
+        assert_eq!(
+            all.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert!(!all.truncated);
+
+        let sb_err = query(
+            dir,
+            &EventFilter {
+                sb: Some("sb-a".into()),
+                kinds: vec![EventKind::Exec],
+                since_ms: Some(1_000),
+                errors_only: true,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sb_err.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+
+        let limited = query(
+            dir,
+            &EventFilter {
+                errors_only: true,
+                limit: 2,
+                ..EventFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            limited.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+
+        let since = query(
+            dir,
+            &EventFilter {
+                since_ms: Some(4_000),
+                kinds: vec![parse_event_kind("op_error").unwrap()],
+                ..EventFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            since.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![5]
+        );
     }
 }
