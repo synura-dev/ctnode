@@ -365,6 +365,7 @@ impl RunscDirectDriver {
     }
 }
 
+#[async_trait::async_trait]
 impl SandboxDriver for RunscDirectDriver {
     fn kind(&self) -> DriverKind {
         DriverKind::RunscDirect

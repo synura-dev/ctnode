@@ -31,6 +31,7 @@ pub mod pkgcache;
 pub mod podman;
 pub mod policy_file;
 pub mod publish;
+pub mod publish_fwd;
 pub mod quota_helper;
 pub mod recipe;
 pub mod runsc_direct;

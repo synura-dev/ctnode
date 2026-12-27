@@ -97,6 +97,13 @@ pub enum NetBootMode {
     PodmanEgress,
 }
 
+/// Bidirectional async byte stream returned by [`SandboxDriver::connect_port`].
+pub trait AsyncStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncStream for T {}
+
+/// Type-erased bidirectional stream to a sandbox port.
+pub type PortStream = Box<dyn AsyncStream>;
+
 /// Lifecycle capabilities of a [`SandboxDriver`], used by `RealBoot` to dispatch
 /// boot, monitor, and shutdown behavior without hardcoding `DriverKind` branches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +118,8 @@ pub struct DriverCapabilities {
     pub owns_crun_monitor: bool,
     /// `has_running` queries `active_rt.list()` instead of `LocalPodman::list()`.
     pub lists_via_active_rt: bool,
+    /// Driver supports opening a direct stream to a container/VM port via `connect_port`.
+    pub supports_connect_port: bool,
 }
 
 impl DriverKind {
@@ -122,6 +131,7 @@ impl DriverKind {
                 uses_podman_gvisor_probe: true,
                 owns_crun_monitor: false,
                 lists_via_active_rt: false,
+                supports_connect_port: false,
             },
             DriverKind::RunscDirect => DriverCapabilities {
                 net_boot: NetBootMode::None,
@@ -129,6 +139,7 @@ impl DriverKind {
                 uses_podman_gvisor_probe: false,
                 owns_crun_monitor: false,
                 lists_via_active_rt: true,
+                supports_connect_port: false,
             },
             DriverKind::CrunDirect => DriverCapabilities {
                 net_boot: NetBootMode::LoopbackProxy,
@@ -136,6 +147,7 @@ impl DriverKind {
                 uses_podman_gvisor_probe: false,
                 owns_crun_monitor: true,
                 lists_via_active_rt: true,
+                supports_connect_port: false,
             },
             DriverKind::External => DriverCapabilities {
                 net_boot: NetBootMode::PodmanEgress,
@@ -143,11 +155,13 @@ impl DriverKind {
                 uses_podman_gvisor_probe: true,
                 owns_crun_monitor: false,
                 lists_via_active_rt: false,
+                supports_connect_port: false,
             },
         }
     }
 }
 
+#[async_trait::async_trait]
 pub trait SandboxDriver: Runtime + Send + Sync {
     fn kind(&self) -> DriverKind;
     fn runtime_kind(&self) -> RuntimeKind {
@@ -163,6 +177,10 @@ pub trait SandboxDriver: Runtime + Send + Sync {
     /// crun-direct only: a handle that shares this driver's disk meters (for the monitor).
     fn crun_handle(&self) -> Option<Arc<crate::crun_direct::CrunDirectDriver>> {
         None
+    }
+    /// Open a direct bidirectional stream to `port` inside sandbox `id`.
+    async fn connect_port(&self, _id: &str, _port: u16) -> Result<PortStream, RtError> {
+        Err(RtError::Rejected("connect_port not supported".into()))
     }
 }
 
@@ -282,6 +300,7 @@ impl Runtime for PodmanDriver {
 }
 
 #[cfg(feature = "runtime-podman")]
+#[async_trait::async_trait]
 impl SandboxDriver for PodmanDriver {
     fn kind(&self) -> DriverKind {
         DriverKind::Podman
@@ -513,6 +532,7 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl SandboxDriver for StubDriver {
         fn kind(&self) -> DriverKind {
             self.kind
@@ -743,6 +763,7 @@ mod tests {
                 Err(RtError::Other("stub".into()))
             }
         }
+        #[async_trait::async_trait]
         impl SandboxDriver for UnisolatedDriver {
             fn kind(&self) -> DriverKind {
                 DriverKind::Podman
@@ -810,6 +831,7 @@ mod tests {
         assert!(podman.uses_podman_gvisor_probe);
         assert!(!podman.owns_crun_monitor);
         assert!(!podman.lists_via_active_rt);
+        assert!(!podman.supports_connect_port);
 
         let runsc = DriverKind::RunscDirect.capabilities();
         assert_eq!(runsc.net_boot, NetBootMode::None);
@@ -817,6 +839,7 @@ mod tests {
         assert!(!runsc.uses_podman_gvisor_probe);
         assert!(!runsc.owns_crun_monitor);
         assert!(runsc.lists_via_active_rt);
+        assert!(!runsc.supports_connect_port);
 
         let crun = DriverKind::CrunDirect.capabilities();
         assert_eq!(crun.net_boot, NetBootMode::LoopbackProxy);
@@ -824,6 +847,7 @@ mod tests {
         assert!(!crun.uses_podman_gvisor_probe);
         assert!(crun.owns_crun_monitor);
         assert!(crun.lists_via_active_rt);
+        assert!(!crun.supports_connect_port);
 
         let ext = DriverKind::External.capabilities();
         assert_eq!(ext.net_boot, NetBootMode::PodmanEgress);
@@ -831,6 +855,7 @@ mod tests {
         assert!(ext.uses_podman_gvisor_probe);
         assert!(!ext.owns_crun_monitor);
         assert!(!ext.lists_via_active_rt);
+        assert!(!ext.supports_connect_port);
 
         let stub = StubDriver {
             kind: DriverKind::CrunDirect,
@@ -838,5 +863,16 @@ mod tests {
             fast: true,
         };
         assert_eq!(stub.capabilities(), crun);
+    }
+
+    #[tokio::test]
+    async fn connect_port_default_returns_rejected() {
+        let stub = StubDriver {
+            kind: DriverKind::CrunDirect,
+            name: "crun",
+            fast: true,
+        };
+        let err = stub.connect_port("sb-1", 8080).await.err().unwrap();
+        assert!(matches!(err, RtError::Rejected(ref m) if m.contains("connect_port")));
     }
 }
