@@ -390,6 +390,7 @@ mod multi_driver_ext_app {
         }
     }
 
+    #[async_trait::async_trait]
     impl SandboxDriver for MockOciDriver {
         fn name(&self) -> &'static str {
             "crun-direct"

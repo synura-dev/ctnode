@@ -537,6 +537,7 @@ impl Runtime for SocketDriver {
     }
 }
 
+#[async_trait::async_trait]
 impl SandboxDriver for SocketDriver {
     fn kind(&self) -> DriverKind {
         DriverKind::External

@@ -2324,6 +2324,7 @@ impl CrunDirectDriver {
     }
 }
 
+#[async_trait::async_trait]
 impl SandboxDriver for CrunDirectDriver {
     fn kind(&self) -> DriverKind {
         DriverKind::CrunDirect
