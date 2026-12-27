@@ -184,10 +184,33 @@ impl PublishProvider for PublicProvider {
     }
 }
 
+#[derive(Default)]
+struct ClosingState {
+    active: HashMap<String, usize>,
+    epoch: HashMap<String, u64>,
+}
+
+pub struct ClosingGuard<'a> {
+    closing: &'a std::sync::Mutex<ClosingState>,
+    sandbox_id: String,
+}
+
+impl Drop for ClosingGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = state.active.get_mut(&self.sandbox_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.active.remove(&self.sandbox_id);
+            }
+        }
+    }
+}
+
 pub struct PublishRegistry {
     providers: RwLock<HashMap<String, Arc<dyn PublishProvider>>>,
     endpoints: RwLock<HashMap<String, PublishedEndpoint>>,
-    closing: RwLock<HashMap<String, usize>>,
+    closing: std::sync::Mutex<ClosingState>,
 }
 
 impl PublishRegistry {
@@ -200,7 +223,7 @@ impl PublishRegistry {
         Self {
             providers: RwLock::new(providers),
             endpoints: RwLock::new(HashMap::new()),
-            closing: RwLock::new(HashMap::new()),
+            closing: std::sync::Mutex::new(ClosingState::default()),
         }
     }
 
@@ -232,9 +255,13 @@ impl PublishRegistry {
             .cloned()
             .ok_or_else(|| format!("unknown publish provider: {}", spec.provider))?;
 
-        if self.closing.read().await.contains_key(&spec.sandbox_id) {
-            return Err("sandbox is closing".into());
-        }
+        let start_epoch = {
+            let state = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+            if state.active.contains_key(&spec.sandbox_id) {
+                return Err("sandbox is closing".into());
+            }
+            state.epoch.get(&spec.sandbox_id).copied().unwrap_or(0)
+        };
 
         {
             let eps = self.endpoints.read().await;
@@ -253,11 +280,16 @@ impl PublishRegistry {
         let mut endpoint = provider.open(&spec).await?;
         let rollback_err = {
             let mut eps = self.endpoints.write().await;
+            let is_closing_or_staled = {
+                let state = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+                state.active.contains_key(&spec.sandbox_id)
+                    || state.epoch.get(&spec.sandbox_id).copied().unwrap_or(0) != start_epoch
+            };
             let count = eps
                 .values()
                 .filter(|ep| ep.sandbox_id == spec.sandbox_id)
                 .count();
-            if self.closing.read().await.contains_key(&spec.sandbox_id) {
+            if is_closing_or_staled {
                 Some("sandbox is closing".into())
             } else if count >= ctcommon::MAX_PORTS {
                 Some(format!(
@@ -406,18 +438,14 @@ impl PublishRegistry {
         closed
     }
 
-    pub async fn begin_closing(&self, sandbox_id: &str) {
-        let mut closing = self.closing.write().await;
-        *closing.entry(sandbox_id.to_string()).or_insert(0) += 1;
-    }
-
-    pub async fn finish_closing(&self, sandbox_id: &str) {
-        let mut closing = self.closing.write().await;
-        if let Some(count) = closing.get_mut(sandbox_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                closing.remove(sandbox_id);
-            }
+    pub fn begin_closing(&self, sandbox_id: &str) -> ClosingGuard<'_> {
+        let mut state = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+        *state.active.entry(sandbox_id.to_string()).or_insert(0) += 1;
+        let epoch = state.epoch.entry(sandbox_id.to_string()).or_insert(0);
+        *epoch = epoch.wrapping_add(1);
+        ClosingGuard {
+            closing: &self.closing,
+            sandbox_id: sandbox_id.to_string(),
         }
     }
 
@@ -426,9 +454,9 @@ impl PublishRegistry {
     }
 
     pub async fn on_sandbox_stopped(&self, sandbox_id: &str) -> Vec<String> {
-        self.begin_closing(sandbox_id).await;
+        let _guard = self.begin_closing(sandbox_id);
         let closed = self.close_for_sandbox(sandbox_id).await;
-        self.finish_closing(sandbox_id).await;
+        drop(_guard);
         let remaining = self.list_for_sandbox(sandbox_id).await;
         if !remaining.is_empty() {
             tracing::warn!(
@@ -936,16 +964,16 @@ mod tests {
             ttl_secs: None,
         };
 
-        reg.begin_closing("sb-closing").await;
-        reg.begin_closing("sb-closing").await;
+        let g1 = reg.begin_closing("sb-closing");
+        let g2 = reg.begin_closing("sb-closing");
         let err = reg.open(spec.clone()).await.unwrap_err();
         assert!(err.contains("sandbox is closing"), "{err}");
 
-        reg.finish_closing("sb-closing").await;
+        drop(g1);
         let err = reg.open(spec.clone()).await.unwrap_err();
         assert!(err.contains("sandbox is closing"), "{err}");
 
-        reg.finish_closing("sb-closing").await;
+        drop(g2);
         let ep = reg.open(spec).await.expect("open should succeed after closing finishes");
         assert_eq!(ep.sandbox_id, "sb-closing");
     }
