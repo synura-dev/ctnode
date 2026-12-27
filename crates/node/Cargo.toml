@@ -2,6 +2,9 @@
 name = "ctnode"
 version = "0.1.3"
 edition = "2021"
+license = "Apache-2.0"
+description = "Single-binary, fail-closed sandbox runtime for AI agents"
+repository = "https://github.com/synura-dev/ctnode"
 
 [lib]
 name = "ctnode"
