@@ -1548,6 +1548,7 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl crate::driver::SandboxDriver for MockDriver {
         fn kind(&self) -> crate::driver::DriverKind {
             crate::driver::DriverKind::External
