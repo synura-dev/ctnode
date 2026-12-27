@@ -525,10 +525,12 @@ pub struct CreateArg {
     pub name: String,
     /// Image reference; absent = alpine.
     pub image: Option<String>,
-    /// vCPU, 0 < cpus <= 4; absent = 0.5.
+    /// vCPU, 0.1 <= cpus <= 4; absent = 0.5.
     pub cpus: Option<f64>,
-    /// RAM bytes, 64 MiB..=8 GiB; absent = 512 MiB.
+    /// RAM bytes, 64 MiB..=8 GiB; absent = 512 MiB. Mutually exclusive with `memory_mb`.
     pub memory: Option<u64>,
+    /// RAM in MiB, 64..=8192; absent = 512. Mutually exclusive with `memory`.
+    pub memory_mb: Option<u64>,
     /// Disk bytes, 256 MiB..=64 GiB; absent = 2 GiB.
     #[serde(alias = "disk_bytes")]
     pub disk: Option<u64>,
@@ -836,11 +838,18 @@ impl NodeTools {
     #[tool(description = "Create a sandbox on this node. Returns its id.")]
     async fn sandbox_create(&self, Parameters(a): Parameters<CreateArg>) -> Res {
         let image = a.image.unwrap_or_else(|| DEFAULT_IMAGE.into());
-        let (cpus, memory, disk) = (
-            a.cpus.unwrap_or(DEF_CPUS),
-            a.memory.unwrap_or(DEF_MEM),
-            a.disk.unwrap_or(DEF_DISK),
-        );
+        let memory = match (a.memory, a.memory_mb) {
+            (Some(_), Some(_)) => {
+                return Ok(text(false, "specify only one of memory or memory_mb".into()));
+            }
+            (Some(b), None) => b,
+            (None, Some(mb)) => match mb.checked_mul(MIB) {
+                Some(b) => b,
+                None => return Ok(text(false, "cpus/memory/disk out of range".into())),
+            },
+            (None, None) => DEF_MEM,
+        };
+        let (cpus, disk) = (a.cpus.unwrap_or(DEF_CPUS), a.disk.unwrap_or(DEF_DISK));
         let Some(key) = local_key(&a.name).filter(|_| valid_image(&image)) else {
             return Ok(text(false, "invalid name or image".into()));
         };
@@ -857,7 +866,7 @@ impl NodeTools {
                     s.cfg().max_disk_bytes,
                 )
             });
-        if !(cpus.is_finite() && cpus > 0.0 && cpus <= mc)
+        if !(cpus.is_finite() && cpus >= ctcommon::MIN_CPUS && cpus <= mc)
             || !(MIN_MEM..=mm.max(MIN_MEM)).contains(&memory)
             || !(MIN_DISK..=md.max(MIN_DISK)).contains(&disk)
         {
@@ -1621,6 +1630,7 @@ mod tests {
         sa: Arc<crate::standalone::Standalone>,
         sink: Arc<VecSink>,
         last_exec: Arc<Mutex<Option<ExecReq>>>,
+        last_create: Arc<Mutex<Option<SandboxSpec>>>,
         files: Arc<Mutex<HashMap<(String, String), Vec<u8>>>>,
         xfers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         publish: Arc<crate::publish::PublishRegistry>,
@@ -1647,6 +1657,7 @@ mod tests {
                 sa: crate::standalone::Standalone::new(cfg),
                 sink: Default::default(),
                 last_exec: Default::default(),
+                last_create: Default::default(),
                 files: Default::default(),
                 xfers: Default::default(),
                 publish: Arc::new(crate::publish::PublishRegistry::new(
@@ -1672,6 +1683,7 @@ mod tests {
         async fn ensure(&self, op: &RpcOp) -> anyhow::Result<()> {
             if let RpcOp::Create { spec } = op {
                 self.ensured.lock().unwrap().push(spec.key.clone());
+                *self.last_create.lock().unwrap() = Some(spec.clone());
             }
             Ok(())
         }
@@ -2329,8 +2341,45 @@ mod tests {
         let s = serde_json::to_value(schemars::schema_for!(CreateArg)).unwrap();
         let p = &s["properties"];
         assert!(p.get("gpu_mem_mb").is_some() && p.get("gpu_device").is_some(), "{s}");
+        assert!(p.get("cpus").is_some() && p.get("memory_mb").is_some(), "{s}");
         assert!(p["gpu_mem_mb"]["description"].as_str().unwrap().contains("isolation"));
         assert!(s["required"].as_array().unwrap().iter().all(|r| r == "name"));
+    }
+
+    #[tokio::test]
+    async fn sandbox_create_cpus_and_memory_mb_defaults_and_limits() {
+        let u = up().await;
+        let (err, t) = call(&u, "sandbox_create", serde_json::json!({"name": "def"}))
+            .await
+            .unwrap();
+        assert!(!err, "{t}");
+        let spec = u.be.last_create.lock().unwrap().clone().unwrap();
+        assert_eq!(spec.cpus, 0.5);
+        assert_eq!(spec.memory_bytes, 512 * MIB);
+
+        let (err, t) = call(
+            &u,
+            "sandbox_create",
+            serde_json::json!({"name": "big", "cpus": 1.5, "memory_mb": 1024}),
+        )
+        .await
+        .unwrap();
+        assert!(!err, "{t}");
+        let spec = u.be.last_create.lock().unwrap().clone().unwrap();
+        assert_eq!(spec.cpus, 1.5);
+        assert_eq!(spec.memory_bytes, 1024 * MIB);
+
+        for args in [
+            serde_json::json!({"name": "both", "memory": 512 * MIB, "memory_mb": 512}),
+            serde_json::json!({"name": "tinycpu", "cpus": 0.05}),
+            serde_json::json!({"name": "tinymem", "memory_mb": 32}),
+            serde_json::json!({"name": "ovf", "memory_mb": u64::MAX}),
+        ] {
+            let (err, _) = call(&u, "sandbox_create", args.clone()).await.unwrap();
+            assert!(err, "{args}");
+        }
+        assert_eq!(u.be.store.lock().unwrap().len(), 2);
+        u.stop.cancel();
     }
 
     #[test]

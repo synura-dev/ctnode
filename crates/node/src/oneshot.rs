@@ -48,6 +48,47 @@ fn parse_disk_size(s: &str) -> Result<u64, String> {
     }
 }
 
+/// Parse `--cpus` for `sb create`, validated against `ctcommon::MIN_CPUS..=MAX_CPUS`.
+fn parse_cpus(v: &str) -> Result<f64, String> {
+    let c: f64 = v.parse().map_err(|_| format!("invalid --cpus {v:?}"))?;
+    validate_create_cpus(c)?;
+    Ok(c)
+}
+
+fn validate_create_cpus(c: f64) -> Result<(), String> {
+    if !(c.is_finite() && c >= ctcommon::MIN_CPUS && c <= crate::standalone::MAX_CPUS) {
+        return Err(format!(
+            "--cpus must be finite and within {}..={}",
+            ctcommon::MIN_CPUS,
+            crate::standalone::MAX_CPUS
+        ));
+    }
+    Ok(())
+}
+
+/// Parse `--memory` (MiB) for `sb create`, validated against `MIN_MEMORY..=MAX_MEM`.
+fn parse_memory_mb(v: &str) -> Result<u64, String> {
+    let mb: u64 = v
+        .parse()
+        .map_err(|_| format!("invalid --memory {v:?} (expected integer MiB)"))?;
+    validate_create_memory_mb(mb)?;
+    Ok(mb)
+}
+
+fn validate_create_memory_mb(mb: u64) -> Result<u64, String> {
+    let bytes = mb
+        .checked_mul(1 << 20)
+        .ok_or_else(|| format!("invalid --memory {mb} (overflow)"))?;
+    if !(ctcommon::MIN_MEMORY..=crate::standalone::MAX_MEM).contains(&bytes) {
+        return Err(format!(
+            "--memory must be within {}..={} MiB",
+            ctcommon::MIN_MEMORY >> 20,
+            crate::standalone::MAX_MEM >> 20
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Parse `--secret NAME=HOST_FILE_PATH`, read the host file (regular file, O_NOFOLLOW|O_NONBLOCK, <= 64 KiB, non-empty),
 /// store it in the node secret store without logging its value, and return `NAME`.
 fn load_secret_arg(raw: &str, store_dir: &Path) -> Result<String, String> {
@@ -161,6 +202,12 @@ pub enum SbCmd {
         /// Optional runtime override for this sandbox (e.g. podman, crun, runsc-direct).
         #[arg(long = "sb-runtime")]
         runtime: Option<String>,
+        /// vCPU limit (0.1..=4.0); default 0.5.
+        #[arg(long, value_parser = parse_cpus, default_value = "0.5")]
+        cpus: f64,
+        /// Memory limit in MiB (64..=8192); default 512.
+        #[arg(long, value_parser = parse_memory_mb, default_value = "512")]
+        memory: u64,
         /// Rootfs disk cap (e.g. 2G, 10G, 512M, 2GiB, or bytes); default 2 GiB.
         #[arg(long)]
         disk: Option<String>,
@@ -530,6 +577,8 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
             gpu_mem,
             gpu_device,
             runtime,
+            cpus,
+            memory,
             publish,
             egress,
             allow,
@@ -538,6 +587,13 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
         } => {
             let Some(key) = local_key(name) else {
                 return Ok(fail(2, "invalid name"));
+            };
+            if let Err(e) = validate_create_cpus(*cpus) {
+                return Ok(fail(2, e));
+            }
+            let memory_bytes = match validate_create_memory_mb(*memory) {
+                Ok(b) => b,
+                Err(e) => return Ok(fail(2, e)),
             };
             let egress = egress.unwrap_or(EgressPolicy::ProxyAllowlist);
             if !allow.is_empty() && egress != EgressPolicy::ProxyAllowlist {
@@ -575,14 +631,13 @@ async fn exec_on(w: &mut Wire, cmd: &SbCmd) -> Result<Outcome> {
                 }
                 labels.insert("ct.runtime".to_string(), rt.to_string());
             }
-            // shortcut: same defaults as the mcp frontend's sandbox_create (0.5 cpu, 512 MiB); no flags for them yet
             let spec = SandboxSpec {
                 ports: publish.clone(),
                 key,
                 image: image.clone(),
-                cpus: 0.5,
+                cpus: *cpus,
                 cpu_weight: 50,
-                memory_bytes: 512 << 20,
+                memory_bytes,
                 swap_bytes: 0,
                 pids: 512,
                 nofile: 4096,
@@ -1226,6 +1281,8 @@ mod tests {
                 gpu_mem: None,
                 gpu_device: None,
                 runtime: None,
+                cpus: 0.5,
+                memory: 512,
                 publish: vec![],
                 egress: None,
                 allow: vec![],
@@ -1474,5 +1531,75 @@ mod tests {
         let empty = tmp.path().join("empty.key");
         std::fs::write(&empty, "").unwrap();
         assert!(load_secret_arg(&format!("EMPTY_KEY={}", empty.display()), &store).is_err());
+    }
+
+    #[tokio::test]
+    async fn create_cpus_and_memory_flags_parse_and_validate() {
+        use clap::Parser;
+        let cmd = |a: &[&str]| {
+            let v: Vec<&str> = ["p", "create", "x"].iter().chain(a).copied().collect();
+            P::try_parse_from(v).map(|p| p.c)
+        };
+        match cmd(&[]).unwrap() {
+            SbCmd::Create { cpus, memory, .. } => {
+                assert_eq!(cpus, 0.5);
+                assert_eq!(memory, 512);
+            }
+            _ => unreachable!(),
+        }
+        let custom = cmd(&["--cpus", "1.5", "--memory", "1024"]).unwrap();
+        match &custom {
+            SbCmd::Create { cpus, memory, .. } => {
+                assert_eq!(*cpus, 1.5);
+                assert_eq!(*memory, 1024);
+            }
+            _ => unreachable!(),
+        }
+        for bad in [
+            vec!["--cpus", "0"],
+            vec!["--cpus", "0.05"],
+            vec!["--cpus", "4.5"],
+            vec!["--cpus", "NaN"],
+            vec!["--cpus", "inf"],
+            vec!["--cpus", "-1"],
+            vec!["--memory", "32"],
+            vec!["--memory", "8193"],
+            vec!["--memory", "512MiB"],
+            vec!["--memory", "18446744073709551615"],
+        ] {
+            assert!(cmd(&bad).is_err(), "{bad:?}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let seen = daemon(d.path(), r#"{"ok":{"r":"id","id":"cid"}}"#);
+        let o = run_with(d.path(), &custom, || async { bail!("no") })
+            .await
+            .unwrap();
+        assert_eq!(o.code, 0, "{}", String::from_utf8_lossy(&o.stderr));
+        let sent = seen.lock().unwrap().join("\n");
+        assert!(sent.contains(r#""cpus":1.5"#), "{sent}");
+        assert!(sent.contains(r#""memory_bytes":1073741824"#), "{sent}");
+        let bad_direct = SbCmd::Create {
+            name: "x".into(),
+            image: "i".into(),
+            gui: false,
+            gpu: false,
+            gpu_mem: None,
+            gpu_device: None,
+            runtime: None,
+            cpus: 0.05,
+            memory: 512,
+            publish: vec![],
+            egress: None,
+            allow: vec![],
+            disk: None,
+            secret: vec![],
+        };
+        assert_eq!(
+            run_with(d.path(), &bad_direct, || async { bail!("no") })
+                .await
+                .unwrap()
+                .code,
+            2
+        );
     }
 }
