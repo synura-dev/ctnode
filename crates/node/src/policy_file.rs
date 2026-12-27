@@ -4,8 +4,8 @@ use ctcommon::isolation::IsolationLevel;
 use ctcommon::sbspec::{Policy, Trust};
 use std::path::{Path, PathBuf};
 
-/// Values `allow_unsafe` may hold. `hostinet` is parsed and kept, but nothing consumes it yet.
-// TODO(T8): NodeRecipe has no host-network field; wire `hostinet` when the resolver gets one (no behaviour invented here).
+/// Values `allow_unsafe` may hold. `hostinet` is accepted for `sbspec` direct-egress checks,
+/// but `NodeRecipe` / runtime enforcement does not yet support it; loading it emits a warning.
 const UNSAFE_KNOWN: [&str; 2] = ["crun", "hostinet"];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,11 +149,18 @@ pub fn load(path: &Path, explicit: bool) -> Result<Loaded, PolicyError> {
                 .into(),
         ));
     }
+    let mut warnings = vec![];
+    if policy.allow_unsafe.iter().any(|v| v == "hostinet") {
+        warnings.push(
+            "allow_unsafe contains \"hostinet\", which is parsed for sbspec direct-egress checks but not yet supported/enforced by the runtime"
+                .to_string(),
+        );
+    }
     validate_gpu(&policy, crun).map_err(|m| err("policy_invalid", None, m))?;
     Ok(Loaded {
         policy,
         source: Some(path.to_path_buf()),
-        warnings: vec![],
+        warnings,
     })
 }
 
@@ -484,6 +491,22 @@ mod tests {
         );
         assert_eq!(r.min_isolation, before.min_isolation);
         assert_eq!(r.allow_unsafe_crun, before.allow_unsafe_crun);
+    }
+
+    #[test]
+    fn hostinet_emits_unsupported_warning() {
+        let (_d, p) = file("allow_unsafe = [\"hostinet\"]\n", 0o600);
+        let l = load(&p, false).unwrap();
+        assert!(
+            l.warnings
+                .iter()
+                .any(|w| w.contains("hostinet") && w.contains("not yet supported")),
+            "{:?}",
+            l.warnings
+        );
+        let (_d, p) = file("allow_unsafe = [\"crun\"]\n", 0o600);
+        let l = load(&p, false).unwrap();
+        assert!(l.warnings.is_empty(), "{:?}", l.warnings);
     }
 }
 

@@ -1523,4 +1523,37 @@ mod tests {
         use clap::CommandFactory;
         Cli::command().debug_assert();
     }
+
+    #[test]
+    fn sb_create_cpus_and_memory_flags_parse() {
+        let def = Cli::try_parse_from(["ctnode", "sb", "create", "demo"]).unwrap();
+        let Cmd::Sb { cmd, .. } = def.cmd else {
+            panic!("expected sb");
+        };
+        assert!(matches!(
+            cmd,
+            ctnode::oneshot::SbCmd::Create { ref name, cpus, memory, .. }
+                if name == "demo" && cpus == 0.5 && memory == 512
+        ));
+        let custom = Cli::try_parse_from([
+            "ctnode", "sb", "create", "demo", "--cpus", "2.0", "--memory", "1024",
+        ])
+        .unwrap();
+        let Cmd::Sb { cmd, .. } = custom.cmd else {
+            panic!("expected sb");
+        };
+        assert!(matches!(
+            cmd,
+            ctnode::oneshot::SbCmd::Create { ref name, cpus, memory, .. }
+                if name == "demo" && cpus == 2.0 && memory == 1024
+        ));
+        for bad in [
+            ["ctnode", "sb", "create", "demo", "--cpus", "0.05"],
+            ["ctnode", "sb", "create", "demo", "--cpus", "9"],
+            ["ctnode", "sb", "create", "demo", "--memory", "32"],
+            ["ctnode", "sb", "create", "demo", "--memory", "99999"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
 }
