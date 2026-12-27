@@ -187,6 +187,7 @@ impl PublishProvider for PublicProvider {
 pub struct PublishRegistry {
     providers: RwLock<HashMap<String, Arc<dyn PublishProvider>>>,
     endpoints: RwLock<HashMap<String, PublishedEndpoint>>,
+    closing: RwLock<HashMap<String, usize>>,
 }
 
 impl PublishRegistry {
@@ -199,6 +200,7 @@ impl PublishRegistry {
         Self {
             providers: RwLock::new(providers),
             endpoints: RwLock::new(HashMap::new()),
+            closing: RwLock::new(HashMap::new()),
         }
     }
 
@@ -230,6 +232,10 @@ impl PublishRegistry {
             .cloned()
             .ok_or_else(|| format!("unknown publish provider: {}", spec.provider))?;
 
+        if self.closing.read().await.contains_key(&spec.sandbox_id) {
+            return Err("sandbox is closing".into());
+        }
+
         {
             let eps = self.endpoints.read().await;
             let count = eps
@@ -251,7 +257,9 @@ impl PublishRegistry {
                 .values()
                 .filter(|ep| ep.sandbox_id == spec.sandbox_id)
                 .count();
-            if count >= ctcommon::MAX_PORTS {
+            if self.closing.read().await.contains_key(&spec.sandbox_id) {
+                Some("sandbox is closing".into())
+            } else if count >= ctcommon::MAX_PORTS {
                 Some(format!(
                     "too many published ports for sandbox (max {})",
                     ctcommon::MAX_PORTS
@@ -398,8 +406,38 @@ impl PublishRegistry {
         closed
     }
 
+    pub async fn begin_closing(&self, sandbox_id: &str) {
+        let mut closing = self.closing.write().await;
+        *closing.entry(sandbox_id.to_string()).or_insert(0) += 1;
+    }
+
+    pub async fn finish_closing(&self, sandbox_id: &str) {
+        let mut closing = self.closing.write().await;
+        if let Some(count) = closing.get_mut(sandbox_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                closing.remove(sandbox_id);
+            }
+        }
+    }
+
     pub async fn close_for_sandbox(&self, sandbox_id: &str) -> Vec<String> {
         self.close_matching(|ep| ep.sandbox_id == sandbox_id).await
+    }
+
+    pub async fn on_sandbox_stopped(&self, sandbox_id: &str) -> Vec<String> {
+        self.begin_closing(sandbox_id).await;
+        let closed = self.close_for_sandbox(sandbox_id).await;
+        self.finish_closing(sandbox_id).await;
+        let remaining = self.list_for_sandbox(sandbox_id).await;
+        if !remaining.is_empty() {
+            tracing::warn!(
+                sandbox = sandbox_id,
+                remaining = remaining.len(),
+                "some published endpoints failed to close"
+            );
+        }
+        closed
     }
 
     pub async fn reap_expired(&self, now_secs: u64) -> Vec<String> {
@@ -884,5 +922,94 @@ mod tests {
         handle.abort();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(handle.is_finished());
+    }
+
+    #[tokio::test]
+    async fn open_rejected_while_sandbox_closing() {
+        let reg = PublishRegistry::new(PortPolicy::default());
+        let spec = PublishSpec {
+            provider: "loopback".into(),
+            sandbox_id: "sb-closing".into(),
+            target_port: 8080,
+            bind: None,
+            host_port: None,
+            ttl_secs: None,
+        };
+
+        reg.begin_closing("sb-closing").await;
+        reg.begin_closing("sb-closing").await;
+        let err = reg.open(spec.clone()).await.unwrap_err();
+        assert!(err.contains("sandbox is closing"), "{err}");
+
+        reg.finish_closing("sb-closing").await;
+        let err = reg.open(spec.clone()).await.unwrap_err();
+        assert!(err.contains("sandbox is closing"), "{err}");
+
+        reg.finish_closing("sb-closing").await;
+        let ep = reg.open(spec).await.expect("open should succeed after closing finishes");
+        assert_eq!(ep.sandbox_id, "sb-closing");
+    }
+
+    #[tokio::test]
+    async fn on_sandbox_stopped_closes_endpoints_and_releases_guard() {
+        let reg = PublishRegistry::new(PortPolicy::default());
+        reg.register(Arc::new(MockTunnelProvider::new()))
+            .await
+            .unwrap();
+
+        let ep1 = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-stop".into(),
+                target_port: 8080,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+        let ep2 = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-stop".into(),
+                target_port: 8081,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+        let keep = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-keep".into(),
+                target_port: 8082,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+
+        let closed = reg.on_sandbox_stopped("sb-stop").await;
+        assert_eq!(closed.len(), 2);
+        assert!(closed.contains(&ep1.id));
+        assert!(closed.contains(&ep2.id));
+        assert!(reg.list_for_sandbox("sb-stop").await.is_empty());
+        assert_eq!(reg.status(&keep.id).await.unwrap(), Some(keep));
+
+        // Guard released: opening a new endpoint for the same sandbox_id succeeds.
+        let reopened = reg
+            .open(PublishSpec {
+                provider: "tunnel".into(),
+                sandbox_id: "sb-stop".into(),
+                target_port: 8083,
+                bind: None,
+                host_port: None,
+                ttl_secs: None,
+            })
+            .await
+            .expect("open should succeed after on_sandbox_stopped");
+        assert_eq!(reopened.sandbox_id, "sb-stop");
     }
 }
