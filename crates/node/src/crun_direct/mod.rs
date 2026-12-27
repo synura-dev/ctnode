@@ -1593,16 +1593,21 @@ impl CrunDirectDriver {
         let mut child = cmd
             .spawn()
             .map_err(|e| RtError::Unavailable(format!("spawn crun: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(stdin_bytes)
+        let run = async {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(stdin_bytes)
+                    .await
+                    .map_err(|e| RtError::Other(format!("crun stdin write: {e}")))?;
+                let _ = stdin.shutdown().await;
+            }
+            child
+                .wait_with_output()
                 .await
-                .map_err(|e| RtError::Other(format!("crun stdin write: {e}")))?;
-            let _ = stdin.shutdown().await;
-        }
-        match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(out)) => Ok(out),
-            Ok(Err(e)) => Err(RtError::Other(format!("crun wait: {e}"))),
+                .map_err(|e| RtError::Other(format!("crun wait: {e}")))
+        };
+        match tokio::time::timeout(timeout, run).await {
+            Ok(res) => res,
             Err(_) => Err(RtError::Other(format!(
                 "crun timed out after {}s",
                 timeout.as_secs()

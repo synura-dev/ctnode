@@ -28,6 +28,7 @@ use tokio::net::UnixStream;
 
 const MAX_NAME_LEN: usize = 64;
 const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_SIG_BYTES: u64 = 4096;
 const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 2_000;
 const HEALTH_CONNECT_TIMEOUT_MS: u64 = 500;
@@ -107,12 +108,43 @@ fn validate_rlimits(limits: &AppLimits) -> Result<(libc::rlim_t, libc::rlim_t), 
     Ok((mem_rlim, cpu_rlim))
 }
 
+fn read_regular_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<(File, Vec<u8>)> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds max {max_bytes} bytes"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds max {max_bytes} bytes"),
+        ));
+    }
+    Ok((file, bytes))
+}
+
 /// Open `binary_path` without following symlinks, check it is a regular file within size cap,
 /// and read its bytes from the same open descriptor.
 pub(crate) fn open_and_read_binary(binary_path: &Path) -> Result<(File, Vec<u8>), AppError> {
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(binary_path)
         .map_err(|e| AppError::SignatureInvalid(format!("open binary failed: {e}")))?;
     let meta = file
@@ -366,10 +398,11 @@ fn verify_manifest(path: &Path, raw: &[u8], trusted: &[Vec<u8>]) -> Result<(), &
     use base64::Engine;
     let mut sp = path.as_os_str().to_owned();
     sp.push(".minisig");
-    let sig_bytes = std::fs::read(&sp).map_err(|_| E_UNSIGNED_MANIFEST)?;
-    if sig_bytes.len() as u64 > MAX_SIG_BYTES {
-        return Err(E_BAD_SIGNATURE);
-    }
+    let sig_bytes = match read_regular_nofollow(Path::new(&sp), MAX_SIG_BYTES) {
+        Ok((_, bytes)) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(E_UNSIGNED_MANIFEST),
+        Err(_) => return Err(E_BAD_SIGNATURE),
+    };
     let sig_str = String::from_utf8(sig_bytes).map_err(|_| E_BAD_SIGNATURE)?;
     let sig = Signature::decode(&sig_str).map_err(|_| E_BAD_SIGNATURE)?;
     let key_id = sig_str
@@ -471,7 +504,11 @@ impl ExtensionRegistry {
             .map_err(|e| AppError::Io(format!("read ext-dir {}: {e}", dir.display())))?;
         let mut paths: Vec<PathBuf> = rd
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml") && p.is_file())
+            .filter(|p| {
+                p.extension().and_then(|s| s.to_str()) == Some("toml")
+                    && std::fs::symlink_metadata(p)
+                        .is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+            })
             .collect();
         paths.sort();
 
@@ -481,14 +518,24 @@ impl ExtensionRegistry {
         let mut seen_runtime_names = HashSet::new();
         let mut seen_gpu = false;
         for path in paths {
-            let raw_bytes = std::fs::read(&path)
-                .map_err(|e| AppError::Io(format!("read manifest {}: {e}", path.display())))?;
-            // The manifest itself must be signed by a trusted key (`<file>.toml.minisig`): it declares mounts and env.
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("?")
                 .to_string();
+            let raw_bytes = match read_regular_nofollow(&path, MAX_MANIFEST_BYTES) {
+                Ok((_, bytes)) => bytes,
+                Err(e) => {
+                    tracing::warn!(
+                        "extension manifest {}: {E_MANIFEST_INVALID}: {e}; skipped",
+                        path.display()
+                    );
+                    invalid_reasons.push((stem.clone(), e.to_string()));
+                    rejected.push((stem, E_MANIFEST_INVALID));
+                    continue;
+                }
+            };
+            // The manifest itself must be signed by a trusted key (`<file>.toml.minisig`): it declares mounts and env.
             if let Err(code) = verify_manifest(&path, &raw_bytes, &trusted) {
                 if trusted.is_empty() && !warned_empty {
                     warned_empty = true;
@@ -807,9 +854,15 @@ impl UnixSocketAppRunner {
         verify_bytes_signature(&binary_bytes, &spec.sig_path, &spec.pubkey)?;
         drop(binary_bytes);
 
-        // Remove stale socket/dangling symlink; fail-closed if removal fails.
+        // Only unlink a stale Unix socket; refuse to remove regular files or symlinks.
         match std::fs::symlink_metadata(&spec.socket_path) {
-            Ok(_) => {
+            Ok(md) => {
+                if !std::os::unix::fs::FileTypeExt::is_socket(&md.file_type()) {
+                    return Err(AppError::Io(format!(
+                        "refusing to unlink non-socket path {}",
+                        spec.socket_path.display()
+                    )));
+                }
                 std::fs::remove_file(&spec.socket_path)
                     .map_err(|e| AppError::Io(format!("remove stale socket failed: {e}")))?;
             }
@@ -834,9 +887,12 @@ impl UnixSocketAppRunner {
         }
 
         // SAFETY: `pre_exec` runs after `fork()` and before `exec()`.
-        // Only async-signal-safe `libc::fcntl` and `libc::setrlimit` are called.
+        // Only async-signal-safe `libc::setpgid`, `libc::fcntl`, and `libc::setrlimit` are called.
         unsafe {
             cmd.pre_exec(move || {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 let flags = libc::fcntl(raw_fd, libc::F_GETFD);
                 if flags < 0 {
                     return Err(std::io::Error::last_os_error());
@@ -948,11 +1004,23 @@ impl UnixSocketAppRunner {
     fn cleanup(&self) {
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut c) = guard.take() {
+                let pgid = c.id() as libc::pid_t;
+                if pgid > 0 {
+                    // SAFETY: child was placed in its own process group (`setpgid(0, 0)`)
+                    // and has not been reaped yet.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
                 let _ = c.kill();
                 let _ = c.wait();
             }
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        if std::fs::symlink_metadata(&self.socket_path)
+            .is_ok_and(|md| std::os::unix::fs::FileTypeExt::is_socket(&md.file_type()))
+        {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -1444,6 +1512,46 @@ KhTxwXzD1L5K1FsMsdalJmasck8omW1jsqV5qx8YnqGVmSrFcWXsSRej9VpUBTTyHpAcSHRC/MqQXnyZ
             .err()
             .unwrap();
         assert!(matches!(err, AppError::ResourceLimit(_)));
+    }
+
+    #[tokio::test]
+    async fn start_refuses_to_unlink_non_socket_and_load_dir_rejects_symlink_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("mock_ext.py");
+        let sig = dir.path().join("mock_ext.py.minisig");
+        let sock = dir.path().join("not-a-socket");
+
+        std::fs::write(&bin, MOCK_SCRIPT).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&sig, MOCK_SIG).unwrap();
+        std::fs::write(&sock, b"keep").unwrap();
+
+        let err = UnixSocketAppRunner::start(ExtensionSpec {
+            name: "mock_ext-1".into(),
+            binary_path: bin,
+            sig_path: sig,
+            pubkey: TEST_PK.into(),
+            socket_path: sock.clone(),
+            limits: AppLimits::default(),
+            startup_timeout_ms: 1_000,
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(err, AppError::Io(ref m) if m.contains("non-socket")), "{err:?}");
+        assert_eq!(std::fs::read(&sock).unwrap(), b"keep");
+
+        let ext_dir = dir.path().join("exts");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let target = dir.path().join("real.toml");
+        std::fs::write(&target, "name = \"sym\"\n").unwrap();
+        std::os::unix::fs::symlink(&target, ext_dir.join("sym.toml")).unwrap();
+        let reg = ExtensionRegistry::load_dir(&ext_dir, &[test_sign::mk_pub()]).unwrap();
+        assert!(reg.extensions().is_empty());
+        assert!(reg
+            .rejected()
+            .iter()
+            .any(|(name, code)| name == "sym" && *code == E_MANIFEST_INVALID));
     }
 
     #[tokio::test]

@@ -758,6 +758,64 @@ where
     out
 }
 
+#[derive(clap::Args, Clone, Debug, PartialEq)]
+pub struct EventsOpts {
+    #[arg(long, env = "CTNODE_STATE", default_value_os_t = crate::paths::Paths::current().state)]
+    pub state: PathBuf,
+    /// Filter by sandbox key.
+    #[arg(long)]
+    pub sb: Option<String>,
+    /// Filter by event kind (snake_case, repeatable or comma-separated).
+    #[arg(long = "kind", value_delimiter = ',')]
+    pub kinds: Vec<String>,
+    /// Lower bound timestamp: relative (e.g. 30s, 15m, 2h, 1d), unix s/ms, or ISO-8601.
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Show only failed events (ok == false).
+    #[arg(long)]
+    pub errors: bool,
+    /// Maximum number of most recent matching events to print.
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+}
+
+/// Entry point of `ctnode events`: reads `<state>/events/events.jsonl` directly (no UDS or `jq`).
+pub fn run_events(opts: EventsOpts) -> Result<i32> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut kinds = Vec::with_capacity(opts.kinds.len());
+    for raw in &opts.kinds {
+        kinds.push(crate::events::log::parse_event_kind(raw).map_err(|e| anyhow::anyhow!(e))?);
+    }
+    let since_ms = match &opts.since {
+        Some(raw) => Some(
+            crate::events::log::parse_since_ms(raw, now_ms).map_err(|e| anyhow::anyhow!(e))?,
+        ),
+        None => None,
+    };
+    let filter = crate::events::log::EventFilter {
+        sb: opts.sb,
+        kinds,
+        since_ms,
+        errors_only: opts.errors,
+        limit: opts.limit,
+    };
+    let out = crate::events::log::query(&opts.state.join("events"), &filter)?;
+    let stdout = std::io::stdout();
+    let mut w = std::io::BufWriter::new(stdout.lock());
+    for ev in &out.events {
+        serde_json::to_writer(&mut w, ev)?;
+        w.write_all(b"\n")?;
+    }
+    w.flush()?;
+    if out.truncated {
+        eprintln!("note: event log scan truncated at read cap");
+    }
+    Ok(0)
+}
+
 /// Entry point of `ctnode sb`: prints the outcome, returns the process exit code.
 pub async fn run(cfg: AgentCfg, cmd: SbCmd) -> Result<i32> {
     let state: PathBuf = cfg.state_dir.clone();

@@ -575,8 +575,29 @@ mod tests {
         a.iter().map(OsString::from).collect()
     }
 
-    /// devbox `/tmp` is overlayfs, which refuses `mknod`.
+    /// Prefer `/tmp` when it supports `mknod` and `user.*` xattrs (host `/media` mounts may be
+    /// NTFS/FUSE ignoring chmod 0); fall back beside the test binary for overlayfs `/tmp`.
     fn beside_binary() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join(".wh-probe");
+        let pc = c_path(&probe).unwrap();
+        let dc = c_path(dir.path()).unwrap();
+        let mknod_ok = unsafe { libc::mknod(pc.as_ptr(), libc::S_IFCHR | 0o600, 0) } == 0;
+        let xattr_ok = unsafe {
+            libc::lsetxattr(
+                dc.as_ptr(),
+                c"user.overlay.opaque".as_ptr(),
+                b"y".as_ptr().cast(),
+                1,
+                0,
+            )
+        } == 0;
+        let _ = std::fs::remove_file(&probe);
+        if mknod_ok && xattr_ok {
+            let _ = unsafe { libc::lremovexattr(dc.as_ptr(), c"user.overlay.opaque".as_ptr()) };
+            return dir;
+        }
+        drop(dir);
         let exe = std::env::current_exe().unwrap();
         tempfile::tempdir_in(exe.parent().unwrap()).unwrap()
     }

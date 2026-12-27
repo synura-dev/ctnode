@@ -9,8 +9,10 @@ use crate::ext_host::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -74,6 +76,7 @@ pub struct ExtensionManager {
     state_dir: PathBuf,
     registry: ExtensionRegistry,
     runners: tokio::sync::Mutex<BTreeMap<String, RunningExt>>,
+    ext_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     logs: Mutex<BTreeMap<String, Vec<String>>>,
     start_failed: Mutex<std::collections::BTreeSet<String>>,
     cli_search_dirs: Option<Vec<PathBuf>>,
@@ -86,6 +89,7 @@ impl ExtensionManager {
             state_dir,
             registry,
             runners: tokio::sync::Mutex::new(BTreeMap::new()),
+            ext_locks: Mutex::new(BTreeMap::new()),
             logs: Mutex::new(BTreeMap::new()),
             start_failed: Mutex::default(),
             cli_search_dirs: None,
@@ -140,20 +144,44 @@ impl ExtensionManager {
         }
     }
 
+    fn ext_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.ext_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     pub fn save_state(&self, id: &str, state: &ExtState) -> Result<(), String> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = self.ext_state_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("create ext-state dir {}: {e}", dir.display()))?;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         let path = self.state_path(id);
-        let tmp = dir.join(format!(".{id}.json.tmp.{}", std::process::id()));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{id}.json.tmp.{}.{seq}", std::process::id()));
         let body = serde_json::to_vec_pretty(state)
             .map_err(|e| format!("serialize ext state: {e}"))?;
-        std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let write_res = f.write_all(&body).and_then(|()| f.sync_all());
+        drop(f);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("write {}: {e}", tmp.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "rename {} -> {}: {e}",
+                tmp.display(),
+                path.display()
+            ));
+        }
         Ok(())
     }
 
@@ -421,6 +449,8 @@ impl ExtensionManager {
     }
 
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<ExtInfo, String> {
+        let lock = self.ext_lock(id);
+        let _guard = lock.lock().await;
         if let Ok(ext) = self.find_ext(id) {
             let mut state = self.load_state(id)?;
             state.enabled = enabled;
@@ -478,6 +508,8 @@ impl ExtensionManager {
         id: &str,
         perms: Vec<String>,
     ) -> Result<ExtInfo, String> {
+        let lock = self.ext_lock(id);
+        let _guard = lock.lock().await;
         let ext = self.find_ext(id)?;
         let mut deduped = Vec::with_capacity(perms.len());
         for p in perms {
@@ -509,6 +541,8 @@ impl ExtensionManager {
         id: &str,
         config: Map<String, Value>,
     ) -> Result<ExtInfo, String> {
+        let lock = self.ext_lock(id);
+        let _guard = lock.lock().await;
         let ext = self.find_ext(id)?;
         let mut state = self.load_state(id)?;
         state.config = config;
@@ -522,6 +556,8 @@ impl ExtensionManager {
     }
 
     pub async fn restart(&self, id: &str) -> Result<ExtInfo, String> {
+        let lock = self.ext_lock(id);
+        let _guard = lock.lock().await;
         let ext = self.find_ext(id)?;
         self.stop_runner(id).await;
         let state = self.load_state(id)?;
