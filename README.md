@@ -1,6 +1,6 @@
 # ctnode
 
-**Single-binary, fail-closed sandbox runtime for AI agents — powered by gVisor, rootless Podman, and MCP.**
+**Single-binary, fail-closed sandbox runtime for AI agents — default `crun-direct` runtime, optional gVisor/Podman drivers, and MCP.**
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](Cargo.toml)
@@ -12,7 +12,7 @@ ctnode is a standalone node that serves the machine's owner: you drive it locall
 
 ## Why ctnode?
 
-- **Fail-closed isolation:** Runs untrusted agent workloads in gVisor (`runsc`) sandboxes under rootless Podman. The default `crun-direct` driver runs your sandboxes with crun (no gVisor); the `podman` and `runsc-direct` drivers run sandboxes under gVisor and refuse to create them when it is not ready.
+- **Fail-closed isolation:** Defaults to the `crun-direct` driver (crun, no gVisor). Optional `podman` and `runsc-direct` drivers (or runtime extensions) run untrusted agent workloads in gVisor (`runsc`) sandboxes and refuse to create them when it is not ready.
 - **`crun-direct` rootfs:** kernel overlayfs inside the sandbox's user namespace (Linux >= 5.11; older kernels are refused). `CTNODE_CRUN_UPPER_MODE=ram` keeps rootfs writes in a size-capped tmpfs that is **lost when the sandbox stops** (Linux >= 6.6).
 - **Zero-port MCP integration:** `ctnode mcp stdio` forwards MCP tool calls over a local Unix socket (`podman exec -i ctnode ctnode mcp stdio`) — no open TCP ports, no tokens required on the host.
 - **Network & resource guardrails:** Built-in nftables egress allowlist, package cache, and per-sandbox CPU/RAM/PID/disk limits (default: 512 MiB RAM, 0.5 CPU, 512 pids, no swap, 2 GiB soft disk).
@@ -26,16 +26,17 @@ ctnode is a standalone node that serves the machine's owner: you drive it locall
                    ▼  (MCP stdio or CLI)
          ┌───────────────────┐
          │      ctnode       │  single binary (Rust)
-         │  egress + cache   │  fail-closed gVisor floor
+         │  egress + cache   │  default: crun-direct
          └────┬─────────┬────┘
               │         │
-     runsc /  │         │  ext v1 (NDJSON over UDS)
-     Podman   │         │  minisign + peer_cred + rlimits
+  crun-direct │         │  ext v1 (NDJSON over UDS)
+  (opt:runsc) │         │  minisign + peer_cred + rlimits
               ▼         ▼
      ┌─────────────┐  ┌──────────────────┐
      │  Sandboxes  │  │ Signed Extensions│
-     │  (gVisor)   │  │ (exts/*)         │
-     └─────────────┘  └──────────────────┘
+     │ (crun; opt. │  │ (exts/*)         │
+     │   gVisor)   │  └──────────────────┘
+     └─────────────┘
 ```
 
 ## Quickstart (Linux)
@@ -122,14 +123,14 @@ Exposed MCP tools: `node_info`, `sandbox_create`, `sandbox_exec`, `sandbox_file`
 
 `ctnode` loads signed extensions from `--ext-dir` when trusted keys are configured (`--ext-trusted-key <base64>` or `CTNODE_EXT_TRUSTED_KEYS`). With no trusted key configured, nothing loads; skipped extensions are reported by `ctnode doctor`.
 
-- **Directory convention (`exts/`):** All local/private extensions placed under `exts/*` are automatically ignored by `.gitignore` so they are never pushed to the public `ctnode` core repo.
-- **Public reference:** Only [`exts/ext-example/`](exts/ext-example/) is tracked in git as a minimal `ext v1` template (`GET /health`, `POST /echo`).
+- **Directory convention (`exts/`):** Extensions under `exts/*` are ignored by default in `.gitignore` so local/private extensions are never pushed to the public core repo. Only the explicitly un-ignored extensions are tracked: [`exts/ext-example/`](exts/ext-example/), `ext-hw-accel/`, `ext-service/`, `ext-runtime-gvisor/`, `ext-runtime-podman/`, and `ext-runtime-vm/`.
+- **Public reference:** [`exts/ext-example/`](exts/ext-example/) is the minimal `ext v1` template (`GET /health`, `POST /echo`).
 
 ## Workspace Layout
 
 - `crates/common` (`ctcommon`): shared protocol, limits, and runtime types.
 - `crates/node` (`ctnode`): single node binary (`serve`, `sb`, `mcp`, `secret`, `doctor`, `export`, `update`, `install`).
-- `exts/ext-example`: public `ext v1` reference extension (other `exts/*` are git-ignored).
+- `exts/`: `ext v1` reference and optional runtime/service extensions listed in `.gitignore` (other `exts/*` are git-ignored; `ext-ui` is deprecated and no longer un-ignored).
 
 ## Build & Test
 

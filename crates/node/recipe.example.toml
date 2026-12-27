@@ -1,5 +1,7 @@
-# Node runtime recipe (P0 + crun follow-up). Baked into the node image at /etc/ctnode/recipe.toml.
-# Values shown are the built-in defaults (NodeRecipe::default); tenant runtime is gVisor (ct-runsc).
+# Node runtime recipe. Baked into the node image at /etc/ctnode/recipe.toml.
+# CLI default driver is `crun-direct` (DriverKind::CrunDirect, no gVisor).
+# [gvisor] configures the optional gVisor-backed drivers (`--driver podman` | `--driver runsc-direct` | `ext-runtime-gvisor`).
+# Other values shown match NodeRecipe::default().
 proxy_port = 3128
 userns = "auto:size=1024"
 runtime_flags = [] # must stay empty; runsc flags come from [gvisor]
@@ -7,7 +9,7 @@ cgroup_unsupported = []
 blocked_ports = [25, 465, 587]
 volumes_dir = "/var/lib/containers/storage/volumes"
 
-[gvisor] # every tenant sandbox runs under gVisor (ct-runsc); node refuses sandboxes if the probe fails
+[gvisor] # optional gVisor config (used by --driver podman | runsc-direct; those drivers refuse sandboxes if the probe fails)
 platform = "auto" # auto | systrap | kvm
 # overlay2 = "root:memory"
 # canary_image = "docker.io/library/busybox@sha256:..."

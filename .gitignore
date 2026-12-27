@@ -9,7 +9,6 @@ schema/*.new
 exts/*
 !exts/ext-example/
 !exts/ext-hw-accel/
-!exts/ext-ui/
 !exts/ext-service/
 !exts/ext-runtime-gvisor/
 !exts/ext-runtime-podman/
