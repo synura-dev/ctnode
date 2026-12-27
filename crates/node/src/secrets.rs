@@ -218,12 +218,26 @@ pub fn ensure_staged_for_sandbox(
             ));
         }
     }
+    if let Err(e) = check_mode(&dst_dir, true) {
+        return Err(node_err(
+            "",
+            "sandbox secrets dir permissions too open",
+            e.to_string(),
+        ));
+    }
     let mut created = Vec::new();
     let mut out = Vec::with_capacity(resolved.len());
     for (name, secret) in resolved {
         let path = dst_dir.join(&name);
         match std::fs::symlink_metadata(&path) {
             Ok(m) if m.file_type().is_file() => {
+                if let Err(e) = check_meta(&path, &m, false) {
+                    return Err(node_err(
+                        &name,
+                        "sandbox secret permissions too open or wrong owner",
+                        e.to_string(),
+                    ));
+                }
                 out.push((name, path));
                 continue;
             }
@@ -323,17 +337,34 @@ pub fn clean_sandbox_dir(ed: &Path) {
                 if m.file_type().is_file() {
                     let len = m.len().min(MAX_VALUE) as usize;
                     if len > 0 {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .write(true)
+                        use std::os::fd::AsRawFd;
+                        if let Ok(rf) = std::fs::OpenOptions::new()
+                            .read(true)
                             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                             .open(&p)
                         {
-                            let zeros = vec![0u8; len];
-                            let _ = f.write_all(&zeros);
-                            let _ = f.sync_all();
+                            if let Ok(rm) = rf.metadata() {
+                                if rm.file_type().is_file()
+                                    && unsafe { libc::fchmod(rf.as_raw_fd(), 0o600) } == 0
+                                {
+                                    if let Ok(mut wf) = std::fs::OpenOptions::new()
+                                        .write(true)
+                                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                                        .open(&p)
+                                    {
+                                        if let Ok(wm) = wf.metadata() {
+                                            if wm.file_type().is_file()
+                                                && wm.dev() == rm.dev()
+                                                && wm.ino() == rm.ino()
+                                            {
+                                                let zeros = vec![0u8; len];
+                                                let _ = wf.write_all(&zeros);
+                                                let _ = wf.sync_all();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     let _ = std::fs::remove_file(&p);
@@ -467,6 +498,12 @@ pub fn set(dir: &Path, name: &str, value: &[u8]) -> anyhow::Result<()> {
         let _ = d.sync_all();
     }
     tracing::debug!(name, "secret set");
+    crate::events::emit_global(
+        crate::events::UsageEvent::new(crate::events::EventKind::Audit)
+            .actor("secrets")
+            .ok(true)
+            .data(serde_json::json!({ "action": "secret_set", "name": name })),
+    );
     Ok(())
 }
 
@@ -488,6 +525,12 @@ pub fn rm(dir: &Path, name: &str) -> anyhow::Result<bool> {
     match std::fs::remove_file(dir.join(name)) {
         Ok(()) => {
             tracing::debug!(name, "secret removed");
+            crate::events::emit_global(
+                crate::events::UsageEvent::new(crate::events::EventKind::Audit)
+                    .actor("secrets")
+                    .ok(true)
+                    .data(serde_json::json!({ "action": "secret_rm", "name": name, "removed": true })),
+            );
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -879,5 +922,62 @@ mod tests {
             parse_label("API_KEY, DB_PASS, "),
             vec!["API_KEY", "DB_PASS"]
         );
+    }
+
+    #[test]
+    fn ensure_staged_checks_dir_and_file_modes() {
+        let t = tempfile::tempdir().unwrap();
+        let store = store_dir(t.path());
+        let ed = t.path().join("etc-k");
+        set(&store, "A", b"val").unwrap();
+        ensure_staged_for_sandbox(&store, &ed, &["A".into()]).unwrap();
+        let dst = sandbox_dir(&ed);
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_staged_for_sandbox(&store, &ed, &["A".into()]).is_err());
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(dst.join("A"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(ensure_staged_for_sandbox(&store, &ed, &["A".into()]).is_err());
+        std::fs::set_permissions(dst.join("A"), std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(ensure_staged_for_sandbox(&store, &ed, &["A".into()]).is_ok());
+    }
+
+    #[test]
+    fn clean_sandbox_dir_does_not_touch_symlink_target() {
+        let t = tempfile::tempdir().unwrap();
+        let ed = t.path().join("etc-k");
+        let dst = sandbox_dir(&ed);
+        std::fs::create_dir_all(&dst).unwrap();
+        let outside = t.path().join("outside");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::os::unix::fs::symlink(&outside, dst.join("LINK")).unwrap();
+        clean_sandbox_dir(&ed);
+        assert!(!dst.exists());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
+        assert_eq!(mode(&outside), 0o400);
+    }
+
+    #[test]
+    fn set_and_rm_emit_audit_without_value() {
+        let _guard = crate::events::test_global_lock();
+        let sink = Arc::new(crate::events::VecSink::default());
+        crate::events::set_global(sink.clone());
+        let t = tempfile::tempdir().unwrap();
+        let d = store_dir(t.path());
+        set(&d, "AUDIT_TEST_KEY", b"ultra-secret-payload").unwrap();
+        assert!(rm(&d, "AUDIT_TEST_KEY").unwrap());
+        let got = sink.0.lock().unwrap();
+        let dump = format!("{got:?}");
+        assert!(got.iter().any(|e| {
+            e.kind == crate::events::EventKind::Audit
+                && e.data["action"] == "secret_set"
+                && e.data["name"] == "AUDIT_TEST_KEY"
+        }));
+        assert!(got.iter().any(|e| {
+            e.kind == crate::events::EventKind::Audit
+                && e.data["action"] == "secret_rm"
+                && e.data["name"] == "AUDIT_TEST_KEY"
+        }));
+        assert!(!dump.contains("ultra-secret-payload"));
     }
 }

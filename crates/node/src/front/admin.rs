@@ -11,8 +11,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -26,6 +27,9 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_AUDIT_EVENTS: usize = 200;
 const MAX_AUDIT_ACTOR_CHARS: usize = 64;
 const MAX_AUDIT_DETAIL_CHARS: usize = 256;
+const MAX_APP_LOG_TAIL: u32 = 1000;
+const MAX_APP_LOG_BYTES: usize = 1024 * 1024;
+const MAX_APP_STDERR_BYTES: usize = 64 * 1024;
 
 fn truncate_chars(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
@@ -173,10 +177,7 @@ impl Frontend for Admin {
         core.ext_mgr.set_admin_spawner(Arc::new(move |ext_id, stream| {
             let (c, s) = (c.clone(), s.clone());
             tokio::spawn(async move {
-                tokio::select! {
-                    _ = serve_ext_channel(stream, ext_id, c) => {},
-                    _ = s.cancelled() => {},
-                }
+                serve_ext_channel(stream, ext_id, c, IDLE, s).await;
             });
         }));
         let refresher_stop = stop.child_token();
@@ -249,14 +250,29 @@ pub(crate) async fn serve(
             Ok(c) if c.uid() == daemon => {}
             Ok(c) => {
                 tracing::warn!("admin: rejected peer uid {}", c.uid());
+                record_audit(
+                    "admin_peer_rejected",
+                    format!("uid:{}", c.uid()),
+                    json!({ "uid": c.uid(), "expected_uid": daemon }),
+                );
                 continue;
             }
             Err(e) => {
                 tracing::warn!("admin: no peer cred: {e}");
+                record_audit(
+                    "admin_peer_cred_failed",
+                    "unknown",
+                    json!({ "error": e.to_string() }),
+                );
                 continue;
             }
         }
         let Ok(permit) = slots.clone().try_acquire_owned() else {
+            record_audit(
+                "admin_conn_rejected",
+                "local",
+                json!({ "reason": "too_many_connections" }),
+            );
             let _ = s
                 .write_all(b"{\"id\":\"\",\"ok\":false,\"error\":\"too many connections\"}\n")
                 .await;
@@ -289,6 +305,11 @@ async fn conn(stream: UnixStream, core: Arc<NodeCore>, idle: std::time::Duration
             Ok(Ok(0)) | Err(_) => break,
             Ok(Err(_)) => break,
             Ok(Ok(n)) if n > MAX_LINE_BYTES => {
+                record_audit(
+                    "admin_frame_too_large",
+                    "local",
+                    json!({ "max_bytes": MAX_LINE_BYTES }),
+                );
                 let resp = AdminResp::err(String::new(), "request exceeds max frame size");
                 let _ = write_resp(&mut wr, &resp).await;
                 break;
@@ -301,7 +322,14 @@ async fn conn(stream: UnixStream, core: Arc<NodeCore>, idle: std::time::Duration
         }
         let resp = match serde_json::from_str::<AdminReq>(trimmed) {
             Ok(req) => handle(&core, req, None).await,
-            Err(e) => AdminResp::err(String::new(), format!("invalid json: {e}")),
+            Err(e) => {
+                record_audit(
+                    "admin_invalid_json",
+                    "local",
+                    json!({ "error": e.to_string() }),
+                );
+                AdminResp::err(String::new(), format!("invalid json: {e}"))
+            }
         };
         if write_resp(&mut wr, &resp).await.is_err() {
             break;
@@ -313,23 +341,37 @@ async fn conn(stream: UnixStream, core: Arc<NodeCore>, idle: std::time::Duration
 ///
 /// The `ext_id` is hard-bound by the host; any `ext_id` field supplied by the peer is ignored
 /// and every request is checked fail-closed against `core.ext_mgr.require_permission(&ext_id, perm)`.
-pub(crate) async fn serve_ext_channel(stream: UnixStream, ext_id: String, core: Arc<NodeCore>) {
+pub(crate) async fn serve_ext_channel(
+    stream: UnixStream,
+    ext_id: String,
+    core: Arc<NodeCore>,
+    idle: std::time::Duration,
+    stop: CancellationToken,
+) {
+    let actor = format!("ext:{ext_id}");
     let (rd, mut wr) = stream.into_split();
     let mut reader = BufReader::new(rd);
     loop {
         let mut line = String::new();
-        let read_res = (&mut reader)
-            .take((MAX_LINE_BYTES + 1) as u64)
-            .read_line(&mut line)
-            .await;
+        let mut limited = (&mut reader).take((MAX_LINE_BYTES + 1) as u64);
+        let read_res = tokio::select! {
+            _ = stop.cancelled() => break,
+            r = tokio::time::timeout(idle, limited.read_line(&mut line)) => r,
+        };
         match read_res {
-            Ok(0) | Err(_) => break,
-            Ok(n) if n > MAX_LINE_BYTES => {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Err(_)) => break,
+            Ok(Ok(n)) if n > MAX_LINE_BYTES => {
+                record_audit(
+                    "admin_frame_too_large",
+                    &actor,
+                    json!({ "max_bytes": MAX_LINE_BYTES }),
+                );
                 let resp = AdminResp::err(String::new(), "request exceeds max frame size");
                 let _ = write_resp(&mut wr, &resp).await;
                 break;
             }
-            Ok(_) => {}
+            Ok(Ok(_)) => {}
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -337,7 +379,14 @@ pub(crate) async fn serve_ext_channel(stream: UnixStream, ext_id: String, core: 
         }
         let resp = match serde_json::from_str::<AdminReq>(trimmed) {
             Ok(req) => handle(&core, req, Some(&ext_id)).await,
-            Err(e) => AdminResp::err(String::new(), format!("invalid json: {e}")),
+            Err(e) => {
+                record_audit(
+                    "admin_invalid_json",
+                    &actor,
+                    json!({ "error": e.to_string() }),
+                );
+                AdminResp::err(String::new(), format!("invalid json: {e}"))
+            }
         };
         if write_resp(&mut wr, &resp).await.is_err() {
             break;
@@ -365,15 +414,36 @@ fn read_egress_allowlist(state_dir: &Path) -> Result<Vec<String>, String> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_egress_allowlist(state_dir: &Path, list: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    ctcommon::validate_egress_allow(list)?;
     std::fs::create_dir_all(state_dir).map_err(|e| format!("create state_dir: {e}"))?;
     let p = egress_file(state_dir);
-    let tmp = state_dir.join(format!(".egress-allowlist.json.tmp.{}", std::process::id()));
+    let tmp = state_dir.join(format!(
+        ".egress-allowlist.json.tmp.{}.{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     let body = serde_json::to_vec_pretty(list).map_err(|e| format!("serialize: {e}"))?;
-    std::fs::write(&tmp, body).map_err(|e| format!("write tmp: {e}"))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod tmp: {e}"))?;
-    std::fs::rename(&tmp, &p).map_err(|e| format!("rename: {e}"))?;
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &p)?;
+        std::fs::File::open(state_dir)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write egress allowlist: {e}"));
+    }
     Ok(())
 }
 
@@ -386,7 +456,65 @@ fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 fn is_ctnode_app_scope(id: &str) -> bool {
-    id.starts_with("ctnode-app-") && id.ends_with(".scope")
+    let Some(middle) = id
+        .strip_prefix("ctnode-app-")
+        .and_then(|s| s.strip_suffix(".scope"))
+    else {
+        return false;
+    };
+    !middle.is_empty()
+        && middle.len() <= 128
+        && middle
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+async fn run_capped_output(
+    mut cmd: tokio::process::Command,
+    label: &str,
+    timeout: std::time::Duration,
+    max_stdout: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>, bool, Vec<u8>), String> {
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| format!("{label} failed: {e}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read_out = async {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout {
+            let _ = s.take((max_stdout as u64) + 1).read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let read_err = async {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr {
+            let _ = s.take(MAX_APP_STDERR_BYTES as u64).read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let res = tokio::time::timeout(timeout, async {
+        let (out, err) = tokio::join!(read_out, read_err);
+        let status = child.wait().await;
+        (out, err, status)
+    })
+    .await;
+    match res {
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(format!("{label} timed out"))
+        }
+        Ok((_, _, Err(e))) => Err(format!("{label} failed: {e}")),
+        Ok((mut out, err, Ok(status))) => {
+            let truncated = out.len() > max_stdout;
+            if truncated {
+                out.truncate(max_stdout);
+            }
+            Ok((status, out, truncated, err))
+        }
+    }
 }
 
 fn parse_ctnode_app_scope_line(line: &str) -> Option<Value> {
@@ -410,61 +538,83 @@ fn parse_ctnode_app_scope_line(line: &str) -> Option<Value> {
 }
 
 async fn ctnode_app_scopes() -> Vec<Value> {
-    let fut = tokio::process::Command::new("systemctl")
-        .args([
-            "--user",
-            "list-units",
-            "--type=scope",
-            "--state=running",
-            "--plain",
-            "--no-legend",
-            "ctnode-app-*.scope",
-        ])
-        .output();
-    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(3), fut).await else {
+    let mut cmd = tokio::process::Command::new("systemctl");
+    cmd.args([
+        "--user",
+        "list-units",
+        "--type=scope",
+        "--state=running",
+        "--plain",
+        "--no-legend",
+        "--",
+        "ctnode-app-*.scope",
+    ]);
+    let Ok((status, stdout, _, _)) = run_capped_output(
+        cmd,
+        "systemctl list-units",
+        std::time::Duration::from_secs(3),
+        MAX_APP_LOG_BYTES,
+    )
+    .await
+    else {
         return Vec::new();
     };
-    if !out.status.success() {
+    if !status.success() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
+    String::from_utf8_lossy(&stdout)
         .lines()
         .filter_map(parse_ctnode_app_scope_line)
         .collect()
 }
 
 async fn ctnode_app_scope_logs(unit: &str, tail: u32) -> Result<String, String> {
-    let tail_s = tail.to_string();
-    let fut = tokio::process::Command::new("journalctl")
-        .args(["--user", "-u", unit, "-n", &tail_s, "--no-pager"])
-        .output();
-    let out = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
-        .await
-        .map_err(|_| "journalctl timed out".to_string())?
-        .map_err(|e| format!("journalctl failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !is_ctnode_app_scope(unit) {
+        return Err("invalid app scope unit name".into());
+    }
+    let tail_s = tail.min(MAX_APP_LOG_TAIL).to_string();
+    let unit_arg = format!("--unit={unit}");
+    let mut cmd = tokio::process::Command::new("journalctl");
+    cmd.args(["--user", "-n", &tail_s, "--no-pager", &unit_arg, "--"]);
+    let (status, stdout, truncated, stderr) = run_capped_output(
+        cmd,
+        "journalctl",
+        std::time::Duration::from_secs(5),
+        MAX_APP_LOG_BYTES,
+    )
+    .await?;
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(if err.is_empty() {
-            format!("journalctl exited with {}", out.status)
+            format!("journalctl exited with {status}")
         } else {
             err
         });
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    if truncated {
+        text.push_str("\n...[truncated at 1 MiB]");
+    }
+    Ok(text)
 }
 
 async fn ctnode_app_scope_stop(unit: &str) -> Result<(), String> {
-    let fut = tokio::process::Command::new("systemctl")
-        .args(["--user", "stop", unit])
-        .output();
-    let out = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
-        .await
-        .map_err(|_| "systemctl stop timed out".to_string())?
-        .map_err(|e| format!("systemctl stop failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !is_ctnode_app_scope(unit) {
+        return Err("invalid app scope unit name".into());
+    }
+    let mut cmd = tokio::process::Command::new("systemctl");
+    cmd.args(["--user", "stop", "--", unit]);
+    let (status, _, _, stderr) = run_capped_output(
+        cmd,
+        "systemctl stop",
+        std::time::Duration::from_secs(5),
+        64 * 1024,
+    )
+    .await?;
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(if err.is_empty() {
-            format!("systemctl stop exited with {}", out.status)
+            format!("systemctl stop exited with {status}")
         } else {
             err
         });
@@ -516,11 +666,14 @@ async fn handle(core: &Arc<NodeCore>, req: AdminReq, bound_ext_id: Option<&str>)
     let actor = effective_ext_id
         .map(|e| format!("ext:{e}"))
         .unwrap_or_else(|| "local".to_string());
+    let op_name = req.op.clone();
     if let Some(ext_id) = effective_ext_id {
         if !is_valid_ext_id(ext_id) {
+            record_audit("admin_invalid_ext_id", &actor, json!({ "op": op_name }));
             return AdminResp::err(id, "invalid ext_id: must match [a-z0-9_-]{1,64}");
         }
         let Some(perm) = required_permission_for_op(&req.op) else {
+            record_audit("admin_unknown_op", &actor, json!({ "op": op_name }));
             return AdminResp::err(id, format!("unknown op: {}", req.op));
         };
         if let Err(e) = core.ext_mgr.require_permission(ext_id, perm) {
@@ -557,7 +710,7 @@ async fn handle(core: &Arc<NodeCore>, req: AdminReq, bound_ext_id: Option<&str>)
             }))
         }
         "egress_get" => read_egress_allowlist(&core.cfg.state_dir)
-            .map(|allowlist| json!({ "allowlist": allowlist })),
+            .map(|allowlist| json!({ "allowlist": allowlist, "live": false })),
         "egress_stats" => Ok(crate::egress::stats::global_metrics().snapshot()),
         "pkgcache_stats" => {
             if let Some(pk) = core.pkgcache_handle() {
@@ -609,18 +762,13 @@ async fn handle(core: &Arc<NodeCore>, req: AdminReq, bound_ext_id: Option<&str>)
                         .collect()
                 });
             list_res.and_then(|allowlist| {
-                write_egress_allowlist(&core.cfg.state_dir, &allowlist)?;
-                record_audit(
-                    "egress_set",
-                    &actor,
-                    json!({ "count": allowlist.len() }),
-                );
-                Ok(json!({ "allowlist": allowlist }))
+                ctcommon::validate_egress_allow(&allowlist)?;
+                Err("egress_set: live update is not wired to SandboxTable; refusing to write unused egress-allowlist.json".into())
             })
         }
         "sandbox_list" => {
             let rt = core.active_runtime();
-            let mut items: Vec<Value> = match rt.list().await {
+            let list_res: Result<Vec<Value>, String> = match rt.list().await {
                 Ok(list) => match serde_json::to_value(list) {
                     Ok(Value::Array(mut arr)) => {
                         for item in &mut arr {
@@ -629,31 +777,34 @@ async fn handle(core: &Arc<NodeCore>, req: AdminReq, bound_ext_id: Option<&str>)
                                     .or_insert_with(|| Value::String("core".to_string()));
                             }
                         }
-                        arr
+                        Ok(arr)
                     }
-                    _ => Vec::new(),
+                    Ok(_) => Err("unexpected sandbox list format".into()),
+                    Err(e) => Err(format!("serialize sandbox list: {e}")),
                 },
-                Err(e) => {
-                    tracing::debug!("admin sandbox_list core runtime err: {e}");
-                    Vec::new()
-                }
+                Err(e) => Err(e.to_string()),
             };
-            let mut seen = std::collections::HashSet::new();
-            for item in &items {
-                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                    seen.insert(id.to_string());
+            match list_res {
+                Err(e) => Err(e),
+                Ok(mut items) => {
+                    let mut seen = std::collections::HashSet::new();
+                    for item in &items {
+                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                            seen.insert(id.to_string());
+                        }
+                    }
+                    for sc in ctnode_app_scopes().await {
+                        let dup_id = sc
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| seen.contains(s));
+                        if !dup_id {
+                            items.push(sc);
+                        }
+                    }
+                    Ok(Value::Array(items))
                 }
             }
-            for sc in ctnode_app_scopes().await {
-                let dup_id = sc
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| seen.contains(s));
-                if !dup_id {
-                    items.push(sc);
-                }
-            }
-            Ok(Value::Array(items))
         }
         "sandbox_stats" => {
             let rt = core.active_runtime();
@@ -885,11 +1036,19 @@ async fn handle(core: &Arc<NodeCore>, req: AdminReq, bound_ext_id: Option<&str>)
                         .get("purge_work")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let rt = core.active_runtime();
-                    rt.remove(sb_id, purge_work)
-                        .await
-                        .map(|_| json!({ "deleted": sb_id }))
-                        .map_err(|e| e.to_string())
+                    match super::cli::run_local(
+                        core.clone(),
+                        ctcommon::proto::RpcOp::Remove {
+                            id: sb_id.to_string(),
+                            purge_work,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(_) => Ok(json!({ "deleted": sb_id })),
+                        Err(super::cli::LocalErr::NotReady(m)) => Err(m.to_string()),
+                        Err(super::cli::LocalErr::Rt(e)) => Err(e.to_string()),
+                    }
                 };
                 if res.is_ok() {
                     record_audit("sandbox_delete", &actor, json!({ "id": sb_id }));
@@ -903,7 +1062,7 @@ async fn handle(core: &Arc<NodeCore>, req: AdminReq, bound_ext_id: Option<&str>)
                 let tail = params
                     .get("tail")
                     .and_then(|v| v.as_u64())
-                    .map(|n| n as u32)
+                    .map(|n| n.min(MAX_APP_LOG_TAIL as u64) as u32)
                     .unwrap_or(100);
                 if is_ctnode_app_scope(sb_id) {
                     ctnode_app_scope_logs(sb_id, tail)
@@ -1047,7 +1206,12 @@ async fn handle(core: &Arc<NodeCore>, req: AdminReq, bound_ext_id: Option<&str>)
     };
     match res {
         Ok(data) => AdminResp::ok(id, data),
-        Err(e) => AdminResp::err(id, e),
+        Err(e) => {
+            if op_name != "events_tail" {
+                record_audit("admin_op_error", &actor, json!({ "op": op_name, "error": e }));
+            }
+            AdminResp::err(id, e)
+        }
     }
 }
 
@@ -1158,13 +1322,24 @@ mod tests {
 
         let r = rpc(
             &mut s,
+            json!({"id":"3a","op":"egress_set","params":{"allowlist":["*.evil.com"]}}),
+        )
+        .await;
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("invalid hostname"));
+
+        let r = rpc(
+            &mut s,
             json!({"id":"3","op":"egress_set","params":{"allowlist":["example.com"]}}),
         )
         .await;
-        assert_eq!(r["ok"], true);
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("SandboxTable"));
+        assert!(!egress_file(td.path()).exists());
         let r = rpc(&mut s, json!({"id":"4","op":"egress_get"})).await;
         assert_eq!(r["ok"], true);
-        assert_eq!(r["data"]["allowlist"], json!(["example.com"]));
+        assert_eq!(r["data"]["allowlist"], json!([]));
+        assert_eq!(r["data"]["live"], false);
 
         let r = rpc(&mut s, json!({"id":"5","op":"ext_list"})).await;
         assert_eq!(r["ok"], true);
@@ -1333,10 +1508,13 @@ mod tests {
         core.ext_mgr.set_enabled("ext-b", true).await.unwrap();
 
         let (host_stream, mut client_stream) = UnixStream::pair().unwrap();
+        let ext_stop = CancellationToken::new();
         let srv = tokio::spawn(serve_ext_channel(
             host_stream,
             "ext-a".to_string(),
             core.clone(),
+            IDLE,
+            ext_stop,
         ));
 
         // 1. Spoofing ext-b on ext-a's channel -> denied as ext-a (fail-closed)
@@ -1614,5 +1792,93 @@ mod tests {
         )
         .await;
         assert!(!resp.ok);
+    }
+
+    #[test]
+    fn is_ctnode_app_scope_rejects_globs_and_options() {
+        assert!(is_ctnode_app_scope("ctnode-app-my_app-123.scope"));
+        for bad in [
+            "ctnode-app-*.scope",
+            "ctnode-app-foo?.scope",
+            "ctnode-app-.scope",
+            "ctnode-app-FOO.scope",
+            "ctnode-app-a/b.scope",
+            "ctnode-app-a;b.scope",
+            "--unit=foo",
+            "ctnode-app-foo.service",
+        ] {
+            assert!(!is_ctnode_app_scope(bad), "should reject {bad:?}");
+        }
+        let long = format!("ctnode-app-{}.scope", "a".repeat(129));
+        assert!(!is_ctnode_app_scope(&long));
+    }
+
+    #[test]
+    fn write_egress_allowlist_creates_0600_and_validates() {
+        let td = tempfile::tempdir().unwrap();
+        assert!(write_egress_allowlist(td.path(), &["*.bad.com".into()]).is_err());
+        assert!(!egress_file(td.path()).exists());
+        write_egress_allowlist(td.path(), &["example.com".into()]).unwrap();
+        let meta = std::fs::metadata(egress_file(td.path())).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            read_egress_allowlist(td.path()).unwrap(),
+            vec!["example.com".to_string()]
+        );
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    #[tokio::test]
+    async fn sandbox_list_propagates_runtime_error() {
+        let td = tempfile::tempdir().unwrap();
+        let core = Arc::new(events_core(td.path()));
+        let r = handle(
+            &core,
+            AdminReq {
+                id: "list-err".into(),
+                op: "sandbox_list".into(),
+                params: json!({}),
+                ext_id: None,
+            },
+            None,
+        )
+        .await;
+        assert!(!r.ok, "sandbox_list must return runtime error instead of []");
+        assert!(r.error.is_some());
+        assert!(recent_audit(0)
+            .iter()
+            .any(|e| e.action == "admin_op_error" && e.detail["op"] == "sandbox_list"));
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    #[tokio::test]
+    async fn serve_ext_channel_respects_idle_and_stop() {
+        let td = tempfile::tempdir().unwrap();
+        let core = Arc::new(events_core(td.path()));
+        let (h1, _c1) = UnixStream::pair().unwrap();
+        let s1 = CancellationToken::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            serve_ext_channel(h1, "ext-a".into(), core.clone(), std::time::Duration::from_millis(30), s1),
+        )
+        .await
+        .expect("idle timeout should end serve_ext_channel");
+
+        let (h2, _c2) = UnixStream::pair().unwrap();
+        let s2 = CancellationToken::new();
+        let s2_cancel = s2.clone();
+        let t = tokio::spawn(serve_ext_channel(
+            h2,
+            "ext-a".into(),
+            core,
+            std::time::Duration::from_secs(60),
+            s2,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        s2_cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), t)
+            .await
+            .expect("CancellationToken should end serve_ext_channel")
+            .unwrap();
     }
 }

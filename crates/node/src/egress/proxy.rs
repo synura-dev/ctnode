@@ -253,13 +253,40 @@ fn split_host_port(hp: &str, default: Option<u16>) -> Option<(String, u16)> {
     Some((h, port))
 }
 
+fn has_ctl(s: &str, allow_htab: bool) -> bool {
+    s.bytes()
+        .any(|b| (b < 0x20 && !(allow_htab && b == b'\t')) || b == 0x7f)
+}
+
 fn parse_head(head: &[u8]) -> Option<Target> {
     let text = std::str::from_utf8(head).ok()?;
     let (line, rest) = text.split_once("\r\n")?;
+    if has_ctl(line, false) {
+        return None;
+    }
     let mut it = line.split(' ');
     let (method, target, ver) = (it.next()?, it.next()?, it.next()?);
-    if it.next().is_some() || !ver.starts_with("HTTP/1.") {
+    if it.next().is_some() || !matches!(ver, "HTTP/1.0" | "HTTP/1.1") {
         return None;
+    }
+    let headers_block = if rest == "\r\n" {
+        ""
+    } else {
+        rest.strip_suffix("\r\n\r\n")?
+    };
+    let mut raw_headers = Vec::new();
+    if !headers_block.is_empty() {
+        for h in headers_block.split("\r\n") {
+            if h.is_empty() || has_ctl(h, true) {
+                return None;
+            }
+            let (raw_name, _) = h.split_once(':')?;
+            let name = raw_name.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                return None;
+            }
+            raw_headers.push((name, h));
+        }
     }
     // The ClientHello SNI is checked against the CONNECT host in `handle` (peek_sni).
     // shortcut: HTTP Host / :authority fronting INSIDE the TLS session is not checked: that needs
@@ -297,8 +324,7 @@ fn parse_head(head: &[u8]) -> Option<Target> {
         path.push_str(q);
     }
     let mut out = format!("{method} {path} {ver}\r\n");
-    for h in rest.split("\r\n").filter(|h| !h.is_empty()) {
-        let name = h.split(':').next().unwrap_or("").to_ascii_lowercase();
+    for (name, h) in raw_headers {
         if name == "connection" || name == "host" || name.starts_with("proxy-") {
             continue;
         }
@@ -714,5 +740,57 @@ mod sni_tests {
         assert!(matches!(parse_sni(&[0x16, 3, 1, 0x40, 0x01]), Sni::Absent)); // record > 16K
         let h = hello(&[ok_ext()]);
         assert!(matches!(parse_sni(&h[..h.len() - 1]), Sni::NeedMore));
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_http_10_and_11_only() {
+        assert!(parse_head(b"GET http://a.example/ HTTP/1.0\r\n\r\n").is_some());
+        assert!(parse_head(b"GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n").is_some());
+        for bad in [
+            &b"GET http://a.example/ HTTP/1.2\r\n\r\n"[..],
+            b"GET http://a.example/ HTTP/1.99\r\n\r\n",
+            b"GET http://a.example/ HTTP/0.9\r\n\r\n",
+            b"GET http://a.example/ HTTP/2.0\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1x\r\n\r\n",
+            b"CONNECT a.example:443 HTTP/1.9\r\n\r\n",
+        ] {
+            assert!(parse_head(bad).is_none(), "expected reject: {:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn trims_header_name_before_filtering_host_and_proxy_headers() {
+        let raw = b"GET http://a.example/p HTTP/1.1\r\nHost : evil.example\r\n Host: evil2.example\r\nHost\t: evil3.example\r\n Proxy-Authorization: secret\r\n Connection : keep-alive\r\nX-Ok: 1\r\n\r\n";
+        let t = parse_head(raw).expect("valid rewritten request");
+        let out = String::from_utf8(t.upstream_head).unwrap();
+        assert!(!out.contains("evil"), "{out}");
+        assert!(!out.to_ascii_lowercase().contains("proxy-authorization"), "{out}");
+        assert!(out.contains("X-Ok: 1\r\n"), "{out}");
+        assert!(out.contains("Host: a.example\r\n"), "{out}");
+        assert_eq!(out.to_ascii_lowercase().matches("host:").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn rejects_bare_cr_lf_ctl_and_malformed_headers() {
+        for bad in [
+            &b"GET http://a.example/ HTTP/1.1\r\nX-A: 1\nX-B: 2\r\n\r\n"[..],
+            b"GET http://a.example/ HTTP/1.1\r\nX-A: 1\rX-B: 2\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1\r\nX-A: 1\x002\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1\r\nX-A: 1\x0b2\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1\r\nX-A: 1\x7f2\r\n\r\n",
+            b"GET http://a.example/\x01 HTTP/1.1\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1\r\nno-colon-header\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1\r\n\r\nHost: a.example\r\n\r\n",
+            b"CONNECT a.example:443 HTTP/1.1\r\nX-Bad: a\nb\r\n\r\n",
+            b"CONNECT a.example:443 HTTP/1.1\r\nX-Bad: a\rb\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1\r\n: val\r\n\r\n",
+        ] {
+            assert!(parse_head(bad).is_none(), "expected reject: {bad:?}");
+        }
     }
 }

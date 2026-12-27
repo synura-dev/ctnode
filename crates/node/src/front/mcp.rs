@@ -44,6 +44,9 @@ const FAIL_WINDOW: Duration = Duration::from_secs(600);
 const LOCK_FOR: Duration = Duration::from_secs(600);
 /// Cap on tracked IPs so spoofed sources cannot grow memory without bound.
 const MAX_TRACKED_IPS: usize = 4096;
+/// Cap and idle TTL on token-bucket entries so churned token ids do not grow memory without bound.
+const MAX_BUCKETS: usize = 4096;
+const BUCKET_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug)]
 pub struct McpCfg {
@@ -85,6 +88,20 @@ impl Guard {
 
     pub fn heavy(&self) -> Arc<Semaphore> {
         self.heavy.clone()
+    }
+
+    fn is_locked(&self, ip: IpAddr) -> bool {
+        self.is_locked_at(ip, Instant::now())
+    }
+
+    fn is_locked_at(&self, ip: IpAddr, now: Instant) -> bool {
+        let ip = lock_key(ip);
+        let Ok(m) = self.fails.lock() else {
+            return true;
+        };
+        m.get(&ip)
+            .and_then(|f| f.locked_until)
+            .is_some_and(|u| u > now)
     }
 
     /// Called for a request that did NOT present a valid token. Returns true when the source is locked
@@ -137,12 +154,23 @@ impl Guard {
         false
     }
 
-    /// Token bucket per (kind, token id); takes `n` at once or nothing. Ids come from the store, so the map is bounded by it.
+    /// Token bucket per (kind, token id); takes `n` at once or nothing. Prunes stale entries when at capacity.
     fn take(&self, key: String, n: f64, per_min: f64, burst: f64) -> bool {
+        self.take_at(key, n, per_min, burst, Instant::now())
+    }
+
+    fn take_at(&self, key: String, n: f64, per_min: f64, burst: f64, now: Instant) -> bool {
         let Ok(mut m) = self.buckets.lock() else {
             return false;
         };
-        let now = Instant::now();
+        if !m.contains_key(&key) && m.len() >= MAX_BUCKETS {
+            m.retain(|_, (_, t)| now.duration_since(*t) < BUCKET_TTL);
+            if m.len() >= MAX_BUCKETS {
+                if let Some(old) = m.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
+                    m.remove(&old);
+                }
+            }
+        }
         let e = m.entry(key).or_insert((burst, now));
         let refill = now.duration_since(e.1).as_secs_f64() * per_min / 60.0;
         e.0 = (e.0 + refill).min(burst);
@@ -159,6 +187,7 @@ impl Guard {
 struct Gate {
     guard: Arc<Guard>,
     store: Arc<TokenStore>,
+    events: Arc<dyn crate::events::EventSink>,
 }
 
 impl Gate {
@@ -171,6 +200,53 @@ impl Gate {
         };
         // bind is always loopback, so only loopback names/IPs are legitimate Host values (any port)
         name == "localhost" || name.parse::<IpAddr>().is_ok_and(|i| i.is_loopback())
+    }
+
+    fn origin_ok(&self, origin: &str) -> bool {
+        if origin.is_empty() {
+            return true;
+        }
+        let lower = origin.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("http://") else {
+            return false;
+        };
+        if rest.is_empty() || rest.contains(['@', '/', '?', '#']) {
+            return false;
+        }
+        let (host, port) = if let Some(after_open) = rest.strip_prefix('[') {
+            let Some((v6, tail)) = after_open.split_once(']') else {
+                return false;
+            };
+            if !v6.parse::<std::net::Ipv6Addr>().is_ok_and(|i| i.is_loopback()) {
+                return false;
+            }
+            match tail {
+                "" => return true,
+                t => match t.strip_prefix(':') {
+                    Some(p) => (v6, Some(p)),
+                    None => return false,
+                },
+            }
+        } else {
+            match rest.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (rest, None),
+            }
+        };
+        let host_ok = host == "localhost"
+            || host.parse::<std::net::Ipv4Addr>().is_ok_and(|i| i.is_loopback())
+            || host.parse::<std::net::Ipv6Addr>().is_ok_and(|i| i.is_loopback());
+        let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok());
+        host_ok && port_ok
+    }
+
+    fn audit(&self, actor: &str, data: serde_json::Value) {
+        self.events.emit(
+            UsageEvent::new(EventKind::Audit)
+                .actor(actor)
+                .ok(false)
+                .data(data),
+        );
     }
 }
 
@@ -217,13 +293,37 @@ async fn gate(
         .is_some_and(|h| g.host_ok(h));
     if !host_ok {
         tracing::warn!("mcp: rejected host from {ip}");
+        g.audit(
+            "mcp",
+            serde_json::json!({ "action": "mcp_rejected_host", "ip": ip.to_string() }),
+        );
         return deny(StatusCode::FORBIDDEN);
+    }
+    let origin_ok = match req.headers().get(header::ORIGIN) {
+        None => true,
+        Some(v) => v.to_str().ok().is_some_and(|o| g.origin_ok(o)),
+    };
+    if !origin_ok {
+        tracing::warn!("mcp: rejected origin from {ip}");
+        g.audit(
+            "mcp",
+            serde_json::json!({ "action": "mcp_rejected_origin", "ip": ip.to_string() }),
+        );
+        return deny(StatusCode::FORBIDDEN);
+    }
+    // Fail fast on locked IPs before spending a blocking thread and hash/fs work on store.verify.
+    if g.guard.is_locked(ip) {
+        tracing::warn!("mcp: locked ip {ip}");
+        g.audit(
+            "mcp",
+            serde_json::json!({ "action": "mcp_ip_locked", "ip": ip.to_string() }),
+        );
+        return deny(StatusCode::TOO_MANY_REQUESTS);
     }
     let has_auth = req.headers().contains_key(header::AUTHORIZATION);
     let tok = bearer(&req).unwrap_or_default();
     let store = g.store.clone();
     // verify does small synchronous file IO (reload on change): keep it off the async workers.
-    // A valid token passes even from a locked IP (loopback clients share one IP; a local process must not lock out the agent).
     let id = tokio::task::spawn_blocking(move || store.verify(&tok))
         .await
         .ok()
@@ -232,13 +332,25 @@ async fn gate(
         // missing header: 401 only, not counted; present but wrong/malformed: counted
         if g.guard.reject(ip, has_auth) {
             tracing::warn!("mcp: locked ip {ip}");
+            g.audit(
+                "mcp",
+                serde_json::json!({ "action": "mcp_ip_locked", "ip": ip.to_string() }),
+            );
             return deny(StatusCode::TOO_MANY_REQUESTS);
         }
         tracing::warn!("mcp: auth failed from {ip}");
+        g.audit(
+            "mcp",
+            serde_json::json!({ "action": "mcp_auth_failed", "ip": ip.to_string(), "has_auth": has_auth }),
+        );
         return deny(StatusCode::UNAUTHORIZED);
     };
     if !g.guard.take(format!("r:{id}"), 1.0, REQ_PER_MIN, REQ_BURST) {
         tracing::warn!("mcp: rate limited (requests) token {id} from {ip}");
+        g.audit(
+            &id,
+            serde_json::json!({ "action": "mcp_rate_limited", "scope": "requests", "ip": ip.to_string() }),
+        );
         return deny(StatusCode::TOO_MANY_REQUESTS);
     }
     // Only JSON-RPC tools/call spends the 60/min budget. POST bodies are read here (same MAX_BODY cap as body_limit) to classify.
@@ -276,6 +388,10 @@ async fn gate(
                 .take(format!("c:{id}"), n as f64, RATE_PER_MIN, RATE_BURST)
         {
             tracing::warn!("mcp: rate limited (tools/call x{n}) token {id} from {ip}");
+            g.audit(
+                &id,
+                serde_json::json!({ "action": "mcp_rate_limited", "scope": "tools_call", "count": n, "ip": ip.to_string() }),
+            );
             return deny(StatusCode::TOO_MANY_REQUESTS);
         }
         Request::from_parts(parts, axum::body::Body::from(bytes))
@@ -1396,13 +1512,18 @@ pub(crate) async fn start(
         .with_json_response(true)
         .disable_allowed_hosts()
         .disable_allowed_origins();
+    let events = be.events();
     let g2 = guard.clone();
     let svc = StreamableHttpService::new(
         move || Ok(NodeTools::new(g2.clone(), be.clone())),
         Arc::new(NeverSessionManager::default()),
         scfg,
     );
-    let gate_state = Arc::new(Gate { guard, store });
+    let gate_state = Arc::new(Gate {
+        guard,
+        store,
+        events,
+    });
     let app = Router::new()
         .route_service("/mcp", svc)
         .layer(axum::middleware::from_fn(body_limit))
@@ -2431,7 +2552,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bad_auth_locks_ip_but_valid_token_passes() {
+    async fn bad_auth_locks_ip_before_verify() {
         let u = up().await;
         let h = u.addr.to_string();
         for _ in 0..21 {
@@ -2439,7 +2560,101 @@ mod tests {
         }
         assert_eq!(post(u.addr, &h, Some("wrong"), CALL).await.0, 429);
         assert_eq!(post(u.addr, &h, None, CALL).await.0, 429);
-        assert_eq!(post(u.addr, &h, Some(&u.tok), CALL).await.0, 200);
+        assert_eq!(post(u.addr, &h, Some(&u.tok), CALL).await.0, 429);
+        u.stop.cancel();
+    }
+
+    #[test]
+    fn origin_check_allows_empty_and_loopback_only() {
+        let g = Gate {
+            guard: Arc::new(Guard::new()),
+            store: Arc::new(TokenStore::new(std::path::Path::new("/nonexistent"))),
+            events: Arc::new(crate::events::NoopSink),
+        };
+        for ok in [
+            "",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080",
+            "http://localhost",
+            "http://localhost:3000",
+            "http://[::1]",
+            "http://[::1]:9090",
+            "HTTP://LOCALHOST:1234",
+        ] {
+            assert!(g.origin_ok(ok), "expected allowed origin: {ok:?}");
+        }
+        for bad in [
+            "null",
+            "https://127.0.0.1:8080",
+            "http://evil.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://127.0.0.1@evil.com",
+            "http://[::1]evil",
+            "http://localhost:99999",
+            "http://localhost:abc",
+            "http://127.0.0.1/path",
+        ] {
+            assert!(!g.origin_ok(bad), "expected rejected origin: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn buckets_map_is_pruned_and_capped() {
+        let g = Guard::new();
+        let t0 = Instant::now();
+        for i in 0..MAX_BUCKETS {
+            assert!(g.take_at(format!("old:{i}"), 1.0, 60.0, 20.0, t0));
+        }
+        let t1 = t0 + BUCKET_TTL + Duration::from_secs(1);
+        assert!(g.take_at("fresh".into(), 1.0, 60.0, 20.0, t1));
+        assert_eq!(g.buckets.lock().unwrap().len(), 1);
+        for i in 0..(MAX_BUCKETS + 200) {
+            assert!(g.take_at(format!("live:{i}"), 1.0, 60.0, 20.0, t1));
+        }
+        assert!(g.buckets.lock().unwrap().len() <= MAX_BUCKETS);
+    }
+
+    #[tokio::test]
+    async fn gate_emits_audit_events_for_host_origin_auth_and_ratelimit() {
+        let u = up().await;
+        let h = u.addr.to_string();
+        assert_eq!(post(u.addr, "evil.example.com", Some(&u.tok), CALL).await.0, 403);
+        let mut s = tokio::net::TcpStream::connect(u.addr).await.unwrap();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {h}\r\nOrigin: http://evil.example\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CALL}",
+            u.tok,
+            CALL.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf).await;
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 403"));
+        assert_eq!(post(u.addr, &h, Some("bad-secret-tok"), CALL).await.0, 401);
+        for _ in 0..25 {
+            let _ = post(u.addr, &h, Some(&u.tok), CALL).await;
+        }
+        let actions: Vec<String> = u
+            .be
+            .sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == EventKind::Audit)
+            .filter_map(|e| e.data.get("action").and_then(|a| a.as_str()).map(String::from))
+            .collect();
+        for want in [
+            "mcp_rejected_host",
+            "mcp_rejected_origin",
+            "mcp_auth_failed",
+            "mcp_rate_limited",
+        ] {
+            assert!(actions.contains(&want.to_string()), "missing {want} in {actions:?}");
+        }
+        let serialized = format!("{:?}", *u.be.sink.0.lock().unwrap());
+        assert!(!serialized.contains("bad-secret-tok"));
+        assert!(!serialized.contains(&u.tok));
         u.stop.cancel();
     }
 

@@ -488,10 +488,61 @@ pub struct VolumeMount {
 const FORBIDDEN_VOLUME_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/run", "/etc"];
 const FORBIDDEN_HOST_PREFIXES: &[&str] = &[
     "/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/var/run", "/run",
-    "/usr", "/bin", "/sbin", "/lib", "/lib64",
+    "/var/lib/ctnode", "/usr", "/bin", "/sbin", "/lib", "/lib64",
 ];
 const FORBIDDEN_HOST_EXACT: &[&str] = &["/", "/var", "/var/lib"];
-const FORBIDDEN_HOST_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", "secrets"];
+const FORBIDDEN_HOST_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", ".config", "secrets"];
+
+fn is_forbidden_host_prefix(canon: &std::path::Path) -> Option<&'static str> {
+    FORBIDDEN_HOST_PREFIXES
+        .iter()
+        .copied()
+        .find(|p| canon.starts_with(p))
+}
+
+fn dynamic_forbidden_ctnode_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let abs_env = |k: &str| {
+        std::env::var_os(k)
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    for k in ["CTNODE_STATE_DIR", "CTNODE_CONFIG_DIR"] {
+        if let Some(p) = abs_env(k) {
+            dirs.push(p);
+        }
+    }
+    for k in ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+        if let Some(p) = abs_env(k) {
+            dirs.push(p.join("ctnode"));
+        }
+    }
+    if let Some(home) = abs_env("HOME") {
+        dirs.push(home.join(".config"));
+        dirs.push(home.join(".local/share/ctnode"));
+        dirs.push(home.join(".local/state/ctnode"));
+    }
+    dirs
+}
+
+fn has_forbidden_ctnode_subpath(canon: &std::path::Path) -> Option<&'static str> {
+    let segs: Vec<&str> = canon
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    for w in segs.windows(3) {
+        if w == [".local", "share", "ctnode"] {
+            return Some(".local/share/ctnode");
+        }
+        if w == [".local", "state", "ctnode"] {
+            return Some(".local/state/ctnode");
+        }
+    }
+    None
+}
 pub const MAX_VOLUMES: usize = 16;
 pub const MAX_ENTRYPOINT_ARGS: usize = 64;
 
@@ -547,11 +598,24 @@ pub fn validate_volumes(volumes: &[VolumeMount]) -> Result<Vec<std::path::PathBu
                 v.host_path
             ));
         }
-        for forbidden in FORBIDDEN_HOST_PREFIXES {
-            if canon.starts_with(forbidden) {
+        if let Some(forbidden) = is_forbidden_host_prefix(&canon) {
+            return Err(format!(
+                "volume host_path {:?} is forbidden (under {forbidden})",
+                v.host_path
+            ));
+        }
+        if let Some(sub) = has_forbidden_ctnode_subpath(&canon) {
+            return Err(format!(
+                "volume host_path {:?} is forbidden (under {sub})",
+                v.host_path
+            ));
+        }
+        for forbidden_dir in dynamic_forbidden_ctnode_dirs() {
+            if canon.starts_with(&forbidden_dir) {
                 return Err(format!(
-                    "volume host_path {:?} is forbidden (under {forbidden})",
-                    v.host_path
+                    "volume host_path {:?} is forbidden (under {})",
+                    v.host_path,
+                    forbidden_dir.display()
                 ));
             }
         }
@@ -1393,6 +1457,50 @@ mod tests {
         .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volumes_reject_ctnode_state_and_config_dirs() {
+        let base = std::env::temp_dir().join(format!("ctnode-vol-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cases = [
+            base.join(".config"),
+            base.join(".config/ctnode"),
+            base.join(".config/ctnode/nested"),
+            base.join(".local/share/ctnode"),
+            base.join(".local/share/ctnode/secrets"),
+            base.join(".local/state/ctnode"),
+        ];
+        for p in &cases {
+            std::fs::create_dir_all(p).unwrap();
+            let canon = std::fs::canonicalize(p).unwrap();
+            assert!(
+                validate_volumes(&[VolumeMount {
+                    host_path: canon.clone(),
+                    container_path: "/data".into(),
+                    readonly: true,
+                }])
+                .is_err(),
+                "expected forbidden host_path to be rejected: {canon:?}"
+            );
+        }
+        assert_eq!(
+            is_forbidden_host_prefix(std::path::Path::new("/var/lib/ctnode")),
+            Some("/var/lib/ctnode")
+        );
+        assert_eq!(
+            is_forbidden_host_prefix(std::path::Path::new("/var/lib/ctnode/mcp-tokens.json")),
+            Some("/var/lib/ctnode")
+        );
+        if std::path::Path::new("/var/lib/ctnode").exists() {
+            assert!(validate_volumes(&[VolumeMount {
+                host_path: std::path::PathBuf::from("/var/lib/ctnode"),
+                container_path: "/data".into(),
+                readonly: true,
+            }])
+            .is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

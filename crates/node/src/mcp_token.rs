@@ -104,6 +104,12 @@ pub fn new(state: &Path) -> Result<(String, String)> {
             created,
         });
         save(p, &v)?;
+        crate::events::emit_global(
+            crate::events::UsageEvent::new(crate::events::EventKind::Audit)
+                .actor("mcp_token")
+                .ok(true)
+                .data(serde_json::json!({ "action": "mcp_token_new", "id": &id })),
+        );
         Ok((id, token))
     })
 }
@@ -126,6 +132,12 @@ pub fn revoke(state: &Path, id: &str) -> Result<bool> {
             return Ok(false);
         }
         save(p, &v)?;
+        crate::events::emit_global(
+            crate::events::UsageEvent::new(crate::events::EventKind::Audit)
+                .actor("mcp_token")
+                .ok(true)
+                .data(serde_json::json!({ "action": "mcp_token_revoke", "id": id, "removed": true })),
+        );
         Ok(true)
     })
 }
@@ -283,5 +295,28 @@ mod tests {
     fn missing_file_denies() {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(TokenStore::new(d.path()).verify("x"), None);
+    }
+
+    #[test]
+    fn new_and_revoke_emit_audit_without_raw_token() {
+        let _guard = crate::events::test_global_lock();
+        let sink = std::sync::Arc::new(crate::events::VecSink::default());
+        crate::events::set_global(sink.clone());
+        let d = tempfile::tempdir().unwrap();
+        let (id, raw) = new(d.path()).unwrap();
+        assert!(revoke(d.path(), &id).unwrap());
+        let got = sink.0.lock().unwrap();
+        let dump = format!("{got:?}");
+        assert!(got.iter().any(|e| {
+            e.kind == crate::events::EventKind::Audit
+                && e.data["action"] == "mcp_token_new"
+                && e.data["id"] == id
+        }));
+        assert!(got.iter().any(|e| {
+            e.kind == crate::events::EventKind::Audit
+                && e.data["action"] == "mcp_token_revoke"
+                && e.data["id"] == id
+        }));
+        assert!(!dump.contains(&raw));
     }
 }
