@@ -500,29 +500,39 @@ fn is_forbidden_host_prefix(canon: &std::path::Path) -> Option<&'static str> {
         .find(|p| canon.starts_with(p))
 }
 
-fn dynamic_forbidden_ctnode_dirs() -> Vec<std::path::PathBuf> {
+fn canonical_or_raw(p: std::path::PathBuf) -> std::path::PathBuf {
+    std::fs::canonicalize(&p).unwrap_or(p)
+}
+
+fn forbidden_ctnode_dirs_from(
+    get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     let abs_env = |k: &str| {
-        std::env::var_os(k)
+        get_env(k)
             .map(std::path::PathBuf::from)
             .filter(|p| p.is_absolute())
     };
-    for k in ["CTNODE_STATE_DIR", "CTNODE_CONFIG_DIR"] {
+    for k in ["CTNODE_STATE", "CTNODE_STATE_DIR", "CTNODE_CONFIG_DIR"] {
         if let Some(p) = abs_env(k) {
-            dirs.push(p);
+            dirs.push(canonical_or_raw(p));
         }
     }
     for k in ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
         if let Some(p) = abs_env(k) {
-            dirs.push(p.join("ctnode"));
+            dirs.push(canonical_or_raw(p.join("ctnode")));
         }
     }
     if let Some(home) = abs_env("HOME") {
-        dirs.push(home.join(".config"));
-        dirs.push(home.join(".local/share/ctnode"));
-        dirs.push(home.join(".local/state/ctnode"));
+        dirs.push(canonical_or_raw(home.join(".config")));
+        dirs.push(canonical_or_raw(home.join(".local/share/ctnode")));
+        dirs.push(canonical_or_raw(home.join(".local/state/ctnode")));
     }
     dirs
+}
+
+fn dynamic_forbidden_ctnode_dirs() -> Vec<std::path::PathBuf> {
+    forbidden_ctnode_dirs_from(|k| std::env::var_os(k))
 }
 
 fn has_forbidden_ctnode_subpath(canon: &std::path::Path) -> Option<&'static str> {
@@ -553,6 +563,13 @@ pub const MAX_ENTRYPOINT_ARGS: usize = 64;
 /// - `container_path` must be absolute, clean (no `//`, `/./`, `.`, `..`, NUL), not duplicate,
 ///   and not target `/`, `/proc`, `/sys`, `/dev`, `/run`, or `/etc` (or anything under them).
 pub fn validate_volumes(volumes: &[VolumeMount]) -> Result<Vec<std::path::PathBuf>, String> {
+    validate_volumes_with_forbidden(volumes, &dynamic_forbidden_ctnode_dirs())
+}
+
+fn validate_volumes_with_forbidden(
+    volumes: &[VolumeMount],
+    forbidden_dirs: &[std::path::PathBuf],
+) -> Result<Vec<std::path::PathBuf>, String> {
     if volumes.len() > MAX_VOLUMES {
         return Err(format!("too many volumes (max {MAX_VOLUMES})"));
     }
@@ -610,8 +627,8 @@ pub fn validate_volumes(volumes: &[VolumeMount]) -> Result<Vec<std::path::PathBu
                 v.host_path
             ));
         }
-        for forbidden_dir in dynamic_forbidden_ctnode_dirs() {
-            if canon.starts_with(&forbidden_dir) {
+        for forbidden_dir in forbidden_dirs {
+            if canon.starts_with(forbidden_dir) {
                 return Err(format!(
                     "volume host_path {:?} is forbidden (under {})",
                     v.host_path,
@@ -1500,6 +1517,37 @@ mod tests {
             }])
             .is_err());
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dynamic_forbidden_dirs_reads_ctnode_state_and_canonicalizes_symlink() {
+        let base = std::env::temp_dir().join(format!("ctnode-vol-dyn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_state = base.join("real-state");
+        let sub = real_state.join("data");
+        let link_state = base.join("link-state");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&real_state, &link_state).unwrap();
+        let canon_real = std::fs::canonicalize(&real_state).unwrap();
+        let canon_sub = std::fs::canonicalize(&sub).unwrap();
+
+        let dirs = forbidden_ctnode_dirs_from(|k| {
+            (k == "CTNODE_STATE").then(|| link_state.as_os_str().to_os_string())
+        });
+        assert!(dirs.contains(&canon_real), "expected {canon_real:?} in {dirs:?}");
+        assert!(
+            validate_volumes_with_forbidden(
+                &[VolumeMount {
+                    host_path: canon_sub,
+                    container_path: "/data".into(),
+                    readonly: true,
+                }],
+                &dirs,
+            )
+            .is_err(),
+            "volume under real target of symlinked CTNODE_STATE must be rejected"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -206,22 +206,38 @@ impl fmt::Display for SemVer {
 }
 
 /// Extract release semver from the minisign-authenticated `trusted comment`.
-/// Prefers explicit `version=`/`version:`/`ver=`/`ver:` tokens, falling back to a standalone semver token.
+/// Accepts only explicit `version=`/`version:`/`ver=`/`ver:` or `ctnode-<semver>` tokens;
+/// fails closed (`None`) if missing, malformed, or conflicting.
 fn extract_signed_version(trusted_comment: &str) -> Option<SemVer> {
+    let mut explicit = None;
+    let mut prefixed = None;
     for tok in trusted_comment.split_whitespace() {
         let lower = tok.to_ascii_lowercase();
-        for prefix in ["version=", "version:", "ver=", "ver:"] {
-            if lower.starts_with(prefix) {
-                let val = &tok[prefix.len()..];
-                if let Some(v) = SemVer::parse(val) {
-                    return Some(v);
+        if let Some(prefix) = ["version=", "version:", "ver=", "ver:"]
+            .iter()
+            .find(|p| lower.starts_with(**p))
+        {
+            let v = SemVer::parse(&tok[prefix.len()..])?;
+            if explicit.is_some() {
+                return None;
+            }
+            explicit = Some(v);
+            continue;
+        }
+        if lower.starts_with("ctnode-") {
+            if let Some(v) = SemVer::parse(&tok["ctnode-".len()..]) {
+                if prefixed.is_some() {
+                    return None;
                 }
+                prefixed = Some(v);
             }
         }
     }
-    trusted_comment
-        .split_whitespace()
-        .find_map(SemVer::parse)
+    match (explicit, prefixed) {
+        (Some(e), Some(p)) if e != p => None,
+        (Some(e), _) => Some(e),
+        (None, p) => p,
+    }
 }
 
 fn check_version_upgrade(
@@ -247,12 +263,15 @@ fn check_version_upgrade(
     Ok(())
 }
 
-fn sync_parent_dir(parent: &Path) -> Result<()> {
-    let dir = std::fs::OpenOptions::new()
+fn open_parent_dir(parent: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(parent)
-        .with_context(|| format!("open parent dir {} for sync", parent.display()))?;
+        .with_context(|| format!("open parent dir {}", parent.display()))
+}
+
+fn sync_dir_fd(dir: &std::fs::File, parent: &Path) -> Result<()> {
     dir.sync_all()
         .with_context(|| format!("sync parent dir {}", parent.display()))
 }
@@ -316,6 +335,7 @@ pub fn apply_verified_update_with_version(
     } else {
         raw_parent
     };
+    let parent_dir = open_parent_dir(parent)?;
 
     let has_existing = match std::fs::symlink_metadata(target_path) {
         Ok(meta) => {
@@ -398,7 +418,7 @@ pub fn apply_verified_update_with_version(
             std::fs::rename(&bak_tmp, &bak).with_context(|| {
                 format!("atomic rename {} -> {}", bak_tmp.display(), bak.display())
             })?;
-            sync_parent_dir(parent)?;
+            sync_dir_fd(&parent_dir, parent)?;
             Ok(())
         })();
         if let Err(e) = bak_res {
@@ -421,7 +441,7 @@ pub fn apply_verified_update_with_version(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
-    sync_parent_dir(parent)?;
+    sync_dir_fd(&parent_dir, parent)?;
 
     Ok(UpdateOutcome::Updated {
         target: target_path.to_path_buf(),
@@ -726,10 +746,34 @@ QiUZB4w+XhGWH2MEwZf6CCkdFAJJt3jBeaYfmfQ87On4bTkDcj6ucyVHoOqp4yj+YNBBiNT6d6mBo0sg
             Some(p("0.2.0"))
         );
         assert_eq!(
-            extract_signed_version("ctnode v1.0.0-rc.1"),
+            extract_signed_version("ctnode-1.0.0-rc.1"),
             Some(p("1.0.0-rc.1"))
         );
-        assert_eq!(extract_signed_version("test-unit"), None);
+        assert_eq!(
+            extract_signed_version("ctnode-v1.0.0-rc.1"),
+            Some(p("1.0.0-rc.1"))
+        );
+        assert_eq!(
+            extract_signed_version("ctnode-linux-x86_64 version=0.2.0"),
+            Some(p("0.2.0"))
+        );
+        for missing in [
+            "test-unit",
+            "ctnode v1.0.0-rc.1",
+            "release notes 9.9.9",
+            "version=invalid 9.9.9",
+            "version=invalid ctnode-9.9.9",
+            "version=0.2.0 version=0.3.0",
+            "version=0.2.0 ctnode-0.3.0",
+            "ctnode-0.2.0 ctnode-0.3.0",
+            "ctnode-01.2.3",
+        ] {
+            assert_eq!(
+                extract_signed_version(missing),
+                None,
+                "expected None for {missing:?}"
+            );
+        }
     }
 
     #[test]
@@ -848,6 +892,33 @@ QiUZB4w+XhGWH2MEwZf6CCkdFAJJt3jBeaYfmfQ87On4bTkDcj6ucyVHoOqp4yj+YNBBiNT6d6mBo0sg
         assert_eq!(std::fs::read(&real).unwrap(), b"keep-me");
         assert!(!dir.path().join("ctnode.bak").exists());
         assert!(!has_tmp_files(dir.path()));
+    }
+
+    #[test]
+    fn symlink_parent_dir_rejected_before_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        let link_dir = dir.path().join("link");
+        std::fs::create_dir(&real_dir).unwrap();
+        let real_target = real_dir.join("ctnode");
+        std::fs::write(&real_target, b"old-binary").unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let (pk, sig) = sign_with_comment(7, TEST_PAYLOAD, "version=0.2.0");
+        let err = apply_verified_update_with_version(
+            TEST_PAYLOAD,
+            &sig,
+            &pk,
+            &link_dir.join("ctnode"),
+            false,
+            "0.1.3",
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("open parent dir"), "{err:#}");
+        assert_eq!(std::fs::read(&real_target).unwrap(), b"old-binary");
+        assert!(!real_dir.join("ctnode.bak").exists());
+        assert!(!has_tmp_files(&real_dir));
     }
 
     #[test]

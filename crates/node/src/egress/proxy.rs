@@ -258,6 +258,27 @@ fn has_ctl(s: &str, allow_htab: bool) -> bool {
         .any(|b| (b < 0x20 && !(allow_htab && b == b'\t')) || b == 0x7f)
 }
 
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 fn parse_head(head: &[u8]) -> Option<Target> {
     let text = std::str::from_utf8(head).ok()?;
     let (line, rest) = text.split_once("\r\n")?;
@@ -275,18 +296,39 @@ fn parse_head(head: &[u8]) -> Option<Target> {
         rest.strip_suffix("\r\n\r\n")?
     };
     let mut raw_headers = Vec::new();
+    let mut has_te = false;
+    let mut content_length: Option<&str> = None;
     if !headers_block.is_empty() {
         for h in headers_block.split("\r\n") {
             if h.is_empty() || has_ctl(h, true) {
                 return None;
             }
-            let (raw_name, _) = h.split_once(':')?;
-            let name = raw_name.trim().to_ascii_lowercase();
-            if name.is_empty() {
+            let (raw_name, raw_val) = h.split_once(':')?;
+            // RFC 9112 §5.1 / RFC 9110 §5.6.2: no whitespace or non-token bytes in field-name.
+            if raw_name.is_empty() || !raw_name.bytes().all(is_tchar) {
                 return None;
+            }
+            let name = raw_name.to_ascii_lowercase();
+            if name == "transfer-encoding" {
+                has_te = true;
+            } else if name == "content-length" {
+                let val = raw_val.trim_matches(|c| c == ' ' || c == '\t');
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                if let Some(prev) = content_length {
+                    if prev != val {
+                        return None;
+                    }
+                } else {
+                    content_length = Some(val);
+                }
             }
             raw_headers.push((name, h));
         }
+    }
+    if has_te && content_length.is_some() {
+        return None;
     }
     // The ClientHello SNI is checked against the CONNECT host in `handle` (peek_sni).
     // shortcut: HTTP Host / :authority fronting INSIDE the TLS session is not checked: that needs
@@ -764,8 +806,23 @@ mod head_tests {
     }
 
     #[test]
-    fn trims_header_name_before_filtering_host_and_proxy_headers() {
-        let raw = b"GET http://a.example/p HTTP/1.1\r\nHost : evil.example\r\n Host: evil2.example\r\nHost\t: evil3.example\r\n Proxy-Authorization: secret\r\n Connection : keep-alive\r\nX-Ok: 1\r\n\r\n";
+    fn rejects_whitespace_in_header_name_and_filters_valid_headers() {
+        for bad in [
+            &b"GET http://a.example/p HTTP/1.1\r\nHost : evil.example\r\n\r\n"[..],
+            b"GET http://a.example/p HTTP/1.1\r\n Host: evil.example\r\n\r\n",
+            b"GET http://a.example/p HTTP/1.1\r\nHost\t: evil.example\r\n\r\n",
+            b"GET http://a.example/p HTTP/1.1\r\n Proxy-Authorization: secret\r\n\r\n",
+            b"GET http://a.example/p HTTP/1.1\r\nConnection : keep-alive\r\n\r\n",
+            b"GET http://a.example/p HTTP/1.1\r\nX-A\tB: 1\r\n\r\n",
+            b"CONNECT a.example:443 HTTP/1.1\r\nHost : evil.example\r\n\r\n",
+        ] {
+            assert!(
+                parse_head(bad).is_none(),
+                "expected reject: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let raw = b"GET http://a.example/p HTTP/1.1\r\nHost: evil.example\r\nProxy-Authorization: secret\r\nConnection: keep-alive\r\nX-Ok: 1\r\n\r\n";
         let t = parse_head(raw).expect("valid rewritten request");
         let out = String::from_utf8(t.upstream_head).unwrap();
         assert!(!out.contains("evil"), "{out}");
@@ -773,6 +830,27 @@ mod head_tests {
         assert!(out.contains("X-Ok: 1\r\n"), "{out}");
         assert!(out.contains("Host: a.example\r\n"), "{out}");
         assert_eq!(out.to_ascii_lowercase().matches("host:").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn rejects_te_cl_and_conflicting_content_length() {
+        for bad in [
+            &b"POST http://a.example/p HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"[..],
+            b"POST http://a.example/p HTTP/1.1\r\nContent-Length: 0\r\ntransfer-encoding: chunked\r\n\r\n",
+            b"POST http://a.example/p HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+            b"POST http://a.example/p HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\n",
+            b"POST http://a.example/p HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+            b"POST http://a.example/p HTTP/1.1\r\nContent-Length: \r\n\r\n",
+            b"CONNECT a.example:443 HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n",
+        ] {
+            assert!(
+                parse_head(bad).is_none(),
+                "expected reject: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert!(parse_head(b"POST http://a.example/p HTTP/1.1\r\nContent-Length: 5\r\n\r\n").is_some());
+        assert!(parse_head(b"POST http://a.example/p HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n").is_some());
     }
 
     #[test]

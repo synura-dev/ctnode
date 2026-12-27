@@ -47,6 +47,8 @@ const MAX_TRACKED_IPS: usize = 4096;
 /// Cap and idle TTL on token-bucket entries so churned token ids do not grow memory without bound.
 const MAX_BUCKETS: usize = 4096;
 const BUCKET_TTL: Duration = Duration::from_secs(600);
+const AUDIT_MAX_PER_SEC: u32 = 20;
+const AUDIT_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct McpCfg {
@@ -184,10 +186,37 @@ impl Guard {
     }
 }
 
+struct AuditWindow {
+    window_start: Instant,
+    count: u32,
+}
+
+impl AuditWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            count: 0,
+        }
+    }
+
+    fn allow_at(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.window_start) >= AUDIT_WINDOW {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count >= AUDIT_MAX_PER_SEC {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
 struct Gate {
     guard: Arc<Guard>,
     store: Arc<TokenStore>,
     events: Arc<dyn crate::events::EventSink>,
+    audit_limiter: Mutex<AuditWindow>,
 }
 
 impl Gate {
@@ -241,6 +270,18 @@ impl Gate {
     }
 
     fn audit(&self, actor: &str, data: serde_json::Value) {
+        self.audit_at(actor, data, Instant::now());
+    }
+
+    fn audit_at(&self, actor: &str, data: serde_json::Value, now: Instant) {
+        let allowed = self
+            .audit_limiter
+            .lock()
+            .map(|mut l| l.allow_at(now))
+            .unwrap_or(false);
+        if !allowed {
+            return;
+        }
         self.events.emit(
             UsageEvent::new(EventKind::Audit)
                 .actor(actor)
@@ -1523,6 +1564,7 @@ pub(crate) async fn start(
         guard,
         store,
         events,
+        audit_limiter: Mutex::new(AuditWindow::new(Instant::now())),
     });
     let app = Router::new()
         .route_service("/mcp", svc)
@@ -2570,6 +2612,7 @@ mod tests {
             guard: Arc::new(Guard::new()),
             store: Arc::new(TokenStore::new(std::path::Path::new("/nonexistent"))),
             events: Arc::new(crate::events::NoopSink),
+            audit_limiter: Mutex::new(AuditWindow::new(Instant::now())),
         };
         for ok in [
             "",
@@ -2655,6 +2698,44 @@ mod tests {
         let serialized = format!("{:?}", *u.be.sink.0.lock().unwrap());
         assert!(!serialized.contains("bad-secret-tok"));
         assert!(!serialized.contains(&u.tok));
+        u.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn gate_rate_limits_audit_events_and_resets() {
+        let sink = Arc::new(crate::events::VecSink::default());
+        let g = Gate {
+            guard: Arc::new(Guard::new()),
+            store: Arc::new(TokenStore::new(std::path::Path::new("/nonexistent"))),
+            events: sink.clone(),
+            audit_limiter: Mutex::new(AuditWindow::new(Instant::now())),
+        };
+        let t0 = Instant::now();
+        for _ in 0..(AUDIT_MAX_PER_SEC + 30) {
+            g.audit_at("mcp", serde_json::json!({ "action": "mcp_rejected_host" }), t0);
+        }
+        assert_eq!(sink.0.lock().unwrap().len(), AUDIT_MAX_PER_SEC as usize);
+        g.audit_at(
+            "mcp",
+            serde_json::json!({ "action": "mcp_rejected_host" }),
+            t0 + AUDIT_WINDOW,
+        );
+        assert_eq!(sink.0.lock().unwrap().len(), AUDIT_MAX_PER_SEC as usize + 1);
+
+        let u = up().await;
+        for _ in 0..(AUDIT_MAX_PER_SEC + 20) {
+            assert_eq!(post(u.addr, "evil.example.com", Some(&u.tok), CALL).await.0, 403);
+        }
+        let audit_count = u
+            .be
+            .sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == EventKind::Audit)
+            .count();
+        assert_eq!(audit_count, AUDIT_MAX_PER_SEC as usize);
         u.stop.cancel();
     }
 

@@ -27,6 +27,8 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_AUDIT_EVENTS: usize = 200;
 const MAX_AUDIT_ACTOR_CHARS: usize = 64;
 const MAX_AUDIT_DETAIL_CHARS: usize = 256;
+const AUDIT_ERR_MAX_PER_SEC: u32 = 30;
+const AUDIT_ERR_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_APP_LOG_TAIL: u32 = 1000;
 const MAX_APP_LOG_BYTES: usize = 1024 * 1024;
 const MAX_APP_STDERR_BYTES: usize = 64 * 1024;
@@ -62,13 +64,66 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+struct AuditErrLimiter {
+    window_start: std::time::Instant,
+    count: u32,
+}
+
+impl AuditErrLimiter {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            window_start: now,
+            count: 0,
+        }
+    }
+
+    fn allow_at(&mut self, now: std::time::Instant) -> bool {
+        if now.duration_since(self.window_start) >= AUDIT_ERR_WINDOW {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count >= AUDIT_ERR_MAX_PER_SEC {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
+fn is_rate_limited_audit_action(action: &str) -> bool {
+    matches!(
+        action,
+        "admin_peer_rejected"
+            | "admin_peer_cred_failed"
+            | "admin_conn_rejected"
+            | "admin_frame_too_large"
+            | "admin_invalid_json"
+            | "admin_invalid_ext_id"
+            | "admin_unknown_op"
+            | "permission_denied"
+            | "admin_op_error"
+    )
+}
+
 static AUDIT_RING: OnceLock<Mutex<VecDeque<AuditEvent>>> = OnceLock::new();
+static AUDIT_ERR_LIMITER: OnceLock<Mutex<AuditErrLimiter>> = OnceLock::new();
 
 fn audit_ring() -> &'static Mutex<VecDeque<AuditEvent>> {
     AUDIT_RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_AUDIT_EVENTS)))
 }
 
+fn allow_error_audit() -> bool {
+    let lim = AUDIT_ERR_LIMITER.get_or_init(|| Mutex::new(AuditErrLimiter::new(std::time::Instant::now())));
+    lim.lock()
+        .map(|mut l| l.allow_at(std::time::Instant::now()))
+        .unwrap_or(false)
+}
+
 pub(crate) fn record_audit(action: impl Into<String>, actor: impl Into<String>, detail: Value) {
+    let action = action.into();
+    if is_rate_limited_audit_action(&action) && !allow_error_audit() {
+        return;
+    }
     let actor_s = truncate_chars(&actor.into(), MAX_AUDIT_ACTOR_CHARS);
     let bounded_detail = match serde_json::to_string(&detail) {
         Ok(s) if s.chars().count() > MAX_AUDIT_DETAIL_CHARS => {
@@ -76,7 +131,6 @@ pub(crate) fn record_audit(action: impl Into<String>, actor: impl Into<String>, 
         }
         _ => detail,
     };
-    let action = action.into();
     let tee = UsageEvent::new(EventKind::Audit)
         .actor(actor_s.as_str())
         .data(json!({ "action": action, "detail": bounded_detail }));
@@ -368,7 +422,10 @@ pub(crate) async fn serve_ext_channel(
                     json!({ "max_bytes": MAX_LINE_BYTES }),
                 );
                 let resp = AdminResp::err(String::new(), "request exceeds max frame size");
-                let _ = write_resp(&mut wr, &resp).await;
+                tokio::select! {
+                    _ = stop.cancelled() => {}
+                    _ = write_resp(&mut wr, &resp) => {}
+                }
                 break;
             }
             Ok(Ok(_)) => {}
@@ -378,7 +435,10 @@ pub(crate) async fn serve_ext_channel(
             continue;
         }
         let resp = match serde_json::from_str::<AdminReq>(trimmed) {
-            Ok(req) => handle(&core, req, Some(&ext_id)).await,
+            Ok(req) => tokio::select! {
+                _ = stop.cancelled() => break,
+                r = handle(&core, req, Some(&ext_id)) => r,
+            },
             Err(e) => {
                 record_audit(
                     "admin_invalid_json",
@@ -388,7 +448,11 @@ pub(crate) async fn serve_ext_channel(
                 AdminResp::err(String::new(), format!("invalid json: {e}"))
             }
         };
-        if write_resp(&mut wr, &resp).await.is_err() {
+        let wr_res = tokio::select! {
+            _ = stop.cancelled() => break,
+            r = write_resp(&mut wr, &resp) => r,
+        };
+        if wr_res.is_err() {
             break;
         }
     }
@@ -1880,5 +1944,63 @@ mod tests {
             .await
             .expect("CancellationToken should end serve_ext_channel")
             .unwrap();
+    }
+
+    #[test]
+    fn audit_err_limiter_caps_per_second_and_resets() {
+        let t0 = std::time::Instant::now();
+        let mut lim = AuditErrLimiter::new(t0);
+        let allowed = (0..(AUDIT_ERR_MAX_PER_SEC + 50))
+            .filter(|_| lim.allow_at(t0))
+            .count();
+        assert_eq!(allowed, AUDIT_ERR_MAX_PER_SEC as usize);
+        assert!(!lim.allow_at(t0 + std::time::Duration::from_millis(500)));
+        assert!(lim.allow_at(t0 + AUDIT_ERR_WINDOW));
+        for a in [
+            "admin_peer_rejected",
+            "admin_invalid_json",
+            "permission_denied",
+            "admin_op_error",
+        ] {
+            assert!(is_rate_limited_audit_action(a), "expected limited: {a}");
+        }
+        for a in ["sandbox_create", "ext_set_permissions"] {
+            assert!(!is_rate_limited_audit_action(a), "expected unlimited: {a}");
+        }
+    }
+
+    #[cfg(feature = "runtime-podman")]
+    #[tokio::test]
+    async fn serve_ext_channel_stops_when_write_resp_blocks() {
+        let td = tempfile::tempdir().unwrap();
+        let core = Arc::new(events_core(td.path()));
+        let (h, mut c) = UnixStream::pair().unwrap();
+        let stop = CancellationToken::new();
+        let stop_cancel = stop.clone();
+        let t = tokio::spawn(serve_ext_channel(
+            h,
+            "ext-a".into(),
+            core,
+            std::time::Duration::from_secs(60),
+            stop,
+        ));
+        // Flood invalid JSON requests without reading responses until the peer UDS send buffer fills.
+        let req = format!("{{\"bad\":\"{}\"}}\n", "x".repeat(4096));
+        let mut batch = Vec::with_capacity(req.len() * 256);
+        for _ in 0..256 {
+            batch.extend_from_slice(req.as_bytes());
+        }
+        // Send in a background task because client writes may block once the kernel buffer fills.
+        let writer = tokio::spawn(async move {
+            let _ = c.write_all(&batch).await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        stop_cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), t)
+            .await
+            .expect("stop.cancelled() must unblock serve_ext_channel even when write_resp blocks")
+            .unwrap();
+        writer.abort();
     }
 }
